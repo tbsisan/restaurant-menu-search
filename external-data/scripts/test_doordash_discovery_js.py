@@ -1,0 +1,56 @@
+"""Execute the actual readiness/card JavaScript against a small DOM model."""
+import json
+import subprocess
+
+import pytest
+import spike_doordash_network_capture as dd
+
+
+def evaluate(expression,meta='same',offscreen=False):
+    harness=r'''
+      const vm=require('vm'),fs=require('fs'),input=JSON.parse(fs.readFileSync(0,'utf8'));
+      const url='https://www.doordash.com/store/test-1/?pickup=true';
+      const cards=[0,1].map(category=>({category,innerText:'Taco $5 90% (1,234)',
+        getAttribute:name=>name==='data-item-id'?'1':null,
+        querySelector:selector=>selector==='h3'?{textContent:'Taco'}:selector.includes('StoreMenuItemPrice')?{textContent:'$5'}:null,
+        getBoundingClientRect:()=>({width:500,height:100,left:0,right:500,
+          top:input.offscreen&&category===1?1000:100,bottom:input.offscreen&&category===1?1100:200})}));
+      const heads=['Most Ordered','Main'].map((textContent,index)=>({textContent,
+        compareDocumentPosition:card=>index<=card.category?4:2}));
+      const window=input.meta==='missing'?{}:{__ddCollectionMeta:{url:input.meta==='same'?url:'other-store'}};
+      const context={window,innerWidth:1000,innerHeight:800,location:{href:url},Node:{DOCUMENT_POSITION_FOLLOWING:4},
+        document:{readyState:'complete',title:'Fixture',body:{innerText:'Taco menu'},
+          querySelectorAll:selector=>selector==='h2'?heads:selector.includes('MenuItem')?cards:[]},
+        getComputedStyle:()=>({display:'block',visibility:'visible'})};
+      context.window.getComputedStyle=context.getComputedStyle;
+      const first=JSON.parse(vm.runInNewContext(input.expression,context));
+      const second=JSON.parse(vm.runInNewContext(input.expression,context));
+      process.stdout.write(JSON.stringify({first,second,browserAccumulator:'__ddItems' in window}));
+    '''
+    result=subprocess.run(['node','-e',harness],input=json.dumps({'expression':expression,'meta':meta,'offscreen':offscreen}),
+                          text=True,capture_output=True,check=True,timeout=10)
+    return json.loads(result.stdout)
+
+
+def test_readiness_probe_executes_and_counts_eligible_ids():
+    state=evaluate(dd.DISCOVERY_PAGE_STATE_JS)['first']
+    assert state['rendered_menu_card_count']==1 and state['visible_menu_card_count']==1
+    assert state['category_headings']==['Most Ordered','Main'] and not state['problem_signals']
+
+
+def test_pure_frame_extraction_retains_duplicate_memberships_and_ratings():
+    result=evaluate(dd.COLLECT_STEP_JS)
+    assert result['first']==result['second'] and not result['browserAccumulator']
+    items=result['first']['items']
+    assert [item['section'] for item in items]==['Most Ordered','Main']
+    assert all(item['item_id']=='1' and item['like_review_count']==1234 for item in items)
+
+
+def test_extraction_distinguishes_visible_cards_from_offscreen_duplicates():
+    items=evaluate(dd.COLLECT_STEP_JS,offscreen=True)['first']['items']
+    assert [item['in_viewport'] for item in items]==[True,False]
+
+
+@pytest.mark.parametrize('meta,reason',[('missing','collection_state_not_initialized'),('changed','collection_state_url_mismatch')])
+def test_frame_extraction_refuses_uninitialized_or_changed_source(meta,reason):
+    assert evaluate(dd.COLLECT_STEP_JS,meta)['first']['error']==reason

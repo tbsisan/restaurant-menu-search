@@ -365,6 +365,8 @@ def main() -> None:
             "url": source_url,
             "store_id": payload.get("store_id"),
             "method": "graphql/itemPage",
+            "fulfillment_type": ((payload.get("harvest") or {}).get("selection") or {}).get("fulfillment_type")
+                or (payload.get("capture_context") or {}).get("itempage_requested_fulfillment_type"),
         },
         "menu_sections": [{"section": name, "items": sections[name]} for name in order],
     }

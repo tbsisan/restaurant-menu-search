@@ -1,0 +1,215 @@
+"""Session-independent Uber Eats detail receipts, queues and completion proofs."""
+import copy
+import hashlib
+import json
+import random
+import signal
+import uuid
+from collections import defaultdict
+from datetime import datetime, timezone
+
+from ubereats_capture import save_json, store_id_from_url, validate_item_response, inventory, signature
+from menu_capture_storage import (
+    capture_lock, load_checkpoint, read_artifact as read_artifact_bytes,
+    validate_object, CheckpointError,
+)
+from menu_detail_queue import plan_batch, sample_categories, capture_progress, resume_batch
+from ubereats_observation_history import read_discovery
+
+VERSION=1
+
+
+def now():return datetime.now(timezone.utc).isoformat()
+
+
+def install_interrupt_handler():
+    def stop(_signum,_frame):raise KeyboardInterrupt()
+    signal.signal(signal.SIGTERM,stop)
+
+
+def _load_state(path):
+    state = load_checkpoint(path, schema_version=VERSION, fields={
+        'source_url': str, 'scope': dict, 'entries': dict, 'history': list,
+        'active_batch': (dict, type(None)), 'complete': bool,
+    })
+    if state is None:
+        return None
+    try:
+        validate_object(state['scope'], fields={'store_uuid': str, 'order_mode': str})
+        active = state['active_batch']
+        if active is not None:
+            validate_object(active, fields={'batch_id': str, 'selected_keys': list, 'deferred_keys': list})
+            if not all(isinstance(key, str) for key in active['selected_keys'] + active['deferred_keys']):
+                raise ValueError('invalid batch keys')
+        for field in ('last_run', 'selection'):
+            if field in state:
+                validate_object(state, fields={field: dict})
+    except ValueError as exc:
+        raise CheckpointError(path, 'checkpoint_invalid_schema', str(exc)) from exc
+    return state
+
+
+def read_state(path,url,mode):
+    scope = {'store_uuid':store_id_from_url(url), 'order_mode':mode}
+    state = _load_state(path)
+    if state is None:
+        return {'schema_version':VERSION,'scope':scope,'source_url':url,'entries':{},'active_batch':None,'history':[],'complete':False}
+    if state['scope'] != scope:
+        raise CheckpointError(path, 'checkpoint_scope_mismatch', 'Uber Eats source/mode/schema mismatch')
+    return state
+
+
+def item_key(context,item):
+    fields=('platform_item_id','section_uuid','subsection_uuid','name','description','price_minor_units','currency','has_customizations','is_available','is_sold_out')
+    payload={'version':VERSION,'store_uuid':context['store_uuid'],'mode':context['order_mode'],
+             'request_context':context['request_body'],
+             'page_context':context.get('query_key',[None,None,None])[2],
+             'item':{k:item.get(k) for k in fields}}
+    return hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+
+
+def canonical_items(context,sections):
+    if not isinstance(sections,list):
+        raise ValueError('Invalid menu sections')
+    result = {}
+    for section in sections:
+        validate_object(section, fields={'items':list})
+        for item in section['items']:
+            validate_object(item)
+            result[item_key(context,item)] = item
+    return result
+
+
+def read_artifact(artifact):
+    # Shared storage verifies bytes; Uber Eats expects a structured response.
+    return validate_object(json.loads(read_artifact_bytes(artifact)))
+
+
+def metadata(result,groups,artifact):
+    data=result['response']['body']['data']
+    return {'options':groups,'options_capture_status':'captured','option_tree_complete':True,
+            'options_scope':'all_returned_configurations','options_raw_artifact':artifact,
+            'options_resolved_subsection_uuid':data['subsectionUuid'],'options_base_price_minor_units':data['price']}
+
+
+def reusable_entry(entry,context,item,allowed):
+    try:
+        if not isinstance(entry,dict):return None
+        if entry.get('status')!='captured' or entry.get('key')!=item_key(context,item):return None
+        result=read_artifact(entry['raw_artifact'])
+        groups=validate_item_response(result,context,item,allowed)
+        return metadata(result,groups,entry['raw_artifact'])
+    except (OSError,ValueError,KeyError,TypeError,RuntimeError):return None
+
+
+def valid_entries(state,context,sections):
+    allowed=defaultdict(set)
+    for s in sections:
+        for i in s['items']:allowed[i['platform_item_id']].add((i['section_uuid'],i['subsection_uuid']))
+    result={}
+    for key,item in canonical_items(context,sections).items():
+        value=reusable_entry(state['entries'].get(key,{}),context,item,allowed[item['platform_item_id']])
+        if value is not None:result[key]=value
+    return result
+
+
+def seed_from_menu(state,path,context,sections):
+    """Import validated old standalone receipts, never its asserted options."""
+    try:
+        menu=load_checkpoint(path,fields={'restaurant':dict,'request_context':dict,'menu':dict})
+        if menu is None:return
+        if (menu.get('source')!='ubereats' or menu.get('order_mode')!=context['order_mode']
+                or menu.get('restaurant',{}).get('platform_restaurant_id')!=context['store_uuid']):return
+        old_context=menu.get('request_context') or {}
+        if (old_context.get('request_body')!=context['request_body']
+                or old_context.get('query_key')!=context.get('query_key')):return
+        old=canonical_items(context,menu['menu']['sections'])
+        for key,item in canonical_items(context,sections).items():
+            if key in state['entries'] or key not in old:continue
+            artifact=old[key].get('options_raw_artifact')
+            if artifact:
+                state['entries'][key]={'key':key,'status':'captured','raw_artifact':artifact,
+                                        'item_id':item['platform_item_id'],'imported_at':now()}
+    except (OSError,ValueError,KeyError,TypeError):return
+
+
+def select_batch(state,visible,valid_keys,mean,rng=None):
+    """Adapt the shared key planner to Uber Eats' versioned item receipts."""
+    rng=rng if rng is not None else random.Random()
+    valid_keys=set(valid_keys)
+    active=state.get('active_batch')
+    groups=defaultdict(list)
+    for key,item in visible.items():
+        if key not in valid_keys:groups[(item['section_uuid'],item['subsection_uuid'])].append(key)
+    def sample():
+        selected,_=sample_categories(groups,valid_keys,mean=mean,rng=rng)
+        rng.shuffle(selected)
+        return selected
+    plan=plan_batch(visible,valid_keys,sample,
+                    selected_keys=active['selected_keys'] if active else (),
+                    deferred_keys=active.get('deferred_keys',()) if active else ())
+    if active is not None:
+        active['deferred_keys']=plan['previous_deferred_keys']
+        if plan['resumed']:return active
+        active['finished_at']=active.get('finished_at') or now()
+        state['history']=(state.get('history',[])+[copy.deepcopy(active)])[-100:]
+    active={'batch_id':uuid.uuid4().hex,'created_at':now(),'mean_per_section':mean,
+            'selected_keys':plan['selected_keys'],'deferred_keys':[]}
+    state['active_batch']=active
+    return active
+
+
+def progress(state,visible,valid_keys):
+    active=state.get('active_batch') or {'selected_keys':[],'deferred_keys':[]}
+    valid_keys=set(valid_keys)
+    menu=capture_progress(visible,valid_keys)
+    # Reporting cannot infer disappearances from a partial observation. Only
+    # planning after complete discovery commits new deferrals.
+    batch=resume_batch(active['selected_keys'],active['selected_keys'],valid_keys,active.get('deferred_keys',()))
+    return {'successful':menu['successful'],'visible_unique_items':menu['selected_items'],
+            'active_batch_items':batch['active_batch_items'],'active_batch_pending':batch['active_batch_pending'],
+            'deferred_items':batch['deferred_items'],'options_complete':menu['complete']}
+
+
+def harvest_metrics(path,target=None,mode='delivery'):
+    result={'successful':0,'active_batch_items':0,'active_batch_pending':0,'artifact_complete':False,'source_valid':False,'last_run':{}}
+    try:
+        state=_load_state(path)
+        if state is None:return result
+        scope=state['scope']
+        if state.get('schema_version')!=VERSION or scope['order_mode']!=mode:return result
+        if target and scope['store_uuid']!=store_id_from_url(target.ordering_url):return result
+        if not isinstance(state.get('entries'),dict):return result
+        result.update(source_valid=True,last_run=state.get('last_run') if isinstance(state.get('last_run'),dict) else {})
+        evidence=read_discovery(state.get('latest_discovery') or state['accepted_discovery'],
+                               directory=path.parent,url=state['source_url'],mode=mode)
+        validate_object(evidence,fields={'context':dict,'sections':list,'complete':bool})
+        if evidence['context']['store_uuid']!=scope['store_uuid'] or evidence['context']['order_mode']!=mode:return result
+        context=validate_object(evidence['context'],fields={'request_body':dict,'query_key':list})
+        if len(context['query_key'])<3:raise ValueError('Incomplete page request context')
+        sections=evidence['sections'];visible=canonical_items(context,sections)
+        valid=valid_entries(state,context,sections);result.update(progress(state,visible,valid))
+        if state.get('complete') and result['options_complete'] and evidence.get('complete'):
+            accepted=read_discovery(state['accepted_discovery'],directory=path.parent,
+                                    url=state['source_url'],mode=mode,require_latest=True)
+            if signature(accepted['sections'])!=signature(sections) or accepted['context']!=context:return result
+            evidence=accepted
+            for name in ('store_start','store_end'):
+                receipt=read_artifact(evidence[name])
+                if receipt['request_body']!=context['request_body'] or receipt['response']['body']['status']!='success':return result
+                store=validate_object(receipt['response']['body']['data'])
+                if store.get('uuid')!=scope['store_uuid']:return result
+                observed,checks=inventory(store,mode)
+                if not checks['complete'] or signature(observed)!=signature(sections):return result
+            menu=read_artifact(state['accepted_menu'])
+            validate_object(menu,fields={'restaurant':dict,'menu':dict,'extraction_notes':dict,'request_context':dict})
+            published=canonical_items(context,menu['menu']['sections'])
+            if set(published)!=set(visible):return result
+            if any(not i.get('option_tree_complete') or i.get('options_raw_artifact')!=state['entries'][k].get('raw_artifact') for k,i in published.items()):return result
+            if evidence.get('schema_version')==2 and menu.get('extraction_notes',{}).get('observation')!=evidence['observation']:return result
+            result['artifact_complete']=(menu.get('source')=='ubereats' and menu.get('order_mode')==mode
+                and menu.get('order_mode_verified') is True and menu.get('extraction_notes',{}).get('complete') is True
+                and menu.get('request_context')==context
+                and menu.get('restaurant',{}).get('platform_restaurant_id')==scope['store_uuid'])
+    except (OSError,ValueError,KeyError,TypeError,RuntimeError):pass
+    return result

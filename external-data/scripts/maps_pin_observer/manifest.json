@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Maps sweep pin observer",
+  "version": "1.0",
+  "browser_specific_settings": {
+    "gecko": {"id": "maps-pin-observer@restaurant-menu-search.local"}
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.google.com/maps*"],
+      "js": ["observer.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ]
+}

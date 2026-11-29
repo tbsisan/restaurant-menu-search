@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Parse a Cash App (cash.app) local-ordering menu DOM extraction.
+"""Parse a Cash App Local JSON catalog or a legacy DOM extraction.
 
-Like Square, Cash App has no JSON-LD or embedded state - this reads a DOM
+The legacy fallback below reads a DOM
 pass over `[data-testid^="item-tile-container-"]` cards grouped by their
 enclosing `[data-testid^="menu-item-grid-"]` section. On the sampled
 restaurant, all items were mounted at once (no scroll-driven lazy loading
@@ -30,6 +30,13 @@ def main() -> None:
     args = parser.parse_args()
 
     response = json.loads(args.input.read_text())
+    if isinstance(response, dict) and ('catalog' in response or 'body' in response):
+        from cashapp_data import extract_catalog, decode_packet
+        source = {'catalog': decode_packet(response)} if 'body' in response else response
+        output = extract_catalog(source)
+        args.output.write_text(json.dumps(output, indent=2, ensure_ascii=False), encoding='utf-8')
+        print(f"Wrote {args.output} ({output['counts']['categories']} sections, {output['counts']['items']} items)")
+        return
     entries = response.get("result") or []
 
     sections: dict[str, list[dict[str, Any]]] = {}

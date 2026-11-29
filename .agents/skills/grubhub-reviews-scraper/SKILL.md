@@ -9,7 +9,7 @@ description: Scrape restaurant reviews from Grubhub into compact structured JSON
 
 Use this skill to capture Grubhub restaurant reviews from rendered in-browser pages. The primary goal is individual review extraction; aggregate rating fields are useful side effects and should be captured when available.
 
-Use Camofox and the camofox skill to inspect the rendered browser DOM and extract the reviews.
+Use Camoufox REST to inspect the rendered DOM and extract reviews. Read `~/Projects/camoufox-rest/README.md`; start `camoufox-rest --headful` for headed or `camoufox-rest` for headless. Require `/health` to identify backend `official-camoufox`. Use `/evaluate` for bounded extraction, `/click` for humanized clicks, and `/scroll` for humanized wheel scrolling. This skill describes the review-extraction workflow; it does not currently ship a review-harvest CLI.
 
 ## Output Layout
 
@@ -35,9 +35,9 @@ Use the project's existing restaurant slug if one exists. Otherwise derive `<res
 
 ## Workflow
 
-1. Start Camaofox. Set local browser context for the target restaurant:
-   - `locale="en-US"`
-   - target-area `timezone_id` or `timezoneId`
+1. Create a tab through the Camoufox REST `/tabs` endpoint using a fresh service profile and the project route policy. Preserve proxy settings and verify browser egress before target navigation. For a direct Detroit-area session use the REST context fields:
+   - `locale: "en-US"`
+   - target-area `timezoneId` when setting an explicit Playwright context
    - target-area `geolocation`
    - geolocation permission enabled
 2. Verify geolocation from inside the browser before scraping if local search/discovery is involved.
@@ -119,14 +119,14 @@ Save useful raw evidence under `reviews/raw/<restaurant-name>/`:
 
 - JSON-LD evaluation response
 - review-card extraction response
-- Camofox accessibility snapshot or screenshot when helpful
+- Playwright inspection output or Camoufox screenshot when helpful
 - short run notes with URL, geolocation, button-click history, and card counts
 
 Avoid saving full HTML unless debugging selectors; it is usually much larger than needed and should not be the primary extraction artifact.
 
 ## Pitfalls
 
-- A Grubhub static shell page is not useful. Recapture with Camofox.
+- A Grubhub static shell page is not useful. Recapture with official Camoufox.
 - The reviews URL can be discovered directly or by appending `/reviews` to a concrete restaurant URL.
 - The page may report a larger `reviewCount` than the rendered cards available after `See more` disappears; record the mismatch instead of fabricating missing reviews.
-- Accessibility snapshots are useful for inspection, but final extraction should come from DOM selectors via Camofox `evaluate`.
+- Inspection output is useful for debugging, but final extraction should come from DOM selectors via Camoufox REST `/evaluate`.

@@ -1,385 +1,219 @@
 #!/usr/bin/env python3
-"""Scrape a Clover Online Ordering menu via a running camofox-browser server.
+"""Capture Clover's embedded menu and options through official Camoufox REST.
 
-Checked https://alex-kabob-house-southgate.cloveronline.com/menu/all for
-JSON-LD/embedded state first (no `application/ld+json` scripts, no
-`__NEXT_DATA__`, nothing on `window` that looked like a state dump) - Clover
-appears to render everything client-side with no structured-data shortcut,
-so this script falls back to DOM scraping. It still checks for JSON-LD at
-runtime (see `try_jsonld_menu`) in case some other Clover deployment does
-embed schema.org markup, since that would be far less brittle than the DOM
-path if it's ever present.
+Start ~/Projects/camoufox-rest/.venv/bin/camoufox-rest --headful and configure
+CAMOUFOX_PROXY_HOST/PORT/USERNAME/PASSWORD. Browser egress is verified before
+restaurant navigation. Full captures, including --no-options, require a proxy.
 
-On load, a "<restaurant> isn't accepting online orders right now" modal can
-cover the page (same close button markup as the item modifier modal below -
-`button[aria-label="Close modal"]`). It only needs dismissing once per
-browser profile - confirmed it does not reappear on subsequent full page
-navigations within the same session - but this script checks for it before
-every page load anyway since that's cheap and safer than assuming.
-
-Some items list at $0.00 in the plain item grid because the real price only
-shows up after opening the item and choosing a required modifier (e.g. a
-soup's Cup/Bowl/Quart size). This script does not resolve that pricing here
-- it only captures the raw modifier groups for every $0.00-priced item by
-navigating to each one's own `/menu/<slug>` URL (a normal link, not a
-modal-only state, so this is a real navigation rather than a simulated
-click) and reading the modal's modifier groups off the DOM. The actual
-lowest-price/common-price/description logic lives in parse_clover_menu.py,
-kept separate so the pricing rules can be tested without a browser.
-
-Each modifier group is `[data-testid="modifier-group-display"]` wrapping a
-`div[id=<groupId>]` with two children: a header row (group name text plus
-an optional `[data-testid="modifier-group-rule-<groupId>"]` badge like "1
-required") and an options container of `<label>` rows, each with an
-`input[data-testid="modifier-input-<id>"]` (type radio or checkbox) and a
-`[data-testid="modifier-price-<id>"]` span holding "+$X.XX". Some groups
-have no rule badge at all (e.g. a "NO <ingredient>" removal checklist) -
-those are optional and read here the same way; parse_clover_menu.py is the
-one that decides which groups affect price.
-
-Not every $0.00 item has a modifier group that explains the price - a few
-(e.g. "Fried Kibbee 5 Pc") open a modal with zero modifier groups at all,
-genuinely priced at $0.00 in the restaurant's own catalog. Captured as an
-empty group list; parse_clover_menu.py flags those for manual review rather
-than guessing at a price.
-
-The whole menu (119 items on the sampled restaurant) is mounted at once on
-`/menu/all` with no virtualization observed, so the base item list is a
-single DOM pass.
-
-Every click/navigation here is preceded by a randomized human-paced delay -
-a tight loop of instant navigations/clicks (this script visits one page per
-$0.00 item) is a much easier bot signal to spot than the couple of seconds
-of jitter this adds.
-
-Requires the camofox-browser server already running (see the camofox-startup
-skill / `camofox server start`).
+Items, categories, modifier rules and paid choices come from the initial Next.js
+Flight catalog. One temporary item exposes Clover's mode selector; it is removed
+afterward. There are no per-item option requests or menu traversal batches.
+The catalog is bound to the merchant and checked against rendered cards. A
+missing, mismatched or unsupported catalog fails without a DOM/JSON-LD fallback.
+See external-data/menu-scraping/clover-scraper.md for usage and limitations.
 """
-
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
-import random
-import sys
-import time
+import re
 from pathlib import Path
-from typing import Any
-from urllib.parse import urljoin
+import sys
+import uuid
+from zoneinfo import ZoneInfo
 
 import requests
 
-JSONLD_RAW_JS = r"""
-JSON.stringify(Array.from(document.querySelectorAll('script[type="application/ld+json"]')).map(s => s.textContent))
-""".strip()
+from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
+from clover_catalog import CatalogError, UnsupportedCatalogError
+from clover_browser_interactions import BLOCKER_PROBE_JS
+from clover_fulfillment import STATE_JS, MODES, FulfillmentError
+from clover_order_mode import select_order_mode
+from clover_capture_control import BackendError, BrowserResponseError, MAX_ATTEMPTS, classify, pacer
+from clover_capture_storage import (archive, read_clover_capture, seal_runtime_capture, validate_inventory_proof)
+from clover_discovery import discover_menu
+import clover_observation_history as observations
+from menu_capture_control import run_capture
+from menu_browser_interactions import InteractionError
+from menu_capture_storage import CheckpointError, atomic_json, atomic_write, capture_lock, load_checkpoint
+from scrape_network_policy import require_capture_proxy
 
-EXTRACT_BASE_MENU_JS = r"""
-(function() {
-  const headers = Array.from(document.querySelectorAll('h2'));
-  const cards = Array.from(document.querySelectorAll('[data-testid="single-product"]'));
-  const all = [
-    ...headers.map(function(h) { return { type: 'header', el: h, text: h.textContent.trim() }; }),
-    ...cards.map(function(c) { return { type: 'item', el: c }; }),
-  ];
-  all.sort(function(a, b) { return (a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1; });
-  let current = null;
-  const results = [];
-  for (const entry of all) {
-    if (entry.type === 'header') {
-      current = entry.text;
-      continue;
-    }
-    const card = entry.el;
-    const a = card.closest('a');
-    const nameEl = card.querySelector('[data-testid="item-name"]');
-    const priceEl = card.querySelector('[data-testid="product-price"]');
-    const descEl = card.querySelector('[data-testid="product-description"]');
-    results.push({
-      section: current,
-      name: nameEl ? nameEl.textContent.trim() : null,
-      price: priceEl ? priceEl.textContent.trim() : null,
-      description: descEl ? descEl.textContent.trim() : '',
-      href: a ? a.getAttribute('href') : null,
-    });
-  }
-  return JSON.stringify(results);
-})()
-""".strip()
-
-EXTRACT_MODIFIERS_JS = r"""
-(function() {
-  const displays = Array.from(document.querySelectorAll('[data-testid="restaurant-menu-page-item"] [data-testid="modifier-group-display"]'));
-  return JSON.stringify(displays.map(function(display) {
-    const groupDiv = display.children[0];
-    const headerRow = groupDiv.children[0];
-    const optionsContainer = groupDiv.children[1];
-    const badge = headerRow.querySelector('[data-testid^="modifier-group-rule-"]');
-    const nameCandidate = Array.from(headerRow.children).find(function(c) { return c !== badge; });
-    const groupName = nameCandidate ? nameCandidate.textContent.trim() : '';
-    const ruleText = badge ? badge.textContent.trim() : null;
-    const options = Array.from(optionsContainer.querySelectorAll('input[data-testid^="modifier-input-"]')).map(function(input) {
-      const label = input.closest('label');
-      const priceEl = label.querySelector('[data-testid^="modifier-price-"]');
-      const nameEl = input.parentElement.querySelector('div');
-      return {
-        name: nameEl ? nameEl.textContent.trim() : '',
-        price_text: priceEl ? priceEl.textContent.trim() : '',
-        input_type: input.type,
-      };
-    });
-    return { group_id: groupDiv.id, group_name: groupName, rule_text: ruleText, options: options };
-  }));
-})()
-""".strip()
+SNAPSHOT_JS = r'''(() => ({
+  url: location.href,
+  known_blocker: __BLOCKER_PROBE__,
+  fulfillment_state: __FULFILLMENT_STATE__,
+  flight_scripts: [...document.scripts].filter(s => !s.src &&
+    /\b(?:self|window|globalThis)\.__next_f\.push\s*\(/.test(s.textContent)).map(s => s.textContent),
+  cards: [...document.querySelectorAll('[data-testid="single-product"]')].map(card => ({
+    href: card.closest('a')?.getAttribute('href') ?? null,
+    name: card.querySelector('[data-testid="item-name"]')?.textContent.trim() ?? null,
+    price: card.querySelector('[data-testid="product-price"]')?.textContent.trim() ?? null
+  }))
+}))()'''.replace('__BLOCKER_PROBE__', BLOCKER_PROBE_JS).replace('__FULFILLMENT_STATE__',STATE_JS)
 
 
-class CamofoxClient:
-    def __init__(self, server: str, user_id: str) -> None:
-        self.server = server.rstrip("/")
-        self.user_id = user_id
-
-    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        resp = requests.post(f"{self.server}{path}", json={"userId": self.user_id, **body}, timeout=30)
-        resp.raise_for_status()
-        return resp.json()
-
-    def health(self) -> bool:
-        try:
-            return requests.get(f"{self.server}/health", timeout=5).ok
-        except requests.RequestException:
-            return False
-
-    def open_tab(self, url: str, lat: float, lon: float, timezone_id: str) -> str:
-        resp = requests.post(
-            f"{self.server}/tabs",
-            json={
-                "userId": self.user_id,
-                "sessionKey": "default",
-                "url": url,
-                "locale": "en-US",
-                "timezoneId": timezone_id,
-                "geolocation": {"latitude": lat, "longitude": lon},
-            },
-            timeout=30,
-        )
-        resp.raise_for_status()
-        return resp.json()["tabId"]
-
-    def navigate(self, tab_id: str, url: str) -> bool:
-        """Best-effort navigate - Clover's SPA router sometimes intercepts a
-        freshly-issued navigation (NS_BINDING_ABORTED) even though the route
-        still ends up changing correctly, so a failure here isn't fatal;
-        callers proceed to check for the expected post-navigation state
-        regardless."""
-        try:
-            self._post(f"/tabs/{tab_id}/navigate", {"url": url})
-            return True
-        except requests.RequestException:
-            return False
-
-    def wait(self, tab_id: str, timeout_ms: int = 15000) -> None:
-        self._post(f"/tabs/{tab_id}/wait", {"timeout": timeout_ms})
-
-    def evaluate(self, tab_id: str, expression: str) -> Any:
-        data = self._post(f"/tabs/{tab_id}/evaluate", {"expression": expression})
-        result = data.get("result")
-        if isinstance(result, str):
-            try:
-                return json.loads(result)
-            except json.JSONDecodeError:
-                return result
-        return result
-
-    def click(self, tab_id: str, selector: str) -> bool:
-        try:
-            self._post(f"/tabs/{tab_id}/click", {"selector": selector})
-            return True
-        except requests.RequestException:
-            return False
-
-    def wait_for_selector(self, tab_id: str, selector: str, timeout_ms: int = 8000, poll_ms: int = 300) -> bool:
-        deadline = time.monotonic() + timeout_ms / 1000
-        check_js = f"!!document.querySelector({json.dumps(selector)})"
-        while time.monotonic() < deadline:
-            if self.evaluate(tab_id, check_js):
-                return True
-            time.sleep(poll_ms / 1000)
-        return False
-
-    def screenshot(self, tab_id: str) -> bytes | None:
-        resp = requests.get(f"{self.server}/tabs/{tab_id}/screenshot", params={"userId": self.user_id}, timeout=30)
-        resp.raise_for_status()
-        return resp.content or None
-
-    def close_tab(self, tab_id: str) -> None:
-        try:
-            requests.delete(f"{self.server}/tabs/{tab_id}", params={"userId": self.user_id}, timeout=10)
-        except requests.RequestException:
-            pass
-
-    def close_session(self) -> None:
-        try:
-            requests.delete(f"{self.server}/sessions/{self.user_id}", timeout=10)
-        except requests.RequestException:
-            pass
+def wait_for_catalog(client, tab_id, source_url, *, output, include_options=True,
+                     timeout_s=15, pacing=None, label='standalone', policy=None, mode=None,on_observation=None):
+    """Bounded, durable static discovery; require a stable validated inventory."""
+    return discover_menu(client, tab_id, SNAPSHOT_JS, output, source_url,
+        include_options=include_options, pacing=pacing if pacing is not None else pacer(),
+        label=label, policy={'timeout_s':timeout_s, **(policy or {})},mode=mode,on_observation=on_observation)
 
 
-def human_delay(min_s: float = 0.9, max_s: float = 2.2) -> None:
-    """Pause like someone reading the page before their next click/navigation."""
-    time.sleep(random.uniform(min_s, max_s))
+def save_capture(output, capture, snapshot):
+    """Legacy single-observation writer, for recovery of old saved snapshots.
 
-
-def close_modal_if_present(client: CamofoxClient, tab_id: str, timeout_ms: int = 3000) -> bool:
-    if not client.wait_for_selector(tab_id, 'button[aria-label="Close modal"]', timeout_ms=timeout_ms, poll_ms=250):
-        return False
-    human_delay(0.5, 1.4)
-    return client.click(tab_id, 'button[aria-label="Close modal"]')
-
-
-def try_jsonld_menu(client: CamofoxClient, tab_id: str) -> list[dict[str, Any]] | None:
-    """Best-effort schema.org extraction, unverified against a live Clover
-    site (none seen with JSON-LD during this script's development) - only
-    used if it actually finds menu items, otherwise the caller falls back
-    to the DOM path that's actually been tested."""
-    raw_scripts = client.evaluate(tab_id, JSONLD_RAW_JS) or []
-    if not raw_scripts:
-        return None
-    parsed = []
-    for raw in raw_scripts:
-        try:
-            parsed.append(json.loads(raw))
-        except json.JSONDecodeError:
-            continue
-
-    def flatten(value: Any) -> list[dict[str, Any]]:
-        if isinstance(value, dict):
-            return [value]
-        if isinstance(value, list):
-            out: list[dict[str, Any]] = []
-            for v in value:
-                out.extend(flatten(v))
-            return out
-        return []
-
-    restaurant = next((p for p in parsed if isinstance(p, dict) and p.get("@type") == "Restaurant"), None)
-    menu = restaurant.get("hasMenu") if restaurant else None
-    if not menu:
-        menu = next((p for p in parsed if isinstance(p, dict) and p.get("@type") == "Menu"), None)
-    if not menu:
-        return None
-
-    items: list[dict[str, Any]] = []
-    for section in flatten(menu.get("hasMenuSection", [])):
-        section_name = section.get("name") or ""
-        for item in flatten(section.get("hasMenuItem", [])):
-            name = item.get("name")
-            if not name:
-                continue
-            offers = item.get("offers")
-            price = None
-            if isinstance(offers, dict) and offers.get("price") is not None:
-                price = f"${offers['price']}"
-            items.append(
-                {
-                    "section": section_name,
-                    "name": name,
-                    "price": price,
-                    "description": item.get("description") or "",
-                    "href": None,
-                }
-            )
-    return items or None
+    This helper does not certify runtime completion. New jobs use run_capture.
+    """
+    output = Path(output)
+    content = (json.dumps(snapshot, indent=2, ensure_ascii=False, allow_nan=False)+'\n').encode()
+    digest = hashlib.sha256(content).hexdigest()
+    artifact = output.with_name(output.stem+'.flight-'+digest[:16]+'.json')
+    capture['raw_artifact'] = atomic_write(artifact, content)
+    atomic_json(output, capture)
 
 
 def scrape(args: argparse.Namespace) -> None:
-    client = CamofoxClient(args.server, args.user)
-    if not client.health():
-        print(f"camofox-browser server not reachable at {args.server}. Start it first (camofox-startup skill).", file=sys.stderr)
-        sys.exit(2)
+    client = CamoufoxRestClient(args.server, args.user)
+    require_capture_proxy(client.proxy, 'Clover full capture')
+    mode=getattr(args,'order_mode','pickup')
+    if mode not in MODES:raise ValueError('Clover capture requires pickup or delivery')
+    output = Path(args.output)
+    report_path = Path(str(output)+'.attempts.json')
+    progress_path = Path(str(output)+'.discovery.json')
+    run_id, pacing = getattr(args, 'run_id', None) or uuid.uuid4().hex, pacer()
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', run_id):raise ValueError('Invalid Clover run ID')
+    tab_id, number, diagnostics = None, 0, []
+    latest_observation=None
+    known_errors = (CatalogError, ProxyVerificationError, BackendError,
+                    BrowserResponseError, InteractionError, requests.RequestException)
 
-    tab_id = client.open_tab(args.url, args.latitude, args.longitude, args.timezone)
-    try:
-        client.wait(tab_id, timeout_ms=15000)
-        human_delay(1.5, 2.5)
-        close_modal_if_present(client, tab_id)
+    def close_owned():
+        nonlocal tab_id
+        if tab_id is not None:
+            client.close_tab(tab_id)
+            tab_id = None
 
-        json_ld_items = try_jsonld_menu(client, tab_id)
-        json_ld_used = json_ld_items is not None
-        items = json_ld_items if json_ld_used else (client.evaluate(tab_id, EXTRACT_BASE_MENU_JS) or [])
+    def attempt():
+        nonlocal tab_id, number
+        number += 1
+        label = run_id+'-attempt-'+str(number)
+        discovery_started = False
+        try:
+            if not client.health():
+                raise BackendError('Camoufox REST backend official-camoufox is required')
+            try:
+                tab_id = client.open_tab(args.url, args.latitude, args.longitude, args.timezone)
+            except ProxyVerificationError:
+                raise
+            except RuntimeError as error:
+                raise BrowserResponseError('Camoufox could not open the browser tab') from error
+            if client.route_verified is not True:
+                raise ProxyVerificationError('Clover browser proxy egress was not verified')
+            discovery_started = True
+            with select_order_mode(client,tab_id,mode,args.url,output,label=label,pacing=pacing,
+                                   delivery_address=getattr(args,'delivery_address',None),
+                                   on_observation=observer(label+'-bootstrap')):
+                capture, _ = wait_for_catalog(client, tab_id, args.url, output=output,
+                    include_options=not args.no_options, pacing=pacing, label=label,mode=mode,
+                    on_observation=observer(label))
+            capture.update(capture_backend='official-camoufox', proxy_verified=True)
+            seal_runtime_capture(capture, output, run_id)
+            validate_inventory_proof(capture, source_url=args.url)
+            value = {'document':capture, 'diagnostic':{'outcome':'success',
+                'kind':'validated_catalog', 'retryable':False, 'catalog_complete':True,
+                'complete':capture['complete'], 'completion_scope':'catalog'}}
+        except known_errors as error:
+            value = {'error':error, 'diagnostic':classify(error)}
+        progress = load_checkpoint(progress_path) if discovery_started else None
+        if progress is not None and str(progress.get('attempt_label','')).startswith(label):
+            value['diagnostic']['evidence'] = archive(output, label+'-discovery', progress)
+        return value
 
-        zero_price_items = [
-            it for it in items if it.get("href") and (it.get("price") is None or it.get("price") == "$0.00")
-        ]
+    def report(status, attempts, **extra):
+        atomic_json(report_path, {'schema_version':1, 'run_id':run_id, 'source_url':args.url,
+            'status':status, 'order_mode':mode,'completion_scope':'catalog', 'attempts':attempts,
+            **({'observation':latest_observation} if latest_observation else {}),**extra})
 
-        modifiers: dict[str, list[dict[str, Any]]] = {}
-        capture_options = not args.no_options
-        for it in (zero_price_items if capture_options else []):
-            human_delay()
-            item_url = urljoin(args.url, it["href"])
-            client.navigate(tab_id, item_url)
-            if not client.wait_for_selector(tab_id, '[data-testid="item-modal-name"]', timeout_ms=8000):
-                # Modal didn't open the way every sampled item did - leave this
-                # item's modifiers empty rather than guessing; parse_clover_menu.py
-                # will flag it for manual review same as a genuinely modifier-less item.
-                modifiers[it["href"]] = []
-                continue
-            time.sleep(0.5)
-            modifiers[it["href"]] = client.evaluate(tab_id, EXTRACT_MODIFIERS_JS) or []
-            # Deliberately not clicking the close button here: it navigates
-            # the SPA back to the listing page (each item modal is its own
-            # route), and that in-flight navigation races with the next
-            # item's navigate() below - it intermittently ate the whole next
-            # item's modifier data, which is why this loop just moves
-            # straight to the next item's URL instead.
+    def observer(label):
+        record=observations.observer(output,args.url,mode,args.timezone,run_id=run_id,label=label)
+        def committed(*values):
+            nonlocal latest_observation
+            latest_observation=record(*values)
+            report('running',diagnostics)
+            return latest_observation
+        return committed
 
-        final_url = client.evaluate(tab_id, "location.href")
-    finally:
-        client.close_tab(tab_id)
-        client.close_session()
+    def checkpoint(value, attempts):
+        nonlocal diagnostics
+        diagnostics = attempts
+        report('validated' if 'document' in value else 'failed_attempt', attempts)
+        if 'document' in value:
+            validate_inventory_proof(value['document'], source_url=args.url)
+            atomic_json(output, value['document'])
 
-    output = {
-        "source_url": args.url,
-        "final_url": final_url,
-        "json_ld_used": json_ld_used,
-        # An empty `modifiers` map from a --no-options run must not read as
-        # "these items have no modifiers": on Clover the $0.00 items get their
-        # real price from a modifier group, so skipping them leaves those items
-        # genuinely unpriced.
-        "options_captured": capture_options,
-        "items": items,
-        "modifiers": modifiers,
-    }
-    args.output.write_text(json.dumps(output, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    section_count = len({it["section"] for it in items if it.get("section")})
-    if capture_options:
-        print(
-            f"Wrote {args.output} ({section_count} sections, {len(items)} items, "
-            f"json_ld_used={json_ld_used}, {len(zero_price_items)} $0.00 items checked for modifiers)"
-        )
-    else:
-        print(
-            f"Wrote {args.output} ({section_count} sections, {len(items)} items, "
-            f"json_ld_used={json_ld_used}; OPTIONS NOT CAPTURED (--no-options), "
-            f"{len(zero_price_items)} $0.00 items left unpriced)"
-        )
+    def recover(diagnostic):
+        close_owned()  # The shared controller has already checkpointed failure.
+        return True
+
+    with capture_lock(Path(str(output)+'.lock')):
+        previous=read_clover_capture(output, source_url=args.url)
+        if previous and previous.get('fulfillment',{}).get('verified') is True and previous['fulfillment']['mode']!=mode:
+            raise ValueError('Existing Clover capture has another mode; use separate output paths')
+        ZoneInfo(args.timezone)
+        observations.prepare_history(output,args.url,mode,previous)
+        try:
+            report('running',[])
+            result = run_capture(attempt, lambda value:value['diagnostic'], checkpoint,
+                max_attempts=MAX_ATTEMPTS, pacing=pacing, recover=recover)
+            report(result.stop_reason, result.attempts)
+            if 'error' in result.value:raise result.value['error']
+            capture = result.value['document']
+        except BaseException as error:
+            # Never recover after a storage/programming failure or interruption.
+            if not isinstance(error, known_errors):
+                try:report('interrupted' if isinstance(error, KeyboardInterrupt) else 'aborted',
+                           diagnostics, error_type=type(error).__name__)
+                except OSError:pass
+            raise
+        finally:close_owned()
+    counts = capture['coverage']
+    print(f"Wrote {args.output} ({counts['unique_items']} unique items, "
+          f"{counts['card_occurrences']} category occurrences, {counts['groups']} modifier groups, "
+          f"{counts['choices']} choices; mode={mode}, verified=True; options_captured={capture['options_captured']})")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("url", help="Clover menu page, e.g. https://<slug>.cloveronline.com/menu/all")
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--latitude", type=float, default=42.197513)
-    parser.add_argument("--longitude", type=float, default=-83.269677)
-    parser.add_argument("--timezone", default="America/Detroit")
-    parser.add_argument("--server", default="http://localhost:9377")
-    parser.add_argument("--user", default="clover-scraper", help="camofox-browser profile id")
-    parser.add_argument("--no-options", action="store_true",
-                        help="skip opening each $0.00 item for its modifier groups. Much faster and "
-                             "enough for a menu/price comparison of the priced items, but the $0.00 "
-                             "items stay unpriced. Artifact records options_captured: false.")
+    parser.add_argument('url', help='Clover merchant menu or legacy online-ordering URL')
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--latitude', type=float, default=42.197513)
+    parser.add_argument('--longitude', type=float, default=-83.269677)
+    parser.add_argument('--timezone', default='America/Detroit')
+    parser.add_argument('--server', default='http://localhost:9377', help='official Camoufox REST service URL')
+    parser.add_argument('--user', default='clover-camoufox', help='fresh Camoufox REST profile id')
+    parser.add_argument('--run-id', help='worker correlation ID; generated when omitted')
+    parser.add_argument('--order-mode',choices=MODES,default='pickup',help='verified fulfillment mode (default: pickup)')
+    parser.add_argument('--delivery-address',help='optional delivery address override; otherwise use a nearby public restaurant address')
+    parser.add_argument('--no-options', action='store_true',
+                        help='omit normalized option groups; embedded raw catalog remains saved; still requires a proxy')
     args = parser.parse_args()
-    scrape(args)
+    try:scrape(args)
+    except UnsupportedCatalogError as error:
+        print('Unsupported Clover menu: '+str(error), file=sys.stderr)
+        raise SystemExit(4)
+    except ProxyVerificationError:
+        print('Clover proxy verification failed; target capture refused', file=sys.stderr)
+        raise SystemExit(5)
+    except (CatalogError, BackendError, BrowserResponseError, InteractionError, requests.RequestException) as error:
+        print('Clover capture failed: '+classify(error)['kind']+'; inspect '+str(args.output)+'.attempts.json',
+              file=sys.stderr)
+        raise SystemExit(2)
+    except (CheckpointError, OSError) as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(3)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

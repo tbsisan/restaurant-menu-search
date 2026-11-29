@@ -16,9 +16,12 @@ ROOT = Path("/home/tbsisan/Projects/restaurant-menu-search")
 spec = importlib.util.spec_from_file_location(
     "spike", ROOT / "external-data/scripts/spike_doordash_network_capture.py")
 spike = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = spike
 spec.loader.exec_module(spike)
 
 import requests
+
+spike.time.sleep = lambda *_: None
 
 results = []
 def check(name, cond, detail=""):
@@ -34,7 +37,7 @@ class FakeClient:
         return self.response
 
 def diag(response, item_id="42"):
-    return spike.fetch_item_page(FakeClient(response), "t", "99", item_id, "query")
+    return spike.fetch_item_page(FakeClient(response), "t", "99", item_id, "query", fulfillment_type="Delivery")
 
 good_page = {"itemHeader": {"id": "42", "name": "Taco"}, "optionLists": []}
 cases = {
@@ -68,7 +71,8 @@ check("retryable diagnostics are all retried by cmd_harvest",
 
 # ---------- build_harvest_status ----------
 disc_complete = {"status": "complete", "stop_reason": "bottom_stable"}
-sel_live = {"source": "live_discovery", "sample_per_section": None, "sample_seed": None, "item_limit": None}
+sel_live = {"source": "live_discovery", "sample_per_section": None, "sample_seed": None, "item_limit": None,
+            "fulfillment_type": "Delivery"}
 items = [{"item_id": "1"}, {"item_id": "2"}]
 ok_results = [{"item_id": "1", "item_page": {}}, {"item_id": "2", "item_page": {}}]
 
@@ -104,13 +108,18 @@ check("empty selection -> incomplete", h["state"] == "incomplete", str(h["reason
 # ---------- collect_items with a scripted page ----------
 class ScriptedClient:
     """Answers evaluate() by inspecting which JS blob was sent."""
-    def __init__(self, *, cards, problem=None, grows=False, die_after=None, at_bottom=True):
+    def __init__(self, *, cards, problem=None, grows=False, die_after=None, at_bottom=True,
+                 fail_after_first_collection=False):
         self.cards, self.problem, self.grows = cards, problem, grows
         self.die_after, self.at_bottom = die_after, at_bottom
         self.calls = 0
         self.n = cards
+        self.collection_read = False
+        self.fail_after_first_collection = fail_after_first_collection
     def evaluate(self, tab_id, expr, timeout=60):
         self.calls += 1
+        if self.collection_read and self.fail_after_first_collection:
+            raise requests.HTTPError("404 Not Found: tab gone after first collection")
         if self.die_after is not None and self.calls > self.die_after:
             raise requests.HTTPError("404 Not Found: tab gone")
         if expr == spike.DISMISS_PROBE_JS: return {"visible": False}
@@ -121,12 +130,14 @@ class ScriptedClient:
         if expr == spike.RESET_COLLECTION_JS: return {"url": "https://x/store/a-1", "reset": True}
         if expr == spike.COLLECT_STEP_JS:
             if self.grows: self.n += 3
-            return {"total": self.n, "eligible_cards_in_view": self.n, "selector_counts": {}}
-        if expr.startswith("(function(){\n  window.scrollBy"):
-            return {"y": 0, "h": 800, "viewport": 800, "at_bottom": self.at_bottom}
-        if expr == spike.COLLECTED_JS:
-            return [{"item_id": str(i), "section": "Tacos", "sections": ["Tacos"]} for i in range(self.n)]
+            self.collection_read = True
+            return {"items":[{"item_id":str(i),"section":"Tacos","sections":["Tacos"]} for i in range(self.n)],
+                    "eligible_cards_in_view":self.n,"selector_counts":{}}
+        if expr == spike.SCROLL_TOP_PROBE_JS:return {"found":True,"visible":True}
+        if expr == spike.SCROLL_STATE_JS:
+            return {"y":0,"h":800 if self.at_bottom else 2000,"viewport":800}
         return None
+    def scroll(self,*args,**kwargs):pass
 
 items_out, disc = spike.collect_items(ScriptedClient(cards=5), "t", max_scrolls=60)
 check("small no-scroll menu -> bottom_stable/complete",
@@ -144,7 +155,8 @@ check("still-growing menu at cap -> incomplete",
 
 # browser loss mid-discovery
 try:
-    lost_items, lost_discovery = spike.collect_items(ScriptedClient(cards=4, grows=True, die_after=6), "t", max_scrolls=60)
+    lost_items, lost_discovery = spike.collect_items(
+        ScriptedClient(cards=4, grows=True, fail_after_first_collection=True), "t", max_scrolls=60)
     check("browser loss during discovery is handled",
           bool(lost_items) and lost_discovery.get("stop_reason") == "browser_lost_during_discovery"
           and lost_discovery.get("status") == "incomplete",
@@ -162,7 +174,8 @@ cp = tmp / "harvest.json"
 sel_items = [{"item_id": "1", "section": "Tacos", "sections": ["Tacos"]},
              {"item_id": "2", "section": "Tacos", "sections": ["Tacos", "Most Ordered"]}]
 spike.write_harvest(cp, "https://x/store/a-1", "1",
-                    [{"item_id": "1", "item_page": {"itemHeader": {}}, "menu_position": 0}],
+                    [{"item_id": "1", "item_page": {"itemHeader": {}}, "menu_position": 0,
+                      "item_page_capture": {"fulfillment_type": "Delivery"}}],
                     selected_items=sel_items, discovery=disc_complete, selection=sel_live, finished=False)
 prev, reason = spike.load_previous(cp, store_url="https://x/store/a-1", store_id="1",
                                    selection=sel_live, selected_items=sel_items)

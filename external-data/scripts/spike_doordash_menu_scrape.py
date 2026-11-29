@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 from bs4 import BeautifulSoup
 from camoufox.sync_api import Camoufox
+from scrape_network_policy import block_unverified_capture
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -299,6 +300,7 @@ def main() -> None:
     parser.add_argument("--longitude", type=float, default=DEFAULT_LOCATION["longitude"])
     parser.add_argument("--headful", action="store_true")
     args = parser.parse_args()
+    block_unverified_capture("DoorDash bulk discovery/menu spike")
 
     args.output.mkdir(parents=True, exist_ok=True)
     restaurants = load_restaurants(args.input, args.limit)

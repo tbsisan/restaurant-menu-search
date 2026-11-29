@@ -1,0 +1,171 @@
+"""Hash-authenticated HungerRush sources over shared atomic storage and history."""
+from copy import deepcopy
+from datetime import datetime,timezone,timedelta
+import hashlib
+import json
+import math
+from pathlib import Path
+from menu_capture_storage import atomic_json,atomic_write,read_artifact,load_checkpoint
+import menu_observation_history as history
+from menu_virtualized_discovery import discover_static,Observation
+from hungerrush_contract import *
+from hungerrush_data import parse_category,parse_detail,parse_shell
+
+def now():return datetime.now(timezone.utc).isoformat()
+def instant(v):
+    t=datetime.fromisoformat(v.replace('Z','+00:00'))
+    if t.utcoffset()is None:raise HungerRushError('invalid_capture_time')
+    return t
+
+def artifact(output,label,value,run_id):
+    folder=Path(str(output)+'.raw');folder.mkdir(parents=True,exist_ok=True);folder.chmod(0o700)
+    value=deepcopy(value)
+    if isinstance(value,dict)and isinstance(value.get('body'),str):
+        body=value.pop('body').encode();checksum=hashlib.sha256(body).hexdigest();path=folder/('body-'+checksum+'.txt')
+        if path.exists():
+            if path.read_bytes()!=body:raise HungerRushError('damaged_source_blob')
+            ref={'path':str(path.resolve()),'sha256':checksum}
+        else:ref=atomic_write(path,body)
+        value['body_reference']=ref
+    wrapper={'schema_version':1,'platform':'hungerrush','run_id':run_id,'label':label,'data':value}
+    return atomic_json(folder/(label+'-'+digest(wrapper)+'.json'),wrapper)
+
+def read(ref,run_id=None):
+    w=json.loads(read_artifact(ref));v=deepcopy(w['data'])
+    if w.get('schema_version')!=1 or w.get('platform')!='hungerrush'or run_id is not None and w.get('run_id')!=run_id:raise HungerRushError('invalid_artifact_binding')
+    if isinstance(v,dict)and'body_reference'in v:v['body']=read_artifact(v.pop('body_reference')).decode()
+    return v
+
+def validate_age(age):
+    if isinstance(age,bool)or not isinstance(age,(int,float))or not math.isfinite(age)or age<=0:raise HungerRushError('invalid_max_age')
+    return age
+
+def fresh(packet,age,clock):
+    validate_age(age);start=instant(packet['started_at']);finish=instant(packet['finished_at'])
+    if not start<=finish<=clock or clock-start>timedelta(hours=age):raise HungerRushError('stale_evidence')
+
+def item_key(item):return digest({k:item[k]for k in ('item_id','request_context')})
+def merge_items(a,b):
+    omitted={'memberships','raw_attributes','source_membership_attributes'}
+    if {k:v for k,v in a.items()if k not in omitted}!={k:v for k,v in b.items()if k not in omitted}:raise HungerRushError('conflicting_item_context')
+    def request_attributes(row):return {k:v for k,v in row['raw_attributes'].items()if k not in ('data-item-grp','style')}
+    if request_attributes(a)!=request_attributes(b):raise HungerRushError('conflicting_item_context')
+    sources={**a.get('source_membership_attributes',{m:a['raw_attributes']for m in a['memberships']}),**b.get('source_membership_attributes',{m:b['raw_attributes']for m in b['memberships']})}
+    return {**a,'memberships':sorted(set(a['memberships'])|set(b['memberships'])),'source_membership_attributes':sources}
+
+def inventory(packets,identity):
+    rows={}
+    for category,packet in packets.items():
+        parsed=parse_category(packet,identity,category)
+        for row in parsed['items']:
+            key=item_key(row);rows[key]=merge_items(rows[key],row)if key in rows else row
+    # Shared static validator validates deterministic complete server fragments, without extra live fetches.
+    items=sorted(rows.values(),key=item_key)
+    result=discover_static(lambda:Observation(items,{'categories':sorted(packets)}),item_key,max_observations=3,stable_frames=2,min_observations=3,timeout_s=1)
+    if result.progress['stop_reason']!='inventory_stable':raise HungerRushError('incomplete_inventory')
+    return result.items
+
+def signature(items):return digest(sorted(items,key=item_key))
+def roster_signature(rows):
+    return digest(sorted((r['url'],r['label'],r['raw_attributes'].get('title'))for r in rows))
+def record(output,identity,ctx,items,packets,run_id,phase):
+    categories={k:k for k in packets}
+    start=min((p['started_at']for p in packets.values()),default=now());end=max((p['finished_at']for p in packets.values()),default=start)
+    return history.record_observation(str(output)+'.discovery-history.json',scope={'provider':'hungerrush','restaurant_id':digest({k:identity[k]for k in ('site_id','business_id','store_id')}),'source_url':identity['source_url'],'order_mode':'pickup'},
+        items=[{'item_id':item_key(i),'category_ids':i['memberships'],'fields':{k:i[k]for k in ('item_id','name','description','displayed_price_text')}}for i in items],
+        categories=categories,started_at=start,finished_at=end,timezone=ctx['timezone'],context=ctx,
+        complete=False,stop_reason=phase,warnings=['bounded_category_scope','pickup_time_unverified','numeric_modifier_charges_unsupported'],
+        diagnostics={'run_id':run_id,'phase':phase},observation_id=run_id+'-'+phase)
+
+def reusable(unit,item,ctx,*,max_age_hours,clock):
+    if unit.get('context')!=ctx or unit.get('parser_version')!=PARSER_VERSION or unit.get('task')!=detail_task(item,ctx):raise HungerRushError('receipt_context_mismatch')
+    if unit.get('item_binding')!=item:raise HungerRushError('item_binding_changed')
+    age=min(max_age_hours,validate_age(unit['max_age_hours']))
+    if unit.get('acquisition_category_receipts'):
+        import hungerrush_category_acquisition as category_acquisition
+        original={k:category_acquisition.validate(r,url=k,ctx=ctx,roster_signature=unit['acquisition_roster_signature'],max_age_hours=age,clock=clock,require_runtime=True)[0]for k,r in unit['acquisition_category_receipts'].items()}
+        if {k:r['source']for k,r in unit['acquisition_category_receipts'].items()}!=unit['acquisition_inventory']:raise HungerRushError('original_category_receipt_binding_mismatch')
+    else:original={k:read(r,unit['acquired_run_id'])for k,r in unit['acquisition_inventory'].items()}
+    for p in original.values():fresh(p,age,clock)
+    if item not in inventory(original,ctx['identity']):raise HungerRushError('original_inventory_binding_changed')
+    packet=read(unit['source'],unit['acquired_run_id'])
+    if packet.get('method')!='GET'or packet.get('credentials_mode')!='same-origin'or packet.get('header_names')!=['X-Requested-With']:raise HungerRushError('invalid_request_recipe')
+    fresh(packet,age,clock)
+    if max(instant(p['finished_at'])for p in original.values())>instant(packet['started_at']):raise HungerRushError('detail_precedes_original_inventory')
+    parsed=parse_detail(packet,ctx['identity'],item)
+    if parsed!=unit['detail']or parsed['coverage']['observed_controls']is not True:raise HungerRushError('receipt_projection_mismatch')
+    return parsed
+
+def scan(work,items,ctx,*,max_age_hours,clock):
+    good={};rejected={}
+    for item in items:
+        key=detail_task(item,ctx)['key'];u=work.get('units',{}).get(key)
+        if u:
+            try:good[key]=reusable(u,item,ctx,max_age_hours=max_age_hours,clock=clock)
+            except (ValueError,KeyError,TypeError,OSError)as e:rejected[key]=getattr(e,'code',type(e).__name__)
+    return good,rejected
+
+def validate_publication(value,*,output=None,max_age_hours=24,clock=None,requested_time=None):
+    clock=clock or datetime.now(timezone.utc);max_age_hours=min(validate_age(max_age_hours),validate_age(value['max_age_hours']))
+    if value.get('platform')!='hungerrush'or value.get('source_schema')!=SOURCE_SCHEMA or value.get('parser_version')!=PARSER_VERSION:raise HungerRushError('unsupported_capture')
+    ctx=value['context'];validate_identity(ctx['identity'],value['source_url']);require_supported(mode=ctx['mode'],capability=value['capability'])
+    if requested_time!=ctx['requested_time']:raise HungerRushError('requested_time_mismatch')
+    if ctx['orderable_verified']or ctx['accepted_time']is not None:raise HungerRushError('unsupported_orderability_claim')
+    run=value['capture_run']
+    if not all(run.get(k)is True for k in ('backend_verified','egress_verified','cleanup_verified')):raise HungerRushError('invalid_runtime')
+    backend=read(value['evidence']['backend'],run['run_id']);egress=read(value['evidence']['egress'],run['run_id'])
+    if backend.get('backend')!='official-camoufox'or backend.get('headless')is not False or egress.get('verified')is not True or egress.get('browser_sha256')==egress.get('direct_sha256'):raise HungerRushError('invalid_runtime')
+    proof=read(value['evidence']['setup'],run['run_id']);final_native=read(value['evidence']['final_setup'],run['run_id'])
+    shells=[parse_shell(proof['native']['html'],proof['native']['url']),parse_shell(final_native['html'],final_native['url'])]
+    if proof['context']!=ctx or any(s['identity']!={k:v for k,v in ctx['identity'].items()if k!='bundle_sha256'}or s['mode_selected']!='pickup'for s in shells):raise HungerRushError('setup_context_mismatch')
+    if 'bundle_sha256'in ctx['identity']:
+        bundle=read(proof['source_bundle'],run['run_id']);fresh(bundle,max_age_hours,clock)
+        if bundle['url']!=ctx['identity']['bundle_url']or hashlib.sha256(bundle['body'].encode()).hexdigest()!=ctx['identity']['bundle_sha256']:raise HungerRushError('bundle_hash_mismatch')
+    if roster_signature(shells[0]['categories'])!=roster_signature(shells[1]['categories']):raise HungerRushError('category_roster_drift')
+    if not set(value['category_scope'])<=set(r['url']for r in shells[0]['categories']):raise HungerRushError('category_scope_mismatch')
+    maps=[];packet_maps=[]
+    for phase in ('initial','final'):
+        if value['evidence'].get('category_receipts'):
+            import hungerrush_category_acquisition as category_acquisition
+            rows=value['evidence']['category_receipts'][phase]
+            if {k:r['source']for k,r in rows.items()}!=value['evidence'][phase]:raise HungerRushError('category_source_binding_mismatch')
+            packets={k:category_acquisition.validate(r,url=k,ctx=ctx,roster_signature=roster_signature(shells[0]['categories']),max_age_hours=max_age_hours,clock=clock,require_runtime=True)[0]for k,r in rows.items()}
+        else:packets={k:read(r,run['run_id'])for k,r in value['evidence'][phase].items()}
+        packet_maps.append(packets)
+        if set(packets)!=set(value['category_scope']):raise HungerRushError('incomplete_category_acquisition')
+        for p in packets.values():fresh(p,max_age_hours,clock)
+        maps.append(inventory(packets,ctx['identity']))
+    first=min(instant(p['started_at'])for p in packet_maps[0].values());last=max(instant(p['finished_at'])for p in packet_maps[1].values())
+    if value['evidence'].get('category_receipts'):
+        current_packets=[packet_maps[n][url]for n,phase in enumerate(('initial','final'))for url,row in value['evidence']['category_receipts'][phase].items()if row['run_id']==run['run_id']]
+        valid=instant(run['started_at'])<=instant(egress['verified_at'])<=instant(run['finished_at'])and all(instant(egress['verified_at'])<=instant(p['started_at'])<=instant(p['finished_at'])<=instant(run['finished_at'])for p in current_packets)
+    else:valid=instant(run['started_at'])<=instant(egress['verified_at'])<=first<=last<=instant(run['finished_at'])
+    if not valid:raise HungerRushError('invalid_runtime_window')
+    if signature(maps[0])!=signature(maps[1])or maps[0]!=value['result']:raise HungerRushError('inventory_drift')
+    units=value['units'];good={}
+    for item in maps[0]:
+        key=detail_task(item,ctx)['key']
+        if key in units:good[key]=reusable(units[key],item,ctx,max_age_hours=max_age_hours,clock=clock)
+    detail_windows=[read(units[k]['source'])for k in good]+[read(r,run['run_id'])for r in value['evidence'].get('detail_acquisitions',[])]
+    cutoff=max([instant(p['finished_at'])for p in packet_maps[0].values()]+[instant(p['finished_at'])for p in detail_windows])
+    if any(instant(p['started_at'])<cutoff for p in packet_maps[1].values()):raise HungerRushError('final_bookend_precedes_detail_or_source')
+    keys=[detail_task(i,ctx)['key']for i in maps[0]if i['has_options']]
+    if value['catalog_only_item_ids']!=[i['item_id']for i in maps[0]if not i['has_options']]:raise HungerRushError('invalid_catalog_only_scope')
+    expected=completion_summary(catalog_complete=True,inventory_keys=keys,successful_keys=list(good),latest_attempt_valid=True,context_verified=False,selected_keys=value['selected_keys'],deferred_keys=value['deferred_keys'])
+    if expected!=value['completion']or value['complete']!=expected['complete']:raise HungerRushError('invalid_completion_claim')
+    if output is not None:
+        current=load_checkpoint(str(output)+'.attempts.json');work=load_checkpoint(str(output)+'.checkpoint.json')
+        expected_scope={'provider':'hungerrush','restaurant_id':digest({k:ctx['identity'][k]for k in ('site_id','business_id','store_id')}),'source_url':ctx['identity']['source_url'],'order_mode':'pickup'}
+        hist=history.read_history(str(output)+'.discovery-history.json',scope=expected_scope)
+        if not hist:raise HungerRushError('observation_history_missing')
+        for phase,rows,packets in zip(('initial','final'),maps,packet_maps):
+            if value['evidence'].get('category_receipts'):
+                for url,row in value['evidence']['category_receipts'][phase].items():
+                    category_acquisition.observation_binding(hist,row,packets[url],parse_category(packets[url],ctx['identity'],url))
+                continue
+            snap=next((s for s in hist['snapshots']if s['observation_id']==run['run_id']+'-'+phase),None)
+            expected_inventory=history.normalize_inventory([{'item_id':item_key(i),'category_ids':i['memberships'],'fields':{k:i[k]for k in ('item_id','name','description','displayed_price_text')}}for i in rows],{k:k for k in packets})
+            if not snap or snap['context']!=ctx or history.inventory_for(hist,snap)!=expected_inventory or snap['complete']is not False:raise HungerRushError('observation_history_binding_mismatch')
+        if not current or current.get('run_id')!=run['run_id']or current.get('status')not in ('partial','complete')or current!=work.get('last_attempt'):raise HungerRushError('newer_attempt_invalidates_output')
+        if read(current['publication'],run['run_id'])!=value or any(work['units'].get(k)!=u for k,u in value['units'].items()):raise HungerRushError('current_publication_binding_mismatch')
+    return value

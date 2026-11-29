@@ -1,74 +1,35 @@
 #!/usr/bin/env python3
-"""Parse a scrape_appfront_menu.py capture and fold "Best Sellers" in.
-
-Like Uber Eats' carousel/DoorDash's "Most Ordered"/Grubhub's "Best Sellers",
-AppFront rolls its top items into their own "Best Sellers" category that
-duplicates items already listed under their real category. Unlike those
-platforms, AppFront items have no durable id available without clicking each
-one open, so this matches "Best Sellers" duplicates to their real-category
-copy by exact name - see scrape_appfront_menu.py's docstring for why, and the
-risk that entails (two differently-configured items sharing a name would
-incorrectly merge).
-"""
-
-from __future__ import annotations
-
+"""Project-standard export of a validated AppFront publication; preserve IDs/trees."""
 import argparse
+from collections import OrderedDict
 import json
 from pathlib import Path
-from typing import Any
 
-BEST_SELLERS = "Best Sellers"
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("input", type=Path, help="Output of scrape_appfront_menu.py")
-    parser.add_argument("output", type=Path)
-    args = parser.parse_args()
-
-    capture = json.loads(args.input.read_text())
-    entries = capture.get("result") or []
-
-    best_seller_names = {e["name"] for e in entries if e.get("section") == BEST_SELLERS and e.get("name")}
-
-    sections: dict[str, list[dict[str, Any]]] = {}
-    order: list[str] = []
-    for entry in entries:
-        if entry.get("section") == BEST_SELLERS:
-            continue
-        name = entry.get("name")
-        if not name:
-            continue
-        section_name = entry.get("section") or "Uncategorized"
-        if section_name not in sections:
-            sections[section_name] = []
-            order.append(section_name)
-        parsed_item: dict[str, Any] = {
-            "title": name,
-            "ingredients_or_description": entry.get("description") or "",
-            "price": entry.get("price"),
-        }
-        if name in best_seller_names:
-            parsed_item["special"] = "best seller"
-        sections[section_name].append(parsed_item)
-
-    output = {
-        "source": {
-            "response_path": str(args.input),
-            "url": capture.get("final_url") or capture.get("source_url") or "",
-            "branch": capture.get("branch") or {},
-        },
-        "menu_sections": [{"section": name, "items": sections[name]} for name in order],
-    }
-    args.output.write_text(json.dumps(output, indent=2, ensure_ascii=False), encoding="utf-8")
-    section_count = len(output["menu_sections"])
-    item_count = sum(len(section["items"]) for section in output["menu_sections"])
-    best_seller_count = sum(
-        1 for section in output["menu_sections"] for item in section["items"] if item.get("special") == "best seller"
-    )
-    print(f"Wrote {args.output} ({section_count} sections, {item_count} items, {best_seller_count} best sellers)")
+from appfront_capture_storage import validate_publication
+from appfront_contract import AppFrontError
+from menu_capture_storage import atomic_json
 
 
-if __name__ == "__main__":
-    main()
+def parse_capture(value):
+    validate_publication(value)
+    sections=OrderedDict()
+    for product in value['result']:
+        ident=product['item_id'];detail=value['details'].get(ident)
+        item={'source_item_id':ident,'title':product['name'],'ingredients_or_description':product['description'],
+              'serving_sizes':product['serving_sizes'],'options_status':detail['options_status']if detail else'unexpanded',
+              'option_groups':detail['option_groups']if detail else[], 'detail_supported':detail['detail_supported']if detail else False}
+        sections.setdefault(product['category_id'],{'section_id':product['category_id'],'section':product['category_name'],'items':[]})['items'].append(item)
+    return {'source':{'platform':'appfront','url':value['source_url'],'business_id':value['identity']['business_id'],
+                      'branch_id':value['identity']['branch_id'],'context':value['context'],'status':value['status']},
+            'menu_sections':list(sections.values()),'hidden_products':[p for p in value['products'].values()if p['branch_candidate']and p['visibility']=='hidden'],
+            'offers':value['offers'],'completion':value['completion']}
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('input',type=Path);p.add_argument('output',type=Path);args=p.parse_args()
+    result=parse_capture(json.loads(args.input.read_text()));atomic_json(args.output,result)
+    print(json.dumps({'sections':len(result['menu_sections']),'ordinary_items':sum(len(s['items'])for s in result['menu_sections']),
+                      'hidden_products':len(result['hidden_products']),'offers':len(result['offers']),'status':result['source']['status']}))
+
+
+if __name__=='__main__':main()

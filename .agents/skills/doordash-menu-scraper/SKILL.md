@@ -5,6 +5,15 @@ description: Capture and parse DoorDash restaurant menus into structured raw art
 
 # DoorDash Menu Scraper
 
+Full captures and full-menu traversal require a configured, browser-verified
+proxy. Direct/home access is only for brief bounded discovery or manual spot
+checks; a detail-item limit does not exempt full traversal. The shared policy
+is `external-data/scripts/scrape_network_policy.py`, enforced at dispatch,
+worker and standalone entry points. Legacy entry points without a verified
+proxy adapter refuse full runs. See the route policy in
+`external-data/menu-scraping/shared-harvest-dispatch.md`.
+
+
 ## Overview
 
 There are two routes. **Prefer the itemPage GraphQL route.** The JSON-LD route
@@ -41,10 +50,25 @@ Query captured verbatim at
 
 ### Workflow
 
-1. Start camofox headed or headless per the `camofox-startup` skill.
-2. Open the store page under its own `--user` profile, with the target's real
-   geolocation and timezone.
-3. Collect items, then harvest option data:
+1. Launch official Camoufox using the `official-camoufox` skill and the project's
+   route/profile policy. Keep the intended restaurant profile and location.
+2. Open the store page with Playwright. Dismiss recognized app-install or
+   closed-store modals through browser controls and verify disappearance.
+   Recheck late-appearing modals even when cards are already mounted.
+3. Scroll into the menu before concluding that zero initial item IDs means
+   missing data. Accumulate items through the virtualized grid, then harvest
+   the same-origin itemPage response for the selected items. Reuse the query
+   and parsing logic; use official Playwright navigation/evaluation/interaction.
+
+The existing `spike_doordash_network_capture.py` browser client uses the
+Camoufox REST compatibility service at `~/Projects/camoufox-rest`, which owns
+official Camoufox browsers. Start `camoufox-rest --headful` for a headed run
+or `camoufox-rest` for headless; the client requires `/health` to report
+`backend: "official-camoufox"`. Do not start the deprecated Node service.
+
+#### Camoufox REST CLI workflow
+
+The existing scraper and its orchestrator use the compatibility service:
 
 ```bash
 python external-data/scripts/spike_doordash_network_capture.py \
@@ -95,20 +119,38 @@ needs neither: keying by `data-item-id` folds carousel duplicates automatically.
 
 ## Known pitfalls
 
-- **App-install sheet blocks the menu.** camofox randomizes screen/viewport per
-  profile; a narrow one (~720px) triggers DoorDash's mobile layout, which pops a
-  "Browse <store> in app" sheet (`[data-testid="LAYER-MANAGER-SHEET"]`) over the
-  page. Left up, the virtualized grid never mounts and item collection returns
-  **zero items with no error**. Dismiss by clicking its "Keep using web" button -
+- **App-install sheet blocks the menu.** A narrow viewport (~720px) can trigger
+  DoorDash's mobile layout with a "Browse <store> in app" sheet
+  (`[data-testid="LAYER-MANAGER-SHEET"]`) over the page. Left up, the virtualized
+  grid may not mount and item collection can return **zero items with no error**.
+  Dismiss by clicking its "Keep using web" button -
   not by removing the node or pressing Escape, since DoorDash records the choice
-  and stops re-showing it. `dismiss_interstitials()` handles this automatically.
+  and stops re-showing it. The legacy `dismiss_interstitials()` implementation
+  is reusable logic, but its browser client is still REST-based.
+- **Closed-store modal.** Match the closed-store dialog and click its "Browse
+  menu" control (also observed as "Explorar el menú"), then verify the dialog
+  is gone. It can appear after the initial render. Zero IDs at the page top
+  after dismissal is not an empty-menu result: scrolling mounted items in the
+  Paradise retest. Keep scrolling-based discovery separate from modifier-fetch
+  completeness; pending item captures alone do not prove dayparting.
 - **The menu is a virtualized grid.** Only ~10 cards are mounted at once, so a
   single `querySelectorAll` misses nearly everything. Scroll top-to-bottom
   accumulating into a map keyed by item id.
+- **Daypart history is observational.** Every normal harvest rediscovers the
+  live menu before detail selection. The shared `menu_observation_history.py`
+  stores distinct inventories once and preserves timestamped observations,
+  discovery windows, context and uncertainty. Partial/empty/warning-bearing
+  observations cannot establish absence. A missing item is not automatically
+  retired; current-menu completion does not establish all-daypart coverage.
+  Schema-1 histories remain readable and upgrade on the next observation with
+  an exact legacy archive. Use `read_discovery_history` / `inventory_for` rather
+  than assuming inline `snapshots[].item_ids`. See
+  `external-data/menu-scraping/menu-observation-history.md`.
 - **In-page fetch/XHR hooks record nothing.** DoorDash's bundle captures its
   `fetch` reference before any post-load injection can patch it. To observe real
-  traffic use browser-level Playwright tracing (`POST /tabs/{id}/trace/start`
-  with `snapshots: true`); the trace zip's `resources/*.json` hold full bodies.
+  traffic use browser-level Playwright tracing/network observation. The old
+  `POST /tabs/{id}/trace/start` endpoint belonged to the deprecated service;
+  it is not an official Camoufox endpoint.
 - **Cross-sell groups are not modifiers.** Groups with `type == "item"`
   ("Recommended Beverages", "Add Drinks With DoubleDash") list *other menu items*
   as upsells. Keep them out of the options/search index. `type` is the reliable

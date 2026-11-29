@@ -1,0 +1,114 @@
+"""Pure queue planning for validated item keys; no browser, receipts or file I/O."""
+from __future__ import annotations
+
+import math
+import random
+
+
+def capture_progress(visible_keys, successful_keys, failed_keys=()):
+    """Report only the current selection; old receipts cannot skew completeness."""
+    visible = set(visible_keys)
+    successful = visible & set(successful_keys)
+    failed = (visible & set(failed_keys)) - successful
+    pending = visible - successful - failed
+    return {
+        'selected_items': len(visible), 'successful': len(successful),
+        'failed': len(failed), 'pending': len(pending),
+        'successful_keys': sorted(successful), 'failed_keys': sorted(failed),
+        'pending_keys': sorted(pending),
+        'complete': bool(visible) and not failed and not pending,
+    }
+
+
+def resume_batch(selected_keys, visible_keys, successful_keys, deferred_keys=()):
+    """Keep committed order, deferring absent keys and retrying every non-success.
+
+    Deferral lasts for this batch even if a key reappears before it finishes.
+    Historical receipts are never modified. Failed receipts remain pending.
+    """
+    selected = list(dict.fromkeys(selected_keys))
+    selected_set = set(selected)
+    deferred = (set(deferred_keys) | (selected_set - set(visible_keys))) & selected_set
+    successful = set(successful_keys)
+    pending = [key for key in selected if key not in deferred and key not in successful]
+    return {
+        'selected_keys': selected, 'deferred_keys': sorted(deferred),
+        'pending_keys': pending, 'active_batch_items': len(selected_set - deferred),
+        'active_batch_pending': len(pending), 'deferred_items': len(deferred),
+    }
+
+
+def plan_batch(visible_keys, successful_keys, sample, *, selected_keys=(), deferred_keys=()):
+    """Resume outstanding work; invoke the sampler only when the batch retires.
+
+    Adapters call this only after complete discovery and persist the returned
+    selection before requesting details. They own batch IDs/history/seed fields.
+    """
+    visible = set(visible_keys)
+    successful = set(successful_keys)
+    previous = resume_batch(selected_keys, visible, successful, deferred_keys)
+    if previous['pending_keys']:
+        return {**previous, 'resumed': True, 'previous_deferred_keys': previous['deferred_keys']}
+    selected = list(dict.fromkeys(sample()))
+    if not set(selected) <= visible:
+        raise ValueError('Detail batch selected keys outside the current inventory')
+    selected = [key for key in selected if key not in successful]
+    return {**resume_batch(selected, visible, successful), 'resumed': False,
+            'previous_deferred_keys': previous['deferred_keys']}
+
+
+def poisson_count(rng, mean, cap=None):
+    """Poisson draw; capped draws use bounded work even for very large means."""
+    if isinstance(mean, bool) or not math.isfinite(mean) or mean <= 0:
+        raise ValueError('mean must be positive and finite')
+    if cap is not None:
+        if type(cap) is not int or cap < 0:
+            raise ValueError('cap must be a non-negative integer')
+        elapsed = 0.0
+        count = 0
+        while count < cap:
+            elapsed += rng.expovariate(1.0)
+            if elapsed > mean:
+                break
+            count += 1
+        return count
+    # Preserve the existing uncapped small-mean helper's random-draw contract.
+    if mean > 700:
+        raise ValueError('A cap is required for large Poisson means')
+    threshold = math.exp(-mean)
+    product = 1.0
+    count = 0
+    while product > threshold:
+        count += 1
+        product *= rng.random()
+    return count - 1
+
+
+def sample_categories(categories, successful_keys=(), *, mean=None, count=None, jitter=0, rng=None):
+    """Sample eligible keys per category, then deduplicate overlapping memberships.
+
+    Category order is supplied by the adapter. Select either a capped Poisson
+    mean (zero draws allowed) or a positive count +/- jitter (minimum one).
+    Adapters retain responsibility for final fetch/menu ordering.
+    """
+    if (mean is None) == (count is None):
+        raise ValueError('Choose exactly one sampling mean or count')
+    if mean is not None and (isinstance(mean, bool) or not math.isfinite(mean) or mean <= 0):
+        raise ValueError('mean must be positive and finite')
+    if count is not None and (type(count) is not int or count <= 0):
+        raise ValueError('count must be a positive integer')
+    if type(jitter) is not int or jitter < 0:
+        raise ValueError('jitter must be a non-negative integer')
+    rng = rng if rng is not None else random.Random()
+    successful = set(successful_keys)
+    selected = []
+    section_count = 0
+    for keys in categories.values():
+        candidates = [key for key in dict.fromkeys(keys) if key not in successful]
+        if not candidates:
+            continue
+        section_count += 1
+        amount = poisson_count(rng, mean, len(candidates)) if mean is not None else min(
+            rng.randint(max(1, count - jitter), count + jitter), len(candidates))
+        selected.extend(rng.sample(candidates, amount))
+    return list(dict.fromkeys(selected)), section_count

@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Scrape a Grubhub restaurant menu via a running camofox-browser server.
+"""Scrape a Grubhub restaurant menu via a running Camoufox REST service.
 
-No LLM involved: the DOM structure this relies on was validated against a
-live Grubhub page (see references/grubhub-virtualized-menu-layout.md). This
-mechanically reproduces the skill's scroll/extract/dedupe workflow, which is
-pure plumbing and doesn't need model judgment.
+No LLM involved: accumulate virtualized DOM item cards while scrolling,
+then capture full returned modifier trees through the menu-item API in the
+same official browser context. Native DOM options remain a limited fallback.
 
-Requires the camofox-browser server already running (see the camofox-startup
-skill / `camofox server start`).
+Requires `camoufox-rest --headful` for headed or `camoufox-rest` for
+headless. The service must identify backend `official-camoufox`.
 """
 
 from __future__ import annotations
@@ -15,15 +14,31 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import random
+import uuid
+import math
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import requests
 
 ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT / "external-data/scripts"))
+from scrape_network_policy import require_capture_proxy
+from camoufox_rest_client import CamoufoxRestClient as BaseCamoufoxRestClient
+from grubhub_options import capture_options, capture_key, read_checkpoint, write_checkpoint, complete_capture
+from grubhub_order_mode import output_directory, select_order_mode
+from grubhub_harvest_batch import read_batch, select_batch, progress as batch_progress, record_discovery
+from grubhub_observation_history import prepare_history, history_path
+from menu_capture_storage import atomic_json, capture_lock, CheckpointError, CaptureLockedError
+from menu_browser_interactions import dismiss_blockers, InteractionError, poll_until
+from menu_capture_control import Pacing, run_capture
+from grubhub_capture_control import capture_attempt, describe_attempt, recover_detail_context
+from menu_virtualized_discovery import discover, Observation, Viewport, StopDiscovery
 
 # Must stay in sync with the "Extraction Snippet" section of ../SKILL.md.
 EXTRACT_JS = r"""
@@ -40,7 +55,9 @@ JSON.stringify(Array.from(document.querySelectorAll('article.restaurant-menu-ite
   const categoryName = categorySegment === 'popularItems'
     ? 'Best Sellers'
     : (wrapper ? (wrapper.getAttribute('impressionid') || '') : '');
+  const r=article.getBoundingClientRect();
   return {
+    in_viewport:r.width>0&&r.height>0&&r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth&&getComputedStyle(article).visibility!=='hidden',
     id: btn.getAttribute('impressionid') || wrapperItemId || '',
     category_id: categorySegment || '',
     category_name: categoryName,
@@ -53,86 +70,39 @@ JSON.stringify(Array.from(document.querySelectorAll('article.restaurant-menu-ite
 }))
 """.strip()
 
-SCROLL_JS = "window.scrollBy(0, Math.round(window.innerHeight * 0.7)); null"
+SCROLL_STATE_JS = "({y:window.scrollY,height:window.innerHeight,total:document.documentElement.scrollHeight})"
 
 CATEGORY_TABS_JS = r"""
 JSON.stringify(Array.from(document.querySelectorAll('li[role="tab"]')).map(el => (el.innerText || '').trim()).filter(Boolean))
 """.strip()
 
+SCHEDULE_MODAL_VISIBLE_JS = r"""
+(() => {
+  const button = document.querySelector('[data-testid="close-cart-edit-modal"]');
+  if(!button || !button.getClientRects().length)return false;
+  const r=button.getBoundingClientRect();
+  const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+  return !!hit && (hit===button || button.contains(hit));
+})()
+""".strip()
 
-class CamofoxClient:
-    def __init__(self, server: str, user_id: str) -> None:
-        self.server = server.rstrip("/")
-        self.user_id = user_id
 
-    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        resp = requests.post(f"{self.server}{path}", json={"userId": self.user_id, **body}, timeout=30)
-        resp.raise_for_status()
-        return resp.json()
+class CamoufoxRestClient(BaseCamoufoxRestClient):
+    """Shared browser transport plus Grubhub's scheduling-modal handling."""
 
-    def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        resp = requests.get(f"{self.server}{path}", params={"userId": self.user_id, **(params or {})}, timeout=30)
-        resp.raise_for_status()
-        return resp.json()
+    def dismiss_modal(self, tab_id: str) -> bool:
+        """Dismiss closed-store scheduling/settings overlays and verify closure.
 
-    def health(self) -> bool:
-        try:
-            resp = requests.get(f"{self.server}/health", timeout=5)
-            return resp.ok
-        except requests.RequestException:
-            return False
-
-    def open_tab(self, url: str, lat: float, lon: float, timezone_id: str) -> str:
-        resp = requests.post(
-            f"{self.server}/tabs",
-            json={
-                "userId": self.user_id,
-                "sessionKey": "default",
-                "url": url,
-                "locale": "en-US",
-                "timezoneId": timezone_id,
-                "geolocation": {"latitude": lat, "longitude": lon},
-            },
-            timeout=30,
-        )
-        resp.raise_for_status()
-        return resp.json()["tabId"]
-
-    def wait(self, tab_id: str, timeout_ms: int = 15000) -> None:
-        self._post(f"/tabs/{tab_id}/wait", {"timeout": timeout_ms})
-
-    def evaluate(self, tab_id: str, expression: str) -> Any:
-        data = self._post(f"/tabs/{tab_id}/evaluate", {"expression": expression})
-        result = data.get("result")
-        if isinstance(result, str):
-            try:
-                return json.loads(result)
-            except json.JSONDecodeError:
-                return result
-        return result
-
-    def screenshot(self, tab_id: str) -> bytes | None:
-        # The server returns a raw image/png body directly, not the
-        # JSON-wrapped base64 the openapi.json spec describes.
-        resp = requests.get(
-            f"{self.server}/tabs/{tab_id}/screenshot",
-            params={"userId": self.user_id},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        return resp.content or None
-
-    def close_tab(self, tab_id: str) -> None:
-        try:
-            requests.delete(f"{self.server}/tabs/{tab_id}", params={"userId": self.user_id}, timeout=10)
-        except requests.RequestException:
-            pass
-
-    def close_session(self) -> None:
-        try:
-            requests.delete(f"{self.server}/sessions/{self.user_id}", timeout=10)
-        except requests.RequestException:
-            pass
+        This selector belongs to the order-settings dialog, not an item-options
+        dialog. Recheck after a transition because the closed-store prompt can
+        lead to another scheduling overlay.
+        """
+        def probe():
+            visible = self.evaluate(tab_id, SCHEDULE_MODAL_VISIBLE_JS)
+            if not isinstance(visible, bool):
+                raise InteractionError('Cannot inspect Grubhub scheduling popup')
+            return {'kind':'Scheduling popup', 'selector':'[data-testid="close-cart-edit-modal"]'} if visible else None
+        return bool(dismiss_blockers(self, tab_id, probe, max_actions=2, timeout_s=3, poll_s=.15))
 
 
 def resolve_url(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
@@ -158,6 +128,11 @@ def menu_dir(slug: str) -> Path:
     return ROOT / "external-data" / "menu-scraping" / slug
 
 
+def artifact_name(path):
+    try:return str(Path(path).relative_to(ROOT))
+    except ValueError:return str(path)
+
+
 def clean(value: Any) -> str:
     if value is None:
         return ""
@@ -170,6 +145,8 @@ def dedupe_key(item: dict[str, Any]) -> tuple[str, str, str, str]:
 
 
 def scrape(args: argparse.Namespace) -> None:
+    client = CamoufoxRestClient(args.server, args.user or f"grubhub-{args.restaurant_slug}")
+    require_capture_proxy(getattr(client, "proxy", None), "Grubhub full capture")
     url, sources = resolve_url(args)
     lat = args.latitude if args.latitude is not None else ((sources.get("restaurant") or {}).get("latitude"))
     lon = args.longitude if args.longitude is not None else ((sources.get("restaurant") or {}).get("longitude"))
@@ -177,55 +154,218 @@ def scrape(args: argparse.Namespace) -> None:
         print("Missing --latitude/--longitude and none found in sources.json.", file=sys.stderr)
         sys.exit(2)
 
-    out_dir = menu_dir(args.restaurant_slug)
+    expected_mode=getattr(args,"order_mode",None)
+    out_dir = output_directory(getattr(args,"output_dir",None) or menu_dir(args.restaurant_slug),expected_mode)
+    with capture_lock(out_dir / 'menus' / 'raw' / 'grubhub-capture.lock'):
+        return _scrape_locked(args, client, url, out_dir, lat, lon)
+
+
+def _scrape_locked(args, client, url, out_dir, lat, lon):
+    expected_mode = getattr(args, 'order_mode', None)
     raw_dir = out_dir / "menus" / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
 
-    client = CamofoxClient(args.server, args.user or f"grubhub-{args.restaurant_slug}")
+    collect_options = not getattr(args,'no_options',False)
+    checkpoint_path = raw_dir / 'grubhub-options-checkpoint.json'
+    stored_entries = read_checkpoint(checkpoint_path,url) if collect_options else {}
+    option_entries = {} if getattr(args,'no_resume',False) else stored_entries
+    expected_mode=getattr(args,'order_mode',None)
+    for entry in option_entries.values():
+        if expected_mode and complete_capture(entry) and (entry.get('request_context') or {}).get('locationMode','').casefold()!=expected_mode:
+            entry.update(status='failed',option_tree_complete=False,error='Cached request mode does not match '+expected_mode)
+    mean=getattr(args,'incremental_mean_per_section',None)
+    batch_mode=mean is not None
+    batch_path=raw_dir/'grubhub-harvest-state.json'
+    batch_state=read_batch(batch_path,url,expected_mode or 'unspecified') if batch_mode else None
+    run_id=getattr(args,'run_id',None) or uuid.uuid4().hex
+    ZoneInfo(args.timezone)
+    prepare_history(raw_dir,url,expected_mode)
+    observation_state=batch_state if batch_mode else {'source_url':url,'order_mode':expected_mode}
+    discovery_evidence=None
+    mode_context=None
+    if batch_mode:
+        # Historical accepted evidence remains available, but cannot make a
+        # newly interrupted/failed attempt appear complete.
+        batch_state['complete']=False
+        batch_state['last_run']={'run_id':run_id,'menu_complete':False,'new_successful':0,
+                                 'option_items_attempted':0,'status':'starting'}
+        atomic_json(batch_path,batch_state)
+    attempted_keys = set()
+    option_attempts = 0
+    option_limit = getattr(args,'max_option_items',0)
+    initial_successful={key for key,entry in option_entries.items() if complete_capture(entry)}
+    pacing=Pacing({'item':(.4,1.1) if getattr(args,'pacing','human')=='human' else 0,
+                   'retry':(1.,2.),'render':2.,'recovery_render':2.,'scroll':(.65,1.3),
+                   'overlap_recovery':(1.6,2.6)})
     if not client.health():
-        print(f"camofox-browser server not reachable at {args.server}. Start it first (camofox-startup skill).", file=sys.stderr)
+        print(f"Camoufox REST service not reachable at {args.server}. Start camoufox-rest --headful (or camoufox-rest for headless); backend must be official-camoufox.", file=sys.stderr)
         sys.exit(2)
 
     tab_id = client.open_tab(url, lat, lon, args.timezone)
     try:
         client.wait(tab_id, timeout_ms=15000)
-        time.sleep(2)  # let the SPA finish its initial render pass
+        pacing.pause('render')
 
+        if expected_mode:
+            mode_context=select_order_mode(client,tab_id,expected_mode)
+        client.dismiss_modal(tab_id)
         shot = client.screenshot(tab_id)
         if shot:
             (raw_dir / f"grubhub-{args.restaurant_slug}-evidence.png").write_bytes(shot)
 
-        category_tabs = client.evaluate(tab_id, CATEGORY_TABS_JS) or []
+        tabs_read=poll_until(lambda:client.evaluate(tab_id,CATEGORY_TABS_JS),
+            ready=lambda value:isinstance(value,list) and all(isinstance(tab,str) for tab in value),
+            timeout_s=2,poll_s=.3,max_attempts=3)
+        if not tabs_read.ready:raise RuntimeError('Cannot inspect Grubhub category tabs')
+        category_tabs=tabs_read.value
 
-        accumulator: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-        stalls = 0
-        stop = 0
-        while stalls < args.max_stalls and stop < args.max_scrolls:
-            stop += 1
-            items = client.evaluate(tab_id, EXTRACT_JS) or []
-            new_keys = 0
+        def capture_item(key,item):
+            pacing.pause('item')
+            def checkpoint_attempt(outcome,attempts):
+                outcome={**outcome,'capture_diagnostic':attempts[-1],'capture_attempts':attempts,
+                         'item_evidence':{k:item.get(k) for k in ('id','name','price')}}
+                option_entries[key]=outcome
+                write_checkpoint(checkpoint_path,url,option_entries)
+                if batch_mode:
+                    batch_state['last_run']['new_successful']=sum(
+                        key not in initial_successful and complete_capture(entry) for key,entry in option_entries.items())
+                    batch_state['last_run']['option_items_attempted']=option_attempts
+                    batch_state['harvest']={'selection':batch_progress(batch_state,url,discovered,option_entries)}
+                    atomic_json(batch_path,batch_state)
+            def restore(diagnostic):
+                nonlocal tab_id
+                restored=recover_detail_context(client,tab_id,url,expected_mode,lat,lon,args.timezone,pacing)
+                if not restored:return False
+                tab_id=restored
+                return True
+            result=run_capture(
+                lambda: capture_attempt(lambda: capture_options(client,tab_id,item,raw_dir=raw_dir,expected_mode=expected_mode)),
+                describe_attempt,checkpoint_attempt,pacing=pacing,max_attempts=2,recover=restore,
+            )
+            if result.stop_reason=='recovery_failed' or (result.stop_reason!='success' and result.attempts[-1].get('recovery_required')):
+                raise RuntimeError('Grubhub context recovery failed; checkpoint saved, rerun to resume')
+            outcome=option_entries[key]
+            if outcome['status']=='failed' and client.evaluate(tab_id,'!!document.querySelector(\'[data-testid="emi-container"]\')'):
+                raise RuntimeError('Option capture left an item dialog open; checkpoint saved')
+            return outcome
+
+        def read_items():
+            result=poll_until(lambda:client.evaluate(tab_id,EXTRACT_JS),
+                ready=lambda value:isinstance(value,list) and all(isinstance(item,dict) and item.get('id') for item in value),
+                timeout_s=2,poll_s=.3,max_attempts=3)
+            if not result.ready:raise StopDiscovery('item_extraction_invalid')
+            visible={str(item['id']) for item in result.value if item.get('in_viewport',True)}
+            items=[{k:v for k,v in item.items() if k!='in_viewport'} for item in result.value]
+            return Observation(items,{'mounted_items':len(items)},visible)
+
+        def valid_position(value):
+            if not isinstance(value,dict):return False
+            try:Viewport(value.get('y'),value.get('height'),value.get('total'))
+            except ValueError:return False
+            return True
+
+        def read_position():
+            result=poll_until(lambda:client.evaluate(tab_id,SCROLL_STATE_JS),ready=valid_position,
+                              timeout_s=2,poll_s=.3,max_attempts=3)
+            if not result.ready:raise StopDiscovery('scroll_state_invalid')
+            value=result.value
+            return Viewport(value['y'],value['height'],value['total'])
+
+        def capture_mounted(items):
+            nonlocal option_attempts
             for item in items:
-                key = dedupe_key(item)
-                if key not in accumulator:
-                    new_keys += 1
-                accumulator[key] = item
-            stalls = stalls + 1 if new_keys == 0 else 0
-            print(f"  stop {stop}: mounted={len(items)} new={new_keys} total_unique={len(accumulator)} stalls={stalls}")
-            client.evaluate(tab_id, SCROLL_JS)
-            time.sleep(1.0)
+                option_key=capture_key(url,item)
+                if complete_capture(option_entries.get(option_key,{})) or option_key in attempted_keys:continue
+                if option_limit and option_attempts>=option_limit:continue
+                attempted_keys.add(option_key)
+                option_attempts+=1
+                outcome=capture_item(option_key,item)
+                print(f"    options {item['id']}: {outcome['status']}")
 
-        seen_categories = {item.get("category_name") for item in accumulator.values() if item.get("category_name")}
-        missing_tabs = [t for t in category_tabs if t not in seen_categories and "Best Seller" not in t]
+        def checkpoint_discovery(items,progress):
+            nonlocal discovery_evidence
+            atomic_json(raw_dir/'grubhub-discovery-progress.json',{
+                'schema_version':1,'source_url':url,'order_mode':expected_mode,'run_id':run_id,
+                'complete':False,'items':items,'category_tabs':category_tabs,'traversal':progress})
+            if progress['phase']=='frame':
+                row=progress['scroll_trace'][-1]
+                print(f"  stop {progress['frames']}: new={row['new_items']} total_unique={len(items)} "
+                      f"stalls={progress['stalled_frames']} bottom_stable={progress['stable_bottom_frames']}")
+
+            if progress['phase']=='finished':
+                seen={item.get('category_name') for item in items if item.get('category_name')}
+                missing=[name for name in category_tabs if name not in seen and 'Best Seller' not in name]
+                inventory_complete=bool(items) and progress['stop_reason']=='bottom_stable' and not missing
+                discovery_evidence=record_discovery(observation_state,raw_dir,items,category_tabs,inventory_complete,
+                    traversal=progress,started_at=discovery_started_at,timezone=args.timezone,
+                    mode_context=mode_context,run_id=run_id)
+                if batch_mode:
+                    batch_state['last_run'].update(menu_complete=inventory_complete,status=progress['stop_reason'])
+                    atomic_json(batch_path,batch_state)
+
+        discovery_started_at=datetime.now(timezone.utc).isoformat()
+        traversal=discover(read_items,read_position,lambda amount:client.scroll(tab_id,amount),dedupe_key,
+            max_scrolls=args.max_scrolls,stable_bottom_frames=args.max_stalls,
+            before_read=lambda:client.dismiss_modal(tab_id),on_progress=checkpoint_discovery,
+            on_items=capture_mounted if collect_options and not batch_mode else None,
+            scroll_back=lambda amount:client.scroll(tab_id,amount,direction='up'),
+            recovery_settle=lambda:pacing.pause('overlap_recovery'),
+            settle=lambda:pacing.pause('scroll'),browser_errors=(requests.RequestException,))
+        if traversal.error is not None:raise traversal.error
+        discovered_items=traversal.items
+        stop=traversal.progress['frames']
+        bottom_stable=traversal.progress['stop_reason']=='bottom_stable'
+        seen_categories={item.get('category_name') for item in discovered_items if item.get('category_name')}
+        missing_tabs=[t for t in category_tabs if t not in seen_categories and "Best Seller" not in t]
         if missing_tabs:
-            print(f"  warning: category tabs with no extracted items: {missing_tabs}", file=sys.stderr)
+            print(f"  warning: category tabs with no extracted items: {missing_tabs}",file=sys.stderr)
+
+        if batch_mode:
+            discovered=list(discovered_items)
+            discovery_complete=bool(discovered) and bottom_stable and not missing_tabs
+            batch_state['complete']=False
+            batch_state['last_run']={'run_id':run_id,'menu_complete':discovery_complete,
+                'new_successful':0,'option_items_attempted':0}
+            atomic_json(batch_path,batch_state)
+            if discovery_complete:
+                active=select_batch(batch_state,url,discovered,option_entries,mean,random.Random(getattr(args,'random_seed',None)))
+                batch_state['harvest']={'selection':batch_progress(batch_state,url,discovered,option_entries)}
+                atomic_json(batch_path,batch_state)  # immutable queue exists before the first request
+                for selected in active['selected']:
+                    key,item=selected['key'],selected['item']
+                    if key in active['deferred_keys'] or complete_capture(option_entries.get(key,{})):
+                        continue
+                    if option_limit and option_attempts>=option_limit:break
+                    option_attempts+=1
+                    outcome=capture_item(key,item)
+                    print(f"    batch {active['batch_id']} options {item['id']}: {outcome['status']}")
+            summary=batch_progress(batch_state,url,discovered,option_entries)
+            batch_state['harvest']={'selection':summary}
+            batch_state['complete']=discovery_complete and summary['options_complete']
+            atomic_json(batch_path,batch_state)
 
     finally:
         client.close_tab(tab_id)
         client.close_session()
 
-    raw_items = list(accumulator.values())
+    raw_items = list(discovered_items)
     raw_path = raw_dir / "grubhub-scroll-extracted-menu-raw.json"
-    raw_path.write_text(json.dumps({"items": raw_items, "category_tabs": category_tabs}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    menu_complete = bool(raw_items) and bottom_stable and not missing_tabs
+    if not menu_complete:
+        raw_path=raw_dir/f"grubhub-candidate-{run_id}-raw.json"
+    unique_option_keys = {capture_key(url,item) for item in raw_items}
+    option_successes = sum(complete_capture(option_entries.get(key,{})) for key in unique_option_keys)
+    options_complete = collect_options and bool(unique_option_keys) and option_successes == len(unique_option_keys)
+    option_methods = sorted({option_entries.get(key,{}).get("method","unknown") for key in unique_option_keys}) if collect_options else []
+    option_scope = "all_returned_configurations" if options_complete else "mixed_or_partial" if collect_options else None
+    complete = menu_complete and (options_complete or not collect_options)
+    for item in raw_items:
+        if collect_options:
+            item['option_capture'] = option_entries.get(capture_key(url,item),{'status':'pending'})
+    capture = {"complete":complete,"stop_reason":"max_scrolls" if traversal.progress["stop_reason"]=="scroll_limit_reached" else traversal.progress["stop_reason"],"traversal":traversal.progress, "missing_categories":missing_tabs,"item_count":len(raw_items),"scroll_stops":stop,"menu_complete":menu_complete,"options_captured":collect_options,"options_complete":options_complete,"options_scope":option_scope,"option_capture_methods":option_methods,"conditional_options_captured":bool(options_complete),"conditional_choices_explored":False,"option_items_attempted_this_run":option_attempts,"option_items_pending":len(unique_option_keys)-option_successes if collect_options else None,"backend":"official-camoufox","run_id":run_id,"order_mode":expected_mode,"order_mode_verified":bool(expected_mode and options_complete),"incremental_batch":batch_mode}
+    capture['overlap_review_required']=traversal.progress['overlap_review_required']
+    capture['observation']=discovery_evidence['observation']
+    atomic_json(raw_path,{"items":raw_items,"category_tabs":category_tabs,"capture":capture})
 
     sections: dict[str, dict[str, Any]] = {}
     for item in raw_items:
@@ -234,8 +374,7 @@ def scrape(args: argparse.Namespace) -> None:
             section_key,
             {"name": item.get("category_name") or section_key, "platform_section_id": item.get("category_id") or section_key, "items": []},
         )
-        section["items"].append(
-            {
+        output_item = {
                 "platform_item_id": clean(item.get("id")),
                 "name": clean(item.get("name")),
                 "description": clean(item.get("description")),
@@ -243,7 +382,44 @@ def scrape(args: argparse.Namespace) -> None:
                 "raw_text": clean(item.get("button_text")),
                 "source_category_id": clean(item.get("category_id") or item.get("category_name")),
             }
-        )
+        outcome = item.get('option_capture')
+        if outcome:
+            output_item['options_capture_status'] = outcome['status']
+            if outcome['status'] in ('captured','confirmed_optionless'):
+                output_item['options'] = outcome['option_groups']
+                output_item['options_scope'] = outcome['scope']
+                output_item['options_tree_complete'] = outcome.get('option_tree_complete',False)
+                output_item['options_capture_method'] = outcome.get('method','unknown')
+                if outcome.get('request_context'):
+                    output_item['options_request_context'] = outcome['request_context']
+                if outcome.get('item_pricing') is not None:
+                    output_item['options_item_pricing'] = outcome['item_pricing']
+                if outcome.get('fallback_reason'):
+                    output_item['options_fallback_reason'] = outcome['fallback_reason']
+                if outcome.get('capture_limitations'):
+                    output_item['options_capture_limitations'] = outcome['capture_limitations']
+            elif outcome.get('error'):
+                output_item['options_capture_error'] = outcome['error']
+        section['items'].append(output_item)
+
+    raw_artifacts = [artifact_name(raw_path), artifact_name(history_path(raw_dir)),
+                     artifact_name(Path(discovery_evidence['path']))]
+    if collect_options and checkpoint_path.exists():
+        raw_artifacts.append(artifact_name(checkpoint_path))
+    for key in unique_option_keys:
+        artifact = option_entries.get(key,{}).get('raw_artifact')
+        if artifact:
+            path = Path(artifact['path'])
+            try:
+                name = str(path.relative_to(ROOT))
+            except ValueError:
+                name = str(path)
+            if name not in raw_artifacts:
+                raw_artifacts.append(name)
+
+    if batch_mode:
+        raw_artifacts.append(artifact_name(batch_path))
+        capture["active_batch_id"]=(batch_state.get("active_batch") or {}).get("batch_id")
 
     output = {
         "source": "grubhub",
@@ -256,15 +432,17 @@ def scrape(args: argparse.Namespace) -> None:
             "address": args.address or "",
         },
         "menu": {"sections": list(sections.values())},
-        "raw_artifacts": [str(raw_path.relative_to(ROOT))],
-        "extraction_notes": {"method": "Grubhub scroll extraction (scripted, no LLM)", "canonicalized": False},
+        "raw_artifacts": raw_artifacts,
+        "extraction_notes": {"method": "Grubhub scroll extraction (scripted, no LLM)", "canonicalized": False, **capture},
     }
 
     out_path = out_dir / "menus" / f"grubhub-menu-{args.restaurant_slug}.json"
-    out_path.write_text(json.dumps(output, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if not menu_complete:
+        out_path=raw_dir/f"grubhub-candidate-{run_id}-menu.json"
+    atomic_json(out_path,output)
 
     item_count = sum(len(s["items"]) for s in output["menu"]["sections"])
-    print(f"Wrote {out_path.relative_to(ROOT)} — {len(output['menu']['sections'])} sections, {item_count} items")
+    print(f"Wrote {artifact_name(out_path)} — {len(output['menu']['sections'])} sections, {item_count} items")
 
 
 def main() -> None:
@@ -272,17 +450,36 @@ def main() -> None:
     parser.add_argument("--restaurant-slug", required=True)
     parser.add_argument("--restaurant-name", required=True)
     parser.add_argument("--address", default="")
+    parser.add_argument('--output-dir',type=Path,help='Restaurant base directory; pickup captures use its pickup/ subdirectory')
+    parser.add_argument('--order-mode',choices=('delivery','pickup'),default='delivery',help='Select and verify the actual page and API order mode')
+    parser.add_argument('--incremental-mean-per-section',type=float,help='Persist a Poisson-sampled detail queue after full discovery')
+    parser.add_argument('--random-seed',type=int)
+    parser.add_argument('--pacing',choices=('human','fast'),default='human')
+    parser.add_argument('--run-id',help=argparse.SUPPRESS)
     parser.add_argument("--url", default="", help="Grubhub restaurant URL. Falls back to sources.json if omitted.")
     parser.add_argument("--sources-file", type=Path, default=None)
     parser.add_argument("--latitude", type=float, default=None)
     parser.add_argument("--longitude", type=float, default=None)
     parser.add_argument("--timezone", default="America/Detroit")
     parser.add_argument("--server", default="http://localhost:9377")
-    parser.add_argument("--user", default="", help="camofox profile id (default: grubhub-<slug>)")
-    parser.add_argument("--max-stalls", type=int, default=3)
-    parser.add_argument("--max-scrolls", type=int, default=60)
+    parser.add_argument("--user", default="", help="Camoufox REST profile id (default: grubhub-<slug>)")
+    parser.add_argument("--max-stalls", type=int, default=3, help="Consecutive unchanged bottom confirmations with stable page geometry")
+    parser.add_argument("--max-scrolls", type=int, default=60, help="Native wheel action budget; includes a final observation afterward")
+    parser.add_argument('--no-options',action='store_true',help='Inventory cards only; mark options as not captured')
+    parser.add_argument('--max-option-items',type=int,default=0,help='Capture options for at most this many items this run (0 = unlimited)')
+    parser.add_argument('--no-resume',action='store_true',help='Ignore prior successful option checkpoints')
     args = parser.parse_args()
-    scrape(args)
+    if args.incremental_mean_per_section is not None and (not math.isfinite(args.incremental_mean_per_section) or args.incremental_mean_per_section<=0 or args.no_options or args.no_resume):
+        parser.error('Incremental batches require a positive finite mean, options enabled, and resumption enabled')
+    if args.max_option_items<0:
+        parser.error("--max-option-items cannot be negative")
+    if args.max_stalls<1 or args.max_scrolls<1:
+        parser.error("scroll and stall limits must be positive")
+    try:
+        scrape(args)
+    except (CheckpointError, CaptureLockedError) as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(2)
 
 
 if __name__ == "__main__":

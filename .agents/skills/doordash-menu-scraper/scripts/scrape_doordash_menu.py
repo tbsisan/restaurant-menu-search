@@ -26,6 +26,8 @@ from typing import Any
 import requests
 
 ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT / "external-data/scripts"))
+from scrape_network_policy import block_unverified_capture
 
 JSONLD_JS = r"""
 JSON.stringify(Array.from(document.querySelectorAll('script[type="application/ld+json"]')).map(s => s.textContent))
@@ -144,6 +146,7 @@ def clean(value: Any) -> str:
 
 
 def scrape(args: argparse.Namespace) -> None:
+    block_unverified_capture("scrape_doordash_menu")
     url, sources = resolve_url(args)
     lat = args.latitude if args.latitude is not None else ((sources.get("restaurant") or {}).get("latitude"))
     lon = args.longitude if args.longitude is not None else ((sources.get("restaurant") or {}).get("longitude"))

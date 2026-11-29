@@ -24,3 +24,9 @@ __pycache__/
 
 # Local proxy credential snippets.
 /webshare-start.py
+/proxy-list.txt
+
+# Browser profiles, captures, generated run evidence, and locks.
+/artifacts/
+/external-data/derived/downriver-restaurants.lock
+/external-data/scripts/orchestrate_menu_harvests.py.integration.lock

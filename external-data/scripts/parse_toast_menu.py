@@ -14,9 +14,10 @@ durable UUID in its "add-to-cart-<uuid>" testid/href
 reused on the duplicate card in the item's real category - so matching is
 still id-based, not name-based.
 
-The whole menu is small enough that Toast mounts every item card at once
-(no virtualized/lazy scrolling observed). The companion scraper then opens each
-distinct item card and records `option_groups` from its configuration modal.
+Toast mounts the menu cards at once (no item virtualization/lazy scrolling
+observed on the checked large menus). The companion scraper records nested
+`option_groups` through browser-context GraphQL, with an explicit legacy DOM
+fallback. Preserve method/receipt metadata when parsing new API captures.
 
 Availability (sold-out) isn't handled here - only relevant once we add
 ordering, not for a menu scrape - but see
@@ -29,11 +30,32 @@ it when that's needed: a `[data-testid="menu-item-tags"] .itemTag` reading
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 from typing import Any
 
+from menu_capture_storage import atomic_json, CheckpointError
+from toast_capture_storage import read_toast_checkpoint
+
 FEATURED_ITEMS = "Featured Items"
+
+
+def captured_options(entry: dict[str, Any], options_captured: bool) -> list[dict[str, Any]] | None:
+    """Return options only when this individual card has a modal outcome.
+
+    Incremental raw artifacts contain every currently visible card but only a
+    small subset has had its configuration modal opened. Treating an unvisited
+    card as ``options: []`` falsely says the item has no modifiers. New
+    artifacts make success explicit; the ``option_groups`` fallback preserves
+    older full captures that predate per-item status fields.
+    """
+    if not options_captured:
+        return None
+    status = entry.get("modal_capture_status")
+    if status in {"captured", "confirmed_optionless"}:
+        return entry.get("option_groups") or []
+    if status is None and "option_groups" in entry:
+        return entry.get("option_groups") or []
+    return None
 
 
 def main() -> None:
@@ -42,7 +64,14 @@ def main() -> None:
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
 
-    response = json.loads(args.input.read_text())
+    if args.input.resolve() == args.output.resolve():
+        parser.error('use a separate output path to preserve the raw capture')
+    try:
+        response = read_toast_checkpoint(args.input)
+    except CheckpointError as exc:
+        parser.exit(2, f'{exc}\n')
+    if response is None:
+        parser.error(f'capture not found: {args.input}')
     entries = response.get("result") or []
     # Older artifacts predate the flag and always captured options, so absent
     # means True.  When False, `options` is omitted entirely rather than
@@ -65,8 +94,14 @@ def main() -> None:
             "ingredients_or_description": entry.get("description") or "",
             "price": entry.get("price"),
         }
-        if options_captured:
-            parsed_item["options"] = entry.get("option_groups") or []
+        options = captured_options(entry, options_captured)
+        if options is not None:
+            parsed_item["options"] = options
+            if entry.get('option_capture_method'):
+                parsed_item['option_capture'] = {key: entry[key] for key in (
+                    'option_capture_method', 'options_schema_version', 'option_tree_complete',
+                    'options_scope', 'option_raw_artifact', 'request_context',
+                    'toast_modifier_references', 'api_item_metadata') if key in entry}
         if entry.get("item_id") in featured_ids:
             parsed_item["special"] = "featured item"
         if entry.get("modal_error"):
@@ -77,7 +112,10 @@ def main() -> None:
         "source": {"response_path": str(args.input), "options_captured": options_captured},
         "menu_sections": [{"section": name, "items": sections[name]} for name in order],
     }
-    args.output.write_text(json.dumps(output, indent=2, ensure_ascii=False), encoding="utf-8")
+    for key in ('option_capture_methods', 'option_trees_complete'):
+        if key in response:
+            output['source'][key] = response[key]
+    atomic_json(args.output, output)
     section_count = len(output["menu_sections"])
     item_count = sum(len(section["items"]) for section in output["menu_sections"])
     featured_count = sum(

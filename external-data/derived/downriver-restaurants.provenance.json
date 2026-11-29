@@ -1,0 +1,27 @@
+{
+  "status": "promoted",
+  "promoted_at": "2026-11-12",
+  "canonical_path": "external-data/derived/downriver-restaurants.jsonl",
+  "canonical_sha256": "ebdeb1a61475b7564e33085fe2e93c49a941abf52555820c45f175ca2ad24739",
+  "canonical_records": 1324,
+  "preserved_existing_records": 990,
+  "fresh_source_records": 1325,
+  "newly_added_records": 334,
+  "quarantined_candidates": 2,
+  "manual_existing_records_preserved": [
+    "Fixins Soul Kitchen"
+  ],
+  "outdated_archive": "external-data/derived-untracked/outdated-20261112",
+  "method": "Preserve all existing records verbatim by OSM type/id; add fresh records absent from old directory, except two documented quarantined candidates.",
+  "name_corrections": [
+    {
+      "id": "6863877956",
+      "from": "Sophia's Baking Company",
+      "to": "Sophia's Bakery",
+      "alternate_name_preserved": true,
+      "source": "User correction corroborated by Google business heading and same-address sophiasbakery.com snippet",
+      "evidence": "artifacts/provider-discovery-newly-added-25-20261112/sophia-name-correction/before-correction-snapshot.json",
+      "previous_canonical_sha256": "9185dfe82ca8de825bb4292b6fc18b1b15a8364bd0ace42f2efb76c6ab4d2918"
+    }
+  ]
+}

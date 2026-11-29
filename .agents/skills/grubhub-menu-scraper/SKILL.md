@@ -1,6 +1,6 @@
 ---
 name: grubhub-menu-scraper
-description: Capture and parse Grubhub restaurant menus into project-standard raw structured JSON. Use when Codex/Antigravity/Hermes/OpenCode/etc needs to scrape a Grubhub restaurant page, recover menu data from saved Grubhub HTML or Camofox scroll artifacts, inspect Grubhub virtualized menu DOM, or produce restaurant-specific Grubhub menu JSON under external-data/menu-scraping with raw/intermediate files under menus/raw without LLM canonicalization.
+description: Capture and parse Grubhub restaurant menus into project-standard raw structured JSON. Use when Codex/Antigravity/Hermes/OpenCode/etc needs to scrape a Grubhub restaurant page, recover menu data from saved Grubhub HTML or saved scroll artifacts, inspect Grubhub virtualized menu DOM, or produce restaurant-specific Grubhub menu JSON under external-data/menu-scraping with raw/intermediate files under menus/raw without LLM canonicalization.
 ---
 
 # Grubhub Menu Scraper
@@ -27,13 +27,8 @@ Use a stable restaurant slug for `<restaurant-name>` such as `camino_real_wyando
 
 ## Workflow
 
-1. Use Camofox with `humanize=True`.
-2. Set browser context for the restaurant/local area:
-   - `Camoufox(headless=not args.headful, humanize=True)`
-   - `locale="en-US"`
-   - `timezone_id="America/Detroit"` for Downriver/Detroit-area spikes
-   - `geolocation={"latitude": target_lat, "longitude": target_lon}`
-   - `permissions=["geolocation"]`
+1. Use the maintained executable and workflow in `../grubhub-menu-scraper-v2/SKILL.md`.
+2. Read `~/Projects/camoufox-rest/README.md` and run `camoufox-rest --headful` for headed or `camoufox-rest` for headless. Require backend `official-camoufox`; clicks and wheel scrolling use the service's humanized input. Supply explicit Detroit context for direct runs, or the configured proxy route and verified egress for proxied runs.
 3. Find the real Grubhub restaurant URL. Prefer Google's restaurant side panel/order flow when available because it can reveal Grubhub, DoorDash, Uber Eats, and custom ordering URLs.
 4. Open the Grubhub restaurant page, wait for render, and save evidence artifacts to `menus/raw/`: screenshot, rendered HTML when practical, visible text, and any DOM observation JSON.
 5. Do bounded discovery before extraction. Inventory headings, buttons, links, roles, and `data-*` attributes; inspect small parent chains around candidate menu nodes. Do not ingest large HTML into context.

@@ -23,21 +23,56 @@ driven step by step:
   dump    - write the netlog to disk (summary + full bodies)
   close   - close the tab and session
 
-Requires the camofox-browser server running headed (camofox-startup skill).
+Requires camoufox-rest running: `camoufox-rest --headful` for headed or
+`camoufox-rest` for headless. /health must report `official-camoufox`.
+
+Harvest mode is inferred from the live URL (pickup=true means Pickup;
+otherwise Delivery). --order-mode can require a specific mode. Recovery
+preserves that flag, and each detail response records its request mode.
+Pre-fix checkpoints without mode evidence require a new output path rather
+than being silently reused or overwritten.
+
+For a proxied run, provide CAMOUFOX_PROXY_HOST, CAMOUFOX_PROXY_PORT,
+CAMOUFOX_PROXY_USERNAME, and CAMOUFOX_PROXY_PASSWORD. The older CAMOFOX_
+environment names remain accepted for existing profile tooling.  A replacement tab compares
+an IP-echo result in the browser with this process's unproxied egress address,
+then visits DoorDash only if they differ.  This supports proxy providers whose
+exit address rotates between sessions.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
+import contextlib
+import datetime as dt
 import json
+import math
 import random
+import secrets
 import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
 
 import requests
+
+from camoufox_rest_health import read_proxy_environment as proxy_from_environment
+from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
+from scrape_network_policy import verify_existing_capture_profile, require_capture_proxy
+from menu_detail_queue import plan_batch, sample_categories, capture_progress, poisson_count
+from menu_browser_interactions import poll_until, dismiss_blockers, scroll_into_view, InteractionError
+from menu_capture_control import Pacing, run_capture, retry_allowed
+from menu_virtualized_discovery import discover, Observation, Viewport, StopDiscovery
+from menu_capture_storage import (
+    atomic_json as write_json_checkpoint, capture_lock, load_checkpoint,
+    validate_object, CheckpointError, CaptureLockedError,
+)
+from menu_observation_history import (
+    new_history, make_observation, record_observation, read_history,
+)
 
 MENU_CARD_SELECTORS = (
     '[data-anchor-id="MenuItem"]',
@@ -49,6 +84,8 @@ MENU_CARD_SELECTORS = (
 )
 MENU_CARD_SELECTORS_JS = json.dumps(MENU_CARD_SELECTORS)
 MAX_ITEM_PAGE_CAPTURE_ATTEMPTS = 2
+MAX_DISCOVERY_STATE_ATTEMPTS = 3
+
 
 # Patches fetch + both XHR entry points. Kept idempotent so re-running `record`
 # after a soft navigation doesn't double-wrap. Bodies are capped per entry so a
@@ -134,7 +171,6 @@ NETLOG_FULL_JS = "JSON.stringify(window.__netlog || [])"
 # cards from a prior soft navigation with the current store.
 RESET_COLLECTION_JS = r"""
 (function() {
-  window.__ddItems = {};
   window.__ddCollectionMeta = {url: location.href, reset_at: Date.now()};
   return JSON.stringify({url: location.href, reset: true});
 })()
@@ -143,7 +179,7 @@ RESET_COLLECTION_JS = r"""
 COLLECT_STEP_JS = r"""
 (function() {
   var selectors = __MENU_CARD_SELECTORS__;
-  if (!window.__ddItems || !window.__ddCollectionMeta) {
+  if (!window.__ddCollectionMeta) {
     return JSON.stringify({error: 'collection_state_not_initialized'});
   }
   if (window.__ddCollectionMeta.url !== location.href) {
@@ -157,20 +193,20 @@ COLLECT_STEP_JS = r"""
     try { return new URL(link.href, location.href).searchParams.get('itemId'); } catch (e) { return null; }
   }
   var selectorCounts = {};
-  var cardById = {};
+  var cards = [], seenCards = new Set();
   selectors.forEach(function(selector) {
     var eligible = 0;
     Array.from(document.querySelectorAll(selector)).forEach(function(card) {
       var id = itemId(card);
       if (!id) { return; }
       eligible += 1;
-      if (!cardById[id]) { cardById[id] = card; }
+      if (!seenCards.has(card)) { seenCards.add(card); cards.push(card); }
     });
     selectorCounts[selector] = eligible;
   });
   var heads = Array.from(document.querySelectorAll('h2'));
-  Object.keys(cardById).forEach(function(id) {
-    var card = cardById[id];
+  var items = cards.map(function(card) {
+    var id = itemId(card);
     if (!id) { return; }
     var section = null;
     for (var i = heads.length - 1; i >= 0; i--) {
@@ -184,42 +220,58 @@ COLLECT_STEP_JS = r"""
     // which supplies modifiers but not card-level popularity data.
     var cardText = (card.innerText || '').replace(/\s+/g, ' ').trim();
     var ratingMatch = cardText.match(/\b(\d{1,3})%\s*\((\d[\d,]*)\)/);
-    // The same item can appear in a canonical category and a recommendation
-    // shelf.  A virtualized revisit must add membership, not overwrite the
-    // category with whichever card mounted last.  `section` remains only as a
-    // backward-compatible first-observed value; consumers use `sections`.
-    var existing = window.__ddItems[id] || {item_id: id, section: null, sections: []};
-    if (!Array.isArray(existing.sections)) {
-      existing.sections = existing.section ? [existing.section] : [];
-    }
-    if (section && existing.sections.indexOf(section) === -1) {
-      existing.sections.push(section);
-    }
-    existing.section = existing.section || section;
-    existing.name = existing.name || (nameEl ? nameEl.textContent.trim() : null);
-    existing.card_price = existing.card_price || (priceEl ? priceEl.textContent.trim() : null);
-    existing.like_percent = existing.like_percent == null && ratingMatch ? Number(ratingMatch[1]) : existing.like_percent;
-    existing.like_review_count = existing.like_review_count == null && ratingMatch
-      ? Number(ratingMatch[2].replace(/,/g, '')) : existing.like_review_count;
-    window.__ddItems[id] = existing;
+    var rect = card.getBoundingClientRect();
+    var inViewport = rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < innerHeight &&
+      rect.right > 0 && rect.left < innerWidth && window.getComputedStyle(card).visibility !== 'hidden';
+    return {item_id: id, section: section, sections: section ? [section] : [],
+      in_viewport: inViewport,
+      name: nameEl ? nameEl.textContent.trim() : null,
+      card_price: priceEl ? priceEl.textContent.trim() : null,
+      like_percent: ratingMatch ? Number(ratingMatch[1]) : null,
+      like_review_count: ratingMatch ? Number(ratingMatch[2].replace(/,/g, '')) : null};
   });
   return JSON.stringify({
-    total: Object.keys(window.__ddItems).length,
-    eligible_cards_in_view: Object.keys(cardById).length,
+    items: items,
+    eligible_cards_in_view: cards.length,
     selector_counts: selectorCounts,
     collection_url: window.__ddCollectionMeta.url
   });
 })()
 """.replace("__MENU_CARD_SELECTORS__", MENU_CARD_SELECTORS_JS).strip()
 
-COLLECTED_JS = "JSON.stringify(Object.values(window.__ddItems || {}))"
-
-SCROLL_JS = """(function(){
-  window.scrollBy(0, %d);
+# Read-only: native input is sent separately so retries cannot scroll twice.
+SCROLL_STATE_JS = """(function(){
   var h = document.documentElement.scrollHeight || document.body.scrollHeight || 0;
   var viewport = window.innerHeight || 0;
   var y = window.scrollY || window.pageYOffset || 0;
   return JSON.stringify({y: y, h: h, viewport: viewport, at_bottom: y + viewport >= h - 2});
+})()"""
+
+SCROLL_TOP_PROBE_JS = """(() => {
+  const y=window.scrollY||window.pageYOffset||0;
+  return {found:true,visible:y<=2,direction:'up',amount:Math.max(1,y)};
+})()"""
+
+# Category headings are the same h2 nodes used to label collected item cards.
+# Revisit one before harvesting that category's selected items so the visible
+# browser state follows the request sequence rather than remaining at the
+# bottom after discovery.
+SECTION_TARGET_JS = r"""(function(){
+  var wanted = __SECTION_NAME__;
+  function normalized(value) { return (value || '').replace(/\s+/g, ' ').trim(); }
+  var heading = Array.from(document.querySelectorAll('h2')).find(function(node) {
+    return normalized(node.textContent) === wanted;
+  });
+  if (!heading) { return JSON.stringify({found: false, section: wanted}); }
+  var rect = heading.getBoundingClientRect(), height = window.innerHeight;
+  return JSON.stringify({
+    found: true,
+    visible: rect.top >= 100 && rect.top <= height - 40,
+    direction: rect.top < 100 ? 'up' : 'down',
+    amount: Math.max(80, Math.min(height * .7, Math.abs(rect.top - height * .3))),
+    section: wanted,
+    y: window.scrollY || window.pageYOffset || 0
+  });
 })()"""
 
 # Keep discovery evidence compact.  This deliberately records only counts,
@@ -307,30 +359,44 @@ ITEMPAGE_FETCH_JS = r"""
 
 QUERY_PATH = Path(__file__).resolve().parent.parent / "menu-scraping" / "doordash_spike" / "itempage-query.graphql"
 
-# `[data-testid="LAYER-MANAGER-SHEET"]` is a persistent layer *host* - it sits in
-# the DOM on every store page whether or not a sheet is showing (confirmed: it's
-# present on desktop-width pages that never popped one). So its existence proves
-# nothing; what matters is a dismiss button that is actually laid out and
-# visible. Checking geometry rather than presence avoids both false positives
-# (clicking a button that isn't there) and false negatives.
+# Layer hosts persist even when empty. Only act on a visible, recognized button
+# in its matching interstitial; an unrelated "Browse" control is not a target.
 DISMISS_PROBE_JS = r"""
 (function() {
-  var sheet = document.querySelector('[data-testid="LAYER-MANAGER-SHEET"]');
-  if (!sheet) { return JSON.stringify({visible: false}); }
-  var wanted = /^(keep using web|not now|continue in browser)$/i;
-  var buttons = Array.from(sheet.querySelectorAll('button'));
-  for (var i = 0; i < buttons.length; i++) {
-    var b = buttons[i];
-    var text = (b.textContent || '').trim();
-    if (!wanted.test(text)) { continue; }
-    var r = b.getBoundingClientRect();
-    var style = window.getComputedStyle(b);
-    if (r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none') {
-      return JSON.stringify({
-        visible: true,
-        button: text,
-        heading: (sheet.innerText || '').trim().split('\n')[0] || null
-      });
+  var rules = [
+    {root: '[data-testid="LAYER-MANAGER-SHEET"]',
+     buttons: /^(keep using web|not now|continue in browser)$/i,
+     kind: 'app-install sheet'},
+    {root: '[data-testid="LAYER-MANAGER-MODAL"], [role="dialog"]',
+     heading: /(?:this store is (?:currently )?closed|we[’']?re closed|esta tienda est[áa] cerrada actualmente)/i,
+     buttons: /^(?:browse menu|explorar el men[úu])$/i,
+     kind: 'closed-store modal'}
+  ];
+  for (var j = 0; j < rules.length; j++) {
+    var rule = rules[j];
+    var roots = Array.from(document.querySelectorAll(rule.root));
+    for (var k = 0; k < roots.length; k++) {
+      var root = roots[k];
+      var heading = (root.innerText || '').replace(/\s+/g, ' ').trim();
+      if (rule.heading && !rule.heading.test(heading)) { continue; }
+      var buttons = Array.from(root.querySelectorAll('button'));
+      for (var i = 0; i < buttons.length; i++) {
+        var b = buttons[i];
+        var text = (b.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!rule.buttons.test(text) || b.disabled) { continue; }
+        var r = b.getBoundingClientRect();
+        var style = window.getComputedStyle(b);
+        if (r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none') {
+          // DoorDash nests its label inside spans. :has-text includes those
+          // descendants; :text-is on the button itself misses the live label.
+          // The probe above checks the exact normalized label first.
+          var selector = rule.root.split(', ').map(function(s) {
+            return s + ' button:visible:has-text(' + JSON.stringify(text) + ')';
+          }).join(', ');
+          return JSON.stringify({visible: true, button: text, selector: selector,
+                                 heading: heading.slice(0, 300), kind: rule.kind});
+        }
+      }
     }
   }
   return JSON.stringify({visible: false});
@@ -376,143 +442,140 @@ PROBE_JS = r"""
 """.replace("__MENU_CARD_SELECTORS__", MENU_CARD_SELECTORS_JS).strip()
 
 
-class CamofoxClient:
-    def __init__(self, server: str, user_id: str) -> None:
-        self.server = server.rstrip("/")
-        self.user_id = user_id
-
-    def _post(self, path: str, body: dict[str, Any], timeout: int = 60) -> dict[str, Any]:
-        resp = requests.post(f"{self.server}{path}", json={"userId": self.user_id, **body}, timeout=timeout)
-        resp.raise_for_status()
-        return resp.json()
-
-    def health(self) -> bool:
-        try:
-            return requests.get(f"{self.server}/health", timeout=5).ok
-        except requests.RequestException:
-            return False
-
-    def open_tab(self, url: str, lat: float, lon: float, timezone_id: str) -> str:
-        resp = requests.post(
-            f"{self.server}/tabs",
-            json={
-                "userId": self.user_id,
-                "sessionKey": "default",
-                "url": url,
-                "locale": "en-US",
-                "timezoneId": timezone_id,
-                "geolocation": {"latitude": lat, "longitude": lon},
-            },
-            timeout=90,
-        )
-        resp.raise_for_status()
-        return resp.json()["tabId"]
-
-    def current_tab(self) -> str | None:
-        """Per the camofox-startup skill: never trust a tabId carried across
-        shell invocations - re-read it from the server each time."""
-        try:
-            resp = requests.get(f"{self.server}/tabs", params={"userId": self.user_id}, timeout=15)
-            resp.raise_for_status()
-            tabs = resp.json().get("tabs") or []
-            return tabs[0].get("tabId") or tabs[0].get("id") if tabs else None
-        except (requests.RequestException, IndexError, KeyError):
-            return None
-
-    def wait(self, tab_id: str, timeout_ms: int = 20000) -> None:
-        try:
-            self._post(f"/tabs/{tab_id}/wait", {"timeout": timeout_ms})
-        except requests.RequestException:
-            pass
-
-    def evaluate(self, tab_id: str, expression: str, timeout: int = 60) -> Any:
-        data = self._post(f"/tabs/{tab_id}/evaluate", {"expression": expression}, timeout=timeout)
-        result = data.get("result")
-        if isinstance(result, str):
-            try:
-                return json.loads(result)
-            except json.JSONDecodeError:
-                return result
-        return result
-
-    def click(self, tab_id: str, selector: str) -> bool:
-        try:
-            self._post(f"/tabs/{tab_id}/click", {"selector": selector})
-            return True
-        except requests.RequestException as exc:
-            print(f"  click failed: {exc}", file=sys.stderr)
-            return False
-
-    def wait_for_selector(self, tab_id: str, selector: str, timeout_ms: int = 4000, poll_ms: int = 300) -> bool:
-        deadline = time.monotonic() + timeout_ms / 1000
-        check_js = f"!!document.querySelector({json.dumps(selector)})"
-        while time.monotonic() < deadline:
-            if self.evaluate(tab_id, check_js):
-                return True
-            time.sleep(poll_ms / 1000)
-        return False
-
-    def close_tab(self, tab_id: str) -> None:
-        try:
-            requests.delete(f"{self.server}/tabs/{tab_id}", params={"userId": self.user_id}, timeout=10)
-        except requests.RequestException:
-            pass
-
-    def close_session(self) -> None:
-        try:
-            requests.delete(f"{self.server}/sessions/{self.user_id}", timeout=10)
-        except requests.RequestException:
-            pass
-
-
 def human_delay(min_s: float = 0.9, max_s: float = 2.2) -> None:
-    time.sleep(random.uniform(min_s, max_s))
+    Pacing({'reaction': (min_s, max_s)}).pause('reaction')
 
 
-class Pacer:
+class Pacer(Pacing):
     """Human-ish pacing for a long harvest.
 
     A uniform 0.9-2.2s gap before every request is itself a fingerprint: real
     inter-action gaps are heavy-tailed, not boxed. This draws from a log-normal
     body (most actions quick) with two kinds of interruption layered on -
-    occasional short distractions, and rarer long breaks - so the distribution
-    has the shape a person browsing a menu actually produces.
+    occasional short distractions - so the distribution has the shape a
+    person browsing a menu actually produces without pausing long enough to
+    make a small or partial harvest feel stalled.
 
-    `--pacing fast` restores the old flat behaviour for quick spot checks.
+    ``human`` is intentionally capped below five seconds.  ``human-breaks``
+    retains the older 12--130 second breaks for a deliberately slow run.
+    ``fast`` uses shorter flat gaps and omits browse scrolls for quick spot
+    checks.
     """
 
-    def __init__(self, mode: str = "human") -> None:
+    def __init__(self, mode: str = "human", *, delays=None) -> None:
+        if mode not in ('human','human-breaks','fast'):
+            raise ValueError('Unknown DoorDash pacing mode')
         self.mode = mode
         self.count = 0
-        self.next_break = random.randint(12, 22)
-        self.total_slept = 0.0
+        self.next_browse = random.randint(3, 7)
+        self.next_long_break = random.randint(12, 22) if mode == "human-breaks" else None
+        super().__init__({'item': self._next_request_delay, 'retry': (1.0, 2.0),
+                          'browse': (.65, 1.75), 'section': (.65, 1.75), **(delays or {})})
 
     def wait(self) -> float:
+        return self.pause('item')
+
+    def _next_request_delay(self) -> float:
         if self.mode == "fast":
-            delay = random.uniform(0.9, 2.2)
-            time.sleep(delay)
-            self.total_slept += delay
-            return delay
+            return random.uniform(0.7, 1.4)
 
         self.count += 1
-        if self.count >= self.next_break:
-            # Stepped away - refilled a drink, answered a message.
+        if self.mode == "human-breaks" and self.next_long_break is not None and self.count >= self.next_long_break:
             delay = random.uniform(45, 130)
-            self.next_break = self.count + random.randint(12, 22)
+            self.next_long_break = self.count + random.randint(12, 22)
         else:
             roll = random.random()
-            if roll < 0.06:
-                delay = random.uniform(12, 40)   # reading an item properly
-            elif roll < 0.22:
-                delay = random.uniform(4.0, 9.0)  # brief consideration
+            if self.mode == "human-breaks" and roll < 0.06:
+                delay = random.uniform(12, 40)
+            elif roll < 0.10:
+                delay = random.uniform(4.11, 4.93)  # briefly reading an item
+            elif roll < 0.30:
+                delay = random.uniform(2.8, 4.11)  # short consideration
             else:
-                delay = min(random.lognormvariate(0.6, 0.55), 7.0)  # scanning
-        time.sleep(delay)
-        self.total_slept += delay
+                # Even a quick person takes a moment to locate the next dish;
+                # keep the ordinary band above 1.51 seconds.  Re-draw the
+                # low tail rather than clamping it to one conspicuous value.
+                delay = random.lognormvariate(0.75, 0.25)
+                if delay < 1.51:
+                    delay = random.uniform(1.51, 1.7)
+                delay = min(delay, 2.8)
         return delay
 
+    def maybe_browse_menu(self, client: "CamoufoxRestClient", tab_id: str) -> dict[str, Any] | None:
+        """Occasionally make one small menu-browsing scroll between requests.
 
-def require_tab(client: CamofoxClient) -> str:
+        Discovery already scrolls slowly enough to mount every virtualized
+        card.  This is deliberately separate: it is rare, only runs after a
+        successful option capture, and never waits longer than two seconds.
+        """
+        if self.mode == "fast" or self.count < self.next_browse:
+            return None
+
+        # Discovery ends at the bottom, so favor an upward glance first while
+        # still allowing a small downward correction on later browsing beats.
+        direction = -1 if random.random() < 0.7 else 1
+        pixels = direction * random.randint(180, 460)
+        try:
+            client.scroll(tab_id, abs(pixels), direction="up" if pixels < 0 else "down")
+            state = client.evaluate(tab_id, SCROLL_STATE_JS, timeout=30)
+        except requests.RequestException:
+            # The completed item is already checkpointed.  Let the next normal
+            # itemPage request take the established browser-recovery path.
+            self.next_browse = self.count + random.randint(3, 7)
+            return None
+        settle = self.pause('browse')
+        self.next_browse = self.count + random.randint(3, 7)
+        return {
+            "pixels": pixels,
+            "settle_seconds": round(settle, 2),
+            "scroll_y": state.get("y") if isinstance(state, dict) else None,
+        }
+
+
+def harvest_section(item: dict[str, Any]) -> str | None:
+    """Choose the ordinary menu category to show before harvesting an item."""
+    memberships = item_section_memberships(item)
+    if not memberships:
+        return None
+    # Recommendation shelves commonly precede an item's ordinary category in
+    # collection order.  Prefer a later non-shelf membership when present.
+    shelf_names = {"most ordered", "popular items", "featured items", "recommended"}
+    ordinary = [name for name in memberships if name.casefold() not in shelf_names]
+    return ordinary[-1] if ordinary else memberships[-1]
+
+
+def sectioned_fetch_plan(items: list[dict[str, Any]], *, shuffle: bool) -> list[tuple[str | None, dict[str, Any]]]:
+    """Keep each selected category together while varying category/item order."""
+    by_section: dict[str | None, list[dict[str, Any]]] = {}
+    for item in items:
+        by_section.setdefault(harvest_section(item), []).append(item)
+    sections = list(by_section)
+    if shuffle:
+        random.shuffle(sections)
+    plan: list[tuple[str | None, dict[str, Any]]] = []
+    for section in sections:
+        section_items = list(by_section[section])
+        if shuffle:
+            random.shuffle(section_items)
+        plan.extend((section, item) for item in section_items)
+    return plan
+
+
+def browse_to_menu_section(client: "CamoufoxRestClient", tab_id: str, section: str) -> dict[str, Any] | None:
+    """Show a category heading before its selected itemPage requests."""
+    try:
+        state = scroll_into_view(
+            client, tab_id,
+            lambda: client.evaluate(tab_id, SECTION_TARGET_JS.replace(
+                "__SECTION_NAME__", json.dumps(section)), timeout=30),
+            max_scrolls=24, before_probe=lambda: dismiss_interstitials(client, tab_id),
+        )
+    except (requests.RequestException, InteractionError):
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def require_tab(client: CamoufoxRestClient) -> str:
     tab_id = client.current_tab()
     if not tab_id:
         print(f"No open tab for user {client.user_id!r}. Run `open` first.", file=sys.stderr)
@@ -520,7 +583,7 @@ def require_tab(client: CamofoxClient) -> str:
     return tab_id
 
 
-def cmd_open(client: CamofoxClient, args: argparse.Namespace) -> None:
+def cmd_open(client: CamoufoxRestClient, args: argparse.Namespace) -> None:
     tab_id = client.open_tab(args.url, args.latitude, args.longitude, args.timezone)
     client.wait(tab_id, timeout_ms=25000)
     time.sleep(3)
@@ -532,26 +595,26 @@ def cmd_open(client: CamofoxClient, args: argparse.Namespace) -> None:
         print(f"dismissed: {dismissed!r}")
 
 
-def cmd_record(client: CamofoxClient, args: argparse.Namespace) -> None:
+def cmd_record(client: CamoufoxRestClient, args: argparse.Namespace) -> None:
     tab_id = require_tab(client)
     print(json.dumps(client.evaluate(tab_id, INSTALL_RECORDER_JS), indent=2))
 
 
-def cmd_probe(client: CamofoxClient, args: argparse.Namespace) -> None:
+def cmd_probe(client: CamoufoxRestClient, args: argparse.Namespace) -> None:
     tab_id = require_tab(client)
     print(json.dumps(client.evaluate(tab_id, PROBE_JS), indent=2))
 
 
-def cmd_click(client: CamofoxClient, args: argparse.Namespace) -> None:
+def cmd_click(client: CamoufoxRestClient, args: argparse.Namespace) -> None:
     tab_id = require_tab(client)
     human_delay()
-    ok = client.click(tab_id, args.selector)
-    print(f"clicked={ok} selector={args.selector}")
+    client.click(tab_id, args.selector)
+    print(f"clicked=True selector={args.selector}")
     time.sleep(args.settle)
     print(f"url={client.evaluate(tab_id, 'location.href')}")
 
 
-def cmd_dump(client: CamofoxClient, args: argparse.Namespace) -> None:
+def cmd_dump(client: CamoufoxRestClient, args: argparse.Namespace) -> None:
     tab_id = require_tab(client)
     summary = client.evaluate(tab_id, NETLOG_SUMMARY_JS) or []
     print(f"{len(summary)} recorded requests")
@@ -560,44 +623,33 @@ def cmd_dump(client: CamofoxClient, args: argparse.Namespace) -> None:
               f"resp={entry['resp_len']:<8} {entry['url'][:140]}")
     if args.output:
         full = client.evaluate(tab_id, NETLOG_FULL_JS, timeout=180) or []
-        args.output.write_text(json.dumps(full, indent=2, ensure_ascii=False), encoding="utf-8")
+        write_json_checkpoint(args.output, full)
         print(f"\nWrote {args.output} ({len(full)} entries)")
 
 
-def dismiss_interstitials(client: CamofoxClient, tab_id: str) -> str | None:
-    """Dismiss DoorDash's "Browse <store> in app" install sheet.
+def dismiss_interstitials(client: CamoufoxRestClient, tab_id: str) -> str | None:
+    """Click recognized app-install/closed-store controls and verify dismissal.
 
-    Confirmed on Jet's Pizza: camofox randomizes screen/viewport per profile, and
-    a narrow one (720px wide here) puts DoorDash into its mobile-web layout,
-    which pops an app-install sheet over the menu. Left up, it blocks the
-    virtualized grid from mounting and `items` collects zero.
-
-    The sheet offers "Keep using web" - clicked here rather than removing the
-    node or pressing Escape, both because it's what a person would do and
-    because DoorDash records the choice, so it stops reappearing in the profile.
-    Best-effort: returns None when no sheet is present, which is the common case
-    on desktop-width profiles.
+    Both can appear in sequence. Empty persistent layer hosts are ignored;
+    failure to dismiss a recognized blocker must not look like menu readiness.
     """
-    found = client.evaluate(tab_id, DISMISS_PROBE_JS)
-    if not isinstance(found, dict) or not found.get("visible"):
-        return None
-    human_delay(1.2, 2.8)  # a person reads the sheet before dismissing it
-    selector = f'[data-testid="LAYER-MANAGER-SHEET"] button:has-text("{found["button"]}")'
-    if not client.click(tab_id, selector):
-        return None
-    time.sleep(1.5)
-    return found.get("heading") or "app-install sheet"
+    def probe():
+        found = client.evaluate(tab_id, DISMISS_PROBE_JS)
+        if not isinstance(found, dict) or not isinstance(found.get("visible"), bool):
+            raise InteractionError("Cannot inspect DoorDash interstitials")
+        return found if found["visible"] else None
+
+    def report(found):
+        print(f'  dismissed {found["kind"]} via "{found["button"]}"', flush=True)
+
+    dismissed = dismiss_blockers(
+        client, tab_id, probe, max_actions=3, timeout_s=1.5, poll_s=.3,
+        before_click=lambda found: human_delay(1.2, 2.8), on_dismiss=report,
+    )
+    return "; ".join(found["kind"] for found in dismissed) or None
 
 
-def write_json_checkpoint(path: Path, payload: Any) -> None:
-    """Durably replace a small JSON checkpoint without leaving partial JSON."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    temporary.replace(path)
-
-
-def discovery_page_state(client: CamofoxClient, tab_id: str) -> dict[str, Any]:
+def discovery_page_state(client: CamoufoxRestClient, tab_id: str) -> dict[str, Any]:
     """Get compact evidence about whether the rendered page is menu-usable."""
     state = client.evaluate(tab_id, DISCOVERY_PAGE_STATE_JS) or {}
     if not isinstance(state, dict):
@@ -612,33 +664,51 @@ def discovery_page_state(client: CamofoxClient, tab_id: str) -> dict[str, Any]:
 
 
 def wait_for_initial_menu_render(
-    client: CamofoxClient,
+    client: CamoufoxRestClient,
     tab_id: str,
     timeout_s: float = 12.0,
     poll_s: float = 0.4,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Wait briefly for hydration without treating a ready zero-card DOM as success."""
-    started = time.monotonic()
-    polls = 0
-    latest = discovery_page_state(client, tab_id)
-    while True:
-        polls += 1
-        if latest.get("rendered_menu_card_count", 0) > 0:
-            outcome = "menu_cards_rendered"
-            break
-        if latest.get("problem_signals"):
-            outcome = "page_problem_signaled"
-            break
-        if time.monotonic() - started >= timeout_s:
-            outcome = "timed_out_without_menu_cards"
-            break
-        time.sleep(poll_s)
-        latest = discovery_page_state(client, tab_id)
+    result = poll_until(
+        lambda: discovery_page_state(client, tab_id),
+        ready=lambda state: state.get("rendered_menu_card_count", 0) > 0 or state.get("problem_signals"),
+        timeout_s=timeout_s, poll_s=poll_s,
+        # Closed-store blockers can mount after the initial dismissal probe.
+        before_poll=lambda: dismiss_interstitials(client, tab_id),
+    )
+    latest = result.value
+    outcome = ("menu_cards_rendered" if latest.get("rendered_menu_card_count", 0) > 0 else
+               "page_problem_signaled" if latest.get("problem_signals") else "timed_out_without_menu_cards")
     return latest, {
         "outcome": outcome,
-        "waited_ms": round((time.monotonic() - started) * 1000),
-        "polls": polls,
+        "waited_ms": round(result.elapsed_s * 1000),
+        "polls": result.attempts,
     }
+
+
+def evaluate_discovery_state_with_retry(
+    client: CamoufoxRestClient,
+    tab_id: str,
+    expression: str,
+    *,
+    is_valid: Callable[[Any], bool],
+) -> tuple[Any | None, int]:
+    """Retry a transient malformed browser result without advancing the menu.
+
+    A virtualized DoorDash menu can briefly return an empty/null result while a
+    scroll is mounting new cards.  Retrying the *same* collection or scroll
+    state avoids losing the rest of a menu because of that one response.  A
+    request exception is intentionally still allowed to propagate: it denotes
+    an unavailable browser, not a malformed state that can safely be retried
+    in place.
+    """
+    result = poll_until(
+        lambda: client.evaluate(tab_id, expression), ready=is_valid,
+        timeout_s=3, poll_s=lambda: random.uniform(0.45, 0.95),
+        max_attempts=MAX_DISCOVERY_STATE_ATTEMPTS,
+    )
+    return (result.value if result.ready else None), result.attempts - int(result.ready)
 
 
 def item_section_memberships(item: dict[str, Any]) -> list[str]:
@@ -653,6 +723,21 @@ def item_section_memberships(item: dict[str, Any]) -> list[str]:
     if isinstance(legacy, str) and legacy.strip() and legacy.strip() not in memberships:
         memberships.append(legacy.strip())
     return memberships or ["?"]
+
+
+def merge_discovery_item(previous, current):
+    """Keep first useful card fields and every observed DoorDash membership."""
+    merged={**previous}
+    for field in ('name','card_price','like_percent','like_review_count'):
+        if merged.get(field) is None or merged.get(field)=='':
+            merged[field]=current.get(field)
+    sections=[]
+    for item in (previous,current):
+        for section in (item.get('sections') or [])+[item.get('section')]:
+            if section and section not in sections:sections.append(section)
+    merged['section']=previous.get('section') or current.get('section')
+    merged['sections']=sections
+    return merged
 
 
 def summarize_discovery(
@@ -675,13 +760,15 @@ def summarize_discovery(
     problems = list(dict.fromkeys(
         (initial_page.get("problem_signals") or []) + (final_page.get("problem_signals") or [])
     ))
-    if not items:
-        if problems:
-            stop_reason = "page_problem_signaled"
-        elif stop_reason in {"bottom_stable", "scroll_limit_reached"}:
+    if problems:
+        stop_reason = "page_problem_signaled"
+        status = "incomplete"
+        page_usable = "no"
+    elif not items:
+        if stop_reason in {"bottom_stable", "scroll_limit_reached"}:
             stop_reason = "no_menu_items_observed"
         status = "incomplete"
-        page_usable = "no" if problems else "unknown"
+        page_usable = "unknown"
     elif stop_reason == "bottom_stable":
         status = "complete"
         page_usable = "yes"
@@ -707,165 +794,105 @@ def summarize_discovery(
 
 
 def collect_items(
-    client: CamofoxClient,
+    client: CamoufoxRestClient,
     tab_id: str,
     max_scrolls: int = 60,
     checkpoint_path: Path | None = None,
     checkpoint_callback: Callable[[list[dict[str, Any]]], None] | None = None,
+    progress_callback: Callable | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Scroll the virtualized menu grid end to end, accumulating item cards.
-
-    The returned discovery record is saved with a harvest so a consumer can
-    inspect page readiness, observed categories, each scroll step, and whether
-    collection reached a stable bottom rather than merely hitting its cap.
-    """
-    items: list[dict[str, Any]] = []
-    initial_page: dict[str, Any] = {
-        "ready_state": "unknown",
-        "rendered_menu_card_count": 0,
-        "visible_menu_card_count": 0,
-        "category_headings": [],
-        "problem_signals": [],
-    }
+    """Adapt shared traversal to DoorDash's URL-bound cards and evidence schema."""
+    if type(max_scrolls) is not int or max_scrolls<0:
+        raise ValueError('Invalid discovery scroll budget')
+    items = []
+    initial_page = {"ready_state":"unknown", "rendered_menu_card_count":0,
+                    "visible_menu_card_count":0, "category_headings":[], "problem_signals":[]}
     final_page = initial_page
-    initial_wait: dict[str, Any] = {"outcome": "not_started", "waited_ms": 0, "polls": 0}
-    scrolls_attempted = 0
-    scroll_trace: list[dict[str, Any]] = []
-    collection_url: str | None = None
+    initial_wait = {"outcome":"not_started", "waited_ms":0, "polls":0}
+    progress = {'scrolls':0,'frames':0,'scroll_trace':[],'stop_reason':None}
+    collection_url = None
+    browser_error = None
+    retries = {'collection_step':0,'scroll_state':0}
 
-    def checkpoint_observed_items(*, force: bool = False) -> None:
-        """Persist the current in-memory collection, including an empty loss case."""
-        if not force and not items:
-            return
-        if checkpoint_path:
-            write_json_checkpoint(checkpoint_path, items)
-        if checkpoint_callback:
-            checkpoint_callback(items)
+    def save_progress(observed, snapshot):
+        nonlocal items, progress
+        items, progress = observed, snapshot
+        if checkpoint_path:write_json_checkpoint(checkpoint_path,items)
+        if checkpoint_callback:checkpoint_callback(items)
+        if progress_callback:progress_callback(items,snapshot)
+
+    def read_items():
+        step, invalid = evaluate_discovery_state_with_retry(client,tab_id,COLLECT_STEP_JS,
+            is_valid=lambda value: isinstance(value,dict) and (bool(value.get('error')) or isinstance(value.get('items'),list)))
+        retries['collection_step'] += invalid
+        if step is None:raise StopDiscovery('collection_step_invalid')
+        if step.get('error'):raise StopDiscovery(str(step['error']))
+        visible={str(item['item_id']) for item in step['items'] if isinstance(item,dict) and item.get('item_id') not in (None,'') and item.get('in_viewport',True)}
+        items=[{k:v for k,v in item.items() if k!='in_viewport'} if isinstance(item,dict) else item for item in step['items']]
+        return Observation(items,{key:step.get(key) for key in ('eligible_cards_in_view','selector_counts')},visible)
+
+    def valid_position(value):
+        if not isinstance(value,dict):return False
+        try:Viewport(value.get('y'),value.get('viewport'),value.get('h'))
+        except ValueError:return False
+        return True
+
+    def read_position():
+        value,invalid=evaluate_discovery_state_with_retry(client,tab_id,SCROLL_STATE_JS,is_valid=valid_position)
+        retries['scroll_state']+=invalid
+        if value is None:raise StopDiscovery('scroll_state_unavailable')
+        return Viewport(value['y'],value['viewport'],value['h'])
 
     try:
-        dismiss_interstitials(client, tab_id)
-        initial_page, initial_wait = wait_for_initial_menu_render(client, tab_id)
-        final_page = initial_page
-        if initial_wait["outcome"] == "page_problem_signaled":
-            return [], summarize_discovery(
-                items=[],
-                initial_page=initial_page,
-                final_page=initial_page,
-                initial_wait=initial_wait,
-                stop_reason="page_problem_signaled",
-                scrolls_attempted=0,
-                max_scrolls=max_scrolls,
-                scroll_trace=[],
-            )
+        dismiss_interstitials(client,tab_id)
+        initial_page,initial_wait=wait_for_initial_menu_render(client,tab_id)
+        final_page=initial_page
+        if initial_wait['outcome']=='page_problem_signaled':raise StopDiscovery('page_problem_signaled')
+        reset=client.evaluate(tab_id,RESET_COLLECTION_JS)
+        if not isinstance(reset,dict) or not isinstance(reset.get('url'),str):
+            raise StopDiscovery('collection_state_reset_failed')
+        collection_url=reset['url']
+        scroll_into_view(client,tab_id,lambda:client.evaluate(tab_id,SCROLL_TOP_PROBE_JS),
+                         max_scrolls=3,before_probe=lambda:dismiss_interstitials(client,tab_id))
+        time.sleep(1.)
+        pacing=Pacing({'discovery_scroll':(.85,1.55),'overlap_recovery':(1.6,2.6)})
+        result=discover(read_items,read_position,lambda amount:client.scroll(tab_id,amount),
+            lambda item:str(item['item_id']) if item.get('item_id') not in (None,'') else None,
+            merge=merge_discovery_item,max_scrolls=max_scrolls,stable_bottom_frames=4,
+            max_scroll_pixels=700,bottom_tolerance=2,
+            before_read=lambda:dismiss_interstitials(client,tab_id),
+            on_progress=save_progress,settle=lambda:pacing.pause('discovery_scroll'),
+            scroll_back=lambda amount:client.scroll(tab_id,amount,direction='up'),
+            recovery_settle=lambda:pacing.pause('overlap_recovery'),
+            browser_errors=(requests.RequestException,))
+        items,progress=result.items,result.progress
+        browser_error=result.error
+        if browser_error is None:final_page=discovery_page_state(client,tab_id)
+    except StopDiscovery as error:
+        save_progress(items,{**progress,'phase':'finished','stop_reason':error.reason})
+    except requests.RequestException as error:
+        browser_error=error
+        save_progress(items,{**progress,'phase':'finished','stop_reason':'browser_error'})
 
-        reset = client.evaluate(tab_id, RESET_COLLECTION_JS) or {}
-        if not isinstance(reset, dict) or not isinstance(reset.get("url"), str):
-            return [], summarize_discovery(
-                items=[],
-                initial_page=initial_page,
-                final_page=discovery_page_state(client, tab_id),
-                initial_wait=initial_wait,
-                stop_reason="collection_state_reset_failed",
-                scrolls_attempted=0,
-                max_scrolls=max_scrolls,
-                scroll_trace=[],
-            )
-        collection_url = reset["url"]
-
-        client.evaluate(tab_id, "window.scrollTo(0, 0); null")
-        time.sleep(1.0)
-        stable = 0
-        last_total = 0
-        stop_reason = "scroll_limit_reached"
-        for scrolls_attempted in range(1, max_scrolls + 1):
-            step = client.evaluate(tab_id, COLLECT_STEP_JS) or {}
-            if isinstance(step, dict) and step.get("error"):
-                stop_reason = str(step["error"])
-                break
-            if not isinstance(step, dict) or not isinstance(step.get("total"), int):
-                stop_reason = "collection_step_invalid"
-                break
-            total = step["total"]
-            if total != last_total:
-                # Card data includes DoorDash's per-item like percentage/count.
-                # Read it once, keep it in memory, then checkpoint that exact
-                # snapshot so a subsequent browser loss cannot erase it.
-                collected = client.evaluate(tab_id, COLLECTED_JS, timeout=120) or []
-                if not isinstance(collected, list):
-                    stop_reason = "collected_items_unavailable"
-                    break
-                items = collected
-                checkpoint_observed_items()
-            pos = client.evaluate(tab_id, SCROLL_JS % 700) or {}
-            if not isinstance(pos, dict):
-                stop_reason = "scroll_state_unavailable"
-                break
-            at_bottom = bool(pos.get("at_bottom"))
-            scroll_trace.append({
-                "step": scrolls_attempted,
-                "observed_item_count": total,
-                "new_items_since_previous_step": max(total - last_total, 0),
-                "scroll_y": pos.get("y"),
-                "scroll_height": pos.get("h"),
-                "viewport_height": pos.get("viewport"),
-                "at_bottom": at_bottom,
-                "stable_steps": stable,
-                "eligible_cards_in_view": step.get("eligible_cards_in_view"),
-                "selector_counts": step.get("selector_counts"),
-            })
-            # Advance roughly one viewport at a time, then allow DoorDash's
-            # virtualized grid to mount the next cards.  This is intentionally
-            # slower than a bare page-down loop but capped well below the
-            # longer pauses used between itemPage option-data requests.
-            time.sleep(random.uniform(0.6, 1.5))
-            if total == last_total:
-                stable += 1
-                if stable >= 4 and at_bottom:
-                    stop_reason = "bottom_stable"
-                    break
-            else:
-                stable = 0
-            last_total = total
-        client.evaluate(tab_id, COLLECT_STEP_JS)
-        collected = client.evaluate(tab_id, COLLECTED_JS, timeout=120) or []
-        if isinstance(collected, list):
-            items = collected
-        else:
-            stop_reason = "collected_items_unavailable"
-        final_page = discovery_page_state(client, tab_id)
-        discovery = summarize_discovery(
-            items=items,
-            initial_page=initial_page,
-            final_page=final_page,
-            initial_wait=initial_wait,
-            stop_reason=stop_reason,
-            scrolls_attempted=scrolls_attempted,
-            max_scrolls=max_scrolls,
-            scroll_trace=scroll_trace,
-        )
-    except requests.RequestException as exc:
-        checkpoint_observed_items(force=True)
-        discovery = summarize_discovery(
-            items=items,
-            initial_page=initial_page,
-            final_page=final_page,
-            initial_wait=initial_wait,
-            stop_reason="browser_lost_during_discovery",
-            scrolls_attempted=scrolls_attempted,
-            max_scrolls=max_scrolls,
-            scroll_trace=scroll_trace,
-        )
-        discovery["browser_error"] = {
-            "kind": "camofox_evaluate_error",
-            "message": response_excerpt(exc),
-        }
-
-    if collection_url:
-        discovery["collection_state"] = {
-            "url": collection_url,
-            "selector_contract": list(MENU_CARD_SELECTORS),
-        }
-    return items, discovery
+    reason=progress['stop_reason']
+    if reason=='browser_error':reason='browser_lost_during_discovery'
+    trace=[{'step':row['frame'],'observed_item_count':row['observed_item_count'],
+            'new_items_since_previous_step':row['new_items'],'updated_items':row['updated_items'],
+            'scroll_y':row['scroll_y'],'scroll_height':row['scroll_height'],
+            'viewport_height':row['viewport_height'],'at_bottom':row['at_bottom'],
+            'stable_steps':row['stalled_frames'],'stable_bottom_frames':row['stable_bottom_frames'],
+            'stationary_frames':row['stationary_frames'],**row['extraction']}
+           for row in progress['scroll_trace']]
+    discovery=summarize_discovery(items=items,initial_page=initial_page,final_page=final_page,
+        initial_wait=initial_wait,stop_reason=reason,scrolls_attempted=progress['scrolls'],
+        max_scrolls=max_scrolls,scroll_trace=trace)
+    discovery['traversal']=progress
+    discovery['overlap_review_required']=progress.get('overlap_review_required',False)
+    if any(retries.values()):discovery['transient_evaluation_retries']={k:v for k,v in retries.items() if v}
+    if browser_error is not None:
+        discovery['browser_error']={'kind':'camofox_evaluate_error','message':response_excerpt(browser_error)}
+    if collection_url:discovery['collection_state']={'url':collection_url,'selector_contract':list(MENU_CARD_SELECTORS)}
+    return items,discovery
 
 
 def build_harvest_status(
@@ -900,8 +927,11 @@ def build_harvest_status(
         for item in results
         if item.get("item_id") and not isinstance(item.get("item_page"), dict)
     ]
-    failed_ids = {str(item["item_id"]) for item in failed}
-    pending_ids = sorted(selected_ids - successful_ids - failed_ids)
+    progress = capture_progress(selected_ids, successful_ids,
+                                (str(item['item_id']) for item in failed))
+    failed_ids = set(progress['failed_keys'])
+    failed = [item for item in failed if str(item['item_id']) in failed_ids]
+    pending_ids = progress['pending_keys']
 
     reasons: list[str] = []
     if not finished:
@@ -935,10 +965,10 @@ def build_harvest_status(
         "discovery": discovery,
         "selection": selection,
         "counts": {
-            "selected_items": len(selected_ids),
-            "successful_item_pages": len(selected_ids & successful_ids),
-            "failed_item_pages": len(failed_ids & selected_ids),
-            "pending_item_pages": len(pending_ids),
+            "selected_items": progress["selected_items"],
+            "successful_item_pages": progress["successful"],
+            "failed_item_pages": progress["failed"],
+            "pending_item_pages": progress["pending"],
         },
         "failed_items": failed,
         "pending_item_ids": pending_ids,
@@ -981,11 +1011,18 @@ def write_harvest(
     return harvest
 
 
+def fulfillment_type_from_url(url: str) -> str:
+    """Preserve DoorDash's meaningful pickup flag while ignoring tracking."""
+    pickup = parse_qs(urlsplit(url).query).get("pickup", ["false"])[-1]
+    return "Pickup" if pickup.lower() == "true" else "Delivery"
+
+
 def canonical_store_url(url: str) -> str:
-    """Compare DoorDash store targets without volatile query strings/fragments."""
+    """Normalize a store request without discarding its fulfillment mode."""
     parsed = urlsplit(url)
     path = parsed.path.rstrip("/")
-    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+    query = "pickup=true" if fulfillment_type_from_url(url) == "Pickup" else ""
+    return urlunsplit((parsed.scheme, parsed.netloc, path, query, ""))
 
 
 def store_id_from_url(url: str) -> str | None:
@@ -1002,7 +1039,7 @@ def store_id_from_url(url: str) -> str | None:
     return None
 
 
-def verify_tab_store(client: CamofoxClient, tab_id: str, store_id: str) -> dict[str, Any]:
+def verify_tab_store(client: CamoufoxRestClient, tab_id: str, store_id: str) -> dict[str, Any]:
     """Require a live tab to identify itself as the intended DoorDash store."""
     try:
         url = client.evaluate(tab_id, "location.href")
@@ -1027,8 +1064,32 @@ def selection_contract(selection: dict[str, Any]) -> dict[str, Any]:
     """The fields that make a checkpoint's requested item set comparable."""
     return {
         key: selection.get(key)
-        for key in ("source", "sample_per_section", "sample_seed", "item_limit")
+        for key in (
+            "source",
+            "sample_per_section",
+            "sample_seed",
+            "item_limit",
+            "incremental_per_section",
+            "incremental_mean_per_section",
+            "fulfillment_type",
+        )
     }
+
+
+def checkpoint_fulfillment_error(document: dict[str, Any], fulfillment_type: str) -> str | None:
+    """Old checkpoints did not record request mode, so cannot be safely reused."""
+    selection = (document.get("harvest") or {}).get("selection") or {}
+    recorded = selection.get("fulfillment_type")
+    if recorded is None:
+        return "checkpoint_fulfillment_unverified"
+    if recorded != fulfillment_type:
+        return "checkpoint_fulfillment_mismatch"
+    for item in document.get("items") or []:
+        if isinstance(item.get("item_page"), dict):
+            recorded = (item.get("item_page_capture") or {}).get("fulfillment_type")
+            if recorded != fulfillment_type:
+                return "checkpoint_item_fulfillment_unverified_or_mismatched"
+    return None
 
 
 def merged_section_memberships(*records: dict[str, Any]) -> list[str]:
@@ -1046,10 +1107,28 @@ def merged_section_memberships(*records: dict[str, Any]) -> list[str]:
 def merge_checkpoint_item(checkpoint_item: dict[str, Any], selected_item: dict[str, Any]) -> dict[str, Any]:
     """Retain a validated payload while refreshing current discovery metadata."""
     merged = {**checkpoint_item, **selected_item}
-    memberships = merged_section_memberships(selected_item, checkpoint_item)
+    # A current sighting supersedes old memberships. Historical categories live
+    # in the observation ledger, not in today's card's category list.
+    memberships = merged_section_memberships(selected_item) or merged_section_memberships(checkpoint_item)
     if memberships:
         merged["sections"] = memberships
         merged["section"] = memberships[0]
+    # A fresh live discovery must update the current observation without
+    # erasing when the item was first seen in this harvest's observation
+    # history.  Older checkpoints simply acquire their first timestamp when
+    # they are next observed live.
+    first_seen_at = checkpoint_item.get("first_seen_at") or selected_item.get("first_seen_at")
+    if isinstance(first_seen_at, str) and first_seen_at:
+        merged["first_seen_at"] = first_seen_at
+    last_seen_at = selected_item.get("last_seen_at") or checkpoint_item.get("last_seen_at")
+    if isinstance(last_seen_at, str) and last_seen_at:
+        merged["last_seen_at"] = last_seen_at
+    first_seen_sections = checkpoint_item.get("first_seen_sections") or selected_item.get("first_seen_sections")
+    if isinstance(first_seen_sections, list):
+        merged["first_seen_sections"] = first_seen_sections
+    last_seen_sections = selected_item.get("last_seen_sections") or checkpoint_item.get("last_seen_sections")
+    if isinstance(last_seen_sections, list):
+        merged["last_seen_sections"] = last_seen_sections
     return merged
 
 
@@ -1066,11 +1145,39 @@ def upsert_capture_result(results_by_id: dict[str, dict[str, Any]], result: dict
         return
     if existing:
         result = merge_checkpoint_item(existing, result)
+    if isinstance(result.get('item_page'),dict):
+        result.pop('error',None)
     results_by_id[key] = result
 
 
 def ordered_capture_results(results_by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(results_by_id.values(), key=lambda result: result.get("menu_position", 0))
+
+
+def read_harvest_checkpoint(path: Path) -> dict[str, Any] | None:
+    document = load_checkpoint(path)
+    if document is None:
+        return None
+    if 'snapshots' in document or ('state' in document and 'discovery' in document):
+        raise CheckpointError(path, 'checkpoint_not_harvest', 'discovery sidecar')
+    try:
+        if 'items' in document:
+            validate_object(document, fields={'items': list})
+            for item in document['items']:
+                validate_object(item)
+        if 'harvest' in document:
+            harvest = validate_object(document['harvest'])
+            if 'selection' in harvest:
+                validate_object(harvest, fields={'selection': dict})
+            if harvest.get('schema_version') == 2:
+                validate_object(document, fields={'items': list})
+                validate_object(harvest, fields={'selection': dict})
+        for item in document.get('items', []):
+            if item.get('item_page_capture') is not None:
+                validate_object(item, fields={'item_page_capture': dict})
+    except ValueError as exc:
+        raise CheckpointError(path, 'checkpoint_invalid_schema', str(exc)) from exc
+    return document
 
 
 def load_previous(
@@ -1087,17 +1194,22 @@ def load_previous(
     and selection evidence is insufficient to prove they belong to this run.
     They remain fully usable by the offline parser.
     """
-    if not path.exists():
-        return {}, None
     try:
-        doc = json.loads(path.read_text())
-    except json.JSONDecodeError:
-        return {}, "checkpoint_not_json"
+        doc = read_harvest_checkpoint(path)
+    except CheckpointError as exc:
+        return {}, exc.reason
+    if doc is None:
+        return {}, None
     harvest = doc.get("harvest")
-    if not isinstance(harvest, dict) or harvest.get("schema_version") != 2:
+    try:
+        validate_object(harvest, schema_version=2)
+    except ValueError:
         return {}, "checkpoint_has_no_compatible_harvest_contract"
     if str(doc.get("store_id")) != str(store_id):
         return {}, "checkpoint_store_id_mismatch"
+    mode_error = checkpoint_fulfillment_error(doc, fulfillment_type_from_url(store_url))
+    if mode_error:
+        return {}, mode_error
     if canonical_store_url(str(doc.get("source_url") or "")) != canonical_store_url(store_url):
         return {}, "checkpoint_store_url_mismatch"
     if selection_contract(harvest.get("selection") or {}) != selection_contract(selection):
@@ -1116,8 +1228,211 @@ def load_previous(
     return previous, None
 
 
+def load_incremental_checkpoint(
+    path: Path,
+    *,
+    store_url: str,
+    store_id: str,
+    all_items: list[dict[str, Any]],
+    incremental_per_section: int | None,
+    incremental_mean_per_section: float | None,
+) -> tuple[dict[str, dict[str, Any]], list[str], int | None, str | None]:
+    """Load the aggregate results plus the one active incremental batch.
+
+    Unlike diagnostic sampling, this mode grows one harvest artifact toward a
+    complete menu.  The selected ids themselves are checkpointed, so a
+    browser/process interruption resumes that exact batch without requiring a
+    predictable random seed.
+    """
+    try:
+        doc = read_harvest_checkpoint(path)
+    except CheckpointError as exc:
+        return {}, [], None, exc.reason
+    if doc is None:
+        return {}, [], None, None
+    harvest = doc.get("harvest")
+    try:
+        validate_object(harvest, schema_version=2)
+    except ValueError:
+        return {}, [], None, "checkpoint_has_no_compatible_harvest_contract"
+    if str(doc.get("store_id")) != str(store_id):
+        return {}, [], None, "checkpoint_store_id_mismatch"
+    mode_error = checkpoint_fulfillment_error(doc, fulfillment_type_from_url(store_url))
+    if mode_error:
+        return {}, [], None, mode_error
+    if canonical_store_url(str(doc.get("source_url") or "")) != canonical_store_url(store_url):
+        return {}, [], None, "checkpoint_store_url_mismatch"
+    selection = harvest.get("selection") or {}
+    previous_uses_poisson = selection.get("incremental_mean_per_section") is not None
+    current_uses_poisson = incremental_mean_per_section is not None
+    # A Poisson mean is deliberately jittered per job.  The active item IDs
+    # are already committed in the checkpoint, so a new mean should govern
+    # only the *next* batch, not discard the unfinished one.  Switching
+    # sampling families still invalidates the active batch.
+    selection_changed = previous_uses_poisson != current_uses_poisson
+    if not previous_uses_poisson and not current_uses_poisson:
+        selection_changed = selection_changed or selection.get("incremental_per_section") != incremental_per_section
+
+    current_by_id = {str(item["item_id"]): item for item in all_items if item.get("item_id") is not None}
+    results: dict[str, dict[str, Any]] = {}
+    for previous in doc.get("items") or []:
+        item_id = previous.get("item_id")
+        if item_id is None:
+            continue
+        key = str(item_id)
+        # Keep historical successful data even if an item was removed from the
+        # current menu; refresh current metadata whenever it still exists.
+        results[key] = merge_checkpoint_item(previous, current_by_id[key]) if key in current_by_id else previous
+
+    if selection_changed:
+        # The selected active batch belongs to the old sampling strategy and
+        # must not be resumed.  Successful GraphQL responses, however, remain
+        # valid evidence for this same store and are safely carried forward so
+        # changing an incremental mode never discards or needlessly re-fetches
+        # those item pages.
+        successes = {
+            item_id: result for item_id, result in results.items()
+            if isinstance(result.get("item_page"), dict)
+        }
+        return successes, [], None, "checkpoint_incremental_selection_changed"
+
+    active_ids = selection.get("active_batch_item_ids") or []
+    if not isinstance(active_ids, list) or not all(isinstance(value, str) for value in active_ids):
+        return {}, [], None, "checkpoint_active_batch_invalid"
+    seed = selection.get("active_batch_seed")
+    if seed is not None and not isinstance(seed, int):
+        return {}, [], None, "checkpoint_active_batch_seed_invalid"
+    return results, active_ids, seed, None
+
+
 def discovery_checkpoint_path(harvest_path: Path) -> Path:
     return harvest_path.with_name(f"{harvest_path.stem}.discovery.json")
+
+
+def discovery_history_path(harvest_path: Path) -> Path:
+    """Observation history that survives replacement of the current sidecar."""
+    return harvest_path.with_name(f"{harvest_path.stem}.discovery-history.json")
+
+
+def utc_timestamp() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def stamp_live_discovery_items(items: list[dict[str, Any]], observed_at: str) -> None:
+    """Attach this run's observation time and current category membership."""
+    for item in items:
+        sections = item_section_memberships(item)
+        item["first_seen_at"] = observed_at
+        item["last_seen_at"] = observed_at
+        item["first_seen_sections"] = sections
+        item["last_seen_sections"] = sections
+
+
+def discovery_snapshot(items: list[dict[str, Any]], discovery: dict[str, Any], observed_at: str) -> dict[str, Any]:
+    """Compact time-stamped view of one menu discovery, with no item-page data."""
+    category_items: dict[str, list[str]] = {}
+    item_ids: list[str] = []
+    for item in items:
+        item_id = item.get("item_id")
+        if item_id is None:
+            continue
+        item_id_text = str(item_id)
+        item_ids.append(item_id_text)
+        for section in item_section_memberships(item):
+            category_items.setdefault(section, []).append(item_id_text)
+    return {
+        "observed_at": observed_at,
+        "state": discovery.get("status"),
+        "stop_reason": discovery.get("stop_reason"),
+        "overlap_review_required": discovery.get("overlap_review_required",
+            discovery.get("traversal", {}).get("overlap_review_required", False)),
+        "overlap_gaps": copy.deepcopy(discovery.get("traversal", {}).get("overlap_gaps", [])),
+        "item_ids": sorted(set(item_ids)),
+        "categories": {section: sorted(set(ids)) for section, ids in sorted(category_items.items())},
+    }
+
+
+def update_discovery_history(
+    path: Path,
+    *,
+    store_url: str,
+    store_id: str,
+    items: list[dict[str, Any]],
+    discovery: dict[str, Any],
+    observed_at: str,
+    started_at: str | None = None,
+    timezone: str | None = None,
+) -> dict[str, Any]:
+    """DoorDash projection; generic storage/absence semantics live in the library."""
+    scope = discovery_history_scope(store_url, store_id)
+    collection_url = (discovery.get('collection_state') or {}).get('url')
+    if collection_url and canonical_store_url(collection_url) != scope['source_url']:
+        raise ValueError('Discovery collection URL differs from the verified store/mode')
+    snapshot = discovery_snapshot(items, discovery, observed_at)
+    warnings = ['overlap_review_required'] if snapshot['overlap_review_required'] else []
+    if any(item_section_memberships(item) == ['?'] for item in items):
+        warnings.append('unknown_category_membership')
+    return record_observation(path, scope=scope,
+        upgrade=lambda old: upgrade_discovery_history(old, scope),
+        items=[{'item_id': str(item['item_id']), 'category_ids': item_section_memberships(item),
+                'fields': {key: item[key] for key in ('name', 'card_price', 'description') if key in item}}
+               for item in items if item.get('item_id') is not None],
+        categories={name: name for name in snapshot['categories']},
+        started_at=started_at or observed_at, finished_at=observed_at, timezone=timezone,
+        context={'schedule_kind': 'unverified', 'mode_evidence': 'page_url',
+                 'timezone_evidence': 'configured' if timezone else 'unknown'},
+        complete=discovery.get('status') == 'complete',
+        stop_reason=discovery.get('stop_reason') or 'unknown', warnings=warnings,
+        diagnostics={key: snapshot[key] for key in ('state', 'overlap_review_required', 'overlap_gaps')})
+
+
+def discovery_history_scope(store_url, store_id):
+    return {'provider': 'doordash', 'restaurant_id': str(store_id),
+            'source_url': canonical_store_url(store_url),
+            'order_mode': fulfillment_type_from_url(store_url).lower()}
+
+
+def upgrade_discovery_history(old, scope):
+    """Project v1 sightings without inventing their missing window/context."""
+    validate_object(old, schema_version=1, fields={'snapshots': list, 'items': dict, 'categories': dict})
+    if discovery_history_scope(old.get('source_url') or '', old.get('store_id')) != scope:
+        raise ValueError('Legacy discovery history store/mode mismatch')
+    history = new_history(scope)
+    for index, previous in enumerate(old['snapshots']):
+        validate_object(previous, fields={'item_ids': list, 'categories': dict, 'observed_at': str})
+        memberships = {item_id: [] for item_id in previous['item_ids']}
+        for category, ids in previous['categories'].items():
+            if not isinstance(ids, list):
+                raise ValueError('Invalid legacy category membership')
+            for item_id in ids:
+                if item_id not in memberships:
+                    raise ValueError('Unresolved legacy item membership')
+                memberships[item_id].append(category)
+        warnings = ['legacy_context_unverified']
+        if previous.get('overlap_review_required'):
+            warnings.append('overlap_review_required')
+        key, inventory, snapshot = make_observation(
+            items=[{'item_id': key, 'category_ids': values} for key, values in memberships.items()],
+            categories={name: name for name in previous['categories']},
+            started_at=previous['observed_at'], finished_at=previous['observed_at'], timezone=None,
+            context={'schedule_kind': 'unverified', 'timezone_evidence': 'legacy_unknown'},
+            complete=previous.get('state') == 'complete', stop_reason=previous.get('stop_reason') or 'unknown',
+            warnings=warnings, observation_id=f'legacy-{index}',
+            diagnostics={key: value for key, value in previous.items() if key not in ('item_ids', 'categories', 'observed_at')})
+        history['inventories'].setdefault(key, inventory)
+        history['snapshots'].append(snapshot)
+    return history
+
+
+def read_discovery_history(path):
+    """Read either version without rewriting the source or creating an archive."""
+    old = load_checkpoint(path)
+    if old is None:
+        return None
+    scope = old.get('scope') if old.get('schema_version') == 2 else discovery_history_scope(old.get('source_url') or '', old.get('store_id'))
+    if not isinstance(scope, dict) or scope.get('provider') != 'doordash':
+        raise CheckpointError(path, 'observation_history_scope_mismatch')
+    return read_history(path, scope=scope, upgrade=lambda document: upgrade_discovery_history(document, scope))
 
 
 def write_discovery_checkpoint(
@@ -1146,12 +1461,12 @@ def load_completed_discovery_checkpoint(
     store_id: str,
 ) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None, str | None]:
     """Return only a fully completed discovery sidecar for this exact store."""
-    if not path.exists():
-        return None, None, None
     try:
-        doc = json.loads(path.read_text())
-    except json.JSONDecodeError:
-        return None, None, "discovery_checkpoint_not_json"
+        doc = load_checkpoint(path, schema_version=1)
+    except CheckpointError as exc:
+        return None, None, 'discovery_' + exc.reason
+    if doc is None:
+        return None, None, None
     discovery = doc.get("discovery")
     if doc.get("schema_version") != 1 or doc.get("state") != "complete" or not isinstance(discovery, dict):
         return None, None, "discovery_checkpoint_not_complete"
@@ -1166,7 +1481,7 @@ def load_completed_discovery_checkpoint(
 
 
 def recover_tab(
-    client: CamofoxClient,
+    client: CamoufoxRestClient,
     store_url: str,
     store_id: str,
     lat: float,
@@ -1180,24 +1495,30 @@ def recover_tab(
     /evaluate returned 404. Reopening under the same profile restores cookies
     and the session, so the harvest can carry on.
     """
-    existing = client.current_tab()
+    try:
+        existing = client.current_tab()
+    except requests.RequestException as exc:
+        print(f"  cannot inspect browser during recovery: {exc}", file=sys.stderr)
+        return None
     if existing:
         identity = verify_tab_store(client, existing, store_id)
-        if identity.get("status") == "match":
+        if (identity.get("status") == "match"
+                and fulfillment_type_from_url(identity["url"]) == fulfillment_type_from_url(store_url)):
             return existing
         print(f"  refusing existing tab during recovery: {identity}", file=sys.stderr)
         return None
     print("  tab gone - reopening store page", file=sys.stderr)
     try:
         tab_id = client.open_tab(store_url, lat, lon, tz)
-    except requests.RequestException as exc:
+    except (requests.RequestException, ProxyVerificationError, RuntimeError) as exc:
         print(f"  reopen failed: {exc}", file=sys.stderr)
         return None
     client.wait(tab_id, timeout_ms=25000)
     time.sleep(3)
     dismiss_interstitials(client, tab_id)
     identity = verify_tab_store(client, tab_id, store_id)
-    if identity.get("status") != "match":
+    if (identity.get("status") != "match"
+            or fulfillment_type_from_url(identity["url"]) != fulfillment_type_from_url(store_url)):
         print(f"  recovered tab did not match target store: {identity}", file=sys.stderr)
         return None
     return tab_id
@@ -1224,15 +1545,33 @@ def item_page_failure(kind: str, *, retryable: bool = False, **details: Any) -> 
 
 def should_retry_item_page_capture(diagnostic: dict[str, Any], attempt: int) -> bool:
     """Whether this completed attempt is eligible for one more itemPage request."""
-    return attempt < MAX_ITEM_PAGE_CAPTURE_ATTEMPTS and bool(diagnostic.get("retryable"))
+    return retry_allowed(diagnostic, attempt, MAX_ITEM_PAGE_CAPTURE_ATTEMPTS)
 
 
 def fetch_item_page(
-    client: CamofoxClient,
+    client: CamoufoxRestClient,
     tab_id: str,
     store_id: str,
     item_id: str,
     query: str,
+    *,
+    fulfillment_type: str,
+) -> dict[str, Any]:
+    """Require an explicit mode and record it on success and failure alike."""
+    if fulfillment_type not in {"Pickup", "Delivery"}:
+        raise ValueError("fulfillment_type must be Pickup or Delivery")
+    capture = _fetch_item_page_response(client, tab_id, store_id, item_id, query, fulfillment_type)
+    capture["diagnostic"]["fulfillment_type"] = fulfillment_type
+    return capture
+
+
+def _fetch_item_page_response(
+    client: CamoufoxRestClient,
+    tab_id: str,
+    store_id: str,
+    item_id: str,
+    query: str,
+    fulfillment_type: str,
 ) -> dict[str, Any]:
     """Fetch and validate one ``itemPage`` response with a durable diagnosis.
 
@@ -1250,7 +1589,7 @@ def fetch_item_page(
             "isMerchantPreview": False,
             "isNested": False,
             "shouldFetchPresetCarousels": False,
-            "fulfillmentType": "Delivery",
+            "fulfillmentType": fulfillment_type,
             "shouldFetchStoreLiteData": False,
         },
         "query": query,
@@ -1258,7 +1597,7 @@ def fetch_item_page(
     try:
         result = client.evaluate(tab_id, ITEMPAGE_FETCH_JS % json.dumps(payload), timeout=120)
     except requests.RequestException as exc:
-        # This is a Camofox/browser-control failure, not an HTTP response from
+        # This is a Camoufox REST/browser-control failure, not an HTTP response from
         # DoorDash.  The caller may reopen the tab and retry once.
         return item_page_failure(
             "camofox_evaluate_error",
@@ -1366,35 +1705,93 @@ def fetch_item_page(
     }
 
 
-def sample_items_by_section(
-    items: list[dict[str, Any]],
-    sample_per_section: int,
-    sample_seed: int | None,
-) -> tuple[list[dict[str, Any]], int]:
-    """Sample every observed category, returning each selected item only once.
-
-    A recommendation shelf is still a real category membership for diagnostic
-    sampling.  Its selected cards may overlap the restaurant's ordinary menu
-    sections, so the final list restores menu order and de-duplicates by item
-    ID before itemPage requests are issued.
-    """
-    rng = random.Random(sample_seed)
-    by_section: dict[str, list[dict[str, Any]]] = {}
+def _sample_section_items(items, seed, excluded, **policy):
+    groups = {}
     for item in items:
+        if item.get('item_id') is None:
+            continue
+        key = str(item['item_id'])
         for section in item_section_memberships(item):
-            by_section.setdefault(section, []).append(item)
+            groups.setdefault(section, []).append(key)
+    keys, section_count = sample_categories(dict(sorted(groups.items())), excluded or (),
+                                           rng=random.Random(seed), **policy)
+    selected = set(keys)
+    # Capture once per item, restoring the menu order rather than sample order.
+    ordered = {}
+    for item in items:
+        key = str(item.get('item_id'))
+        if key in selected:
+            ordered.setdefault(key, item)
+    return list(ordered.values()), section_count
 
-    selected_ids: set[str] = set()
-    for section in sorted(by_section):
-        choices = by_section[section]
-        for item in rng.sample(choices, min(sample_per_section, len(choices))):
-            item_id = item.get("item_id")
-            if item_id is not None:
-                selected_ids.add(str(item_id))
-    return [item for item in items if str(item.get("item_id")) in selected_ids], len(by_section)
+
+def sample_items_by_section(
+    items: list[dict[str, Any]], sample_per_section: int, sample_seed: int | None, *,
+    jitter: int = 1, excluded_item_ids: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """DoorDash memberships/menu order around the shared bounded sampler."""
+    return _sample_section_items(items, sample_seed, excluded_item_ids,
+                                 count=sample_per_section, jitter=jitter)
 
 
-def cmd_items(client: CamofoxClient, args: argparse.Namespace) -> None:
+def sample_items_by_section_poisson(
+    items: list[dict[str, Any]], mean_per_section: float, sample_seed: int | None, *,
+    excluded_item_ids: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Capped Poisson sampling; overlapping memberships produce one fetch."""
+    return _sample_section_items(items, sample_seed, excluded_item_ids, mean=mean_per_section)
+
+
+def complete_near_finished_current_menu_batch(
+    items: list[dict[str, Any]],
+    sampled_items: list[dict[str, Any]],
+    succeeded_item_ids: set[str],
+    *,
+    remaining_threshold: int = 5,
+) -> tuple[list[dict[str, Any]], int | None]:
+    """Expand a new batch when it would nearly finish today's visible menu.
+
+    Incremental harvesting normally deliberately samples only a small, varied
+    subset. When that normal sample would leave at most ``remaining_threshold``
+    *currently visible* items without itemPage data, completing the active menu
+    is the more useful action. Historical items absent from this live discovery
+    are intentionally excluded: they may be daypart-gated and are not part of
+    this decision.
+
+    The return value's second member is the number a normal sample would have
+    left. It is ``None`` when no expansion is warranted (including an already
+    complete current menu).
+    """
+    if remaining_threshold < 0:
+        raise ValueError("remaining_threshold must not be negative")
+
+    current_remaining = [
+        item for item in items
+        if item.get("item_id") is not None and str(item["item_id"]) not in succeeded_item_ids
+    ]
+    sampled_ids = {
+        str(item["item_id"])
+        for item in sampled_items
+        if item.get("item_id") is not None
+    }
+    normal_remaining_count = sum(
+        str(item["item_id"]) not in sampled_ids
+        for item in current_remaining
+    )
+    if current_remaining and normal_remaining_count <= remaining_threshold:
+        return current_remaining, normal_remaining_count
+    return sampled_items, None
+
+
+def cmd_items(client: CamoufoxRestClient, args: argparse.Namespace) -> None:
+    require_capture_proxy(getattr(client, 'proxy', None), 'DoorDash items')
+    lock = capture_lock(args.output.with_suffix(args.output.suffix + '.lock')) if args.output else contextlib.nullcontext()
+    with lock:
+        return _cmd_items_locked(client, args)
+
+
+def _cmd_items_locked(client: CamoufoxRestClient, args: argparse.Namespace) -> None:
+    verify_existing_capture_profile(client, args, "DoorDash items")
     tab_id = require_tab(client)
     items, discovery = collect_items(client, tab_id, checkpoint_path=args.output)
     sections: dict[str, int] = {}
@@ -1410,7 +1807,16 @@ def cmd_items(client: CamofoxClient, args: argparse.Namespace) -> None:
         print(f"Wrote {args.output}")
 
 
-def cmd_harvest(client: CamofoxClient, args: argparse.Namespace) -> None:
+def cmd_harvest(client: CamoufoxRestClient, args: argparse.Namespace) -> None:
+    require_capture_proxy(getattr(client, 'proxy', None), 'DoorDash harvest')
+    with capture_lock(args.output.with_suffix(args.output.suffix + '.lock')):
+        return _cmd_harvest_locked(client, args)
+
+
+def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) -> None:
+    existing_document = read_harvest_checkpoint(args.output)
+    ZoneInfo(args.timezone)  # Fail before browser work for an invalid configured timezone.
+    verify_existing_capture_profile(client, args, "DoorDash harvest")
     tab_id = require_tab(client)
     if not QUERY_PATH.exists():
         print(f"Missing GraphQL query at {QUERY_PATH} (captured from a traced item click).", file=sys.stderr)
@@ -1423,6 +1829,20 @@ def cmd_harvest(client: CamofoxClient, args: argparse.Namespace) -> None:
         print(f"Open tab is not verified for store {store_id}: {tab_identity}", file=sys.stderr)
         sys.exit(2)
     store_url = tab_identity["url"]
+    fulfillment_type = fulfillment_type_from_url(store_url)
+    requested_mode = getattr(args, "order_mode", "auto")
+    if requested_mode != "auto" and requested_mode.lower() != fulfillment_type.lower():
+        sys.exit(f"Requested {requested_mode} mode does not match the live URL; open the correct mode first.")
+    # Never overwrite an old/mixed-mode checkpoint just because it cannot be
+    # resumed. Preserve that evidence and require a new destination instead.
+    if existing_document is not None:
+        mode_error = checkpoint_fulfillment_error(existing_document, fulfillment_type)
+        if mode_error:
+            sys.exit(f"Refusing to overwrite {args.output}: {mode_error}. Use a new output path.")
+        if (str(existing_document.get('store_id')) != store_id or
+                canonical_store_url(str(existing_document.get('source_url') or '')) != store_url):
+            sys.exit(f"Refusing to overwrite {args.output}: checkpoint store/source mismatch. Use a new output path.")
+    print(f"Fulfillment mode: {fulfillment_type} (page URL, itemPage requests, and checkpoints)")
     if args.url:
         requested_url = canonical_store_url(args.url)
         if store_id_from_url(requested_url) != store_id or requested_url != store_url:
@@ -1434,6 +1854,7 @@ def cmd_harvest(client: CamofoxClient, args: argparse.Namespace) -> None:
             sys.exit(2)
 
     discovery_path = discovery_checkpoint_path(args.output)
+    history_path = discovery_history_path(args.output)
     if args.items_file:
         try:
             loaded_items = json.loads(args.items_file.read_text())
@@ -1451,162 +1872,241 @@ def cmd_harvest(client: CamofoxClient, args: argparse.Namespace) -> None:
             "observed_item_count": len(items),
         }
     else:
-        cached_items = cached_discovery = None
-        cached_reason = None
-        if args.resume:
-            cached_items, cached_discovery, cached_reason = load_completed_discovery_checkpoint(
-                discovery_path, store_url=store_url, store_id=store_id,
-            )
-        if cached_items is not None and cached_discovery is not None:
-            items, discovery = cached_items, cached_discovery
-            print(f"Reusing completed discovery: {len(items)} items from {discovery_path}")
-        else:
-            if cached_reason:
-                print(f"Ignoring discovery checkpoint: {cached_reason}", file=sys.stderr)
-
-            def checkpoint_discovery(observed_items: list[dict[str, Any]]) -> None:
-                write_discovery_checkpoint(
-                    discovery_path,
-                    store_url=store_url,
-                    store_id=store_id,
-                    items=observed_items,
-                    discovery=None,
-                    state="in_progress",
-                )
-
-            items, discovery = collect_items(client, tab_id, checkpoint_callback=checkpoint_discovery)
+        # Daypart menus can change at arbitrary times, including on a half
+        # hour.  Every normal harvest therefore discovers the *current* live
+        # menu; the current sidecar is a crash checkpoint only, never a future
+        # source of truth.  Historical observations live separately.
+        def checkpoint_discovery(observed_items, progress) -> None:
             write_discovery_checkpoint(
                 discovery_path,
                 store_url=store_url,
                 store_id=store_id,
-                items=items,
-                discovery=discovery,
-                state=discovery["status"],
+                items=observed_items,
+                discovery={'status':'in_progress','traversal':progress},
+                state="in_progress",
             )
 
-    if args.sample_per_section:
-        items, section_count = sample_items_by_section(items, args.sample_per_section, args.sample_seed)
-        print(
-            f"Stratified sample: {len(items)} unique items from {section_count} sections "
-            f"({args.sample_per_section} per section, seed={args.sample_seed})"
-        )
-    if args.limit:
-        items = items[: args.limit]
-
-    selection = {
-        "source": "items_file" if args.items_file else "live_discovery",
-        "sample_per_section": args.sample_per_section or None,
-        "sample_seed": args.sample_seed if args.sample_per_section else None,
-        "item_limit": args.limit or None,
-        "selected_item_count": len(items),
-    }
-
-    # Menu order is recorded so output stays stable, but the *fetch* order is
-    # shuffled: walking a menu strictly top-to-bottom is a machine tell, and it
-    # also makes each session's request sequence identical for a given store.
-    for position, item in enumerate(items):
-        item["menu_position"] = position
-    fetch_order = list(items)
-    if args.pacing != "fast":
-        random.shuffle(fetch_order)
-
-    pacer = Pacer(args.pacing)
-    previous: dict[str, dict[str, Any]] = {}
-    resume_reason = None
-    if args.resume:
-        previous, resume_reason = load_previous(
-            args.output,
+        discovery_started_at = utc_timestamp()
+        items, discovery = collect_items(client, tab_id, progress_callback=checkpoint_discovery)
+        observed_at = utc_timestamp()
+        stamp_live_discovery_items(items, observed_at)
+        history = update_discovery_history(
+            history_path,
             store_url=store_url,
             store_id=store_id,
-            selection=selection,
-            selected_items=items,
+            items=items,
+            discovery=discovery,
+            observed_at=observed_at,
+            started_at=discovery_started_at,
+            timezone=args.timezone,
         )
-    if resume_reason:
-        print(f"Ignoring harvest checkpoint: {resume_reason}", file=sys.stderr)
-    if previous:
-        print(f"Resuming: {len(previous)} items already captured in {args.output}")
-        fetch_order = [i for i in fetch_order if str(i["item_id"]) not in previous]
-    print(f"Harvesting optionLists for {len(fetch_order)} items (store {store_id}, pacing={args.pacing})")
+        latest_observation = history['snapshots'][-1]
+        discovery['observation'] = {'history_path': str(history_path.resolve()),
+            'observation_id': latest_observation['observation_id'],
+            'inventory_id': latest_observation['inventory_id']}
+        write_discovery_checkpoint(
+            discovery_path, store_url=store_url, store_id=store_id, items=items,
+            discovery=discovery, state=discovery['status'],
+        )
+        print(
+            f"Live discovery: {len(items)} items; recorded observation {len(history['snapshots'])} "
+            f"in {history_path}"
+        )
 
-    results_by_id = dict(previous)
-    failures = 0
-    fetch_total = len(fetch_order)
-    for i, item in enumerate(fetch_order, 1):
-        slept = pacer.wait()
-        page = None
-        capture: dict[str, Any] | None = None
-        capture_attempts: list[dict[str, Any]] = []
-        for attempt in range(1, MAX_ITEM_PAGE_CAPTURE_ATTEMPTS + 1):
-            capture = fetch_item_page(client, tab_id, store_id, item["item_id"], query)
-            diagnostic = capture["diagnostic"]
-            diagnostic["attempt"] = attempt
-            diagnostic["max_attempts"] = MAX_ITEM_PAGE_CAPTURE_ATTEMPTS
-            capture_attempts.append(diagnostic)
-            if capture["ok"]:
-                page = capture["item_page"]
-                break
+    all_items = items
+    results_by_id: dict[str, dict[str, Any]] = {}
+    active_batch_ids: list[str] = []
+    active_batch_seed: int | None = None
+    status_items = all_items
 
-            if should_retry_item_page_capture(diagnostic, attempt):
-                write_harvest(
-                    args.output, store_url, store_id, ordered_capture_results(results_by_id),
-                    selected_items=items, discovery=discovery, selection=selection, finished=False,
-                )
-                if diagnostic["kind"] in {"camofox_evaluate_error", "camofox_evaluate_invalid_result"}:
-                    print(
-                        f"  [{i}/{fetch_total}] browser/Camofox failure "
-                        f"({diagnostic['kind']}); attempt {attempt}",
-                        file=sys.stderr,
-                    )
-                    recovered = recover_tab(
-                        client, store_url, store_id, args.latitude, args.longitude, args.timezone,
-                    )
-                    if not recovered:
-                        print("  could not recover browser - stopping early; rerun to resume", file=sys.stderr)
-                        failures += 1
-                        upsert_capture_result(results_by_id, {
-                            **item,
-                            "item_page": None,
-                            "error": diagnostic["kind"],
-                            "item_page_capture": diagnostic,
-                            "item_page_capture_attempts": capture_attempts,
-                        })
-                        write_harvest(
-                            args.output, store_url, store_id, ordered_capture_results(results_by_id),
-                            selected_items=items, discovery=discovery, selection=selection, finished=False,
-                        )
-                        print(f"\nWrote {args.output} ({len(results_by_id)} items captured, INCOMPLETE)")
-                        return
-                    tab_id = recovered
-                else:
-                    retry_pause = random.uniform(1.0, 2.0)
-                    print(
-                        f"  [{i}/{fetch_total}] retryable {diagnostic['kind']} "
-                        f"({retry_pause:.1f}s backoff; attempt {attempt})",
-                        file=sys.stderr,
-                    )
-                    time.sleep(retry_pause)
-                continue
-            break
-        if page is None:
-            failures += 1
-            diagnostic = (capture or {}).get("diagnostic") or {
-                "outcome": "failure", "kind": "item_page_capture_unknown", "retryable": False,
-            }
-            print(
-                f"  [{i}/{fetch_total}] FAILED {item['name']!r} ({item['item_id']}; "
-                f"{diagnostic['kind']})"
+    incremental_requested = (
+        bool(args.incremental_per_section)
+        or args.incremental_mean_per_section is not None
+    )
+    if incremental_requested and not args.items_file and discovery.get('status') != 'complete':
+        sys.exit('Incremental discovery is incomplete; the committed detail queue was left unchanged.')
+    if incremental_requested:
+        checkpoint_reason = None
+        if args.resume:
+            results_by_id, active_batch_ids, active_batch_seed, checkpoint_reason = load_incremental_checkpoint(
+                args.output,
+                store_url=store_url,
+                store_id=store_id,
+                all_items=all_items,
+                incremental_per_section=args.incremental_per_section,
+                incremental_mean_per_section=args.incremental_mean_per_section,
             )
-            upsert_capture_result(results_by_id, {
-                **item,
-                "item_page": None,
-                "error": diagnostic["kind"],
-                "item_page_capture": diagnostic,
-                "item_page_capture_attempts": capture_attempts,
-            })
+        if checkpoint_reason:
+            if checkpoint_reason == "checkpoint_incremental_selection_changed":
+                print(
+                    f"Changing incremental selection mode; retaining {len(results_by_id)} prior successful item pages "
+                    "and replacing the unfinished batch",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"Ignoring incremental checkpoint: {checkpoint_reason}", file=sys.stderr)
+                results_by_id, active_batch_ids, active_batch_seed = {}, [], None
+
+        succeeded_ids = {
+            item_id for item_id, result in results_by_id.items()
+            if isinstance(result.get("item_page"), dict)
+        }
+        items_by_id = {str(item["item_id"]): item for item in all_items if item.get("item_id") is not None}
+        section_count = 0
+        normal_remaining_count = None
+        def sample_new_batch():
+            nonlocal active_batch_seed, section_count, normal_remaining_count
+            active_batch_seed = secrets.randbits(63)
+            if args.incremental_mean_per_section is not None:
+                sampled, section_count = sample_items_by_section_poisson(
+                    all_items, args.incremental_mean_per_section, active_batch_seed,
+                    excluded_item_ids=succeeded_ids)
+            else:
+                sampled, section_count = sample_items_by_section(
+                    all_items, args.incremental_per_section, active_batch_seed,
+                    jitter=3, excluded_item_ids=succeeded_ids)
+            sampled, normal_remaining_count = complete_near_finished_current_menu_batch(
+                all_items, sampled, succeeded_ids)
+            return [str(item['item_id']) for item in sampled]
+
+        plan = plan_batch(items_by_id, succeeded_ids, sample_new_batch, selected_keys=active_batch_ids)
+        if plan['previous_deferred_keys']:
+            print(f"Retiring {len(plan['previous_deferred_keys'])} active item(s) no longer present in the menu",
+                  file=sys.stderr)
+        # DoorDash's legacy format retires absent IDs by removing them from the
+        # active list. Historical receipts remain in results_by_id, untouched.
+        active_batch_ids = [key for key in plan['selected_keys'] if key not in plan['deferred_keys']]
+        batch_items = [items_by_id[key] for key in plan['pending_keys']]
+        if plan['resumed']:
+            print(f"Resuming incremental batch: {len(batch_items)} pending items (seed={active_batch_seed})")
+        elif normal_remaining_count is not None:
+            print(f"Near-completion override: normal batch would leave {normal_remaining_count} "
+                  f"current-menu item(s); fetching all {len(batch_items)} remaining current-menu items "
+                  f"(seed={active_batch_seed})")
+        elif args.incremental_mean_per_section is not None:
+            print(f"New Poisson incremental batch: {len(batch_items)} unique items from {section_count} sections "
+                  f"(mean={args.incremental_mean_per_section} per section; zero allowed; seed={active_batch_seed})")
+        else:
+            print(f"New incremental batch: {len(batch_items)} unique items from {section_count} sections "
+                  f"({args.incremental_per_section} +/- 3 per section; seed={active_batch_seed})")
+        selection = {
+            "source": "items_file" if args.items_file else "live_discovery",
+            "fulfillment_type": fulfillment_type,
+            "sample_per_section": None,
+            "sample_seed": None,
+            "incremental_per_section": args.incremental_per_section,
+            "incremental_mean_per_section": args.incremental_mean_per_section,
+            "active_batch_seed": active_batch_seed,
+            "active_batch_item_ids": active_batch_ids,
+            "item_limit": None,
+            "selected_item_count": len(all_items),
+        }
+        fetch_order = batch_items
+    else:
+        if args.sample_per_section:
+            items, section_count = sample_items_by_section(
+                items, args.sample_per_section, args.sample_seed, jitter=1,
+            )
+            print(
+                f"Stratified sample: {len(items)} unique items from {section_count} sections "
+                f"({args.sample_per_section} +/- 1 per section, seed={args.sample_seed})"
+            )
+        if args.limit:
+            items = items[: args.limit]
+        status_items = items
+        selection = {
+            "source": "items_file" if args.items_file else "live_discovery",
+            "fulfillment_type": fulfillment_type,
+            "sample_per_section": args.sample_per_section or None,
+            "sample_seed": args.sample_seed if args.sample_per_section else None,
+            "incremental_per_section": None,
+            "incremental_mean_per_section": None,
+            "item_limit": args.limit or None,
+            "selected_item_count": len(items),
+        }
+        previous: dict[str, dict[str, Any]] = {}
+        resume_reason = None
+        if args.resume:
+            previous, resume_reason = load_previous(
+                args.output,
+                store_url=store_url,
+                store_id=store_id,
+                selection=selection,
+                selected_items=items,
+            )
+        if resume_reason:
+            print(f"Ignoring harvest checkpoint: {resume_reason}", file=sys.stderr)
+        if previous:
+            print(f"Resuming: {len(previous)} items already captured in {args.output}")
+        results_by_id = dict(previous)
+        fetch_order = [i for i in items if str(i["item_id"]) not in previous]
+
+    # Menu position is recorded against the full visible menu, while the fetch
+    # sequence is shuffled separately so partial batches do not walk downward.
+    positions = {str(item["item_id"]): position for position, item in enumerate(all_items) if item.get("item_id") is not None}
+    for item in fetch_order:
+        item["menu_position"] = positions.get(str(item.get("item_id")), 0)
+    fetch_plan = sectioned_fetch_plan(fetch_order, shuffle=args.pacing != "fast")
+
+    pacer = Pacer(args.pacing)
+    print(f"Harvesting optionLists for {len(fetch_plan)} items (store {store_id}, pacing={args.pacing})")
+
+    # Persist the exact queue/seed before pacing, browsing or the first request.
+    write_harvest(
+        args.output, store_url, store_id, ordered_capture_results(results_by_id),
+        selected_items=status_items, discovery=discovery, selection=selection, finished=False,
+    )
+    failures = 0
+    fetch_total = len(fetch_plan)
+    visible_section: str | None = None
+    for i, (section, item) in enumerate(fetch_plan, 1):
+        slept = pacer.wait()
+        if section != visible_section:
+            section_state = browse_to_menu_section(client, tab_id, section) if section else None
+            visible_section = section
+            if section_state and section_state.get("found"):
+                section_settle = pacer.pause('section')
+                print(f"    browsing section {section!r} ({section_settle:.1f}s settle)")
+        def describe(capture):
+            return {**capture['diagnostic'], 'recovery_required': capture['diagnostic'].get('kind') in {
+                'camofox_evaluate_error', 'camofox_evaluate_invalid_result'}}
+
+        def checkpoint_attempt(capture, attempts):
+            entry = {**item, 'item_page': capture.get('item_page') if capture['ok'] else None,
+                     'item_page_capture': attempts[-1], 'item_page_capture_attempts': attempts}
+            if not capture['ok']:
+                entry['error'] = attempts[-1]['kind']
+            upsert_capture_result(results_by_id, entry)
             write_harvest(
                 args.output, store_url, store_id, ordered_capture_results(results_by_id),
-                selected_items=items, discovery=discovery, selection=selection, finished=False,
+                selected_items=status_items, discovery=discovery, selection=selection, finished=False,
             )
+
+        def restore(diagnostic):
+            nonlocal tab_id, visible_section
+            print(f"  [{i}/{fetch_total}] restoring browser after {diagnostic['kind']}", file=sys.stderr)
+            recovered = recover_tab(client, store_url, store_id, args.latitude, args.longitude, args.timezone)
+            if not recovered:
+                return False
+            tab_id = recovered
+            visible_section = None
+            return True
+
+        result = run_capture(
+            lambda: fetch_item_page(client, tab_id, store_id, item['item_id'], query,
+                                    fulfillment_type=fulfillment_type),
+            describe, checkpoint_attempt, max_attempts=MAX_ITEM_PAGE_CAPTURE_ATTEMPTS,
+            pacing=pacer, recover=restore,
+        )
+        capture = result.value
+        if result.stop_reason == 'recovery_failed' or (not capture['ok'] and result.attempts[-1].get('recovery_required')):
+            print("  browser unavailable after bounded recovery - checkpoint saved; rerun to resume", file=sys.stderr)
+            return
+        page = capture.get('item_page') if capture['ok'] else None
+        if page is None:
+            failures += 1
+            print(f"  [{i}/{fetch_total}] FAILED {item['name']!r} ({item['item_id']}; "
+                  f"{result.attempts[-1]['kind']})")
             continue
         groups = page.get("optionLists") or []
         required = sum(1 for g in groups if not g.get("isOptional"))
@@ -1614,23 +2114,19 @@ def cmd_harvest(client: CamofoxClient, args: argparse.Namespace) -> None:
         nested_note = f" +{nested} nested" if nested else ""
         print(f"  [{i}/{fetch_total}] {slept:>5.1f}s  {item['name'][:38]:<38} "
               f"{len(groups)} groups ({required} req){nested_note}")
-        result_entry = {**item, "item_page": page, "item_page_capture": capture["diagnostic"]}
-        if len(capture_attempts) > 1:
-            result_entry["item_page_capture_attempts"] = capture_attempts
-        upsert_capture_result(results_by_id, result_entry)
-        # Persist every item response immediately. This lets an interrupted
-        # harvest resume with no more than its in-flight request lost.
-        write_harvest(
-            args.output, store_url, store_id, ordered_capture_results(results_by_id),
-            selected_items=items, discovery=discovery, selection=selection, finished=False,
-        )
+        browse = pacer.maybe_browse_menu(client, tab_id)
+        if browse:
+            print(
+                f"    browsed menu ({browse['pixels']:+d}px; "
+                f"{browse['settle_seconds']:.1f}s settle)"
+            )
 
     results = ordered_capture_results(results_by_id)
     print(f"  elapsed in deliberate pauses: {pacer.total_slept/60:.1f} min")
 
     harvest = write_harvest(
         args.output, store_url, store_id, results,
-        selected_items=items, discovery=discovery, selection=selection, finished=True,
+        selected_items=status_items, discovery=discovery, selection=selection, finished=True,
     )
     print(
         f"\nWrote {args.output} ({len(results)} items, {failures} failures; "
@@ -1638,7 +2134,7 @@ def cmd_harvest(client: CamofoxClient, args: argparse.Namespace) -> None:
     )
 
 
-def cmd_close(client: CamofoxClient, args: argparse.Namespace) -> None:
+def cmd_close(client: CamoufoxRestClient, args: argparse.Namespace) -> None:
     tab_id = client.current_tab()
     if tab_id:
         client.close_tab(tab_id)
@@ -1649,7 +2145,7 @@ def cmd_close(client: CamofoxClient, args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--server", default="http://localhost:9377")
-    parser.add_argument("--user", default="dd-network-spike", help="camofox-browser profile id")
+    parser.add_argument("--user", default="dd-network-spike", help="Camoufox REST profile id")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_open = sub.add_parser("open")
@@ -1682,28 +2178,55 @@ def main() -> None:
     p_harvest.add_argument("--items-file", type=Path,
                            help="reuse a prior `items` JSON array for development; a bare array is unverified and always yields an incomplete harvest")
     p_harvest.add_argument("--sample-per-section", type=int, default=0,
-                           help="randomly select this many items from each menu section (0 = all)")
+                           help="diagnostic sample: randomly select N +/- 1 items per menu section (0 = off)")
+    p_harvest.add_argument("--incremental-per-section", type=int, default=0,
+                           help="full-menu mode: capture a new N +/- 3 per-section batch, preserving prior batches (0 = off)")
+    p_harvest.add_argument("--incremental-mean-per-section", type=float, default=None,
+                           help="full-menu mode: Poisson-sample each section with this fractional-capable mean (zero item draws allowed)")
     p_harvest.add_argument("--sample-seed", type=int, default=20260813,
                            help="deterministic random seed used with --sample-per-section")
     p_harvest.add_argument("--resume", action="store_true", default=True,
                            help="skip items already present in the output file (default on)")
     p_harvest.add_argument("--no-resume", dest="resume", action="store_false")
     p_harvest.add_argument("--url", default=None, help="store URL used to reopen the tab after a browser crash")
+    p_harvest.add_argument("--order-mode", choices=("auto", "pickup", "delivery"), default="auto",
+                           help="infer from live URL, or require it to match this explicit mode")
     p_harvest.add_argument("--latitude", type=float, default=42.197513)
     p_harvest.add_argument("--longitude", type=float, default=-83.269677)
     p_harvest.add_argument("--timezone", default="America/Detroit")
-    p_harvest.add_argument("--pacing", choices=("human", "fast"), default="human",
-                           help="'human' = heavy-tailed gaps, periodic breaks, shuffled fetch order")
+    p_harvest.add_argument("--pacing", choices=("human", "human-breaks", "fast"), default="human",
+                           help="human = short varied pauses; human-breaks = adds 12-130s breaks; fast = short flat gaps")
     p_harvest.set_defaults(func=cmd_harvest)
 
     sub.add_parser("close").set_defaults(func=cmd_close)
 
     args = parser.parse_args()
-    client = CamofoxClient(args.server, args.user)
+    if args.command == "harvest":
+        per_section_modes = sum((
+            bool(args.sample_per_section),
+            bool(args.incremental_per_section),
+            args.incremental_mean_per_section is not None,
+        ))
+        if per_section_modes > 1:
+            parser.error("--sample-per-section, --incremental-per-section, and --incremental-mean-per-section cannot be combined")
+        if (args.incremental_per_section or args.incremental_mean_per_section is not None) and args.limit:
+            parser.error("incremental per-section modes cannot be combined with --limit")
+        if args.sample_per_section < 0 or args.incremental_per_section < 0:
+            parser.error("per-section counts must be positive or zero")
+        if args.incremental_mean_per_section is not None and (not math.isfinite(args.incremental_mean_per_section) or args.incremental_mean_per_section <= 0):
+            parser.error("--incremental-mean-per-section must be positive and finite")
+    try:
+        client = CamoufoxRestClient(args.server, args.user)
+    except ValueError as exc:
+        parser.error(str(exc))
     if not client.health():
-        print(f"camofox-browser server not reachable at {args.server}.", file=sys.stderr)
+        print(f"Camoufox REST service unavailable or not using the official backend at {args.server}.", file=sys.stderr)
         sys.exit(2)
-    args.func(client, args)
+    try:
+        args.func(client, args)
+    except (CheckpointError, CaptureLockedError) as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(2)
 
 
 if __name__ == "__main__":

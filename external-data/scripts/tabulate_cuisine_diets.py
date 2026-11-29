@@ -12,7 +12,7 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent.parent
-DEFAULT_INPUT = PROJECT_ROOT / "external-data" / "derived-untracked" / "downriver-restaurants.jsonl"
+DEFAULT_INPUT = PROJECT_ROOT / "external-data" / "derived" / "downriver-restaurants.jsonl"
 DEFAULT_OUTPUT = PROJECT_ROOT / "external-data" / "derived" / "downriver-cuisine-diet-counts.json"
 DEFAULT_CUISINE_LIST_OUTPUT = PROJECT_ROOT / "external-data" / "derived" / "downriver-restaurants-with-cuisines.txt"
 DEFAULT_UNKNOWN_OUTPUT = PROJECT_ROOT / "external-data" / "derived" / "downriver-restaurants-unknown-cuisines.txt"

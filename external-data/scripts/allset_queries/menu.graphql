@@ -1,0 +1,88 @@
+#import './Schedule.graphql'
+
+query GetMenusByRestaurantId($restId: ID) {
+  menus(filters: [{ company_id: { eq: $restId } }]) {
+    total
+    data {
+      ... on Menu {
+        id
+        title
+        description
+        orderIndex: order_index
+        schedule {
+          ...ScheduleFields
+        }
+        categories {
+          id
+          title
+          description
+          orderIndex: order_index
+          products {
+            id
+            title
+            description
+            price
+            schedule {
+              ...ScheduleFields
+            }
+            image: cover
+            isSoldOut: is_sold_out
+            marks {
+              id
+              title
+              image: img
+              description
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+#import './TimeRanges.graphql'
+#import './ScheduleOverride.graphql'
+
+fragment ScheduleFields on Schedule {
+  timeZone: tz_title
+  week: week_schedule {
+    monday {
+      ...TimeRangeFields
+    }
+    tuesday {
+      ...TimeRangeFields
+    }
+    wednesday {
+      ...TimeRangeFields
+    }
+    thursday {
+      ...TimeRangeFields
+    }
+    friday {
+      ...TimeRangeFields
+    }
+    saturday {
+      ...TimeRangeFields
+    }
+    sunday {
+      ...TimeRangeFields
+    }
+  }
+  scheduleOverrides: schedule_overrides {
+    ...ScheduleOverrideFields
+  }
+}
+
+#import './TimeRanges.graphql'
+
+fragment ScheduleOverrideFields on ScheduleOverride {
+  date
+  time {
+    ...TimeRangeFields
+  }
+}
+
+fragment TimeRangeFields on TimeInterval {
+  start
+  end
+}

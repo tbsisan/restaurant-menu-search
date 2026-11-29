@@ -1,0 +1,192 @@
+"""Bounded native browser actions. Adapters own selectors and UI recognition.
+
+Reads may be polled; clicks are never implicitly retried. Transport errors
+propagate to the scraper's recovery policy instead of looking like absent UI.
+"""
+from contextlib import contextmanager
+from dataclasses import dataclass
+import math
+import time
+from typing import Any, Callable
+
+
+class InteractionError(RuntimeError):
+    """A browser action could not be verified safely."""
+
+
+@dataclass(frozen=True)
+class PollResult:
+    value: Any
+    ready: bool
+    attempts: int
+    elapsed_s: float
+
+
+def poll_until(read: Callable, *, ready: Callable = bool, timeout_s: float = 10,
+               poll_s: float | Callable = .25, max_attempts: int | None = None,
+               before_poll: Callable | None = None) -> PollResult:
+    """Read immediately, then wait within both a deadline and an attempt cap.
+
+    The cap also bounds callers with mocked clocks/sleeps. A variable interval
+    requires an explicit cap. This function never catches browser exceptions.
+    """
+    if not math.isfinite(timeout_s) or timeout_s < 0:
+        raise ValueError('timeout_s must be finite and nonnegative')
+    if not callable(poll_s) and (not math.isfinite(poll_s) or poll_s <= 0):
+        raise ValueError('poll_s must be finite and positive')
+    if max_attempts is None:
+        if callable(poll_s):
+            raise ValueError('A variable poll interval requires max_attempts')
+        max_attempts = math.ceil(timeout_s / poll_s) + 1
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+        raise ValueError('max_attempts must be a positive integer')
+    started = time.monotonic()
+    deadline = started + timeout_s
+    for attempt in range(1, max_attempts + 1):
+        if before_poll:
+            before_poll()
+        value = read()
+        matched = bool(ready(value))
+        now = time.monotonic()
+        if matched or attempt == max_attempts or now >= deadline:
+            return PollResult(value, matched, attempt, now - started)
+        interval = poll_s() if callable(poll_s) else poll_s
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError('poll interval must be finite and positive')
+        time.sleep(min(interval, deadline - now))
+    raise AssertionError('unreachable')
+
+
+def dismiss_blockers(client, tab, probe: Callable, *, max_actions: int = 3,
+                     timeout_s: float = 3, poll_s: float = .2,
+                     before_click: Callable | None = None,
+                     on_dismiss: Callable | None = None) -> list[dict]:
+    """Dismiss recognized blockers once each; verify absence or a new blocker.
+
+    ``probe`` returns None or {kind, selector, ...}. A stuck blocker never
+    triggers repeated clicks. Unknown/malformed reads fail closed.
+    """
+    if max_actions < 1:
+        raise ValueError('max_actions must be positive')
+
+    def inspect():
+        state = probe()
+        if state is not None and (not isinstance(state, dict) or
+                any(not isinstance(state.get(k), str) or not state[k] for k in ('kind', 'selector'))):
+            raise InteractionError('Cannot inspect recognized blocker')
+        return state
+
+    def identity(state):
+        return (state['kind'], state['selector']) if state else None
+
+    dismissed = []
+    found = inspect()
+    for _ in range(max_actions):
+        if found is None:
+            return dismissed
+        if before_click:
+            before_click(found)
+        client.click(tab, found['selector'])
+        result = poll_until(inspect, ready=lambda state: identity(state) != identity(found),
+                            timeout_s=timeout_s, poll_s=poll_s)
+        if not result.ready:
+            raise InteractionError(f"{found['kind']} did not close after native click")
+        dismissed.append(found)
+        if on_dismiss:
+            on_dismiss(found)
+        found = result.value
+    if found is not None:
+        raise InteractionError(f'Blockers kept appearing after {max_actions} dismissals')
+    return dismissed
+
+
+def scroll_into_view(client, tab, probe: Callable, *, max_scrolls: int = 3,
+                     settle_s: float = .3, before_probe: Callable | None = None) -> dict:
+    """Use native wheel input and adapter-supplied read-only geometry.
+
+    ``probe`` returns {found, visible, direction, amount, ...}. The adapter
+    determines viewport margins and target identity. No locator auto-scroll or
+    JavaScript scrolling is used here, including during retries.
+    """
+    if max_scrolls < 0 or not math.isfinite(settle_s) or settle_s < 0:
+        raise ValueError('Invalid scrolling bounds')
+    for attempt in range(max_scrolls + 1):
+        if before_probe:
+            before_probe()
+        state = probe()
+        if not isinstance(state, dict) or not isinstance(state.get('found'), bool):
+            raise InteractionError('Cannot inspect scroll target')
+        if not state['found']:
+            raise InteractionError('Scroll target is not mounted')
+        if not isinstance(state.get('visible'), bool):
+            raise InteractionError('Cannot inspect scroll target visibility')
+        if state['visible']:
+            return state
+        if attempt == max_scrolls:
+            break
+        amount = state.get('amount')
+        if (state.get('direction') not in ('up', 'down') or isinstance(amount, bool) or
+                not isinstance(amount, (int, float)) or not math.isfinite(amount) or amount <= 0):
+            raise InteractionError('Invalid scroll target geometry')
+        client.scroll(tab, max(1, round(amount)), direction=state['direction'])
+        if settle_s:
+            time.sleep(settle_s)
+    raise InteractionError('Scroll target did not enter the viewport')
+
+
+def close_dialog(client, tab, is_open: Callable, *, before_press: Callable | None = None,
+                 max_presses: int = 3, timeout_s: float = 2, poll_s: float = .2) -> None:
+    """Close a caller-owned dialog with Escape and verify it has gone.
+
+    Multiple presses are allowed for stacked overlays, with verification and
+    blocker handling between presses. This is not a general page cleanup.
+    """
+    if max_presses < 1:
+        raise ValueError('max_presses must be positive')
+
+    def inspect():
+        value = is_open()
+        if not isinstance(value, bool):
+            raise InteractionError('Cannot inspect item dialog')
+        return value
+
+    for _ in range(max_presses):
+        if not inspect():
+            return
+        if before_press:
+            before_press()
+            # Dismissing a blocker can also unmount the underlying dialog.
+            if not inspect():
+                return
+        client.press(tab, 'Escape')
+        result = poll_until(inspect, ready=lambda value: not value,
+                            timeout_s=timeout_s, poll_s=poll_s)
+        if result.ready:
+            return
+    raise InteractionError('Item dialog did not close')
+
+
+@contextmanager
+def owned_dialog(*, is_open: Callable, open_dialog: Callable, cleanup: Callable):
+    """Refuse an existing dialog; clean up even when opening raises or aborts.
+
+    The caller must restrict cleanup to the dialog type opened by its action.
+    A failed cleanup is fatal. During an existing failure it is chained so both
+    errors remain inspectable, including on KeyboardInterrupt.
+    """
+    present = is_open()
+    if not isinstance(present, bool):
+        raise InteractionError('Cannot inspect item dialog ownership')
+    if present:
+        raise InteractionError('Refusing to replace an existing item dialog')
+    try:
+        open_dialog()
+        yield
+    except BaseException as error:
+        try:
+            cleanup()
+        except Exception as cleanup_error:
+            raise error from cleanup_error
+        raise
+    else:
+        cleanup()

@@ -1,318 +1,166 @@
 #!/usr/bin/env python3
-"""Scrape an AppFront-powered restaurant ordering site's menu via a running
-camofox-browser server.
-
-AppFront (see .agents/skills/appfront-menu-scraper/SKILL.md) is white-labeled
-onto each restaurant's own domain (e.g. order.middleeats.com), has no
-JSON-LD, and needs multi-step navigation to reach a menu:
-
-  homepage -> "Start New Order" -> "Pickup"/"Delivery" -> (location picker,
-  multi-location businesses only) -> the actual menu.
-
-Single-location businesses skip the location picker entirely and land
-straight on the menu after choosing a serving option, so this script detects
-which happened rather than assuming either path.
-
-Items have no durable id in the card markup - only `aria-label="<name>"`.
-A stable id only appears in the URL after clicking an item open
-(`/order/items/<id>/...`), which would mean one navigation per item to
-collect - too expensive to do for every item on a full menu, so the
-"Best Sellers" rollup category (same duplicate-category pattern as Uber
-Eats/DoorDash/Grubhub) is folded into its real category by exact name match
-instead. That's a known weak point: two differently-configured items that
-happen to share a name would incorrectly merge. Verified for one restaurant
-(Middle Eats, Southgate) that produced 5/5 clean matches.
-
-Every click here is preceded by a randomized human-paced delay - a tight
-loop of instant navigations/clicks is a much easier bot signal to spot than
-the couple of seconds of jitter this adds.
-
-Requires the camofox-browser server already running (see the camofox-startup
-skill / `camofox server start`).
-"""
-
-from __future__ import annotations
-
+"""Bounded AppFront Gatsby pickup worker with authenticated partial/preview output."""
+from copy import deepcopy
 import argparse
 import json
-import random
-import re
-import sys
-import time
+import os
 from pathlib import Path
-from typing import Any
+import signal
+import uuid
+from urllib.parse import urlencode
 
 import requests
 
-EXTRACT_MENU_JS = r"""
-(function() {
-  const headers = Array.from(document.querySelectorAll('h2, h3'))
-    .filter(function(h) { return !h.closest('[class*="CategoryItem"]'); });
-  const items = Array.from(document.querySelectorAll('[class*="CategoryItem"][aria-label]'));
-  const all = [
-    ...headers.map(function(h) { return { type: 'header', el: h, text: h.textContent.trim() }; }),
-    ...items.map(function(i) { return { type: 'item', el: i }; }),
-  ];
-  all.sort(function(a, b) { return (a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1; });
-  let current = null;
-  const results = [];
-  for (const entry of all) {
-    if (entry.type === 'header') {
-      current = entry.text;
-      continue;
-    }
-    const card = entry.el;
-    const name = card.getAttribute('aria-label');
-    const descEl = card.querySelector('[class*="ListCardDescription"]');
-    const titleRow = card.querySelector('[class*="ListCardTitle"]');
-    let price = null;
-    if (titleRow) {
-      const priceMatch = titleRow.textContent.match(/\$\d[\d.,]*\+?/);
-      price = priceMatch ? priceMatch[0] : null;
-    }
-    results.push({
-      section: current,
-      name: name,
-      description: descEl ? descEl.textContent.trim() : '',
-      price: price,
-    });
-  }
-  return JSON.stringify(results);
-})()
-""".strip()
-
-IS_APPFRONT_JS = r"""
-JSON.stringify({
-  metaHit: Array.from(document.querySelectorAll('meta')).some(function(m) { return (m.content || '').includes('.appfront.app'); }),
-  poweredByLink: !!document.querySelector('a[href*="appfront.ai"]'),
-})
-""".strip()
-
-HAS_ITEMS_JS = 'document.querySelectorAll(\'[class*="CategoryItem"][aria-label]\').length > 0'
-
-COLLECT_BRANCH_LINKS_JS = r"""
-JSON.stringify(Array.from(document.querySelectorAll('a[href*="branchId"]')).map(function(a) {
-  const url = new URL(a.getAttribute('href'), location.origin);
-  return {
-    branch_name: url.searchParams.get('branchName'),
-    branch_id: url.searchParams.get('branchId'),
-    href: url.toString(),
-  };
-}))
-""".strip()
+from appfront_contract import AppFrontError, SOURCE_SCHEMA, completion, detail_task, origin, require_supported
+from appfront_data import INTERPRETATION_VERSION,parse_directory, parse_catalog, parse_detail
+from appfront_browser import AppFrontBrowser, AppFrontRequestError
+from appfront_capture_storage import artifact, now, read,observe, validate_packet, validate_publication
+from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
+from menu_capture_control import Pacing, run_capture
+from menu_capture_storage import atomic_json, atomic_write, capture_lock, load_checkpoint
+from scrape_network_policy import require_capture_proxy
 
 
-class CamofoxClient:
-    def __init__(self, server: str, user_id: str) -> None:
-        self.server = server.rstrip("/")
-        self.user_id = user_id
+def classify(error,phase):
+    result={'outcome':'failure','phase':phase,'retryable':False,'error_type':type(error).__name__,'profile_health_effect':'neutral'}
+    if isinstance(error,ProxyVerificationError):result['kind']='proxy_verification_error'
+    elif isinstance(error,AppFrontRequestError):
+        result.update(kind='source_rate_limited'if error.status==429 else'source_transport_error'if error.status>=500 else'source_application_error',
+                      http_status=error.status,retryable=phase.endswith('_get')and error.status>=500,artifact=error.reference)
+    elif isinstance(error,requests.RequestException):
+        status=error.response.status_code if error.response is not None else None
+        result.update(kind='browser_transport_error',http_status=status,retryable=phase.endswith('_get')and(status is None or 500<=status<600))
+    elif isinstance(error,AppFrontError):
+        result.update(kind='source_or_context_error',reason=error.code)
+        if error.code in ('source_transport_error','source_rate_limited'):result.update(kind=error.code,retryable=phase.endswith('_get')and error.code=='source_transport_error')
+    elif isinstance(error,KeyboardInterrupt):result['kind']='interrupted'
+    else:result['kind']='worker_or_storage_error'
+    return result
 
-    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        resp = requests.post(f"{self.server}{path}", json={"userId": self.user_id, **body}, timeout=30)
-        resp.raise_for_status()
-        return resp.json()
 
-    def health(self) -> bool:
+def scrape(args,client=None,*,browser_class=AppFrontBrowser):
+    require_supported(order_mode=args.order_mode,scope=args.scope)
+    if getattr(args,'batch',False):
+        from appfront_batch_capture import capture
+        return capture(args,client,browser_class=browser_class)
+    if not args.item_id:raise AppFrontError('explicit_item_required_before_inventory_validation')
+    if args.max_request_attempts<1:raise ValueError('Attempts must be positive')
+    run_id=args.run_id or uuid.uuid4().hex;output=Path(args.output);phase='checkpoint';work=None;tab=None;browser=None;current=None
+    pacing=Pacing({'request':args.request_delay,'retry':args.retry_delay});pacing.draw('request');pacing.draw('retry')
+    report={'schema_version':1,'platform':'appfront','source_url':origin(args.url),'branch_id':args.branch_id,'order_mode':'pickup',
+            'run_id':run_id,'started_at':now(),'status':'running','complete':False,'progress':{'successful':0}}
+    evidence={'details':{}};cleanup=False;opened=False;current_reference=None;current_packet=None
+    with capture_lock(str(output)+'.lock'):
+        save=lambda label,value:artifact(output,label,value,run_id)
+        def persist():
+            if work is not None:
+                work.update(last_attempt=deepcopy(report),current_evidence=deepcopy(evidence));atomic_json(str(output)+'.checkpoint.json',work)
+            atomic_json(str(output)+'.attempts.json',report)
+        def stage(name,operation,*,retry=False):
+            nonlocal phase
+            phase=name;report['phase']=phase;persist()
+            def attempt():
+                try:return {'value':operation(),'diagnostic':{'outcome':'success','retryable':False}}
+                except (AppFrontError,requests.RequestException,ProxyVerificationError)as error:return {'error':error,'diagnostic':classify(error,name)}
+            def record(packet,diagnostics):
+                work.setdefault('stages',[]).append({'run_id':run_id,'phase':name,'attempts':diagnostics});persist()
+            result=run_capture(attempt,lambda p:p['diagnostic'],record,max_attempts=args.max_request_attempts if retry else 1,pacing=pacing)
+            if 'error'in result.value:raise result.value['error']
+            return result.value['value']
         try:
-            return requests.get(f"{self.server}/health", timeout=5).ok
-        except requests.RequestException:
-            return False
-
-    def open_tab(self, url: str, lat: float, lon: float, timezone_id: str) -> str:
-        resp = requests.post(
-            f"{self.server}/tabs",
-            json={
-                "userId": self.user_id,
-                "sessionKey": "default",
-                "url": url,
-                "locale": "en-US",
-                "timezoneId": timezone_id,
-                "geolocation": {"latitude": lat, "longitude": lon},
-            },
-            timeout=30,
-        )
-        resp.raise_for_status()
-        return resp.json()["tabId"]
-
-    def navigate(self, tab_id: str, url: str) -> bool:
-        try:
-            self._post(f"/tabs/{tab_id}/navigate", {"url": url})
-            return True
-        except requests.RequestException:
-            return False
-
-    def wait(self, tab_id: str, timeout_ms: int = 15000) -> None:
-        self._post(f"/tabs/{tab_id}/wait", {"timeout": timeout_ms})
-
-    def evaluate(self, tab_id: str, expression: str) -> Any:
-        data = self._post(f"/tabs/{tab_id}/evaluate", {"expression": expression})
-        result = data.get("result")
-        if isinstance(result, str):
-            try:
-                return json.loads(result)
-            except json.JSONDecodeError:
-                return result
-        return result
-
-    def click(self, tab_id: str, selector: str) -> bool:
-        try:
-            self._post(f"/tabs/{tab_id}/click", {"selector": selector})
-            return True
-        except requests.RequestException:
-            return False
-
-    def screenshot(self, tab_id: str) -> bytes | None:
-        resp = requests.get(f"{self.server}/tabs/{tab_id}/screenshot", params={"userId": self.user_id}, timeout=30)
-        resp.raise_for_status()
-        return resp.content or None
-
-    def close_tab(self, tab_id: str) -> None:
-        try:
-            requests.delete(f"{self.server}/tabs/{tab_id}", params={"userId": self.user_id}, timeout=10)
-        except requests.RequestException:
-            pass
-
-    def close_session(self) -> None:
-        try:
-            requests.delete(f"{self.server}/sessions/{self.user_id}", timeout=10)
-        except requests.RequestException:
-            pass
-
-
-def human_delay(min_s: float = 0.9, max_s: float = 2.2) -> None:
-    """Pause like someone reading the page before their next click/navigation."""
-    time.sleep(random.uniform(min_s, max_s))
-
-
-def is_appfront_site(client: CamofoxClient, tab_id: str) -> bool:
-    result = client.evaluate(tab_id, IS_APPFRONT_JS) or {}
-    return bool(result.get("metaHit") or result.get("poweredByLink"))
+            work=load_checkpoint(str(output)+'.checkpoint.json',schema_version=1)or{'schema_version':1,'platform':'appfront','source_url':origin(args.url),'branch_id':args.branch_id,'units':{},'captures':[],'stages':[]}
+            if work.get('platform')!='appfront'or work.get('source_url')!=origin(args.url)or work.get('branch_id')!=args.branch_id:raise AppFrontError('checkpoint_identity_mismatch')
+            if any(s.get('run_id')==run_id for s in work['stages']):raise AppFrontError('run_id_reused')
+            persist();client=client or CamoufoxRestClient(args.server,args.user or 'appfront-'+run_id,geo_mode=args.geo_mode)
+            require_capture_proxy(client.proxy,'AppFront website capture')
+            if args.proxy_kind not in ('static','datacenter'):raise AppFrontError('datacenter_route_required')
+            health=requests.get(args.server.rstrip('/')+'/health',timeout=10).json() if not getattr(client,'test_health',None) else client.test_health
+            if health.get('backend')!='official-camoufox'or health.get('headless')is not False:raise AppFrontError('official_headed_backend_required')
+            target_url=origin(args.url)+'/order/?'+urlencode({'branchId':args.branch_id,'branchName':args.branch_name or '', 'servingOptionType':'pickup'})
+            opened=True;tab=stage('open',lambda:client.open_tab(target_url,args.latitude,args.longitude,args.timezone))
+            if client.route_verified is not True or not client.egress_evidence:raise AppFrontError('proxy_egress_unverified')
+            evidence['runtime']=save('runtime',{'backend':'official-camoufox','headless':False,'egress':client.egress_evidence})
+            browser=browser_class(client,tab,save,pacing,source_url=args.url);stage('native_ready',browser.wait)
+            directory=stage('directory_get',lambda:browser.get(origin(args.url)+'/shared-data.json',None,{}),retry=True)
+            evidence['directory']=save('directory',directory);validate_packet(directory)
+            identity=parse_directory(directory['body'],source_url=args.url,branch_id=args.branch_id,expected_name=args.branch_name,expected_address=args.branch_address)
+            if work.get('identity')and any(work['identity'].get(k)!=identity.get(k)for k in ('source_origin','business_id','branch_id','address','pos_inner_menu_id','serving_option_id')):
+                raise AppFrontError('checkpoint_identity_changed')
+            schedule,native=stage('native_pickup',lambda:browser.prepare(identity,requested=args.pickup_at))
+            context={k:identity[k]for k in ('source_origin','business_id','branch_id','pos_inner_menu_id','serving_option_id','timezone')}
+            context.update(source_schema=SOURCE_SCHEMA,order_mode='pickup',scope=args.scope,schedule=schedule)
+            evidence['setup']=save('setup',{'identity':identity,'context':context,'native':native,'actions':browser.actions})
+            work.update(identity=identity,context=context);report.update(context=context,context_verified=schedule['kind']!='preview');persist()
+            def catalog_read(label):
+                nonlocal current,current_reference,current_packet
+                packet=stage(label+'_catalog_get',lambda:browser.get(browser.url(identity),identity,schedule),retry=True)
+                reference=save(label+'-catalog',packet);evidence[label+'_catalog']=reference
+                validate_packet(packet,context,allow_preview=True);current=parse_catalog(packet['body'],context,request_url=packet['requested_url'])
+                current_reference=reference;current_packet=packet
+                pointer=observe(output,current,reference,packet,run_id,label)
+                work.setdefault('observations',{})[label]=pointer;persist();return current
+            initial=catalog_read('initial')
+            if args.item_id not in initial['ordinary_item_ids'] and args.item_id not in initial['hidden_item_ids']:raise AppFrontError('selected_item_not_in_branch')
+            task=detail_task(args.item_id,context)
+            work['selection']={'context_key':task['context_key'],'selected_item_ids':[args.item_id],'task_keys':[task['key']], 'committed_at':now()};persist()
+            packet=stage('item_detail_get',lambda:browser.get(browser.url(identity,args.item_id),identity,schedule),retry=True)
+            reference=save('item-detail',packet);evidence['details'][args.item_id]=reference;validate_packet(packet,context,args.item_id,allow_preview=True)
+            detail=parse_detail(packet['body'],initial,args.item_id,request_url=packet['requested_url'])
+            work['units'][task['key']]={'run_id':run_id,'context':context,'task':task,'packet':reference,'status':'success'if detail['detail_supported']and schedule['kind']!='preview'else'partial',
+                                      'acquired_at':packet['finished_at'],'inventory_version':initial['inventory_version']};persist()
+            final=catalog_read('final')
+            if initial['inventory_version']!=final['inventory_version']:raise AppFrontError('inventory_changed_during_capture')
+            state=browser.state();evidence['native_final']=save('native-final',state)
+            atomic_write(str(output)+'.png',client.screenshot(tab));atomic_write(str(output)+'.txt',state.get('text','').encode())
+            client.close_tab(tab,strict=True);tab=None;client.close_session(strict=True);cleanup=True
+            succeeded=[args.item_id]if detail['detail_supported']and schedule['kind']!='preview'else[]
+            summary=completion(ordinary_ids=initial['ordinary_item_ids'],promotional_ids=[],selected_ids=[args.item_id],successful_ids=succeeded,
+                               context_verified=schedule['kind']!='preview',latest_attempt_valid=True)
+            value={'schema_version':1,'platform':'appfront','source_url':origin(args.url),'context':context,'identity':identity,
+                   'interpretation_version':INTERPRETATION_VERSION,
+                   'inventory_version':initial['inventory_version'],'products':initial['products'],'result':initial['result'],'offers':initial['offers'],
+                   'details':{args.item_id:detail},'coverage':initial['coverage'],'completion':summary,'complete':False,
+                   'status':'preview'if schedule['kind']=='preview'else'partial','evidence':evidence,'capture_run':{'run_id':run_id,
+                   'started_at':report['started_at'],'finished_at':now(),'backend':'official-camoufox','proxy_verified':True,'cleanup_verified':True}}
+            validate_publication(value,run_id=run_id);atomic_json(output,value)
+            report.update(status=value['status'],complete=False,progress={'successful':len(succeeded),'saved_details':1},finished_at=now(),cleanup_verified=True)
+            work['captures'].append({'run_id':run_id,'output':str(output),'status':report['status']});persist()
+            return value
+        except BaseException as error:
+            report.update(status='interrupted'if isinstance(error,KeyboardInterrupt)else'failed',finished_at=now(),diagnostic=classify(error,phase));persist()
+            if current is not None and current_reference is not None:
+                observe(output,current,current_reference,current_packet,run_id,'incomplete',warning=report['diagnostic']['kind'],failed_at=report['finished_at'])
+            raise
+        finally:
+            if opened and not cleanup:
+                try:
+                    if tab is not None:client.close_tab(tab,strict=True)
+                    client.close_session(strict=True);report['cleanup_verified']=True
+                except Exception:report['cleanup_verified']=False
+                persist()
 
 
-def click_by_text(client: CamofoxClient, tab_id: str, text: str, timeout_ms: int = 10000, poll_ms: int = 400) -> bool:
-    """Retry an exact-text click (Playwright's `text="..."` selector engine,
-    same semantics as get_by_text(text, exact=True)) until it succeeds or the
-    timeout elapses - the underlying /click call already waits up to 5s per
-    attempt for the element to become actionable, so this just covers the
-    case where the element hasn't even been rendered yet.
-
-    This page renders the same-text control twice (a responsive mobile/
-    desktop pair) - confirmed live that which copy is visible depends on the
-    profile's randomized viewport, not DOM order, so `>> visible=true`
-    disambiguates by actual visibility instead of an index like `.first`/
-    `nth=0`, which would pick the hidden copy on some viewports."""
-    selector = f'text="{text}" >> visible=true'
-    deadline = time.monotonic() + timeout_ms / 1000
-    while time.monotonic() < deadline:
-        human_delay(0.5, 1.4)
-        if client.click(tab_id, selector):
-            return True
-        time.sleep(poll_ms / 1000)
-    return False
+def parser():
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('url');p.add_argument('output',type=Path)
+    p.add_argument('--branch-id',required=True);p.add_argument('--branch-name');p.add_argument('--branch-address');p.add_argument('--item-id')
+    p.add_argument('--item-ids',nargs='+');p.add_argument('--batch',action='store_true')
+    selection=p.add_mutually_exclusive_group();selection.add_argument('--mean-per-category',type=float);selection.add_argument('--per-category',type=int)
+    p.add_argument('--sample-seed',type=int);p.add_argument('--detail-limit',type=int,default=0);p.add_argument('--max-age-hours',type=float,default=24)
+    p.add_argument('--order-mode',default='pickup');p.add_argument('--scope',default='explicit_items');p.add_argument('--pickup-at',default='asap')
+    p.add_argument('--user');p.add_argument('--run-id');p.add_argument('--server',default='http://localhost:9377')
+    p.add_argument('--proxy-kind',default=os.environ.get('CAMOUFOX_PROXY_KIND',os.environ.get('CAMOFOX_PROXY_KIND')))
+    p.add_argument('--geo-mode',default='proxy-locked');p.add_argument('--latitude',type=float,default=42.1781199);p.add_argument('--longitude',type=float,default=-83.1898938)
+    p.add_argument('--timezone',default='America/Detroit');p.add_argument('--request-delay',nargs=2,type=float,default=(1,2))
+    p.add_argument('--retry-delay',nargs=2,type=float,default=(3,6));p.add_argument('--max-request-attempts',type=int,default=2)
+    return p
 
 
-def collect_branch_links(client: CamofoxClient, tab_id: str) -> list[dict[str, str]]:
-    return client.evaluate(tab_id, COLLECT_BRANCH_LINKS_JS) or []
-
-
-def navigate_to_menu(
-    client: CamofoxClient, tab_id: str, serving_option: str, branch_name: str | None
-) -> dict[str, Any]:
-    """Return {"branch_name": ..., "branch_id": ..., "single_location": bool}.
-    Assumes the tab is already sitting on the restaurant's AppFront homepage."""
-    if not click_by_text(client, tab_id, "Start New Order"):
-        raise RuntimeError("Could not find 'Start New Order' - page layout may differ from what this script expects")
-    time.sleep(1.0)
-
-    option_label = serving_option.capitalize()
-    if not click_by_text(client, tab_id, option_label):
-        raise RuntimeError(f"Could not find serving option '{option_label}'")
-    time.sleep(1.5)
-
-    # Single-location businesses skip straight to the menu; multi-location
-    # ones land on /find-location/ with a branch list. Detect which by
-    # checking for menu item cards vs. branch links.
-    has_items = bool(client.evaluate(tab_id, HAS_ITEMS_JS))
-    if has_items:
-        current_url = client.evaluate(tab_id, "location.href") or ""
-        match = re.search(r"branchId=([^&]+).*branchName=([^&]+)", current_url)
-        return {
-            "single_location": True,
-            "branch_id": match.group(1) if match else None,
-            "branch_name": match.group(2) if match else None,
-        }
-
-    branches = collect_branch_links(client, tab_id)
-    if not branches:
-        raise RuntimeError("Landed on neither a menu nor a recognizable branch list - page layout may have changed")
-
-    if branch_name is not None:
-        chosen = next((b for b in branches if b["branch_name"] == branch_name), None)
-        if chosen is None:
-            available = ", ".join(b["branch_name"] for b in branches)
-            raise RuntimeError(f"Branch '{branch_name}' not found. Available: {available}")
-    else:
-        # Branch list is sorted by distance from the browser's geolocation.
-        chosen = branches[0]
-
-    human_delay()
-    client.navigate(tab_id, chosen["href"])
-    client.wait(tab_id, timeout_ms=15000)
-    time.sleep(2.0)
-    return {
-        "single_location": False,
-        "branch_id": chosen["branch_id"],
-        "branch_name": chosen["branch_name"],
-    }
-
-
-def scrape(args: argparse.Namespace) -> None:
-    client = CamofoxClient(args.server, args.user)
-    if not client.health():
-        print(f"camofox-browser server not reachable at {args.server}. Start it first (camofox-startup skill).", file=sys.stderr)
-        sys.exit(2)
-
-    tab_id = client.open_tab(args.url, args.latitude, args.longitude, args.timezone)
+def main():
+    signal.signal(signal.SIGTERM,lambda *_:(_ for _ in ()).throw(KeyboardInterrupt()))
+    args=parser().parse_args()
     try:
-        client.wait(tab_id, timeout_ms=15000)
-        human_delay(1.2, 2.0)
-
-        if not is_appfront_site(client, tab_id):
-            print(f"{args.url} does not look like an AppFront site (no matching meta tag or Powered-by link)", file=sys.stderr)
-            sys.exit(2)
-
-        branch_info = navigate_to_menu(client, tab_id, args.serving_option, args.branch_name)
-        entries = client.evaluate(tab_id, EXTRACT_MENU_JS) or []
-        final_url = client.evaluate(tab_id, "location.href")
-    finally:
-        client.close_tab(tab_id)
-        client.close_session()
-
-    output = {
-        "source_url": args.url,
-        "final_url": final_url,
-        "branch": branch_info,
-        "result": entries,
-    }
-    args.output.write_text(json.dumps(output, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    section_count = len({e["section"] for e in entries})
-    print(f"Wrote {args.output} ({section_count} sections, {len(entries)} items, branch={branch_info['branch_name']!r})")
+        value=scrape(args);print(json.dumps({'status':value['status'],'completion':value['completion']}));return 0
+    except Exception as error:print(json.dumps({'error':type(error).__name__,'reason':getattr(error,'code',None)}));return 2
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("url", help="AppFront restaurant homepage, e.g. https://order.middleeats.com/a")
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--serving-option", choices=["pickup", "delivery"], default="pickup")
-    parser.add_argument("--branch-name", default=None, help="Exact branch name to pick; defaults to the closest one")
-    parser.add_argument("--latitude", type=float, default=42.197513)
-    parser.add_argument("--longitude", type=float, default=-83.269677)
-    parser.add_argument("--timezone", default="America/Detroit")
-    parser.add_argument("--server", default="http://localhost:9377")
-    parser.add_argument("--user", default="appfront-scraper", help="camofox-browser profile id")
-    args = parser.parse_args()
-    scrape(args)
-
-
-if __name__ == "__main__":
-    main()
+if __name__=='__main__':raise SystemExit(main())

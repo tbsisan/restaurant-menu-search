@@ -1,9 +1,18 @@
 ---
 name: grubhub-menu-scraper-v2
-description: Capture and parse Grubhub restaurant menus into project-standard raw structured JSON, using the camofox-browser REST server (see camofox-startup skill) and DOM `evaluate` extraction instead of full-page HTML dumps. Use when Codex/Antigravity/Hermes/OpenCode/etc needs to scrape a Grubhub restaurant page or produce restaurant-specific Grubhub menu JSON under external-data/menu-scraping with raw/intermediate files under menus/raw without LLM canonicalization. Supersedes grubhub-menu-scraper for this project's current tooling.
+description: Extract Grubhub restaurant menus into project-standard raw JSON using Camoufox REST and DOM extraction while scrolling. Use for Grubhub menu capture without LLM canonicalization; supersedes grubhub-menu-scraper.
 ---
 
 # Grubhub Menu Scraper (v2)
+
+Full captures and full-menu traversal require a configured, browser-verified
+proxy. Direct/home access is only for brief bounded discovery or manual spot
+checks; a detail-item limit does not exempt full traversal. The shared policy
+is `external-data/scripts/scrape_network_policy.py`, enforced at dispatch,
+worker and standalone entry points. Legacy entry points without a verified
+proxy adapter refuse full runs. See the route policy in
+`external-data/menu-scraping/shared-harvest-dispatch.md`.
+
 
 ## Overview
 
@@ -61,17 +70,48 @@ This file is shared across platform skills (`doordash-menu-scraper`, `grubhub-re
 
 ## Workflow
 
-1. Use the `camofox-startup` skill to get a running Camofox tab using headless mode unless headed/headful is requested. Give this restaurant its own `--user` profile, and set locale/timezone/geolocation for its market in the same request that opens the tab.
+1. Read `~/Projects/camoufox-rest/README.md`. Start `camoufox-rest --headful` for a visible browser or `camoufox-rest` for headless. The scraper checks that `/health` identifies `backend: "official-camoufox"`. Use `--user` for a fresh service-owned profile; set `CAMOUFOX_PROXY_HOST`, `CAMOUFOX_PROXY_PORT`, `CAMOUFOX_PROXY_USERNAME`, and `CAMOUFOX_PROXY_PASSWORD` together when proxied. The client verifies browser egress before target navigation; proxy location settings are derived from that route. Direct Detroit-area runs use en-US, America/Detroit and the supplied coordinates.
 2. Resolve the Grubhub restaurant URL per Source Resolution above.
 3. Navigate to the Grubhub restaurant page and let it render. Save one screenshot as evidence. Do not save full HTML as the default artifact — only capture it if JS extraction below fails and you need to debug selectors by hand.
 4. Extract category tabs (`li[role="tab"]`) once, up front. Each item card already carries its own category name via the wrapper's `impressionid` (see Extraction Snippet), so this is a completeness cross-check — confirm every tab you saw here also shows up as a `category_name` on at least one extracted item — not the primary way of labeling items.
-5. Loop: `evaluate` the extraction snippet below to pull currently-mounted sections/items as JSON, merge into an accumulator keyed by `(category_id or category_name, platform_item_id, name, price_text)` — deliberately scoped per category, not globally, since "Best Sellers" legitimately duplicates items that also live in their real category and both copies belong in the final output — then scroll by evaluating `window.scrollBy(0, Math.round(window.innerHeight * 0.7))` (see note below on why, not the tab's `scroll` endpoint, and why the step is viewport-relative rather than a fixed pixel amount). Stop after 3 consecutive scrolls add no new keys; that flatline is also what it looks like once you've scrolled past the end of the menu into the About/Reviews/FAQ content below it, so it's a reliable signal either way, not evidence something broke.
+5. Extract mounted item cards through `/evaluate`, accumulate them per category and item ID, and scroll through `/scroll` using 70% of the current viewport height. For options, use the browser-loaded menu-item API as the primary source, not accordion expansion. Reuse the site's observed request query (including menu version, order time, location and delivery/pickup mode). A fresh page may need one native humanized item opening to seed that request template; the scraper scrolls the seed card into view with native wheel input, dismisses recognized scheduling blockers, and closes the warm-up dialog with Escape. Subsequent API reads do not open option groups. Require a stable bottom and category coverage for complete inventory, and a validated structured tree for every item before declaring full option coverage.
 6. Save the accumulated raw JSON to `menus/raw/`.
 7. Reshape into the final schema below and write it to `menus/grubhub-menu-<restaurant-name>.json`. Do not run LLM canonicalization in this skill.
 
+## Executable scraper
+
+```bash
+python .agents/skills/grubhub-menu-scraper-v2/scripts/scrape_grubhub_menu.py \
+  --restaurant-slug camino-real-wyandotte --restaurant-name "Camino Real Mexican Grill" \
+  --url "https://www.grubhub.com/restaurant/camino-real-mexican-grill-3851-fort-st-wyandotte/6882728" \
+  --latitude 42.19351 --longitude -83.17951 --user grubhub-camino-real-rest
+```
+
+The CLI reads a passed URL or `sources.json`; it does not implement the interactive Google fallback itself. Use the discovery workflow above to resolve missing URLs. Health/backend failures stop before browser work. The output includes category coverage, stop reason and explicit completeness metadata; an empty options field must not be interpreted as captured modifiers.
+
+Option capture now defaults to `menu_item_api`, using official Camoufox REST to read `/restaurants/<restaurant-id>/menu_items/<item-id>` in the verified browser context. Responses are saved under `menus/raw/grubhub-options-api/` with content hashes. Restaurant/item identity and tree structure are validated before marking success. The recommendation/feed endpoint is not scraped, so “Often bought with” cards are excluded.
+
+The normalized output preserves:
+
+- Every returned size/crust branch and nested option group. `group_key`, `parent_group_key`, `parent_option_id`, `context_path` and `child_group_keys` retain ancestry even when platform IDs are reused.
+- Nominal per-option prices, delivery/pickup prices, `price_changes`, and currency. `price_basis: api_price_component` avoids assuming every displayed amount is an extra charge on top of the already-configured headline price. `options_item_pricing` retains the API's actual item base and price-variation fields separately.
+- Required/minimum/maximum selections, quantity settings and totals, display settings, `included_choice_options`, `free_settings`, and option `defaulted` flags. Preserve these rules; do not try each option or infer that a missing selected UI price label makes an option free.
+- `options_request_context` records the observed request mode/time/version. Do not hard-code a delivery flag for pickup work. Both price fields remain available as returned.
+
+Structured captures have `scope: all_returned_configurations` and `option_tree_complete: true`: this means the complete returned tree, not proof of unavailable or unreturned configurations. `conditional_options_captured: true` records the nested data coverage; `conditional_choices_explored: false` records that the scraper did not click through all combinations.
+
+If the API read fails, native DOM capture remains a limited fallback. It reads initial/default groups with bounded interactions, preserving each group's contents before another accordion can collapse it. It records `method: dom_fallback`, the API failure reason, `scope: initial_configuration` and `option_tree_complete: false`. A fallback does not satisfy full option completeness and is retried on the next run. A collapsed parent may contain actual choices, so it must be inspected rather than skipped as a guessed structural container. DOM capture does not reliably recover free-choice allowances or all variant prices.
+
+Successful structured captures resume from `menus/raw/grubhub-options-checkpoint.json`; raw artifact hashes are checked. The capture-key version changed so earlier DOM checkpoints are recaptured. Use `--max-option-items N` to bound item captures per run, `--no-resume` to ignore prior checkpoints, or `--no-options` for card inventory only. Pending/failed/limited fallback items keep option-enabled runs incomplete.
+
+For shared-fleet integration, use `orchestrate_menu_harvests.py --providers grubhub` or the standalone `orchestrate_grubhub_harvests.py`. `--incremental-mean-per-section` on the scraper first completes discovery, then persists a Poisson-sampled detail queue in `menus/raw/grubhub-harvest-state.json` before requests begin. Interrupted sessions resume the same queue using existing successful item checkpoints. `--output-dir` selects the restaurant directory. Incremental mode requires options and resumption to remain enabled. The fleet supports `--order-mode delivery|pickup|both` for both Grubhub and DoorDash. Each Grubhub scraper invocation performs one mode, selects and settles the actual page radio before discovery, clears old mode request templates, and verifies every detail response's `locationMode`. Pickup menus, snapshots and checkpoints live under an additional `pickup/` directory; delivery keeps its existing paths. Never use one mode's completion/cache to satisfy the other. Partial discovery writes a candidate and retains the last accepted discovery/menu. See `external-data/menu-scraping/grubhub-harvest-orchestration.md`.
+
+
+Before extending support, inspect and save concrete examples. API fixtures from Papa Johns, Camino Real and Wingstop live in `external-data/scripts/fixtures/grubhub-options-api/`; tests cover included toppings, size-dependent prices, portion ancestry, quantities, request-context retention, warm-up cleanup, raw artifacts and resumability. The earlier seven saved DOM cases remain fallback tests. See `artifacts/grubhub-options-investigation/structured-api-validation.md` for the implementation and live checks.
+
 ## Extraction Snippet
 
-Run this via the tab's `evaluate` endpoint after each scroll stop. It returns only mounted sections/items, not the page HTML:
+Run this via Camoufox REST `/evaluate` after each scroll stop. It returns only mounted sections/items, not the page HTML:
 
 ```js
 Array.from(document.querySelectorAll('article.restaurant-menu-item')).map(article => {
@@ -114,9 +154,29 @@ Array.from(document.querySelectorAll('article.restaurant-menu-item')).map(articl
 
 Category ids for "Best Sellers"-style pinned sections, and possibly others, may not be numeric (`popularItems`, or a name-slug) — capture whatever string is there rather than requiring digits, since a strict numeric regex silently drops the item id too, not just the category. `impressionid` means different things depending on which element you read it from (item id on the button, category name on the wrapper) — don't assume it's the same field everywhere on the page. Confirm selectors on the live page before depending on them; see `references/grubhub-virtualized-menu-layout.md` for the layout this was learned from and how to re-derive it if Grubhub's markup has changed.
 
-Scroll via `evaluate` (`window.scrollBy(0, Math.round(window.innerHeight * 0.7))`), not the tab's dedicated `scroll` endpoint — on a live restaurant page the endpoint left `window.scrollY` at `0` across 8 consecutive calls (verified directly), while `evaluate`-driven scrolling moved the page and mounted new items correctly.
+Use Camoufox REST `/scroll` and verify `window.scrollY` and newly mounted cards through `/evaluate`. Browser input is humanized by the official Camoufox service.
 
-Scale the step off the live `window.innerHeight` rather than a fixed pixel amount. `camofox-startup` deliberately leaves each profile's screen/viewport fingerprint randomized (observed anywhere from ~720px to ~1150px tall across profiles), so a constant step tuned against one viewport will either under-shoot on a short viewport — spending far more scroll/evaluate round-trips than needed re-scanning mostly the same content — or, more importantly, over-shoot on a tall one, jumping past whatever window the virtualizer keeps mounted around the current scroll position and genuinely missing items. `0.7` leaves ~30% overlap between consecutive extraction windows regardless of which viewport the profile got; re-evaluate `window.innerHeight` on every step rather than caching it once, since it also self-corrects if the page reflows mid-run.
+Scale the step off the live `window.innerHeight` rather than a fixed pixel amount, since viewport size varies by profile and launch configuration. `0.7` leaves ~30% overlap between consecutive extraction windows; re-evaluate `window.innerHeight` on every step rather than caching it once, since it also self-corrects if the page reflows mid-run.
+
+All capture paths now use shared menu observation history, including ordinary
+and `--no-options` captures. `menus/raw/grubhub-discovery-history.json` preserves
+distinct inventories and timestamped discovery windows; pickup has its own
+history. Partial, empty or uncertain observations cannot establish absence.
+Native IDs retain all category memberships, including Best Sellers. New batch
+discovery receipts are compact pointers: use `grubhub_observation_history.read_discovery`
+to read either them or older full snapshots, rather than assuming inline items.
+Older snapshots seed the new history without being rewritten. No automatic
+daypart inference or database insertion is performed. See
+`external-data/menu-scraping/grubhub-observation-history-20261114.md`.
+
+The shared discovery loop uses a 0.65–1.3s regular settling range for Grubhub.
+If successive visible item-ID sets do not overlap, it tries up to two native
+30%-viewport backtracks with longer 1.6–2.6s waits, retains intermediate items,
+and returns to the saved forward position before continuing. Unresolved gaps
+are saved as `overlap_review_required` / `traversal.overlap_gaps`; offscreen
+pinned cards cannot establish overlap. These numeric defaults await empirical
+validation. Record unexplained cross-scraper differences in
+`external-data/menu-scraping/scraper-policy-review.md` for later human review.
 
 ## Final JSON Shape
 

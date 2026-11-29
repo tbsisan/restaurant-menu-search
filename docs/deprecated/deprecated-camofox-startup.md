@@ -1,13 +1,26 @@
----
-name: camofox-startup
-description: Start the camofox-browser (redf0x1 fork) server and open a tab ready for a scraping run. Use whenever a task needs a running Camofox instance for restaurant menu/review scraping or any other browser-automation research in this project.
----
+# DEPRECATED — project Camofox startup notes
 
-# Camofox Startup
+Deprecated 2026-10-29. **Do not use these instructions for current work.**
+This is an archived document, not an active skill. Use the `official-camoufox`
+skill at `~/.codex/skills/official-camoufox/SKILL.md` (also installed for Claude).
+The old fork remains available only for explicitly requested legacy work as
+`camofox-deprecated` and `camofox-browser-deprecated`.
+
+The historical instructions below are preserved, including the user's local
+changes. Their old command names, skill links, and REST API are not the
+official Camoufox workflow. Do not execute the examples by default.
+
+## Archived original instructions
 
 ## Overview
 
 Use this skill to bring the camofox-browser server (the redf0x1 fork, installed on `PATH` as `camofox`/`camofox-browser`, default port 9377) up and ready for a scraping spike. Default to headless. Switch to headed only when the user explicitly asks for headed/headful.
+
+Before taking Camofox actions, also read the shared baseline at
+`~/Projects/.agents/skills/camofox-startup/SKILL.md` in full. It contains the
+general REST, proxy, timing, and cleanup guidance. This project-local skill
+adds restaurant-specific behavior and takes precedence wherever the two
+conflict—especially the bot-check protocol below.
 
 ## Workflow
 

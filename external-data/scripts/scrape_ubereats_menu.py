@@ -1,54 +1,13 @@
 #!/usr/bin/env python3
-"""Scrape an Uber Eats restaurant menu via a running camofox-browser server.
+"""Capture Uber Eats menu JSON-LD and DOM ratings through official Camoufox REST.
 
-Companion to parse_ubereats_jsonld.py, which already does the JSON-LD +
-DOM-ratings merge - this script only captures the two raw inputs that
-parser expects, each written in the exact {"result": [...]} shape a
-camofox-browser REST `eval` call returns, so the existing parser (built
-from prior interactive investigation of this platform, see its own
-docstring) runs unmodified against this script's output.
+Start `camoufox-rest --headful` for a visible browser, or `camoufox-rest`
+for headless. The backend must identify itself as `official-camoufox`.
+The service supplies native humanized clicks and paced wheel scrolling.
 
-Confirmed live against Camino Real Mexican Grill (Wyandotte)
-(https://www.ubereats.com/store/camino-real-mexican-grill-wyandotte/QXhsSH0yVSeESCNVX6sQDQ):
-counts matched the hand-captured dataset exactly - 115 items, 92 rated, 19
-featured with ranks 1-3.
-
-- Uber Eats embeds the menu's JSON-LD inside a `Restaurant` script's
-  `hasMenu` field; parse_ubereats_jsonld.py reads that directly, so this
-  script just dumps every `application/ld+json` script's text.
-- Ratings, the "Featured items" carousel, and a separate "Popular" text
-  badge are DOM-only (confirmed absent from JSON-LD). All three live on
-  each item's card (`[data-testid^="store-item-<uuid>"]`):
-    - Name: the first `[data-testid="item-thumbnail-label"]` block's
-      `[data-testid="rich-text"]` span - not the image `alt`, which is
-      missing entirely on cards with no photo.
-    - Price + rating: the second `item-thumbnail-label` block holds a row
-      of `rich-text` spans - price, a " • " separator, a thumbs-up icon,
-      then "XX% (N)" when the item has any ratings at all.
-    - Featured-carousel membership + rank: cards inside
-      `li[data-testid="store-desktop-catalog-section-carousel"]` (the
-      "Featured items" section's own container, confirmed to hold exactly
-      the carousel's items and nothing else) are the featured set; the top
-      few additionally carry a "#N most liked" leaf div somewhere in the
-      card. Not every restaurant has this carousel at all.
-    - Popular tag: a leaf div with the exact text "Popular", a sibling of
-      the description - mutually exclusive with a rating on any single
-      physical card, but the same dish name can appear on more than one
-      card if it's duplicated across categories, so a name can legitimately
-      end up with both after parse_ubereats_jsonld.py's merge (see that
-      script's docstring for the specific example this was built from).
-  This script emits one entry per physical card, duplicates across
-  categories included - parse_ubereats_jsonld.py already does its own
-  by-name dedup on the ratings dump, preferring the featured-carousel copy
-  when a name appears more than once.
-
-The whole menu (115 items on the sampled restaurant) was already mounted
-without any scrolling, unlike DoorDash/Grubhub/Square's virtualized lists -
-but this script still scrolls and polls the item count for stability before
-reading it, in case a bigger menu on some other restaurant does lazy-mount.
-
-Requires the camofox-browser server already running (see the camofox-startup
-skill / `camofox server start`).
+The two raw outputs retain the {"result": [...]} format consumed by
+parse_ubereats_jsonld.py. Legacy JSON-LD remains a reference; mode-verified structured inventory
+and complete returned modifier trees are written to a separate menu file.
 """
 
 from __future__ import annotations
@@ -57,34 +16,38 @@ import argparse
 import json
 import sys
 import time
+import math
+import copy
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from zoneinfo import ZoneInfo
 
 import requests
+
+from camoufox_rest_client import CamoufoxRestClient
+from menu_capture_storage import atomic_write
+from menu_browser_interactions import dismiss_blockers, poll_until, InteractionError
+from menu_capture_control import Pacing, run_capture
+from ubereats_capture_control import capture_attempt, describe_attempt, recover_detail_context
+from menu_virtualized_discovery import discover, Observation, Viewport, StopDiscovery
+import ubereats_capture as capture
+import ubereats_harvest_state as checkpoints
+import ubereats_observation_history as observations
+from scrape_network_policy import require_capture_proxy
 
 JSONLD_JS = r"""
 JSON.stringify(Array.from(document.querySelectorAll('script[type="application/ld+json"]')).map(s => s.textContent))
 """.strip()
 
-ITEM_COUNT_JS = 'document.querySelectorAll(\'[data-testid^="store-item-"]\').length'
-
 EXTRACT_RATINGS_JS = r"""
 (function() {
-  const featuredContainer = document.querySelector('li[data-testid="store-desktop-catalog-section-carousel"]');
-  const featuredTestids = new Set();
-  if (featuredContainer) {
-    featuredContainer.querySelectorAll('[data-testid^="store-item-"]').forEach(function(el) {
-      featuredTestids.add(el.getAttribute('data-testid'));
-    });
-  }
   // A featured item's card shows up twice in the page - once inside the
   // carousel, once again in its real category section further down - and
   // both physical cards share the same "store-item-<uuid>" testid, since
   // it's the same underlying item. This deliberately emits one entry per
-  // physical card, duplicates included: parse_ubereats_jsonld.py already
-  // does its own by-name dedup on this dump, preferring whichever copy has
-  // "in_featured_carousel" set, so it needs both occurrences present to
-  // work exactly as it already does.
+  // physical card, duplicates included. Preserve IDs so parser joins and
+  // carousel merges do not collapse different items with the same name.
   const cards = Array.from(document.querySelectorAll('[data-testid^="store-item-"]'));
   return JSON.stringify(cards.map(function(card) {
     // Featured-carousel cards (vertical, image on top) and regular list
@@ -93,6 +56,9 @@ EXTRACT_RATINGS_JS = r"""
     // all of them in DOM order rather than relying on a shared container.
     const richTextSpans = Array.from(card.querySelectorAll('[data-testid="rich-text"]'));
     const name = richTextSpans.length ? richTextSpans[0].textContent.trim() : null;
+    const testid = card.getAttribute('data-testid');
+    const section = card.closest('[data-testid="store-catalog-section-vertical-grid"],li[data-testid="store-desktop-catalog-section-carousel"]');
+    const sectionName = section?.querySelector('h2,h3,h4')?.textContent.trim() || null;
 
     let price = null;
     let likePercent = null;
@@ -117,10 +83,14 @@ EXTRACT_RATINGS_JS = r"""
       if (rankMatch) featuredRank = parseInt(rankMatch[1], 10);
       if (text === 'Popular') isPopular = true;
     }
-
+    const r=card.getBoundingClientRect();
     return {
+      in_viewport:r.width>0&&r.height>0&&r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth&&getComputedStyle(card).visibility!=='hidden',
+      item_id: testid.slice('store-item-'.length),
+      card_testid: testid,
+      section_name: sectionName,
       name: name,
-      in_featured_carousel: featuredTestids.has(card.getAttribute('data-testid')),
+      in_featured_carousel: !!card.closest('li[data-testid="store-desktop-catalog-section-carousel"]'),
       price: price,
       featured_rank: featuredRank,
       like_percent: likePercent,
@@ -132,147 +102,425 @@ EXTRACT_RATINGS_JS = r"""
 """.strip()
 
 
-class CamofoxClient:
-    def __init__(self, server: str, user_id: str) -> None:
-        self.server = server.rstrip("/")
-        self.user_id = user_id
+SCROLL_STATE_JS = """({y:window.scrollY,height:window.innerHeight,
+ total:Math.max(document.documentElement.scrollHeight,document.body?.scrollHeight||0),
+ count:document.querySelectorAll('[data-testid^="store-item-"]').length})"""
 
-    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        resp = requests.post(f"{self.server}{path}", json={"userId": self.user_id, **body}, timeout=30)
-        resp.raise_for_status()
-        return resp.json()
-
-    def health(self) -> bool:
-        try:
-            return requests.get(f"{self.server}/health", timeout=5).ok
-        except requests.RequestException:
-            return False
-
-    def open_tab(self, url: str, lat: float, lon: float, timezone_id: str) -> str:
-        resp = requests.post(
-            f"{self.server}/tabs",
-            json={
-                "userId": self.user_id,
-                "sessionKey": "default",
-                "url": url,
-                "locale": "en-US",
-                "timezoneId": timezone_id,
-                "geolocation": {"latitude": lat, "longitude": lon},
-            },
-            timeout=30,
-        )
-        resp.raise_for_status()
-        return resp.json()["tabId"]
-
-    def wait(self, tab_id: str, timeout_ms: int = 15000) -> None:
-        self._post(f"/tabs/{tab_id}/wait", {"timeout": timeout_ms})
-
-    def evaluate(self, tab_id: str, expression: str) -> Any:
-        data = self._post(f"/tabs/{tab_id}/evaluate", {"expression": expression})
-        result = data.get("result")
-        if isinstance(result, str):
-            try:
-                return json.loads(result)
-            except json.JSONDecodeError:
-                return result
-        return result
-
-    def click(self, tab_id: str, selector: str) -> bool:
-        """Best-effort click by Playwright selector (CSS, text=, or role= engine
-        syntax) - returns False rather than raising if nothing matched, since
-        callers here use this for optional/defensive dismissals."""
-        try:
-            self._post(f"/tabs/{tab_id}/click", {"selector": selector})
-            return True
-        except requests.RequestException:
-            return False
-
-    def screenshot(self, tab_id: str) -> bytes | None:
-        resp = requests.get(f"{self.server}/tabs/{tab_id}/screenshot", params={"userId": self.user_id}, timeout=30)
-        resp.raise_for_status()
-        return resp.content or None
-
-    def close_tab(self, tab_id: str) -> None:
-        try:
-            requests.delete(f"{self.server}/tabs/{tab_id}", params={"userId": self.user_id}, timeout=10)
-        except requests.RequestException:
-            pass
-
-    def close_session(self) -> None:
-        try:
-            requests.delete(f"{self.server}/sessions/{self.user_id}", timeout=10)
-        except requests.RequestException:
-            pass
+# Item reads use the API, so an existing item quick-view belongs to someone
+# else. Recognize it before considering any Close control as a blocker.
+MODAL_STATE_JS = r'''(() => {
+ const quickView=new URL(location.href).searchParams.get('mod')==='quickView';
+ const itemOpen=[...document.querySelectorAll('[data-testid="add-to-cart-button"]')].some(e=>e.getClientRects().length);
+ if(quickView||itemOpen)return {item_dialog:true};
+ const buttons=[...document.querySelectorAll('button,[role="button"]')];
+ for(let index=0;index<buttons.length;index++){
+   const e=buttons[index];
+   if(!/^close$/i.test((e.getAttribute('aria-label')||e.innerText||'').trim()))continue;
+   const root=e.closest('[role="dialog"],[aria-modal="true"],[data-baseweb="modal"]');
+   if(!root&&e.getAttribute('data-testid')!=='baseui-modal-close')continue;
+   const r=e.getBoundingClientRect();
+   if(!r.width||!r.height)continue;
+   const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+   if(hit!==e&&!e.contains(hit))continue;
+   const heading=root?.querySelector('h1,h2,h3')?.textContent.trim();
+   return {kind:'Uber Eats Close dialog'+(heading?': '+heading.slice(0,120):''),
+     selector:':is(button,[role="button"]) >> nth='+index};
+ }
+ return null;
+})()'''
 
 
-def close_known_modals(client: CamofoxClient, tab_id: str) -> None:
-    """Defensive dismissal - confirmed Uber Eats shows a non-blocking inline
-    "Available at X" banner for a closed restaurant rather than a blocking
-    modal, and a direct restaurant URL didn't trigger the "Allow your
-    location" dialog seen on the bare ubereats.com homepage - but it's cheap
-    to check for anyway in case a fresh profile behaves differently."""
-    client.click(tab_id, 'role=button[name="Close" i]')
+COOKIE_ACK_SELECTOR = 'button[data-tracking-name="cookie-preferences-sloo-opt-in"]'
+COOKIE_NOTICE_STATE_JS = r'''(() => {
+ const button=document.querySelector('button[data-tracking-name="cookie-preferences-sloo-opt-in"]');
+ if(!button||!button.getClientRects().length)return {present:false};
+ const r=button.getBoundingClientRect();
+ const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+ return {present:true,actionable:!!hit&&(hit===button||button.contains(hit))};
+})()'''
 
 
-def scroll_until_stable(client: CamofoxClient, tab_id: str, max_passes: int = 15) -> int:
-    """Scroll to the bottom repeatedly until the mounted item count stops
-    growing across two consecutive passes (or max_passes is hit). Not
-    strictly needed on the sampled restaurant - all 115 items were already
-    mounted with no scrolling - but a bigger menu elsewhere may lazy-mount
-    sections, so this polls for stability rather than trusting a fixed wait
-    or a single read.
+def dismiss_cookie_notice(client: CamoufoxRestClient, tab_id: str) -> bool:
+    """Acknowledge the observed cookie notice once, using native humanized input."""
+    return bool(dismiss_blockers(client,tab_id,lambda: _cookie_blocker(client,tab_id),
+        max_actions=1,timeout_s=5,poll_s=.25,before_click=_require_actionable_blocker))
 
-    Deliberately scrolls the document (`window.scrollBy`) rather than
-    dispatching a mouse-wheel event at a fixed point: a wheel event scrolls
-    whatever's under the cursor, and on this page that turned out to be the
-    featured carousel, which clones its own slides for a seamless
-    infinite-loop effect (duplicate "store-item-<uuid>" cards, one missing
-    its rank badge)."""
-    last_count = -1
-    for _ in range(max_passes):
-        count = client.evaluate(tab_id, ITEM_COUNT_JS) or 0
-        if count == last_count:
-            return count
-        last_count = count
-        client.evaluate(tab_id, "window.scrollBy(0, 2400); null")
-        time.sleep(1.0)
-    return last_count
+
+def _cookie_blocker(client,tab_id):
+    state=client.evaluate(tab_id,COOKIE_NOTICE_STATE_JS)
+    if not isinstance(state,dict) or not isinstance(state.get('present'),bool):
+        raise InteractionError('Cannot inspect Uber Eats cookie notice')
+    if not state['present']:return None
+    if not isinstance(state.get('actionable'),bool):
+        raise InteractionError('Cannot inspect Uber Eats cookie control')
+    return {'kind':'Uber Eats cookie acknowledgement','selector':COOKIE_ACK_SELECTOR,
+            'actionable':state['actionable']}
+
+
+def _require_actionable_blocker(state):
+    if state.get('actionable') is False:
+        raise InteractionError('Uber Eats cookie notice is obscured; refusing to click behind another surface')
+
+
+def close_known_modals(client: CamoufoxRestClient, tab_id: str) -> None:
+    """Dismiss recognized non-item modal surfaces and cookie notices."""
+    def probe():
+        modal=client.evaluate(tab_id,MODAL_STATE_JS)
+        if isinstance(modal,dict) and modal.get('item_dialog'):
+            raise InteractionError('Uber Eats item dialog already open; refusing to close an unowned dialog')
+        if modal is not None:
+            if not isinstance(modal,dict):raise InteractionError('Cannot inspect Uber Eats modal')
+            return modal
+        return _cookie_blocker(client,tab_id)
+    dismiss_blockers(client,tab_id,probe,max_actions=3,timeout_s=5,poll_s=.2,
+                     before_click=_require_actionable_blocker)
+
+
+def card_discovery_key(card):
+    return card['item_id'],card.get('section_name'),bool(card.get('in_featured_carousel'))
+
+
+def merge_card_observation(previous,current):
+    """Retain available ratings across sparse rerenders; preserve zero/false."""
+    return {**previous,**{key:value for key,value in current.items() if value is not None}}
+
+
+def scroll_until_stable(client: CamoufoxRestClient, tab_id: str, max_passes: int = 80,
+                        on_frame=None, *, on_progress=None) -> dict:
+    """Adapt shared traversal to Uber Eats cards, retaining the legacy summary.
+
+    Returned items include every observed category/carousel occurrence. The
+    caller still checks coverage against the verified structured inventory.
+    ``on_frame`` remains an optional compatibility hook, not an accumulator.
+    """
+    last_position={}
+    def read_items():
+        result=poll_until(lambda:client.evaluate(tab_id,EXTRACT_RATINGS_JS),
+            ready=lambda value:isinstance(value,list) and all(isinstance(card,dict) and card.get('item_id') for card in value),
+            timeout_s=2,poll_s=.3,max_attempts=3)
+        if not result.ready:raise StopDiscovery('item_extraction_invalid')
+        visible={str(card['item_id']) for card in result.value if card.get('in_viewport',True)}
+        items=[{k:v for k,v in card.items() if k!='in_viewport'} for card in result.value]
+        return Observation(items,{'mounted_items':len(items)},visible)
+
+    def valid_position(value):
+        if not isinstance(value,dict):return False
+        try:Viewport(value.get('y'),value.get('height'),value.get('total'))
+        except ValueError:return False
+        return True
+
+    def read_position():
+        nonlocal last_position
+        result=poll_until(lambda:client.evaluate(tab_id,SCROLL_STATE_JS),ready=valid_position,
+                          timeout_s=2,poll_s=.3,max_attempts=3)
+        if not result.ready:raise StopDiscovery('scroll_state_invalid')
+        last_position=result.value
+        return Viewport(last_position['y'],last_position['height'],last_position['total'])
+
+    pacing=Pacing({'discovery_scroll':(.6,1.15),'overlap_recovery':(1.6,2.6)})
+    result=discover(read_items,read_position,lambda amount:client.scroll(tab_id,amount),card_discovery_key,
+        merge=merge_card_observation,max_scrolls=max_passes,stable_bottom_frames=2,stationary_frames=3,
+        bottom_tolerance=5,before_read=lambda:close_known_modals(client,tab_id),
+        on_items=(lambda items:on_frame()) if on_frame else None,on_progress=on_progress,
+        scroll_back=lambda amount:client.scroll(tab_id,amount,direction='up'),
+        recovery_settle=lambda:pacing.pause('overlap_recovery'),
+        settle=lambda:pacing.pause('discovery_scroll'),browser_errors=(requests.RequestException,))
+    if result.error is not None:raise result.error
+    reason=result.progress['stop_reason']
+    if reason!='bottom_stable':
+        messages={'scroll_stalled':'Native wheel did not move the document; a dialog or carousel may be consuming input',
+                  'scroll_limit_reached':'Uber Eats scroll limit reached before a stable bottom',
+                  'item_extraction_invalid':'Cannot extract Uber Eats item cards with stable IDs',
+                  'scroll_state_invalid':'Cannot inspect Uber Eats scroll position'}
+        raise RuntimeError(messages.get(reason,'Uber Eats discovery stopped: '+reason))
+    return {**last_position,'scrolls':result.progress['scrolls'],'stop_reason':'stable_bottom',
+            'items':result.items,'progress':result.progress,
+            'overlap_gaps':result.progress['overlap_gaps'],
+            'overlap_review_required':result.progress['overlap_review_required']}
+
+
+def save_evidence(client, tab_id, directory, notes):
+    failures = []
+    try:
+        notes['page'] = client.evaluate(tab_id, '({url:location.href,title:document.title})')
+        text = client.evaluate(tab_id, 'document.body.innerText')
+        atomic_write(directory / 'page.txt', (text or '').encode('utf-8'))
+    except Exception as exc:
+        failures.append(type(exc).__name__ + ': page text')
+    try:
+        atomic_write(directory / 'page.png', client.screenshot(tab_id))
+    except Exception as exc:
+        failures.append(type(exc).__name__ + ': screenshot')
+    notes['evidence_errors'] = failures
+    capture.save_json(directory / 'notes.json', notes)
 
 
 def scrape(args: argparse.Namespace) -> None:
-    client = CamofoxClient(args.server, args.user)
+    mode = getattr(args, 'order_mode', None)
+    if mode not in ('pickup', 'delivery'):
+        raise ValueError('--order-mode pickup or delivery is required')
+    if args.max_scrolls < 1 or getattr(args, 'max_option_items', 0) < 0:
+        raise ValueError('Invalid scroll or option-item limit')
+    mean = getattr(args, 'incremental_mean_per_section', None)
+    if mean is not None and (not math.isfinite(mean) or mean <= 0):
+        raise ValueError('--incremental-mean-per-section must be positive and finite')
+    if mean is not None and (getattr(args, 'no_options', False) or getattr(args, 'no_resume', False)):
+        raise ValueError('Incremental capture requires options and checkpoint resumption')
+    client = CamoufoxRestClient(args.server, args.user)
+    require_capture_proxy(client.proxy, "Uber Eats full capture")
+    lock_path = capture.mode_path(args.jsonld_output, mode).parent / 'ubereats-capture.lock'
+    with checkpoints.capture_lock(lock_path):
+        return _scrape_locked(args, client)
+
+
+def _scrape_locked(args, client):
+    mode = args.order_mode
+    jsonld_path = capture.mode_path(args.jsonld_output, mode)
+    ratings_path = capture.mode_path(args.ratings_output, mode)
+    base_menu = getattr(args, 'menu_output', None) or args.jsonld_output.with_name(args.jsonld_output.stem + '-menu.json')
+    menu_path = capture.mode_path(base_menu, mode)
+    candidate = menu_path.with_name(menu_path.stem + '-candidate.json')
+    evidence_base = args.evidence_dir or args.jsonld_output.parent / (args.jsonld_output.stem + '-evidence')
+    evidence = evidence_base / mode
+    capture_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    raw_dir = jsonld_path.parent / 'raw' / capture_id
+    notes = {'backend': 'official-camoufox', 'requested_url': args.url,
+             'captured_at': datetime.now(timezone.utc).isoformat(), 'capture_id': capture_id,
+             'route': 'proxy' if client.proxy else 'direct', 'status': 'failed',
+             'order_mode': mode, 'order_mode_verified': False, 'inventory_complete': False,
+             'options_complete': False, 'complete': False}
+    state_path = jsonld_path.parent / 'ubereats-harvest-state.json'
+    state = checkpoints.read_state(state_path, args.url, mode)
+    ZoneInfo(args.timezone)
+    observations.prepare_history(jsonld_path.parent,state['source_url'],mode)
+    pacing=Pacing({'item':.15 if getattr(args,'pacing','human')=='fast' else (.8,1.4), 'retry':(1.,2.)})
+    run_id = getattr(args, 'run_id', None) or uuid.uuid4().hex
+    state['complete'] = False
+    state['last_run'] = {'run_id': run_id, 'started_at': checkpoints.now(), 'menu_complete': False,
+                         'new_successful': 0, 'attempted': 0, 'request_attempts':0, 'reused': 0, 'status': 'started'}
+    capture.save_json(state_path, state)
     if not client.health():
-        print(f"camofox-browser server not reachable at {args.server}. Start it first (camofox-startup skill).", file=sys.stderr)
-        sys.exit(2)
-
-    tab_id = client.open_tab(args.url, args.latitude, args.longitude, args.timezone)
+        raise RuntimeError(f'Official Camoufox REST unavailable at {args.server}; start camoufox-rest --headful')
+    tab_id = None
     try:
-        client.wait(tab_id, timeout_ms=15000)
-        time.sleep(2)  # let the SPA finish its initial render pass
-        close_known_modals(client, tab_id)
+        tab_id = client.open_tab(args.url, args.latitude, args.longitude, args.timezone)
+        if not client.route_verified:
+            raise RuntimeError('Proxy browser egress was not verified; capture refused')
+        client.wait(tab_id, timeout_ms=3000)
+        discovery_started_at=checkpoints.now()
+        context, store_raw = capture.verified_context(client, tab_id, args.url, mode, close_known_modals)
+        notes.update(order_mode_verified=True, request_context=context)
+        store_artifact = capture.save_json(raw_dir / 'store-start.json', store_raw)
+        store = store_raw['response']['body']['data']
+        sections, inventory_checks = capture.inventory(store, mode)
+        notes['inventory_checks'] = inventory_checks
+        discovery_document=None
 
+        def record_inventory(source_ref,observed_sections,checks,*,started_at,phase,progress=None,cards=(),reason=None):
+            nonlocal discovery_document
+            progress=progress or {}
+            dom=capture.check_coverage(observed_sections,cards)
+            complete=bool(checks['complete'] and dom['complete'] and progress.get('stop_reason')=='bottom_stable')
+            warnings=[]
+            if not checks['complete']:warnings.append('inventory_incomplete')
+            if not dom['complete']:warnings.append('dom_coverage_incomplete')
+            if progress.get('overlap_review_required'):warnings.append('overlap_review_required')
+            if phase=='final-inventory':warnings.append('inventory_changed_after_discovery')
+            finished=checkpoints.now()
+            pointer=observations.record_discovery(jsonld_path.parent,state['source_url'],context,observed_sections,
+                started_at=started_at,finished_at=finished,timezone=args.timezone,complete=complete,
+                stop_reason=reason or progress.get('stop_reason') or 'inventory_unverified',warnings=warnings,
+                diagnostics={'source_artifact':source_ref,'inventory_errors':checks.get('errors',[]),
+                    'missing_dom_occurrences':len(dom['missing_occurrences']),
+                    'unexpected_dom_item_ids':dom['unexpected_item_ids'],'overlap_gaps':progress.get('overlap_gaps',[])},
+                observation_id=run_id+':'+phase)
+            discovery_document={'schema_version':2,'source_url':state['source_url'],'complete':complete,
+                'context':copy.deepcopy(context),'observation':pointer,'observed_at':finished.replace('+00:00','Z'),
+                'store_start':source_ref,'inventory_checks':checks,'dom_coverage':dom,'traversal':progress}
+            state['latest_discovery']=capture.save_json(raw_dir/(phase+'.json'),discovery_document)
+            notes['observation']=pointer
+            state['last_run'].update(menu_complete=complete,observation=pointer)
+            capture.save_json(state_path,state)
+
+        if not inventory_checks['complete']:
+            record_inventory(store_artifact,sections,inventory_checks,started_at=discovery_started_at,
+                             phase='discovery',reason='inventory_incomplete')
+            raise RuntimeError('Incomplete Uber Eats inventory: ' + ', '.join(inventory_checks['errors']))
+        def checkpoint_discovery(items,progress):
+            notes['traversal']=progress
+            notes['overlap_review_required']=progress['overlap_review_required']
+            notes['discovery_progress_artifact']=capture.save_json(raw_dir/'discovery-progress.json',{
+                'schema_version':1,'source_url':args.url,'order_mode':mode,'run_id':run_id,'capture_id':capture_id,
+                'request_context':context,'complete':False,'items':items,'traversal':progress})
+            if progress['phase']=='finished':
+                record_inventory(store_artifact,sections,inventory_checks,started_at=discovery_started_at,
+                                 phase='discovery',progress=progress,cards=items)
+        traversal=scroll_until_stable(client,tab_id,max_passes=args.max_scrolls,on_progress=checkpoint_discovery)
+        ratings=traversal.pop('items')
+        coverage = capture.check_coverage(sections, ratings)
+        notes.update(traversal=traversal, dom_coverage=coverage)
+        if not coverage['complete']:
+            capture.save_json(raw_dir / 'partial-ratings.json', {'result': ratings})
+            raise RuntimeError('Incomplete Uber Eats DOM/category coverage')
+        capture.attach_ratings(sections, ratings)
+        notes['inventory_complete'] = True
         jsonld_scripts = client.evaluate(tab_id, JSONLD_JS) or []
+        artifact_context = {'capture_id': capture_id, 'order_mode': mode,
+                            'request_context': context, 'order_mode_verified': True}
+        capture.save_json(ratings_path, {'result': ratings, 'capture': artifact_context})
+        # JSON-LD may be a mode-independent SEO menu. Never certify its prices
+        # merely because the page or the separate store request used that mode.
+        capture.save_json(jsonld_path, {'result': jsonld_scripts,
+                          'capture': {**artifact_context, 'order_mode_verified': False,
+                                      'scope': 'seo_reference_not_authoritative_prices'}})
+        no_options = getattr(args, 'no_options', False)
+        budget = getattr(args, 'max_option_items', 0)
+        mean = getattr(args, 'incremental_mean_per_section', None)
+        visible = checkpoints.canonical_items(context, sections)
+        if not getattr(args, 'no_resume', False) and not no_options:
+            checkpoints.seed_from_menu(state, menu_path, context, sections)
+        reusable = {} if getattr(args, 'no_resume', False) or no_options else checkpoints.valid_entries(state, context, sections)
+        initially_valid = set(reusable)
+        state['complete'] = False
+        if mean is not None:
+            active = checkpoints.select_batch(state, visible, initially_valid, mean)
+            selected = set(active['selected_keys']) - set(active.get('deferred_keys', []))
+        else:
+            selected = set(visible)
+            if not no_options:
+                state['active_batch'] = {'batch_id': uuid.uuid4().hex, 'created_at': checkpoints.now(),
+                                         'selected_keys': list(visible), 'deferred_keys': []}
+        state['selection'] = checkpoints.progress(state, visible, reusable)
+        state['last_run']['reused'] = len(reusable)
+        capture.save_json(state_path, state)  # Queue is durable before the first item request.
+        discovery_sections = copy.deepcopy(sections)
+        attempted = successful = 0
+        new_successes=set()
+        consecutive_failures = 0
+        allowed_contexts = {}
+        for section in sections:
+            for item in section['items']:
+                allowed_contexts.setdefault(item['platform_item_id'], set()).add((item['section_uuid'], item['subsection_uuid']))
+        for section in sections:
+            for item in section['items']:
+                item['order_mode_verified'] = True
+                key = checkpoints.item_key(context, item)
+                if key in reusable:
+                    item.update(reusable[key]);continue
+                if no_options or key not in selected or (budget and attempted >= budget) or consecutive_failures >= 3:
+                    item['options_capture_status'] = 'not_requested' if no_options else 'pending'
+                    continue
+                attempted += 1
+                def perform_capture():
+                    state['last_run']['request_attempts']+=1
+                    return capture_attempt(lambda: capture.capture_options(
+                        client,tab_id,context,item,allowed_contexts[item['platform_item_id']]))
 
-        item_count = scroll_until_stable(client, tab_id)
-        ratings = client.evaluate(tab_id, EXTRACT_RATINGS_JS) or []
+                def checkpoint_attempt(outcome,diagnostics):
+                    nonlocal successful
+                    diagnostic_fields={'capture_diagnostic':diagnostics[-1],'capture_attempts':diagnostics}
+                    if outcome['ok']:
+                        raw=outcome['result']
+                        artifact=capture.save_json(raw_dir / ('item-' + str(attempted) + '.json'),raw)
+                        metadata=checkpoints.metadata(raw,outcome['groups'],artifact)
+                        state['entries'][key]={'key':key,'status':'captured','captured_at':checkpoints.now(),
+                            'raw_artifact':artifact,'item_id':item['platform_item_id'],**diagnostic_fields}
+                        item.update(metadata);item.pop('options_error',None);reusable[key]=metadata
+                        new_successes.add(key);successful=len(new_successes)
+                    else:
+                        item.update(options_capture_status='failed',option_tree_complete=False,options_error=outcome['error'])
+                        state['entries'][key]={'key':key,'status':'failed','attempted_at':checkpoints.now(),
+                            'item_id':item['platform_item_id'],'error':outcome['error'],**diagnostic_fields}
+                    state['selection']=checkpoints.progress(state,visible,reusable)
+                    state['last_run'].update(new_successful=successful,attempted=attempted)
+                    capture.save_json(state_path,state)
+
+                def restore(diagnostic):
+                    nonlocal tab_id
+                    restored=recover_detail_context(client,tab_id,args.url,mode,args.latitude,args.longitude,
+                        args.timezone,context,discovery_sections,close_known_modals)
+                    if restored is None:return False
+                    tab_id,store_receipt=restored
+                    artifact=capture.save_json(raw_dir / ('recovery-' + str(attempted) + '-store.json'),store_receipt)
+                    state['last_run'].setdefault('recovery_artifacts',[]).append(artifact)
+                    notes['recovery_artifacts']=copy.deepcopy(state['last_run']['recovery_artifacts'])
+                    return True
+
+                outcome=run_capture(perform_capture,describe_attempt,checkpoint_attempt,
+                                    max_attempts=2,pacing=pacing,recover=restore)
+                if outcome.stop_reason=='recovery_failed' or (not outcome.value['ok'] and outcome.attempts[-1].get('recovery_required')):
+                    raise RuntimeError('Uber Eats browser recovery failed or exhausted; checkpoint saved, rerun to resume')
+                consecutive_failures=0 if outcome.value['ok'] else consecutive_failures+1
+                if attempted % 10 == 0:
+                    print(f'{mode}: {successful}/{attempted} new modifier responses; {len(initially_valid)} reused', flush=True)
+                pacing.pause('item')
+        # Reject a mode change or a changing catalog instead of publishing a
+        # mixture of snapshots. Do not reuse immutable bootstrap as final proof.
+        final_started_at=checkpoints.now()
+        final_raw = capture.read_store(client, tab_id, context)
+        final_artifact = capture.save_json(raw_dir / 'store-end.json', final_raw)
+        final_sections, final_checks = capture.inventory(final_raw['response']['body']['data'], mode)
+        stable = final_checks['complete'] and capture.signature(sections) == capture.signature(final_sections)
+        notes['inventory_stable'] = stable
+        if not stable:
+            notes['inventory_complete'] = False
+            record_inventory(final_artifact,final_sections,final_checks,started_at=final_started_at,
+                             phase='final-inventory',reason='catalog_changed')
+            raise RuntimeError('Uber Eats catalog changed or became incomplete during capture')
+        all_items = [i for section in sections for i in section['items']]
+        options_complete = all(i.get('option_tree_complete') for i in all_items)
+        notes.update(options_complete=options_complete, options_attempted=attempted,
+                     options_captured=successful, options_reused=len(initially_valid), options_items_pending=sum(i.get('options_capture_status') != 'captured' for i in all_items),
+                     complete=bool(options_complete),
+                     status='complete' if options_complete else ('inventory_only' if no_options else 'incomplete'),
+                     completeness_scope='menu_inventory_and_returned_option_trees' if options_complete else 'menu_inventory_only')
+        menu = {'source': 'ubereats', 'capture_id': capture_id, 'captured_at': notes['captured_at'],
+                'restaurant': {'name': store['title'], 'platform_restaurant_id': store['uuid'], 'url': args.url,
+                               'location': store.get('location'), 'currency': store.get('currencyCode')},
+                'order_mode': mode, 'order_mode_verified': True, 'request_context': context,
+                'menu': {'sections': sections}, 'extraction_notes': dict(notes),
+                'raw_artifacts': [store_artifact, final_artifact]}
+        discovery = {**discovery_document,'complete': True, 'context': context,'traversal':traversal,
+                     'store_start': store_artifact, 'store_end': final_artifact,
+                     'inventory_checks': inventory_checks, 'dom_coverage': coverage}
+        state['accepted_discovery'] = capture.save_json(raw_dir / 'accepted-discovery.json', discovery)
+        state['latest_discovery'] = state['accepted_discovery']
+        state['selection'] = checkpoints.progress(state, visible, reusable)
+        state['last_run'].update(menu_complete=True, new_successful=successful, attempted=attempted,
+                                  reused=len(initially_valid), status=notes['status'], finished_at=checkpoints.now())
+        if options_complete:
+            state['accepted_menu'] = capture.save_json(menu_path, menu)
+            state['complete'] = True
+        elif no_options:
+            capture.save_json(menu_path.with_name(menu_path.stem + '-inventory.json'), menu)
+        else:
+            capture.save_json(candidate, menu)
+        capture.save_json(state_path, state)
+        if not options_complete and not no_options and mean is None:
+            raise RuntimeError('Modifier capture incomplete; candidate saved and accepted menu retained')
+        print(f'{mode}: {len(all_items)} item occurrences; complete={options_complete}; output: {menu_path.parent}', flush=True)
+    except KeyboardInterrupt:
+        notes.update(status='interrupted', complete=False)
+        state['last_run'].update(status='interrupted', finished_at=checkpoints.now())
+        capture.save_json(state_path, state)
+        raise
+    except Exception as exc:
+        if notes['status'] == 'complete':
+            notes.update(status='failed', complete=False)
+        notes['error_type'] = type(exc).__name__
+        notes['error'] = str(exc)
+        state['last_run'].update(status='failed', error=type(exc).__name__, finished_at=checkpoints.now())
+        capture.save_json(state_path, state)
+        raise
     finally:
-        client.close_tab(tab_id)
-        client.close_session()
-
-    args.jsonld_output.write_text(
-        json.dumps({"result": jsonld_scripts}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-    args.ratings_output.write_text(
-        json.dumps({"result": ratings}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-    featured_count = sum(1 for r in ratings if r["in_featured_carousel"])
-    rated_count = sum(1 for r in ratings if r["like_percent"] is not None)
-    popular_count = sum(1 for r in ratings if r["is_popular"])
-    print(
-        f"Wrote {args.jsonld_output} ({len(jsonld_scripts)} scripts) and "
-        f"{args.ratings_output} ({item_count} items, {featured_count} featured, "
-        f"{rated_count} rated, {popular_count} popular)"
-    )
+        try:
+            notes['proxy_egress_verified'] = client.route_verified
+            if tab_id is not None:
+                save_evidence(client, tab_id, evidence, notes)
+            else:
+                capture.save_json(evidence / 'notes.json', notes)
+        finally:
+            if tab_id is not None:client.close_tab(tab_id)
 
 
 def main() -> None:
@@ -284,9 +532,24 @@ def main() -> None:
     parser.add_argument("--longitude", type=float, default=-83.269677)
     parser.add_argument("--timezone", default="America/Detroit")
     parser.add_argument("--server", default="http://localhost:9377")
-    parser.add_argument("--user", default="ubereats-scraper", help="camofox-browser profile id")
+    parser.add_argument("--user", default="ubereats-rest", help="Camoufox REST profile id (fresh service-owned profiles only)")
+    parser.add_argument("--max-scrolls", type=int, default=80, help="Native wheel action budget; includes a final observation afterward")
+    parser.add_argument("--evidence-dir", type=Path, help="Screenshot, page text, and capture notes directory")
+    parser.add_argument("--order-mode", choices=("pickup", "delivery"), required=True)
+    parser.add_argument("--menu-output", type=Path, help="Accepted structured menu path; a mode subdirectory is inserted")
+    parser.add_argument("--no-options", action="store_true", help="Capture an explicitly inventory-only menu")
+    parser.add_argument("--max-option-items", type=int, default=0, help="Bound distinct new item captures (up to two attempts each); retain accepted menus on partial runs")
+    parser.add_argument('--no-resume', action='store_true', help='Force item-detail recapture; incompatible with incremental mode')
+    parser.add_argument('--incremental-mean-per-section', type=float, help='Save/resume a Poisson-sampled detail batch')
+    parser.add_argument('--run-id', help=argparse.SUPPRESS)
+    parser.add_argument('--pacing', choices=('human','fast'), default='human')
     args = parser.parse_args()
-    scrape(args)
+    checkpoints.install_interrupt_handler()
+    try:
+        scrape(args)
+    except (RuntimeError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(2) from None
 
 
 if __name__ == "__main__":

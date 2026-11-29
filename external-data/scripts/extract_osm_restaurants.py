@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract restaurant/fast_food POIs from an OpenStreetMap XML file to JSONL.
+"""Extract food-place candidates from an OpenStreetMap XML file to staged JSONL.
 
 Handles OSM elements where restaurants can be represented as:
   - node: a single lat/lon point
@@ -52,7 +52,7 @@ RESTAURANT_SHOPS = {
 HAS_FOOD = {"yes"}
 OSM_META_ATTRS = ("version", "timestamp", "changeset", "uid", "user")
 DEFAULT_INPUT = PROJECT_ROOT / "external-data" / "raw-untracked" / "downriver.xml"
-DEFAULT_OUTPUT = PROJECT_ROOT / "external-data" / "derived-untracked" / "downriver-restaurants.jsonl"
+DEFAULT_OUTPUT = PROJECT_ROOT / "external-data" / "derived-untracked" / "downriver-restaurants.extracted.jsonl"
 DEFAULT_COUNTS_OUTPUT = PROJECT_ROOT / "external-data" / "derived-untracked" / "downriver-osm-tag-counts.json"
 DEFAULT_KITCHEN_OUTPUT = PROJECT_ROOT / "external-data" / "derived-untracked" / "downriver-osm-kitchens.jsonl"
 DEFAULT_DAIRY_OUTPUT = PROJECT_ROOT / "external-data" / "derived-untracked" / "downriver-osm-dairies.jsonl"

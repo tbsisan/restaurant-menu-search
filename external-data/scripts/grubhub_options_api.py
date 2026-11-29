@@ -1,0 +1,272 @@
+"""Capture Grubhub's full returned option tree through its official-browser context."""
+import hashlib
+import json
+import time
+from pathlib import Path
+
+import requests
+from grubhub_order_mode import close_owned_item, ITEM_DIALOG_OPEN_JS
+from menu_capture_storage import atomic_write
+from menu_browser_interactions import poll_until, scroll_into_view, owned_dialog, InteractionError
+
+
+class ApiCaptureError(RuntimeError):
+    def __init__(self, message, artifact=None, *, kind='menu_item_api_error', retryable=False, recovery_required=False, http_status=None):
+        super().__init__(message)
+        self.artifact = artifact
+        self.kind = kind
+        self.retryable = retryable
+        self.recovery_required = recovery_required
+        self.http_status = http_status
+
+
+def _money(value, path):
+    if not isinstance(value, dict) or type(value.get('amount')) is not int or not value.get('currency'):
+        raise ValueError(f'Unsupported money at {path}')
+    return value['amount']
+
+
+def normalize_api_options(data, item_id, restaurant_id):
+    """Flatten groups with ancestry, preserving raw pricing/rules without computing totals."""
+    if not isinstance(data, dict):
+        raise ValueError('Menu-item response is not an object')
+    if str(data.get('id')) != str(item_id) or str(data.get('restaurant_id')) != str(restaurant_id):
+        raise ValueError('Menu-item response identity mismatch')
+    if not isinstance(data.get('name'), str) or not data['name'].strip():
+        raise ValueError('Menu-item name is missing')
+    _money(data.get('price'), 'item.price')
+    groups = []
+    option_count = 0
+
+    def visit(raw_groups, context=(), parent_key=None, parent_id=None, parent_option=None, parent_option_index=None):
+        nonlocal option_count
+        if not isinstance(raw_groups, list):
+            raise ValueError('Missing or invalid choice_category_list')
+        if len(context) > 32:
+            raise ValueError('Option tree exceeds maximum depth')
+        child_keys = []
+        for index, raw in enumerate(raw_groups):
+            if len(groups) >= 20000:
+                raise ValueError('Option tree exceeds maximum group count')
+            if not isinstance(raw, dict) or not raw.get('id') or not isinstance(raw.get('name'), str):
+                raise ValueError('Malformed choice group')
+            if not isinstance(raw.get('choice_option_list'), list) or not raw['choice_option_list']:
+                raise ValueError('Choice group has no option list')
+            gid = str(raw['id'])
+            key = f'{parent_key or "item"}/option:{parent_option or "root"}:{parent_option_index if parent_option_index is not None else "root"}/group:{gid}:{index}'
+            child_keys.append(key)
+            minimum, maximum = raw.get('min_choice_options'), raw.get('max_choice_options')
+            for value in (minimum, maximum):
+                if value is not None and (type(value) is not int or value < 0):
+                    raise ValueError('Invalid group selection limit')
+            if minimum is not None and maximum is not None and minimum > maximum:
+                raise ValueError('Inverted group selection limits')
+            qty = raw.get('quantity_settings') or {}
+            display = raw.get('display_settings') or {}
+            if not isinstance(qty,dict) or not isinstance(display,dict):
+                raise ValueError('Invalid group settings')
+            group = {
+                'platform_group_id': gid, 'group_key': key, 'group': raw['name'],
+                'parent_group_id': parent_id, 'parent_group_key': parent_key,
+                'parent_option_id': parent_option, 'context_path': list(context),
+                'kind': 'choices', 'required': minimum > 0 if minimum is not None else None,
+                'min_selections': minimum, 'max_selections': maximum,
+                'included_choice_options': raw.get('included_choice_options'),
+                'free_settings': raw.get('free_settings'),
+                'quantity_settings': raw.get('quantity_settings'),
+                'display_settings': raw.get('display_settings'),
+                'selection': 'quantity' if display.get('display_type') == 'CHOOSE_QUANTITY' else 'single_select' if maximum == 1 else 'multi_select' if maximum is not None else None,
+                'total_quantity': qty.get('maximum_units') if qty.get('maximum_units') == qty.get('minimum_units') and (qty.get('maximum_units') or 0) > 0 else None,
+                'options': [],
+            }
+            groups.append(group)
+            for option_index, raw_option in enumerate(raw['choice_option_list']):
+                option_count += 1
+                if option_count > 100000:
+                    raise ValueError('Option tree exceeds maximum option count')
+                if not isinstance(raw_option, dict) or not raw_option.get('id') or not isinstance(raw_option.get('description'), str):
+                    raise ValueError('Malformed option')
+                oid = str(raw_option['id'])
+                amount = _money(raw_option.get('price'), 'option.price')
+                pricing = {k: raw_option[k] for k in ('price','delivery_price','pickup_price','price_changes') if k in raw_option}
+                for field in ('delivery_price','pickup_price'):
+                    if field in pricing:
+                        _money(pricing[field], 'option.' + field)
+                option = {
+                    'platform_option_id': oid, 'name': raw_option['description'],
+                    'price_cents': amount, 'price_text': (raw_option['price'].get('styled_text') or {}).get('text'),
+                    'currency': raw_option['price']['currency'], 'pricing': pricing,
+                    'price_basis': 'api_price_component', 'control': 'structured_choice',
+                    'defaulted': raw_option.get('defaulted'), 'selected': raw_option.get('defaulted'),
+                    'available': raw_option.get('available'),
+                    'quantity_settings': raw_option.get('quantity_settings'),
+                }
+                group['options'].append(option)
+                option['child_group_keys'] = visit(
+                    raw_option.get('choice_category_list'),
+                    context + ({'platform_group_id': gid, 'platform_option_id': oid},),
+                    key, gid, oid, option_index,
+                )
+        return child_keys
+
+    visit(data.get('choice_category_list'))
+    pricing = {k: data[k] for k in (
+        'price','delivery_price','pickup_price','minimum_price_variation',
+        'delivery_minimum_price_variation','pickup_minimum_price_variation',
+        'maximum_price_variation','delivery_maximum_price_variation','pickup_maximum_price_variation'
+    ) if k in data}
+    return {
+        'status': 'captured' if groups else 'confirmed_optionless',
+        'method': 'menu_item_api', 'scope': 'all_returned_configurations',
+        'option_tree_complete': True, 'conditional_options_captured': True,
+        'conditional_choices_explored': False, 'option_groups': groups,
+        'api_item_name': data['name'], 'item_pricing': pricing,
+        'option_count': option_count, 'captured_at': time.time(),
+    }
+
+
+def fetch_expression(item_id, templates=None, expected_mode=None, since=0):
+    if not str(item_id).isdigit():
+        raise ApiCaptureError('Non-numeric Grubhub item ID')
+    return r'''(async()=>{
+      const match=location.hostname.match(/(^|\.)grubhub\.com$/)&&location.pathname.match(/\/restaurant\/[^/]+\/(\d+)/);
+      if(!match)return {error:'Not on a Grubhub restaurant page'};
+      const restaurant=match[1],item=ITEM_ID,cached=TEMPLATES,wanted=EXPECTED_MODE,since=SINCE;
+      const observed=performance.getEntriesByType('resource').filter(e=>!since||e.startTime>=since).map(e=>e.name).filter(s=>{
+        try{const u=new URL(s);return u.hostname==='api-gtm.grubhub.com'&&new RegExp('^/restaurants/'+restaurant+'/menu_items/\\d+$').test(u.pathname)&&u.searchParams.has('version')&&(!wanted||(u.searchParams.get('locationMode')||'').toLowerCase()===wanted);}catch{return false;}
+      });
+      const old=cached[restaurant];
+      const validOld=old&&(!wanted||(new URL(old).searchParams.get('locationMode')||'').toLowerCase()===wanted)?old:null;
+      const template=observed.at(-1)||validOld;
+      if(!template)return {error:'No observed menu-item request template',needs_template:true};
+      const url=new URL(template);
+      if(url.hostname!=='api-gtm.grubhub.com'||!new RegExp('^/restaurants/'+restaurant+'/menu_items/\\d+$').test(url.pathname))return {error:'Invalid request template'};
+      url.pathname='/restaurants/'+restaurant+'/menu_items/'+item;
+      const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);
+      try {
+        const r=await fetch(url.href,{credentials:'include',signal:controller.signal});
+        if(!r.ok)return {status:r.status,error:'Menu-item endpoint returned HTTP '+r.status};
+        const context={};
+        for(const key of ['time','hideUnavailableMenuItems','orderType','locationMode','version','includeWeightedItemsData','location'])
+          if(url.searchParams.has(key))context[key]=url.searchParams.get(key);
+        return {status:r.status,restaurant_id:restaurant,body:await r.text(),template:url.href,request_context:context};
+      } catch(e){return {error:e.name==='AbortError'?'Menu-item request timed out':'Menu-item browser request failed',error_kind:'menu_item_network_error',retryable:true};}
+      finally{clearTimeout(timer);}
+    })()'''.replace('ITEM_ID', json.dumps(str(item_id))).replace('TEMPLATES', json.dumps(templates or {})).replace('EXPECTED_MODE',json.dumps(expected_mode)).replace('SINCE',json.dumps(since))
+
+
+def _ensure_seed_visible(client, tab, selector):
+    # Native scrolling avoids locator auto-scroll detaching a virtualized card.
+    expression = """(() => { /* grubhub-seed-target */
+      const e=document.querySelector(SELECTOR);
+      if(!e)return {found:false};
+      const r=e.getBoundingClientRect(),h=innerHeight;
+      return {found:r.width>0&&r.height>0,visible:r.top>=60&&r.bottom<=h-20,
+        direction:r.top<60?'up':'down',amount:Math.max(120,Math.min(h*.7,Math.abs(r.top-h*.3)))};
+    })()""".replace('SELECTOR',json.dumps(selector))
+    try:
+        scroll_into_view(client, tab, lambda: client.evaluate(tab, expression),
+                         before_probe=lambda: client.dismiss_modal(tab))
+    except InteractionError as exc:
+        raise ApiCaptureError('Warm-up item: '+str(exc)) from exc
+
+
+def _mount_seed_item(client,tab,item,css):
+    mounted='!!document.querySelector('+json.dumps(css)+')'
+    if client.evaluate(tab,mounted):return
+    category=item.get('category_name')
+    tabs=client.evaluate(tab,"[...document.querySelectorAll('li[role=tab]')].map(e=>e.innerText.trim())")
+    if not category or category not in tabs:
+        raise ApiCaptureError('Saved batch item is unmounted and its category is unavailable')
+    # Reuse the verified category navigation and native wheel workflow. Item
+    # detail URLs did not reliably restore a modal on a cold Grubhub load.
+    client.click(tab,'li[role="tab"]:has-text('+json.dumps(category)+') >> nth=0')
+    time.sleep(.8)
+    stable_bottom=0
+    def inspect():
+        nonlocal stable_bottom
+        client.dismiss_modal(tab)
+        if client.evaluate(tab,mounted):return 'mounted'
+        viewport=client.evaluate(tab,'({y:scrollY,height:innerHeight,total:document.documentElement.scrollHeight})')
+        if viewport['y']+viewport['height']>=viewport['total']-8:
+            stable_bottom+=1
+            return 'bottom' if stable_bottom>=3 else None
+        stable_bottom=0
+        client.scroll(tab,round(viewport['height']*.65))
+        return None
+    result = poll_until(inspect, timeout_s=30, poll_s=.5, max_attempts=60)
+    if result.value == 'mounted':return
+    raise ApiCaptureError('Saved batch item did not mount after category navigation')
+
+
+def _read_response(client, tab, item):
+    templates = getattr(client, '_grubhub_api_templates', {})
+    expression = fetch_expression(item['id'], templates,getattr(client,'_grubhub_order_mode',None),getattr(client,'_grubhub_request_since',0))
+    response = client.evaluate(tab, expression)
+    if isinstance(response, dict) and response.get('needs_template'):
+        # Native humanized opening once seeds the site's actual request context.
+        # Do not disturb a dialog that we did not open.
+        present = client.evaluate(tab, ITEM_DIALOG_OPEN_JS)
+        if not isinstance(present, bool):
+            raise InteractionError('Cannot inspect Grubhub item dialog ownership')
+        if present:
+            raise ApiCaptureError('No request template available while an existing item dialog is open')
+        client.dismiss_modal(tab)
+        css='button.restaurant-menu-item__button[impressionid='+json.dumps(str(item['id']))+']'
+        _mount_seed_item(client,tab,item,css)
+        _ensure_seed_visible(client,tab,css)
+        def open_item():
+            client.dismiss_modal(tab)
+            client.click(tab, css+' >> nth=0')
+        with owned_dialog(is_open=lambda: client.evaluate(tab, ITEM_DIALOG_OPEN_JS),
+                          open_dialog=open_item, cleanup=lambda: close_owned_item(client,tab)):
+            result = poll_until(
+                lambda: client.evaluate(tab, expression),
+                ready=lambda value: not isinstance(value, dict) or not value.get('needs_template'),
+                timeout_s=10, poll_s=.25, max_attempts=40,
+                before_poll=lambda: client.dismiss_modal(tab),
+            )
+            if not result.ready:
+                raise ApiCaptureError('Item opening did not expose a request template',
+                                      kind='menu_item_template_timeout',retryable=True,recovery_required=True)
+            response = result.value
+    if isinstance(response, dict) and response.get('template') and response.get('restaurant_id'):
+        client._grubhub_api_templates = {**templates, response['restaurant_id']: response['template']}
+    return response
+
+
+def capture_api_options(client, tab, item, raw_dir=None):
+    try:
+        response = _read_response(client, tab, item)
+    except requests.RequestException as exc:
+        raise ApiCaptureError('Camoufox REST API read failed: ' + type(exc).__name__,
+                              kind='browser_transport_error',retryable=True,recovery_required=True) from exc
+    if not isinstance(response, dict) or response.get('status') != 200 or not isinstance(response.get('body'), str):
+        reason = response.get('error', 'Invalid browser response') if isinstance(response, dict) else 'Invalid browser response'
+        if not isinstance(response,dict):
+            raise ApiCaptureError(reason,kind='invalid_browser_response',retryable=True,recovery_required=True)
+        status=response.get('status')
+        transient=type(status) is int and (status in (408,429) or status>=500)
+        raise ApiCaptureError(reason,kind=response.get('error_kind','menu_item_http_error' if status else 'menu_item_api_error'),
+                              retryable=transient or response.get('retryable') is True,http_status=status)
+    body = response['body']
+    try:
+        payload = json.loads(body)
+    except ValueError as exc:
+        raise ApiCaptureError('Menu-item endpoint did not return JSON') from exc
+    artifact = None
+    if raw_dir is not None:
+        directory = Path(raw_dir) / 'grubhub-options-api'
+        directory.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        path = directory / f"{response['restaurant_id']}-{item['id']}-{digest[:16]}.json"
+        artifact = atomic_write(path, body.encode('utf-8'))
+    try:
+        result = normalize_api_options(payload, item['id'], response.get('restaurant_id'))
+    except (ValueError, TypeError) as exc:
+        raise ApiCaptureError('Invalid menu-item tree: ' + str(exc), artifact) from exc
+    result['configured_headline_price_text'] = item.get('price')
+    result['request_context'] = response.get('request_context')
+    if artifact:
+        result['raw_artifact'] = artifact
+    return result

@@ -1,41 +1,12 @@
 #!/usr/bin/env python3
-"""Resolve Clover's $0.00-placeholder prices using a scrape_clover_menu.py capture.
+"""Parse Clover captures while preserving structured options and stable IDs.
 
-Some items are listed at $0.00 because the real price is only set once a
-required modifier is chosen (e.g. a soup's Cup/Bowl/Quart size). For each
-such item, using its captured modifier groups:
+Flight captures verify their hashed browser snapshot, keep original descriptions
+and raw base prices, and label the minimum price derived from numeric selection
+rules. Unsupported or inconsistent evidence fails before replacing output.
 
-  - A required group (its rule badge says "N required", not "optional") is
-    the only kind that can establish a price - a customer isn't forced to
-    pick from an optional add-on group, so those are read but never used to
-    set the default price.
-  - If every option in a required group costs the same (e.g. picking a
-    flavor with no price difference), that shared price becomes the item's
-    price and every option name is listed in the description.
-  - Otherwise the *cheapest* option is folded into the item's price, and
-    the pricier options in that same group are listed in the description
-    with their price, so the data doesn't silently hide that an upgrade
-    exists.
-  - An item can have more than one required group (e.g. a combo with both a
-    side slot and a soup slot); each group's contribution is computed the
-    same way and summed.
-  - A required group naming more than one pick (e.g. "2 required") is
-    handled by summing that many of the cheapest options - this is a
-    reasonable extrapolation of the single-required-pick case above, but
-    it's never been exercised against a real "N>1 required" priced group on
-    this restaurant, so treat it as best-effort.
-
-A group's `<input>` elements are `type="radio"` when only one option can be
-selected and `type="checkbox"` when more than one can. The rule badge text
-should agree with that (e.g. "1 required" implies radio, "2 required"
-implies checkbox) - when it doesn't, this script can't safely tell what
-actually gets selected by default, so it records a review flag on the item
-instead of guessing.
-
-If an item is still $0.00 after checking every required group - either it
-had no required group at all, or every required group turned out to be
-free - it's left at $0.00 and flagged for manual review; that's the
-restaurant's own catalog data, not something inferable from the page.
+Legacy DOM captures remain readable through their original heuristic path.
+Its missing prices and empty modifier lists do not establish restaurant errors.
 """
 
 from __future__ import annotations
@@ -45,6 +16,10 @@ import json
 import re
 from pathlib import Path
 from typing import Any
+
+from clover_catalog import METHOD, SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS, CatalogError, money, normalize_catalog, prepare_capture
+from clover_capture_storage import read_clover_capture, read_json_artifact
+from menu_capture_storage import atomic_json
 
 PRICE_RE = re.compile(r"\$([\d,]+\.\d{2})")
 
@@ -119,13 +94,107 @@ def resolve_item_price(
     return base_price + total_addon, notes, flags
 
 
+def minimum_configuration(entry):
+    """Respect observed option capacities; leave unspecified unit quantities unknown."""
+    total = entry['price_cents']
+    if entry.get('price_type') == 'PER_UNIT':
+        return None, ['minimum price unknown: per-unit item quantity is not specified']
+    if 'option_groups' not in entry:
+        return None, ['minimum price unknown: option groups were omitted']
+    for group in entry['option_groups']:
+        # The observed UI hides empty/all-unavailable groups.
+        if not group['available']:continue
+        choices = [c['price_cents'] for c in group['options'] if c['available']]
+        if any(price < 0 for price in choices):
+            return None, ['minimum price unknown: negative-price choices require review']
+        needed = group['min_selections']
+        rules = group.get('quantity_rules')
+        cap = rules['maximum_per_option'] if rules else 1
+        if cap is None:
+            # A missing merchant capability cannot establish whether a cheaper
+            # choice may be repeated. A common price still has a unique floor.
+            if needed > len(choices) or (needed > 1 and len(set(choices)) > 1):
+                return None, ['minimum price unknown: modifier quantity capability is not established']
+            cap = 1
+        if needed > len(choices)*cap:
+            return None, ['minimum price unknown: required selections exceed available choices']
+        for price in sorted(choices):
+            quantity = min(needed, cap)
+            total += quantity*price
+            needed -= quantity
+            if not needed:break
+    return total, ['zero minimum price requires review'] if total == 0 else []
+
+
+def parse_structured_capture(capture):
+    if type(capture.get('schema_version')) is not int or capture['schema_version'] not in SUPPORTED_SCHEMA_VERSIONS:
+        raise CatalogError('Unsupported Clover capture schema')
+    if capture.get('capture_method') != METHOD or capture.get('inventory_complete') is not True:
+        raise CatalogError('Incomplete or unsupported Clover catalog capture')
+    include_options = capture.get('options_captured')
+    if type(include_options) is not bool:raise CatalogError('Invalid options capture flag')
+    entries = normalize_catalog(capture['catalog'], capture['merchant'], capture['menu_url'],
+                                include_options=include_options,schema_version=capture['schema_version'])
+    if entries != capture.get('items'):
+        raise CatalogError('Captured entries differ from the saved Clover catalog')
+    merchant = capture['merchant']
+    if capture['schema_version'] < SCHEMA_VERSION:
+        # Verify historical normalization above, then apply current semantics
+        # to parsed output without rewriting its raw capture or old proof.
+        if capture.get('raw_artifact'):
+            current = prepare_capture(read_json_artifact(capture['raw_artifact']),capture['source_url'],
+                                      include_options=include_options)
+            if current['catalog'] != capture['catalog']:raise CatalogError('Source catalog changed during parsing')
+            merchant, entries = current['merchant'], current['items']
+        else:
+            entries = normalize_catalog(capture['catalog'],merchant,capture['menu_url'],include_options=include_options)
+    sections = {}
+    for entry in entries:
+        minimum, flags = minimum_configuration(entry)
+        item = {'item_id':entry['item_id'], 'section_id':entry['section_id'],
+            'category_ids':entry['category_ids'], 'title':entry['name'],
+            'ingredients_or_description':entry['description'], 'available':entry['available'],
+            'currency':entry['currency'], 'base_price':entry['price'], 'base_price_cents':entry['price_cents'],
+            'price':money(minimum, entry['currency']) if minimum is not None else entry['price'],
+            'price_basis':'minimum_required_configuration' if minimum is not None else 'base_price',
+            'minimum_price':money(minimum, entry['currency']) if minimum is not None else None,
+            'minimum_price_cents':minimum}
+        if include_options:item['options'] = entry['option_groups']
+        if entry.get('price_type') == 'PER_UNIT':
+            item.update(price_basis='per_unit', price_type='PER_UNIT',
+                        unit_name=entry['unit_name'], unit_price_cents=entry['unit_price_cents'])
+        if flags:item['review_flags'] = flags
+        sections.setdefault(entry['section'], []).append(item)
+    return {'source':{'url':capture['menu_url'], 'requested_url':capture['source_url'],
+        'merchant':merchant, 'capture_method':METHOD,
+        'capture_schema_version':capture['schema_version'], 'normalization_schema_version':SCHEMA_VERSION,
+        'options_captured':include_options, 'options_scope':'flat_catalog',
+        'raw_artifact':capture.get('raw_artifact'),
+        'fulfillment':capture.get('fulfillment', {'mode':'unknown', 'verified':False})},
+        'menu_sections':[{'section':name, 'items':items} for name,items in sections.items()]}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("input", type=Path, help="Output of scrape_clover_menu.py")
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
 
-    capture = json.loads(args.input.read_text())
+    if args.input.resolve() == args.output.resolve():
+        parser.error('use a separate output path to preserve the raw capture')
+
+    capture = read_clover_capture(args.input)
+    if capture is None:raise FileNotFoundError(args.input)
+    if capture.get('capture_method') == METHOD:
+        output = parse_structured_capture(capture)
+        output['source']['response_path'] = str(args.input)
+        atomic_json(args.output, output)
+        count = sum(len(s['items']) for s in output['menu_sections'])
+        print(f'Wrote {args.output} ({len(output["menu_sections"])} sections, {count} item occurrences; '
+              f'structured options={capture["options_captured"]})')
+        return
+    if 'catalog' in capture or 'schema_version' in capture:
+        raise CatalogError('Unsupported Clover capture format')
     items = capture.get("items") or []
     modifiers = capture.get("modifiers") or {}
 

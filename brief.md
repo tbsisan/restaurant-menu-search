@@ -62,6 +62,8 @@ Potential stronger moat over time:
 
 ### Marketing ideas
 - **Status:** Open
+- Food influencers can say how much they love ordering on the app
+- Put local food influencer ratings on dishes they've tried and promote their channels on dish search results
 - downriver facebook and reddit communities
 - Audience/channel ideas: Southgate/Metro Detroit pickup customers, food explorers, price-sensitive diners, local restaurant groups, and social posts around specific dish cravings.
 - Messaging angles: find the exact dish nearby, avoid delivery-app markups, order from more restaurants than delivery apps cover, and discover local menu items hidden inside PDFs/images.
@@ -72,10 +74,25 @@ Potential stronger moat over time:
 - market to niche communities like spice-heads, give them a special "spice search" or spice explorer. For beer lovers give them beer histograms. Wild mushrooms/truffle. Also gluten-free, keto, halal. Calculate estimated macro nutrients. Happy hours & good values, eating challenges. Most kid options. Refreshers. See niche-food-communities.md and niche-food-community-marketing.md
 - When doing passes over all the restaurants ask if anything may be instagrammable (see instagrammable-food-moments.md and
 - Menu audits or health check (check for consistency / anomalies), also dish suggestions
+- Track evidence-backed menu errors and cleanup opportunities in `menu-quality/issues.json`. Use specific, verified findings as a useful introduction when marketing other services to restaurants. First example: Avenue American Bistro lists Buttermilk Ranch twice under Sauces on Toast, confirmed by user inspection. Keep suspected issues, confirmed observations, owner-confirmed errors, and outreach status distinct.
 - Restaurant intelligence / find the differentiator. Describe where the restaurant sits in niche
 - Cost per inch or sq. in.
 - try to get doordash related ratings off restaurant pages
 - i want to get menu intelligence for suggesting menu improvements
+
+### Tag lines
+- Search every local menu down to the single ingredient
+- Skip the %30 doordash tax. The pay more for everything appa
+- Zero commissions. 100% local community support.
+- what are you craving?
+- Find what you crave.
+- The dish-level search engine for local food
+- All nearby restaurants searched deep-menu technology
+- every menu indexed. Even offline "dark menus" are scanned for unparalleled options.
+- True pricing. No markups
+- Every restaurant (27% more than doordash) You're missing some good spots.
+- Cheaper prices (up to 30% cheaper than doordash)
+- Powerful natural-language search over menu ingredients, dietary restrictions, and more.
 
 ---
 

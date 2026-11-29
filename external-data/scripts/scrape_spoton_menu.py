@@ -1,399 +1,249 @@
 #!/usr/bin/env python3
-"""Scrape a SpotOn Order (order.spoton.com) menu via a running camofox-browser server.
-
-Companion to parse_spoton_menu.py, which already folds the "Picked For You"
-rollup into its real category by exact name - this script only produces
-that parser's expected raw input: {"result": [{section, name, description,
-price, is_sold_out}, ...]}.
-
-Confirmed live against Brickhouse
-(https://order.spoton.com/so-the-brickhouse-7742/wyandotte-mi/BL-6692-FF12-F424/pickup):
-117 items across 9 real categories plus a 6-item "Picked For You" rollup;
-"Brickhouse Burger" appeared identically (same name/description/price) in
-both "Picked For You" and its real category "Burgers & Handhelds".
-
-- No JSON-LD/embedded state - Chakra UI renders everything client-side, so
-  this is a DOM scrape like Clover/Square/Toast/Cash App.
-- Every item card is `[data-testid="menu-item-card"]` with a `role="button"`
-  and a full `aria-label` of "<name>, <description>, <price>" - not used for
-  parsing since the individual fields are also each their own element:
-  - Name: `[data-testid="menu-item-card-name"]` (inside an `h3`).
-  - Description: `[data-testid="menu-item-card-description"]`.
-  - Price: `[data-testid="menu-item-card-price"]`.
-- Items have no durable id anywhere in the card markup, only the full
-  aria-label text - same situation as AppFront, so the "Picked For You"
-  rollup (wrapped in a `[data-testid="menu-item-ai-suggested-items"]`
-  container, confirmed to be an AI-suggested/featured set, same duplicate-
-  category pattern as Uber Eats/DoorDash/Grubhub/AppFront) is folded into
-  its real category by exact name match in parse_spoton_menu.py instead of
-  by id. Known weak point: two differently-configured items sharing a name
-  would incorrectly merge - see that script's docstring.
-- Category headers (including "Picked For You" itself) are plain `h2`
-  elements, matched to each item card by nearest-preceding position in DOM
-  order (same interleaving pattern used for Toast/AppFront/Clover/Square).
-- The whole menu (117 items on the sampled restaurant) was already mounted
-  with no scrolling needed - confirmed the count doesn't change after
-  scrolling to the bottom - but this still does one scroll-and-recheck as a
-  cheap safety net in case a bigger menu elsewhere lazy-mounts.
-- Sold-out signal (unconfirmed live - no sold-out items on the sampled
-  restaurant): `aria-disabled="true"` is present directly on the item card
-  itself per SpotOn's own markup, so that's checked first, with the usual
-  "sold out"/"unavailable"/"86'd" textContent keyword search as a fallback
-  per external-data/menu-scraping/sold-out-detection-notes.md.
-- A "Cookie notice" modal (Chakra UI, a `chakra-modal__content` with a
-  "Dismiss" button) appeared once during exploration (a different SpotOn
-  restaurant than the one this script was validated against) but was not
-  reliably reproducible on repeat loads of either restaurant - this script
-  makes a short best-effort attempt to dismiss it and proceeds regardless
-  of whether one was found, same defensive pattern as Square's
-  close_known_modals.
-
-Requires the camofox-browser server already running (see the camofox-startup
-skill / `camofox server start`).
-"""
-
-from __future__ import annotations
-
+"""Verified SpotOn pickup catalogs with persistent, resumable detail batches."""
+from copy import deepcopy
+from datetime import datetime
 import argparse
-import json
-import random
-import sys
-import time
+import os
 from pathlib import Path
-from typing import Any
+import re
+import signal
+import uuid
 
 import requests
 
-EXTRACT_MENU_JS = r"""
-(function() {
-  const headers = Array.from(document.querySelectorAll('h2'));
-  const cards = Array.from(document.querySelectorAll('[data-testid="menu-item-card"]'));
-  const all = [
-    ...headers.map(function(h) { return { type: 'header', el: h, text: h.textContent.trim() }; }),
-    ...cards.map(function(c) { return { type: 'item', el: c }; }),
-  ];
-  all.sort(function(a, b) { return (a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1; });
-  let current = null;
-  const results = [];
-  for (const entry of all) {
-    if (entry.type === 'header') {
-      current = entry.text;
-      continue;
-    }
-    const card = entry.el;
-    const nameEl = card.querySelector('[data-testid="menu-item-card-name"]');
-    const descEl = card.querySelector('[data-testid="menu-item-card-description"]');
-    const priceEl = card.querySelector('[data-testid="menu-item-card-price"]');
-    const isSoldOut = card.getAttribute('aria-disabled') === 'true' || /sold out|unavailable|86'd/i.test(card.textContent);
-    results.push({
-      section: current,
-      name: nameEl ? nameEl.textContent.trim() : null,
-      description: descEl ? descEl.textContent.trim() : '',
-      price: priceEl ? priceEl.textContent.trim() : null,
-      is_sold_out: isSoldOut,
-    });
-  }
-  return JSON.stringify(results);
-})()
-""".strip()
-
-ITEM_COUNT_JS = 'document.querySelectorAll(\'[data-testid="menu-item-card"]\').length'
-
-# --- Virtualized-list collection (2026-08 SpotOn layout) -------------------
-#
-# SpotOn moved to a Tamagui build where:
-#   * the menu scrolls inside a container div, not the window, so
-#     `window.scrollTo(0, document.body.scrollHeight)` is a no-op;
-#   * that list is virtualized - cards unmount as they leave the viewport, so a
-#     single querySelectorAll only ever sees ~23-44 of them;
-#   * the old `menu-item-card-name/-description/-price` testids are gone. Only
-#     `menu-item-card` and an inner `price` survive, and class names are
-#     content-hashed, so name/description come from the card's text lines.
-#   * section headings are no longer `h2` and are not present as text nodes
-#     inside the scroller at all - the visible section names belong to nav
-#     buttons. Section attribution is therefore NOT recovered by this path.
-#
-# Cards are accumulated across scroll steps into a page-level map, keyed by
-# name+price, exactly like the DoorDash virtualized grid.
-FIND_SCROLLER_JS = r"""
-(function() {
-  var best = null;
-  Array.from(document.querySelectorAll('*')).forEach(function(el) {
-    if (el.scrollHeight > el.clientHeight + 50 && el.clientHeight > 200) {
-      if (!best || el.scrollHeight > best.scrollHeight) { best = el; }
-    }
-  });
-  window.__spotonScroller = best;
-  window.__spotonItems = {};
-  if (!best) { return JSON.stringify({found: false}); }
-  return JSON.stringify({found: true, scroll_height: best.scrollHeight, client_height: best.clientHeight});
-})()
-""".strip()
-
-COLLECT_STEP_JS = r"""
-(function() {
-  if (!window.__spotonItems) { return JSON.stringify({error: 'collection_state_not_initialized'}); }
-  var cards = Array.from(document.querySelectorAll('[data-testid="menu-item-card"]'));
-  cards.forEach(function(card) {
-    // Prefer the legacy testids when a restaurant is still on the old layout.
-    var nameEl = card.querySelector('[data-testid="menu-item-card-name"]');
-    var descEl = card.querySelector('[data-testid="menu-item-card-description"]');
-    var priceEl = card.querySelector('[data-testid="menu-item-card-price"]')
-               || card.querySelector('[data-testid="price"]');
-    var name = nameEl ? nameEl.textContent.trim() : null;
-    var description = descEl ? descEl.textContent.trim() : '';
-    var price = priceEl ? priceEl.textContent.trim() : null;
-    if (!name) {
-      // New layout: the card's text lines are [name, description?, price].
-      var lines = (card.innerText || '').split('\n')
-        .map(function(s) { return s.trim(); })
-        .filter(Boolean);
-      var priceLines = lines.filter(function(s) { return /^\$?\d+(\.\d{2})?\+?$/.test(s); });
-      var textLines = lines.filter(function(s) { return priceLines.indexOf(s) === -1; });
-      name = textLines.length ? textLines[0] : null;
-      description = textLines.length > 1 ? textLines.slice(1).join(' ') : '';
-      if (!price && priceLines.length) { price = priceLines[priceLines.length - 1]; }
-    }
-    if (!name) { return; }
-    var soldOut = card.getAttribute('aria-disabled') === 'true'
-      || /sold out|unavailable|86'd/i.test(card.textContent || '');
-    var key = name + '||' + (price || '');
-    if (!window.__spotonItems[key]) {
-      window.__spotonItems[key] = {
-        section: null, name: name, description: description,
-        price: price, is_sold_out: soldOut,
-      };
-    }
-  });
-  return JSON.stringify({
-    total: Object.keys(window.__spotonItems).length,
-    mounted: cards.length,
-  });
-})()
-""".strip()
-
-SCROLL_STEP_JS = r"""
-(function() {
-  var s = window.__spotonScroller;
-  if (!s) { return JSON.stringify({error: 'no_scroller'}); }
-  s.scrollTop += %d;
-  return JSON.stringify({
-    top: Math.round(s.scrollTop),
-    height: s.scrollHeight,
-    client: s.clientHeight,
-    at_bottom: s.scrollTop + s.clientHeight >= s.scrollHeight - 4,
-  });
-})()
-""".strip()
-
-COLLECTED_JS = "JSON.stringify(Object.values(window.__spotonItems || {}))"
+from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
+from menu_browser_interactions import InteractionError
+from menu_capture_control import Pacing, run_capture
+from menu_capture_storage import atomic_json, atomic_write, capture_lock, CheckpointError, CaptureLockedError
+from scrape_network_policy import require_capture_proxy
+from spoton_contract import SpotOnContractError, require_supported, native_id, canonical_url, catalog_task
+from spoton_data import parse_catalog, parse_item_detail, CURRENT_INTERPRETATION_VERSION
+from spoton_browser import SpotOnBrowser, SpotOnBrowserError, SpotOnRequestError
+from spoton_capture_storage import (now, artifact, read, load_work, validate_setup, validate_packet,
+                                    descriptor, validate_capture)
+import spoton_observation_history as observations
+import spoton_lifecycle as lifecycle
 
 
-class CamofoxClient:
-    def __init__(self, server: str, user_id: str) -> None:
-        self.server = server.rstrip("/")
-        self.user_id = user_id
+def classify(error, phase):
+    value={'outcome':'failure','retryable':False,'recovery_required':False,'phase':phase,'error_type':type(error).__name__}
+    if isinstance(error,ProxyVerificationError):value['kind']='proxy_verification_error'
+    elif isinstance(error,SpotOnRequestError):
+        value.update(kind='source_transport_error',http_status=error.status,
+                     retryable=phase.endswith('_get') and (error.status==0 or 500<=error.status<600))
+        if error.status in (401,403):value['kind']='source_access_denied'
+        if error.status==429:value['kind']='source_rate_limited'
+    elif isinstance(error,requests.RequestException):
+        status=error.response.status_code if error.response is not None else None
+        value.update(kind='browser_transport_error',http_status=status,
+                     retryable=phase.endswith('_get') and (status is None or 500<=status<600))
+        if status==429:value.update(kind='browser_capacity_or_rate_limit',retryable=False)
+    elif isinstance(error,InteractionError):
+        value['kind']='interaction_unverified'
+        if isinstance(error.__cause__,requests.HTTPError) and error.__cause__.response is not None:
+            value['native_http_status']=error.__cause__.response.status_code
+    elif isinstance(error,SpotOnContractError):
+        code=error.code;value['reason']=code
+        value['kind']=('route_configuration_error' if code.startswith('proxy_configuration') else
+            'proxy_verification_error' if code=='proxy_egress_unverified' else
+            'backend_unavailable' if code=='official_backend_unavailable' else
+            'browser_access_denied' if code=='browser_access_blocked' else
+            'ordering_unavailable' if code=='ordering_unavailable' else
+            'stale_evidence' if code in ('detail_receipt_stale','inventory_evidence_stale') else
+            'inventory_changed' if code in ('inventory_changed_during_capture','catalog_detail_mismatch') else
+            'fulfillment_unverified' if any(t in code for t in ('pickup','schedule','fulfillment','context_mismatch','context_changed')) else
+            'unsupported_menu_structure' if code.startswith('unsupported_') else 'data_rejected')
+    elif isinstance(error,(CheckpointError,CaptureLockedError,OSError)):value['kind']='local_storage_error'
+    elif isinstance(error,KeyboardInterrupt):value['kind']='interrupted'
+    else:value['kind']='worker_error'
+    if getattr(error,'reference',None):value['artifact']=error.reference
+    return value
 
-    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        resp = requests.post(f"{self.server}{path}", json={"userId": self.user_id, **body}, timeout=30)
-        resp.raise_for_status()
-        return resp.json()
 
-    def health(self) -> bool:
-        try:
-            return requests.get(f"{self.server}/health", timeout=5).ok
-        except requests.RequestException:
-            return False
+def pickup_path(value):
+    path=Path(value)
+    if path.parent.name=='delivery':raise SpotOnContractError('unsupported_order_mode')
+    return path if path.parent.name=='pickup' else path.parent/'pickup'/path.name
 
-    def open_tab(self, url: str, lat: float, lon: float, timezone_id: str) -> str:
-        resp = requests.post(
-            f"{self.server}/tabs",
-            json={
-                "userId": self.user_id,
-                "sessionKey": "default",
-                "url": url,
-                "locale": "en-US",
-                "timezoneId": timezone_id,
-                "geolocation": {"latitude": lat, "longitude": lon},
-            },
-            timeout=30,
-        )
-        resp.raise_for_status()
-        return resp.json()["tabId"]
 
-    def wait(self, tab_id: str, timeout_ms: int = 15000) -> None:
-        self._post(f"/tabs/{tab_id}/wait", {"timeout": timeout_ms})
-
-    def evaluate(self, tab_id: str, expression: str) -> Any:
-        data = self._post(f"/tabs/{tab_id}/evaluate", {"expression": expression})
-        result = data.get("result")
-        if isinstance(result, str):
+def scrape(args,client=None,*,browser_class=SpotOnBrowser):
+    require_supported(order_mode=args.order_mode);canonical_url(args.url)
+    output=pickup_path(args.output)
+    if args.item_location_id is not None:native_id(args.item_location_id)
+    if args.expected_merchant_id is not None:canonical_url('https://order.spoton.com/'+args.expected_merchant_id)
+    if args.expected_location_id is not None:native_id(args.expected_location_id)
+    if args.pickup_at not in (None,'asap') and datetime.fromisoformat(args.pickup_at).utcoffset() is None:
+        raise ValueError('Pickup timestamp requires an offset')
+    if type(args.max_request_attempts) is not int or args.max_request_attempts<1:raise ValueError('Attempts must be positive')
+    lifecycle.validate_age(args.max_age_hours)
+    lifecycle.validate_policy(args.mean_per_category,args.per_category,args.sample_seed)
+    if type(args.detail_limit) is not int or args.detail_limit<0:raise ValueError('Detail limit must be nonnegative')
+    run_id=args.run_id or uuid.uuid4().hex
+    if not isinstance(run_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]+',run_id):raise ValueError('Invalid run ID')
+    pacing=Pacing({'request':args.request_delay,'retry':args.retry_delay});pacing.draw('request');pacing.draw('retry')
+    checkpoint=Path(str(output)+'.checkpoint.json');attempts=Path(str(output)+'.attempts.json')
+    report={'schema_version':1,'platform':'spoton','run_id':run_id,'source_url':canonical_url(args.url),
+            'requested_url':args.url,'order_mode':'pickup','started_at':now(),'status':'running','complete':False}
+    work=browser=tab=current=proof=None;phase='checkpoint'
+    opened=cleanup_attempted=verified=False;last_sources=[];evidence={}
+    with capture_lock(str(output)+'.lock'):
+        def save(label,value):return artifact(output,label,value,run_id)
+        def persist():
+            if work is not None:
+                work['last_attempt']=deepcopy(report);work['current_evidence']=deepcopy(evidence);atomic_json(checkpoint,work)
+            atomic_json(attempts,report)
+        def stage(name,operation,*,retry=False,reference=None):
+            nonlocal phase
+            phase=name;row={'run_id':run_id,'phase':name,'status':'running','attempts':[]}
+            work['stages'].append(row);report['current_phase']=name;persist()
+            if args.verbose:print({'phase':name},flush=True)
+            def attempt():
+                try:return {'value':operation(),'diagnostic':{'outcome':'success','retryable':False}}
+                except (SpotOnContractError,requests.RequestException,ProxyVerificationError,InteractionError) as error:
+                    if reference is not None and getattr(error,'reference',None)is None:error.reference=reference
+                    diagnostic=classify(error,name);diagnostic['recovery_required']=bool(retry and diagnostic['retryable'])
+                    return {'error':error,'diagnostic':diagnostic}
+            def record(packet,diagnostics):
+                row.update(attempts=diagnostics,status='success' if 'value'in packet else 'retrying' if diagnostics[-1]['retry_planned'] else 'failed');persist()
+            result=run_capture(attempt,lambda p:p['diagnostic'],record,
+                max_attempts=args.max_request_attempts if retry else 1,pacing=pacing,
+                recover=lambda _:bool(browser.checked_state()) if browser else False)
+            row['stop_reason']=result.stop_reason
+            if 'error'in result.value:raise result.value['error']
+            persist();return result.value['value']
+        def cleanup():
+            nonlocal cleanup_attempted
+            cleanup_attempted=True
             try:
-                return json.loads(result)
-            except json.JSONDecodeError:
-                return result
-        return result
-
-    def click(self, tab_id: str, selector: str) -> bool:
+                if tab is not None:client.close_tab(tab,strict=True)
+            finally:
+                if client is not None and args.user is None and opened:client.close_session(strict=tab is not None)
         try:
-            self._post(f"/tabs/{tab_id}/click", {"selector": selector})
-            return True
-        except requests.RequestException:
-            return False
-
-    def wait_for_selector(self, tab_id: str, selector: str, timeout_ms: int = 3000, poll_ms: int = 300) -> bool:
-        deadline = time.monotonic() + timeout_ms / 1000
-        check_js = f"!!document.querySelector({json.dumps(selector)})"
-        while time.monotonic() < deadline:
-            if self.evaluate(tab_id, check_js):
-                return True
-            time.sleep(poll_ms / 1000)
-        return False
-
-    def screenshot(self, tab_id: str) -> bytes | None:
-        resp = requests.get(f"{self.server}/tabs/{tab_id}/screenshot", params={"userId": self.user_id}, timeout=30)
-        resp.raise_for_status()
-        return resp.content or None
-
-    def close_tab(self, tab_id: str) -> None:
-        try:
-            requests.delete(f"{self.server}/tabs/{tab_id}", params={"userId": self.user_id}, timeout=10)
-        except requests.RequestException:
-            pass
-
-    def close_session(self) -> None:
-        try:
-            requests.delete(f"{self.server}/sessions/{self.user_id}", timeout=10)
-        except requests.RequestException:
-            pass
-
-
-def close_known_modals(client: CamofoxClient, tab_id: str) -> bool:
-    """Best-effort dismissal of the Chakra UI "Cookie notice" modal - not
-    reliably reproducible during exploration, so this doesn't block the
-    scrape if the modal never shows up."""
-    if not client.wait_for_selector(tab_id, ".chakra-modal__content", timeout_ms=3000):
-        return False
-    time.sleep(0.6)
-    return client.click(tab_id, 'text="Dismiss" >> visible=true')
-
-
-def scroll_once(client: CamofoxClient, tab_id: str) -> int:
-    before = client.evaluate(tab_id, ITEM_COUNT_JS) or 0
-    client.evaluate(tab_id, "window.scrollTo(0, document.body.scrollHeight); null")
-    time.sleep(1.0)
-    after = client.evaluate(tab_id, ITEM_COUNT_JS) or 0
-    if after > before:
-        print(f"  note: item count grew after scroll ({before} -> {after}); menu may lazy-load more than a single scroll captures", file=sys.stderr)
-    return after
-
-
-def collect_items(
-    client: CamofoxClient, tab_id: str, max_scrolls: int = 60
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Scroll the virtualized menu container end to end, accumulating cards.
-
-    Returns the collected items plus a record of how collection ended, so an
-    artifact can state whether the menu was exhausted or the scroll cap was hit
-    rather than silently reporting a partial menu as complete.
-    """
-    found = client.evaluate(tab_id, FIND_SCROLLER_JS) or {}
-    if not isinstance(found, dict) or not found.get("found"):
-        # Older SpotOn layout: the window itself scrolls.
-        client.evaluate(tab_id, "window.scrollTo(0, document.body.scrollHeight); null")
-        time.sleep(1.0)
-        entries = client.evaluate(tab_id, EXTRACT_MENU_JS) or []
-        return entries, {"mode": "window_scroll_legacy", "stop_reason": "single_scroll"}
-
-    stable = 0
-    last_total = 0
-    stop_reason = "scroll_limit_reached"
-    steps = 0
-    for steps in range(1, max_scrolls + 1):
-        step = client.evaluate(tab_id, COLLECT_STEP_JS) or {}
-        if not isinstance(step, dict) or not isinstance(step.get("total"), int):
-            stop_reason = "collection_step_invalid"
-            break
-        total = step["total"]
-        pos = client.evaluate(tab_id, SCROLL_STEP_JS % 900) or {}
-        if not isinstance(pos, dict) or pos.get("error"):
-            stop_reason = "scroll_state_unavailable"
-            break
-        time.sleep(random.uniform(0.25, 0.55))
-        if total == last_total:
-            stable += 1
-            if stable >= 3 and pos.get("at_bottom"):
-                stop_reason = "bottom_stable"
-                break
-        else:
-            stable = 0
-        last_total = total
-    client.evaluate(tab_id, COLLECT_STEP_JS)
-    entries = client.evaluate(tab_id, COLLECTED_JS) or []
-    if not isinstance(entries, list):
-        entries = []
-        stop_reason = "collected_items_unavailable"
-    return entries, {
-        "mode": "container_scroll",
-        "stop_reason": stop_reason,
-        "scroll_steps": steps,
-        "max_scrolls": max_scrolls,
-        "sections_recovered": False,
-    }
+            work=load_work(output,args.url)
+            if any(s.get('run_id')==run_id for s in work['stages']):raise SpotOnContractError('run_id_reuse')
+            work.update(run_id=run_id,status='running',workflow_version=2,max_age_hours=args.max_age_hours);persist()
+            client=client or CamoufoxRestClient(args.server,args.user or 'spoton-'+run_id,geo_mode=args.geo_mode)
+            def preflight():
+                try:require_capture_proxy(client.proxy,'SpotOn website capture')
+                except RuntimeError:raise SpotOnBrowserError('proxy_configuration_required') from None
+                if args.proxy_kind not in ('static','datacenter'):raise SpotOnBrowserError('proxy_configuration_datacenter_required')
+                if not client.health():raise SpotOnBrowserError('official_backend_unavailable')
+                return save('backend',{'backend':'official-camoufox','verified':True,'verified_at':now()})
+            evidence['backend']=stage('backend',preflight)
+            opened=True;tab=stage('open',lambda:client.open_tab(args.url,args.latitude,args.longitude,args.timezone))
+            if client.route_verified is not True or not isinstance(client.egress_evidence,dict):raise SpotOnBrowserError('proxy_egress_unverified')
+            evidence['egress']=save('egress',client.egress_evidence)
+            browser=browser_class(client,tab,save,pacing,source_url=args.url,expected_identity=work.get('identity'))
+            proof=stage('fulfillment',lambda:browser.prepare_pickup(args.pickup_at))
+            def expected_identity():
+                if any(expected is not None and proof['identity'][key]!=expected for key,expected in (
+                    ('merchant_id',args.expected_merchant_id),('location_id',args.expected_location_id))):
+                    raise SpotOnBrowserError('target_identity_mismatch')
+            stage('target_identity',expected_identity)
+            evidence['setup']=save('fulfillment',proof);stage('fulfillment_validation',lambda:validate_setup(evidence['setup'],run_id),reference=evidence['setup'])
+            verified=True;work.update(identity=proof['identity'],context=proof['context'],source_url=proof['identity']['source_url'])
+            report['source_url']=work['source_url'];persist()
+            ct=catalog_task(proof['context']);pointers={}
+            def discover(label):
+                nonlocal current,last_sources
+                packet,ref=stage(label+'_catalog_get',lambda:browser.get(ct,label+'-catalog'),retry=True)
+                evidence[label+'_catalog']=ref
+                stage(label+'_catalog_context',lambda:validate_packet(ref,ct,proof,run_id),reference=ref)
+                bootstrap=read(proof['bootstrap'],run_id)
+                current=stage(label+'_catalog_parse',lambda:parse_catalog(packet['body'],proof['location'],proof['context'],
+                    request_url=packet['requested_url'],recommendations=bootstrap['recommendations'],interpretation_version=CURRENT_INTERPRETATION_VERSION),reference=ref)
+                last_sources=[ref]
+                pointer=observations.record(output,proof['identity'],proof['context'],current,[ref],run_id=run_id,
+                    phase=label,started_at=packet['started_at'],finished_at=packet['finished_at'],verified=True)
+                pointers[label]=pointer;work.setdefault('observations',{})[label]=pointer;persist()
+                return current
+            initial=discover('initial')
+            work['inventory']=save('inventory-binding',{'kind':'verified_inventory','workflow_version':2,
+                'evidence':deepcopy(evidence),'observation':pointers['initial'],'started_at':report['started_at'],'max_age_hours':args.max_age_hours,
+                'interpretation_version':CURRENT_INTERPRETATION_VERSION})
+            current_inventory=stage('inventory_validation',lambda:lifecycle.inventory(work['inventory']))
+            results,rejected=stage('receipt_scan',lambda:lifecycle.scan(work,current_inventory,max_age_hours=args.max_age_hours,clock=lifecycle.instant(now())))
+            work['reuse_rejections']=rejected;work['baseline_keys']=sorted(lifecycle.successful(results));persist()
+            plan=stage('batch_selection',lambda:lifecycle.select(work,current_inventory,results,requested=args.item_location_id,
+                mean=args.mean_per_category,count=args.per_category,seed=args.sample_seed,clock=lifecycle.instant(now())))
+            report['progress']=lifecycle.progress(current_inventory,work['selection'],results,baseline=work['baseline_keys'],usable=False)
+            # The whole selection is durable before a limit, request or interruption.
+            persist();completed_requests=0;report['saved_details']=0
+            for key in plan['pending_keys']:
+                if args.detail_limit and completed_requests>=args.detail_limit:break
+                target,task=current_inventory['tasks'][key]
+                report['current_task_key']=key;persist()
+                packet,detail_ref=stage('item_detail_get',lambda:browser.get(task,'item-detail'),retry=True)
+                stage('item_detail_context',lambda:validate_packet(detail_ref,task,proof,run_id),reference=detail_ref)
+                parsed=stage('item_detail_parse',lambda:parse_item_detail(packet['body'],initial,target['item_location_id'],request_url=packet['requested_url']),reference=detail_ref)
+                receipt,supported=descriptor(task,proof['context'],packet,detail_ref,parsed['coverage'],run_id)
+                work['units'][key]={'run_id':run_id,'status':'success' if supported else 'partial','packet':detail_ref,
+                    'receipt':receipt,'inventory':work['inventory'],'max_age_hours':args.max_age_hours}
+                completed_requests+=1;report['saved_details']+=int(supported);persist()
+                results[key]=lifecycle.reusable(work['units'][key],current_inventory,max_age_hours=args.max_age_hours,clock=lifecycle.instant(now()),
+                    cache={work['inventory']['sha256']:current_inventory})
+                report['progress']=lifecycle.progress(current_inventory,work['selection'],results,baseline=work['baseline_keys'],usable=False);persist()
+            final=discover('final')
+            if observations.signature(initial)!=observations.signature(final):raise SpotOnBrowserError('inventory_changed_during_capture')
+            stage('cleanup',cleanup)
+            run={'run_id':run_id,'started_at':report['started_at'],'finished_at':now(),'status':'success',
+                 'backend':'official-camoufox','proxy_verified':True,'cleanup_verified':True}
+            results,rejected=lifecycle.scan(work,current_inventory,max_age_hours=args.max_age_hours,clock=lifecycle.instant(run['finished_at']))
+            work['reuse_rejections']=rejected
+            result=lifecycle.publication(current_inventory,run,evidence,pointers,work['selection'],results,args.max_age_hours)
+            stage('capture_validation',lambda:validate_capture(result,run_id=run_id))
+            reference=save('capture',result);atomic_json(output,result)
+            work['captures'].append(reference);work['status']=result['status']
+            report.update(status=result['status'],complete=result['complete'],finished_at=now(),capture=reference,progress=result['completion'],
+                          stop_reason='menu_complete' if result['complete'] else 'batch_complete' if result['completion']['batch_complete'] else 'batch_pending')
+            persist();validate_capture(result,output=output);return result
+        except BaseException as error:
+            report.update(status='interrupted' if isinstance(error,KeyboardInterrupt) else 'failed',diagnostic=classify(error,phase),finished_at=now(),complete=False)
+            if work is not None:work['status']=report['status']
+            if browser is not None and browser.identity is not None:
+                try:
+                    pointer=observations.record(output,browser.identity,browser.context,current,last_sources,run_id=run_id,phase='incomplete',
+                        started_at=report['started_at'],finished_at=now(),verified=verified)
+                    work.setdefault('observations',{})['incomplete']=pointer
+                except Exception as failed:report['observation_error_type']=type(failed).__name__
+            if tab is not None and not cleanup_attempted:
+                try:
+                    save('failed-state',browser.state()if browser else {})
+                    report['failure_screenshot']=atomic_write(output.parent/(output.stem+'-raw')/('failure-'+run_id+'.png'),client.screenshot(tab))
+                except Exception as failed:report['failure_evidence_error_type']=type(failed).__name__
+            persist();raise
+        finally:
+            if not cleanup_attempted:
+                try:cleanup()
+                except BaseException as failed:
+                    report['cleanup_error_type']=type(failed).__name__;persist()
 
 
-def scrape(args: argparse.Namespace) -> None:
-    client = CamofoxClient(args.server, args.user)
-    if not client.health():
-        print(f"camofox-browser server not reachable at {args.server}. Start it first (camofox-startup skill).", file=sys.stderr)
-        sys.exit(2)
+def parser():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('url');p.add_argument('output',type=Path)
+    p.add_argument('--order-mode',default='pickup');p.add_argument('--pickup-at');p.add_argument('--item-location-id')
+    p.add_argument('--expected-merchant-id');p.add_argument('--expected-location-id')
+    sampling=p.add_mutually_exclusive_group()
+    sampling.add_argument('--mean-per-category',type=float);sampling.add_argument('--per-category',type=int)
+    p.add_argument('--sample-seed',type=int);p.add_argument('--detail-limit',type=int,default=0)
+    p.add_argument('--max-age-hours',type=float,default=lifecycle.DEFAULT_MAX_AGE_HOURS)
+    p.add_argument('--run-id');p.add_argument('--user');p.add_argument('--server',default='http://localhost:9377')
+    p.add_argument('--proxy-kind',default=os.environ.get('CAMOUFOX_PROXY_KIND',os.environ.get('CAMOFOX_PROXY_KIND')))
+    p.add_argument('--geo-mode',default=os.environ.get('CAMOUFOX_PROXY_GEO_MODE','proxy-locked'))
+    p.add_argument('--latitude',type=float,default=42.214);p.add_argument('--longitude',type=float,default=-83.15);p.add_argument('--timezone',default='America/Detroit')
+    p.add_argument('--request-delay',nargs=2,type=float,default=(1.,2.));p.add_argument('--retry-delay',nargs=2,type=float,default=(3.,6.))
+    p.add_argument('--max-request-attempts',type=int,default=2);p.add_argument('--verbose',action='store_true')
+    return p
 
-    tab_id = client.open_tab(args.url, args.latitude, args.longitude, args.timezone)
+
+def main():
+    def interrupted(*_):raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM,interrupted);args=parser().parse_args()
     try:
-        client.wait(tab_id, timeout_ms=15000)
-        time.sleep(2)  # let the SPA finish its initial render pass
-        close_known_modals(client, tab_id)
-
-        entries, collection = collect_items(client, tab_id, max_scrolls=args.max_scrolls)
-        item_count = len(entries)
-        final_url = client.evaluate(tab_id, "location.href")
-    finally:
-        client.close_tab(tab_id)
-        client.close_session()
-
-    # This scraper is card-level only: it never opens an item's configuration
-    # view, so no modifier data is collected. Stating that explicitly keeps the
-    # artifact honest for a consumer comparing providers - "not captured" must
-    # not read as "this menu has no options".
-    output = {
-        "source_url": args.url,
-        "final_url": final_url,
-        "options_captured": False,
-        "collection": collection,
-        "result": entries,
-    }
-    args.output.write_text(json.dumps(output, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    section_count = len({e["section"] for e in entries if e.get("section")})
-    sold_out_count = sum(1 for e in entries if e.get("is_sold_out"))
-    note = "" if collection.get("sections_recovered", True) else "; SECTIONS NOT RECOVERED"
-    print(f"Wrote {args.output} ({section_count} sections, {item_count} items, "
-          f"{sold_out_count} sold out; collection {collection.get('stop_reason')}{note})")
+        result=scrape(args);print({'status':result['status'],'items':len(result['result']),'completion':result['completion']});return 0
+    except KeyboardInterrupt:return 130
+    except Exception as error:print(classify(error,'worker'));return 1
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("url", help="SpotOn Order restaurant page, e.g. https://order.spoton.com/<slug>/pickup")
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--latitude", type=float, default=42.197513)
-    parser.add_argument("--longitude", type=float, default=-83.269677)
-    parser.add_argument("--timezone", default="America/Detroit")
-    parser.add_argument("--server", default="http://localhost:9377")
-    parser.add_argument("--user", default="spoton-scraper", help="camofox-browser profile id")
-    parser.add_argument("--max-scrolls", type=int, default=60,
-                        help="cap on scroll steps through the virtualized menu container")
-    args = parser.parse_args()
-    scrape(args)
-
-
-if __name__ == "__main__":
-    main()
+if __name__=='__main__':raise SystemExit(main())

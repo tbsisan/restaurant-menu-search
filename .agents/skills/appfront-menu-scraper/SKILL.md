@@ -1,91 +1,90 @@
 ---
 name: appfront-menu-scraper
-description: NOT YET IMPLEMENTED. Detection signature and navigation notes for restaurants using AppFront-powered online ordering (e.g. order.middleeats.com), so a future menu-discovery pass can recognize an AppFront site and dispatch a real appfront-menu-scraper (and appfront-reviews-scraper, once reviews are investigated). Read this before building either.
+description: Capture the observed AppFront Gatsby ordering family with official headed Camoufox, branch/POS/serving identity, native pickup scheduling, structured item configuration and separate offers. Use for AppFront/custom-domain detection, saved-source parsing and explicitly bounded pickup validation; completeness remains gated by inventory and evidence.
 ---
 
-# AppFront Menu Scraper (notes only, not built yet)
+# AppFront Gatsby pickup scraper
 
-## Why this exists
+Read `external-data/menu-scraping/appfront-build-plan-20261117.md` and its current
+inventory reconciliation before changing behavior. Source support is the observed
+Savvy Sliders and Middle Eats Gatsby family; other schemas fail explicitly. Delivery and coupon
+redemption are unsupported. No cart mutation, login, address or payment is needed.
 
-Menu discovery needs to recognize when a restaurant's ordering site is
-running on AppFront so it can dispatch the right scraper, the same way it
-would recognize DoorDash/Grubhub/Uber Eats/Toast/Square/Cash App links.
-AppFront is white-labeled per business onto the restaurant's own domain
-(e.g. `order.middleeats.com`), not a shared domain like `doordash.com`, so
-domain-pattern matching alone won't catch it. This doc exists so that
-detection heuristic isn't rediscovered from scratch later, and so the actual
-scraper skill has a head start on navigation and item markup once it's built.
+Use `external-data/scripts/scrape_appfront_menu.py` and the opt-in
+`orchestrate_appfront_harvests.py` / central `--providers appfront` adapter. The
+legacy card-only/fork scripts are archived under `external-data/scripts/legacy`;
+production entry points never launch the retired service.
 
-Confirmed against `https://order.middleeats.com/a` (Middle Eats).
+## Runtime and evidence
 
-## Detecting an AppFront site
+Read `~/.codex/skills/official-camoufox/SKILL.md` and
+`~/Projects/camoufox-rest/README.md`. Require official headed backend,
+`humanize=True`, a fresh owned service profile and verified datacenter browser
+egress before storefront navigation. Full captures cannot use direct/home or
+residential fallback. Coordinate service slots; never touch the user's sessions.
+Close both owned tab and session. Shared scheduler owns route/profile selection.
 
-Either signal below is reliable and doesn't depend on the restaurant's
-custom domain:
+The single-item worker requires storefront URL, branch ID and explicit item ID.
+Prefer branch name/address expectations. Same-day exact scheduled pickup requires
+an enabled native option, matching native date and accepted mode/time bookends.
+Native ASAP is supported when present. Other dates remain unsupported. Unaccepted
+or closed selection stays preview; Gatsby query arguments do not prove acceptance.
+Actual availability and requested pickup time are independent facts.
 
-1. A `<meta>` tag whose `content` contains `.appfront.app`, e.g.
-   `<meta property="og:url" content="https://middleeats.appfront.app/">`.
-   This is present even though the page is served from the custom domain.
-2. A footer "Powered by" badge: `<a href="https://appfront.ai/?src=pwrdby">`
-   wrapping a `[class*="PoweredBy"]` element with an AppFront logo SVG (no
-   accessible text on the SVG itself, so match the link href, not visible
-   text).
+Each source response has a content-addressed body and run-bound receipt with its
+original acquisition window and native context. Initial/final catalog reads must
+agree. Checkpoints and shared compact history preserve failures and source age;
+replay never renews freshness. The latest attempt controls scheduler acceptance.
 
-Don't rely on the `index-module--*--<hash>` CSS module class names for
-detection or scraping selectors beyond a single confirmed session - they're
-webpack content hashes and may not be stable across AppFront deployments.
+## Source and pricing semantics
 
-## Navigation to the actual menu
+`/shared-data.json` establishes branch/business/POS/serving identity. Gatsby order
+catalogs are business supersets. `/page-data/order/items/<itemId>/page-data.json`
+returns a whole configuration, including serving-size relationships. Empty catalog
+option arrays never establish optionless details. JSON-LD is identity metadata.
 
-Google results for an AppFront restaurant did not surface a direct menu
-link. The homepage requires a multi-step flow to reach a specific location's
-menu - and a location must be picked because a business can have several
-branches:
+Select pickup serving-option ID and menu-size ID. Exact matching branch
+`posInnerMenuSpecificPrices` precedes generic serving-size/choice prices.
+`item.price` is evidence only. Keep zero base prices separate from priced required
+Fries/Wings modifiers. Join option IDs within each group occurrence; retain parent
+IDs, conditional groups, defaults and all raw limit fields. Max `-1` is unresolved,
+unless an exact source/native fingerprint resolves the tested rule; raw fields
+stay intact. Nonempty toppings, sequence, portion and quantity pricing require
+source/native evidence and otherwise block affected detail success.
 
-1. Homepage → click "Start New Order" → navigates to `/serving-options/`.
-2. Click "Pickup" (or "Delivery") → navigates to
-   `/find-location/?servingOptionType=pickup`.
-3. This page lists every branch sorted by distance from the browser's
-   geolocation, as plain `<a href="/order/?branchId=<id>&branchName=<name>&servingOptionType=pickup">`
-   links - no need to click each one, just read the `href` list directly and
-   pick (or iterate) the branch(es) you want by `branchName`.
-4. Load that `/order/?branchId=...` URL directly for the target branch's
-   menu. It's a normal navigable URL, not a modal/SPA state that requires
-   replaying the click sequence every time - once you know the `branchId`,
-   you can jump straight there on future scrapes.
+## Inventory, offers and identity
 
-## Menu page structure (confirmed on the Southgate branch)
+Preserve ordinary products, hidden/linkable products, offer definitions and
+popularity memberships separately. Riverview baseline: 47 ordinary + 29 hidden
+branch products, 8 displayed offers, 5 Best Seller repeats. Fourteen branch offer
+candidates do not mean fourteen currently displayed offers. Duplicate offer names
+are distinct source IDs. Visible offers can reference hidden products.
 
-- Category headings are plain `h2`/`h3` text (e.g. "Best Sellers", "Bowls",
-  "Wraps", "Salads", "Specialties", "Sides", "Desserts", "Sauces and
-  Dressings", "Extras", "Smoothies*", "Fountain Drinks").
-- A "Best Sellers" category exists, same duplicate-rollup pattern as Uber
-  Eats' carousel / DoorDash's "Most Ordered" / Grubhub's "Best Sellers" -
-  check whether its items reuse the same durable id as their real-category
-  copy before assuming name-matching is needed (established pattern: it
-  usually doesn't need to be name-matched, Grubhub and DoorDash both reuse
-  the same id/card).
-- Item cards: `div[role="button"][aria-label="<item name>"]` with classes
-  `index-module--ListCard--b1bd3 index-module--CategoryItem--6348b` (class
-  hash may not be stable - prefer `[role="button"][aria-label]` inside the
-  menu area as the durable selector).
-  - Name: `aria-label` attribute, or `.index-module--ListCardTitle--a9e35 strong`.
-  - Price: sibling `<span>` in the same title row as the name.
-  - Description: `.index-module--ListCardDescription--8316d` (may be
-    truncated with "..." in the DOM - check for a full-text source, e.g. an
-    item detail modal, before assuming the truncated text is complete).
-- ~100 item cards were already mounted without scrolling on the Southgate
-  branch; unconfirmed whether larger menus lazy-load/virtualize like
-  DoorDash/Grubhub/Square do.
+Retain locks/reasons, listing declarations, qualifying purchases and POS-to-product
+links. `promoCodes=null` does not mean no code; `displayAsCoupon` does not imply a
+code. Unlocked does not imply unconditional eligibility. Promotional benefits do
+not replace normal product prices. Unknown references/rules stay explicit and
+block only affected promotional scope; unused hidden products do not add ordinary
+queue obligations.
 
-## Not yet investigated
+Use frontend-compatible visibility/hours/platform/POS/temporary-unavailability
+rules, stable source IDs and native bookends. The unique category+normalized-title
+ordinary card comparison is an observed reconciliation method, not a native ID
+join. Never deduplicate source products or offers by title. Stability alone does
+not establish discovery completeness or absence. Record limitations honestly.
 
-- Whether/how sold-out items are marked (see
-  `external-data/menu-scraping/sold-out-detection-notes.md` for the general
-  approach and other platforms' signals once this becomes relevant).
-- Whether the site exposes reviews/ratings anywhere (needed before an
-  `appfront-reviews-scraper` skill can be scoped).
-- Whether the truncated item descriptions have a full-text source (e.g. a
-  click-to-expand modal).
-- Full-menu scroll/virtualization behavior on a larger menu than Middle
-  Eats' ~100 items.
+## Verification and policy
+
+Read `external-data/menu-scraping/appfront-scraper.md` for supported CLI, bounded
+cohort examples and the actual interruption/resume/retry/expiry/restart validation.
+The adapter is opt-in; `--appfront-cohort-only` excludes default supplements for an
+explicit approved cohort. Fault hooks are artifact-only, with no production flags.
+Run `python3 -m pytest external-data/scripts/test_appfront_*.py -q`.
+Saved fixtures are under `external-data/scripts/fixtures/appfront-*`; provenance
+hashes bind original source/native evidence. Provider build task logs/evidence
+live under `artifacts/provider-buildouts-20261117/appfront`.
+
+Record new timing/retry/freshness defaults in the shared policy review through its
+owner. Possible visible menu errors go to the quality register with evidence;
+hidden TEST labels, legitimate variants, offer repeats and parser bugs are not
+restaurant-visible error findings.

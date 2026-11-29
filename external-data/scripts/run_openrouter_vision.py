@@ -27,6 +27,15 @@ DEFAULT_TIMEOUT_SECONDS = 90
 DEFAULT_PROMPT = "Describe the image in detail. Do not invent details that are not visible."
 
 
+def sanitize_provider_error(text: str) -> str:
+    """Avoid preserving account- or key-specific links from provider errors."""
+    return re.sub(
+        r"https://openrouter\.ai/workspaces/[^/\"\s]+/keys/[^/\"\s]+",
+        "https://openrouter.ai/settings/keys",
+        text,
+    )
+
+
 def load_env_key(path: Path) -> str:
     for line in path.read_text().splitlines():
         line = line.strip()
@@ -205,7 +214,7 @@ def main() -> None:
                 )
         except urllib.error.HTTPError as exc:
             elapsed = time.monotonic() - started_at
-            error_body = exc.read().decode("utf-8", errors="replace")
+            error_body = sanitize_provider_error(exc.read().decode("utf-8", errors="replace"))
             error_output.write_text(
                 json.dumps(
                     {
@@ -246,12 +255,14 @@ def main() -> None:
             }
 
         elapsed = time.monotonic() - started_at
+        raw_output = args.output_dir / f"{args.output_prefix}-{slug}.response.json"
+        raw_output.write_text(json.dumps(response, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         output.write_text(response_markdown(model, prompt, image_paths, response), encoding="utf-8")
         return {
             "model": model,
             "ok": True,
             "elapsed": elapsed,
-            "message": f"wrote {output.name}",
+            "message": f"wrote {output.name} and {raw_output.name}",
         }
 
     print(

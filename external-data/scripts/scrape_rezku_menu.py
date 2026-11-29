@@ -97,6 +97,8 @@ skill / `camofox server start`).
 
 from __future__ import annotations
 
+from scrape_network_policy import block_unverified_capture
+
 import argparse
 import json
 import random
@@ -440,6 +442,7 @@ def scrape_item_modal(client: CamofoxClient, tab_id: str, index: int) -> dict[st
 
 
 def scrape(args: argparse.Namespace) -> None:
+    block_unverified_capture("scrape_rezku_menu")
     client = CamofoxClient(args.server, args.user)
     if not client.health():
         print(f"camofox-browser server not reachable at {args.server}. Start it first (camofox-startup skill).", file=sys.stderr)

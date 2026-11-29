@@ -46,7 +46,7 @@ Then inspect small parent chains around candidate nodes. Avoid dumping full HTML
 ## Extraction Strategy
 
 1. Capture category tabs and their ids.
-2. Scroll from top to bottom in increments sized off the live viewport (`window.innerHeight`), not a fixed pixel amount — Camofox randomizes the viewport per profile, and a step tuned for one viewport can under- or over-shoot on another.
+2. Scroll from top to bottom in increments sized off the live viewport (`window.innerHeight`), not a fixed pixel amount — Browser viewport size varies by profile, and a step tuned for one viewport can under- or over-shoot on another.
 3. At each stop, extract visible section headers and visible item cards.
 4. For each item card, read `impressionid` off the wrapper (category name) and the button (item id) directly; fall back to parsing the wrapper's `data-testid` only if `impressionid` is missing.
 5. Map category ids back to tab labels when a name wasn't already available via `impressionid`.
@@ -55,7 +55,7 @@ Then inspect small parent chains around candidate nodes. Avoid dumping full HTML
 
 ## Confirmed by Live Test (2026-07-02)
 
-Ran this against the live Camino Real Grubhub page via a camofox-browser tab to check the virtualization/dedup assumptions above:
+Ran this against the live Camino Real Grubhub page via a browser tab to check the virtualization/dedup assumptions above:
 
 - The tab's dedicated `POST /tabs/:id/scroll` endpoint did not move `window.scrollY` at all (8 consecutive calls, stayed at `0`). `evaluate`-driven `window.scrollBy(0, N)` worked and mounted new items as expected. Use `evaluate` for scrolling, not the `scroll` endpoint, on this page.
 - "Best Sellers" (6 items) stayed mounted at every scroll position tested, top to bottom. The regular virtualized list did not: items visible at one scroll position were confirmed gone from the DOM a few scroll stops later, then did not reappear when scrolling back — this is real virtualization, not a stale assumption from the original spike.

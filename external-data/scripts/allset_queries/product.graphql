@@ -1,0 +1,152 @@
+#import './ModifierSets.graphql'
+#import './Modifiers.graphql'
+#import './Schedule.graphql'
+
+query GetProductById($productId: ID) {
+  products(filters: [{ id: { eq: $productId } }]) {
+    total
+    data {
+      ... on Product {
+        id
+        title
+        description
+        price
+        schedule {
+          ...ScheduleFields
+        }
+        image: cover
+        isSoldOut: is_sold_out
+        marks {
+          id
+          title
+          image: img
+          description
+        }
+        modifierSets: modifiers_sets {
+          ...ModifierSetFields
+          modifiers {
+            ...ModifierFields
+            nestedSets: modifiers_sets {
+              ...ModifierSetFields
+              modifiers {
+                ...ModifierFields
+                nestedSets: modifiers_sets {
+                  ...ModifierSetFields
+                  modifiers {
+                    ...ModifierFields
+                    nestedSets: modifiers_sets {
+                      ...ModifierSetFields
+                      modifiers {
+                        ...ModifierFields
+                        nestedSets: modifiers_sets {
+                          ...ModifierSetFields
+                          modifiers {
+                            ...ModifierFields
+                            nestedSets: modifiers_sets {
+                              ...ModifierSetFields
+                              modifiers {
+                                ...ModifierFields
+                                nestedSets: modifiers_sets {
+                                  ...ModifierSetFields
+                                  modifiers {
+                                    ...ModifierFields
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+#import './Schedule.graphql'
+
+fragment ModifierFields on Modifier {
+  id
+  title
+  price
+  icon
+  isDefault: is_default
+  schedule {
+    ...ScheduleFields
+  }
+}
+
+#import './TimeRanges.graphql'
+#import './ScheduleOverride.graphql'
+
+fragment ScheduleFields on Schedule {
+  timeZone: tz_title
+  week: week_schedule {
+    monday {
+      ...TimeRangeFields
+    }
+    tuesday {
+      ...TimeRangeFields
+    }
+    wednesday {
+      ...TimeRangeFields
+    }
+    thursday {
+      ...TimeRangeFields
+    }
+    friday {
+      ...TimeRangeFields
+    }
+    saturday {
+      ...TimeRangeFields
+    }
+    sunday {
+      ...TimeRangeFields
+    }
+  }
+  scheduleOverrides: schedule_overrides {
+    ...ScheduleOverrideFields
+  }
+}
+
+#import './TimeRanges.graphql'
+
+fragment ScheduleOverrideFields on ScheduleOverride {
+  date
+  time {
+    ...TimeRangeFields
+  }
+}
+
+fragment TimeRangeFields on TimeInterval {
+  start
+  end
+}
+
+#import './Validators.graphql'
+#import './Schedule.graphql'
+
+fragment ModifierSetFields on ModifierSet {
+  id
+  title
+  schedule {
+    ...ScheduleFields
+  }
+  validators {
+    ...ValidatorFields
+  }
+}
+
+fragment ValidatorFields on Validator {
+  id
+  value
+  type
+  min
+  max
+}
