@@ -1,5 +1,13 @@
 # Idea: Restaurant Menu Search
 
+## Current state
+
+Downriver discovery, provider menu capture, and cross-source item matching are working tools. The diner-facing search and pickup flow are still proposed for a pilot. [Current state](current_state.md)
+
+We paused targeted Maps sweeps to check what Foursquare could add. Check candidates against our Google Maps, OpenStreetMap, and Overture catalogs before counting them as fresh finds. The Foursquare catalog now includes Shatila Bakery in Dearborn and Mama Lade Bakery in Flat Rock. A November 26 recheck of 59 unresolved listings found one permanent closure. The other 58 still have unknown status. [Foursquare catalog](external-data/derived/downriver-foursquare-food-businesses.jsonl) · [Recheck results](artifacts/provider-discovery-foursquare-overture-unmatched-100-20261125/unresolved-recheck-20261126/results.md)
+
+The matcher proposes links between menus from the same restaurant location. Two pairs have confirmed dish identities, and both still need a judgment on whether their portions and included options make the prices comparable. Label more pairs in the [local review sheet](menu_matcher/evaluation/ground_truth_review_v1.html) before tuning the matcher or relying on its price comparisons.
+
 ## Core
 
 ### Mission
@@ -35,6 +43,8 @@ Likely first users:
 ### Proposed solution
 A local search interface indexes nearby restaurant menus at the dish level. The user enters a dish query, sees matching menu items from nearby restaurants, selects one, and triggers an AI phone agent that calls the restaurant to place a pickup order at the restaurant's normal in-store price.
 
+Diner search should narrow by location and search dish names and descriptions, including ingredients. Show a fast first set of results and let a more typo-tolerant pass refine it. This search design is still proposed. [Search design and evaluation plan](search-learning-for-restaurants.md)
+
 ### Business model hypothesis
 Tentative: 
 - Freemium model: 3 free orders a month, then require subscription
@@ -67,6 +77,7 @@ Potential stronger moat over time:
 - downriver facebook and reddit communities
 - Audience/channel ideas: Southgate/Metro Detroit pickup customers, food explorers, price-sensitive diners, local restaurant groups, and social posts around specific dish cravings.
 - Messaging angles: find the exact dish nearby, avoid delivery-app markups, order from more restaurants than delivery apps cover, and discover local menu items hidden inside PDFs/images.
+- Lead customer-facing copy with the benefits diners see, including dish discovery, price, and pickup.
 - Launch/distribution experiments: small local dish-search demos, "where can I get X nearby?" posts, and comparison examples showing restaurant-menu prices versus delivery-app prices.
 - Local "guy" takes on DoorDash
 - when people search "doordash fees" or "reduce doordash fees", we could put up an add
@@ -75,6 +86,7 @@ Potential stronger moat over time:
 - When doing passes over all the restaurants ask if anything may be instagrammable (see instagrammable-food-moments.md and
 - Menu audits or health check (check for consistency / anomalies), also dish suggestions
 - Track evidence-backed menu errors and cleanup opportunities in `menu-quality/issues.json`. Use specific, verified findings as a useful introduction when marketing other services to restaurants. First example: Avenue American Bistro lists Buttermilk Ranch twice under Sauces on Toast, confirmed by user inspection. Keep suspected issues, confirmed observations, owner-confirmed errors, and outreach status distinct.
+- The [menu issue register](menu-quality/issues.json) is in use. Restaurant outreach based on those findings is still a proposal.
 - Restaurant intelligence / find the differentiator. Describe where the restaurant sits in niche
 - Cost per inch or sq. in.
 - try to get doordash related ratings off restaurant pages
@@ -107,6 +119,8 @@ A small-city or neighborhood pilot that:
 5. Uses a human-in-the-loop or constrained AI phone agent to place the order and confirm pickup details.
 
 The MVP should test whether users actually search by dish often enough, whether menu data can stay accurate, and whether phone ordering through an agent works reliably.
+
+For comparisons, match the location, dish and portion, fulfillment mode, currency, and price basis. Identify whether a figure is a base price or includes selected options, and keep promotions separate. Show dish ratings only where there is item-level evidence. Restaurant ratings and popularity badges can be useful with their own labels. [Price comparison methodology](external-data/menu-scraping/price-comparison-methodology.md)
 
 ### Weird angle
 The weird edge is not just "restaurant search"; it is search-first ordering at the dish level plus an AI phone agent that bypasses marketplace ordering rails and tries to preserve normal in-store prices. The user does not start with a restaurant brand. They start with a craving: "who nearby has this dish?"
@@ -152,3 +166,15 @@ Users search for specific dishes across nearby restaurant menus, search results 
 
 ## Current thesis
 This may be worth pursuing because it starts from a concrete user behavior: craving a specific dish and wanting to compare nearby offerings. The interesting twist is combining dish-level search with an AI phone ordering agent to access normal restaurant pickup prices instead of defaulting to delivery-app marketplaces. The biggest uncertainties are practical rather than conceptual: menu freshness, phone-order reliability, restaurant tolerance, business model, and whether enough users have this dish-first search habit to support a product.
+
+## Technical follow-ups
+
+- **Browser profiles, deferred (2026-11-28).** Trace which launchers create
+  fresh profiles, which reuse existing ones, and where each keeps state. Record
+  a profile ID, owning run, creation time, last launch or reuse, and disk usage.
+  Use that inventory to distinguish disposable caches from session state before
+  deciding what to retain. The audit found 253 saved profiles occupying about
+  29.3 GiB, with some runs containing profiles last used on different dates.
+  The largest components were the HTTP cache (11.7 GiB), uBlock Origin's
+  IndexedDB storage (8.6 GiB), and Firefox's startup cache (5.3 GiB).
+- **Shared browser shutdown, open.** The Maps workers have a bounded shutdown watchdog and owned-process cleanup. The shared REST provider workers still need progress monitoring and a way for the service to reclaim only the tabs owned by a stopped worker. Worker heartbeats and job leases are the proposed design. [Lifecycle findings](communication.md#codex-response-to-shared-orchestrator-follow-up)
