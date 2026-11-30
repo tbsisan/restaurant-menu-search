@@ -3,9 +3,15 @@
 # Large local derived external data; keep small curated outputs/samples tracked deliberately.
 /external-data/derived-untracked/
 
-# Generated dish-image experiment artifacts. Keep the reusable runners and
-# research notes, but do not commit model outputs, masks, manifests, or viewers.
-/external-data/menu-scraping/image_gen_spike/
+# Menu scraping runs and captured test fixtures stay local.
+/external-data/menu-scraping/
+/external-data/scripts/fixtures/
+
+# Downriver Overture place exports.
+/external-data/derived/downriver-overture-food-places.csv
+/external-data/derived/downriver-overture-food-places.jsonl
+/external-data/derived/downriver-overture-restaurants.csv
+/external-data/derived/downriver-overture-restaurants.jsonl
 
 # Keep search-link run outputs local. Preserve batch summaries and findings.
 /external-data/google-results-link-eval/**/*
