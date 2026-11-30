@@ -7,6 +7,13 @@
 # research notes, but do not commit model outputs, masks, manifests, or viewers.
 /external-data/menu-scraping/image_gen_spike/
 
+# Keep search-link run outputs local. Preserve batch summaries and findings.
+/external-data/google-results-link-eval/**/*
+!/external-data/google-results-link-eval/**/
+!/external-data/google-results-link-eval/batch/*/*-aggregate.json
+!/external-data/google-results-link-eval/batch/*/*-aggregate.md
+!/external-data/google-results-link-eval/batch/reports/*.md
+
 # Python runtime artifacts.
 __pycache__/
 *.py[cod]
