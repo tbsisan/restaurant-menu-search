@@ -1,0 +1,1471 @@
+{
+  "schema_version": 1,
+  "purpose": "Track restaurant-visible menu problems and possible improvements, with evidence, for quality work and future service outreach.",
+  "workflow": {
+    "verification_status": [
+      "suspected",
+      "confirmed_in_saved_capture",
+      "confirmed_live_by_user",
+      "confirmed_live_by_agent",
+      "no_longer_reproduced"
+    ],
+    "issue_status": [
+      "needs_review",
+      "potential_cleanup",
+      "confirmed_error",
+      "intentional",
+      "resolved"
+    ],
+    "outreach_status": [
+      "not_contacted",
+      "drafted",
+      "contacted",
+      "responded",
+      "closed"
+    ],
+    "rules": [
+      "Record source URLs, affected item IDs, original artifact paths/hashes, observations, and who verified them.",
+      "Distinguish confirmed visible duplication from a confirmed restaurant mistake; owner intent or hidden configuration may be unknown.",
+      "Keep scraper/parser bugs separate from customer-visible menu issues.",
+      "Do not treat Most Ordered shelves, ordinary platform markups, or legitimately different variants as menu errors.",
+      "Recheck the source when preparing outreach; preserve verification history and resolution state."
+    ]
+  },
+  "issues": [
+    {
+      "id": "avenue-american-bistro-toast-duplicate-buttermilk-ranch",
+      "restaurant_id": "avenue-american-bistro",
+      "restaurant_name": "Avenue American Bistro",
+      "source": "toast",
+      "source_url": "https://order.toasttab.com/online/avenue?diningOption=takeout",
+      "type": "duplicate_listing_same_category",
+      "summary": "Buttermilk Ranch appears twice under Sauces, both priced at $1.25 in the saved capture.",
+      "verification_status": "confirmed_live_by_user",
+      "issue_status": "potential_cleanup",
+      "severity": "low",
+      "recorded_at": "2026-11-06T19:08:02-05:00",
+      "evidence": {
+        "capture_path": "external-data/menu-scraping/toast_spike/avenue-american-bistro-raw.json",
+        "capture_sha256": "ffee0ffa657f9a9b2209bf888c59f025d23e1e1621b8f0d01cd19525b13cbaa1",
+        "capture_complete": false,
+        "capture_limitations": [
+          "option_rows_not_hydrated_before_modal_extraction"
+        ],
+        "items": [
+          {
+            "row": 47,
+            "item_id": "6ff59383-fc68-497e-b394-90ffbf5dba33",
+            "name": "Buttermilk Ranch",
+            "category": "Sauces",
+            "price_cents": 125,
+            "description": ""
+          },
+          {
+            "row": 61,
+            "item_id": "7d0f645b-ff25-455e-a0a3-94cf8b28b212",
+            "name": "Buttermilk Ranch",
+            "category": "Sauces",
+            "price_cents": 125,
+            "description": ""
+          }
+        ],
+        "screenshot_path": null
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-06T19:08:02-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "Two distinct Toast item IDs have the same captured name, category, price and empty description."
+        },
+        {
+          "recorded_at": "2026-11-06T19:08:02-05:00",
+          "method": "user_live_inspection",
+          "finding": "User opened the linked Toast menu and confirmed the repeated listing.",
+          "user_statement": "huh, it is in fact, listed twice."
+        }
+      ],
+      "unknowns": [
+        "Whether the duplication is intentional.",
+        "Whether hidden modifier/configuration differences distinguish these entries; the old capture did not fully hydrate option rows."
+      ],
+      "suggested_followup": "Check whether both entries have identical serving sizes/options; if redundant, suggest consolidating the menu entries.",
+      "outreach": {
+        "status": "not_contacted",
+        "angle": "Offer a concrete menu-cleanup finding as a useful introduction to other restaurant services.",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "camino-real-wyandotte-grubhub-duplicate-chunky-beef-option",
+      "restaurant_id": "camino-real-wyandotte",
+      "restaurant_name": "Camino Real Mexican Grill",
+      "source": "grubhub",
+      "source_url": "https://www.grubhub.com/restaurant/camino-real-mexican-grill-3851-fort-st-wyandotte/6882728/menu-item/23089111590?menu-item-options=",
+      "type": "duplicate_modifier_label",
+      "summary": "The Torta protein group displays Chunky Beef twice with distinct option IDs and no displayed surcharge.",
+      "verification_status": "observed_live",
+      "issue_status": "potential_cleanup",
+      "severity": "low",
+      "recorded_at": "2026-11-09T12:39:18.318620+00:00",
+      "evidence": {
+        "capture_path": "artifacts/grubhub-options-investigation/torta-protein.json",
+        "capture_sha256": "1e5012e53b972e0bee080019cf24d1c94407e53edac5878504cca34220386f2b",
+        "item_id": "23089111590",
+        "group_id": "emi-category-group-lg3foh6-lg3fp49",
+        "options": [
+          {
+            "platform_option_id": "lg3foh6-lg3foon",
+            "name": "Chunky Beef",
+            "price_text": "",
+            "price_cents": 0,
+            "price_basis": "no_surcharge_label",
+            "control": "radio",
+            "selected": false,
+            "disabled": false
+          },
+          {
+            "platform_option_id": "lg3foh6-lg3foq1",
+            "name": "Chunky Beef",
+            "price_text": "",
+            "price_cents": 0,
+            "price_basis": "no_surcharge_label",
+            "control": "radio",
+            "selected": false,
+            "disabled": false
+          }
+        ],
+        "screenshot_path": "artifacts/grubhub-options-investigation/torta-protein.png"
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-09T12:39:18.318620+00:00",
+          "method": "headed_official_camoufox_dom_and_screenshot",
+          "finding": "Two separate radio options have the same visible label; no order was submitted."
+        }
+      ],
+      "unknowns": [
+        "Whether these options intentionally represent different preparations or other behavior.",
+        "Whether the restaurant considers the duplicate label an error."
+      ],
+      "suggested_followup": "Recheck live and clarify the intended difference before any outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "sportsmans-pizzeria-skytab-large-squaure-name-typo",
+      "restaurant_id": "skytab:4b7508de0db9b29690631f58f12071df",
+      "restaurant_name": "Sportsman's Pizzeria",
+      "source": "skytab",
+      "source_url": "https://olo.shift4.com/4b7508de0db9b29690631f58f12071df",
+      "type": "possible_item_name_typo",
+      "summary": "Large Squaure is displayed on the menu; likely intended to be Large Square.",
+      "verification_status": "observed_live",
+      "issue_status": "potential_cleanup",
+      "severity": "low",
+      "recorded_at": "2026-11-13T00:07:32.162959+00:00",
+      "evidence": {
+        "capture_path": "artifacts/skytab-data-path-probe-20261112/menu-items-api.body",
+        "capture_sha256": "755853af179a4e47eba3fff7ca6385dba04d907fce0974c7657a255691db569c",
+        "capture_complete": false,
+        "capture_limitations": [
+          "Research probe; full option capture and all contexts are not certified."
+        ],
+        "items": [
+          {
+            "item_id": "ffbccdca-63f9-4796-90d2-1aa7dd969fa8",
+            "name": "Large Squaure",
+            "category": "Brick Oven Pizza",
+            "price_cents": 1699,
+            "description": null
+          }
+        ],
+        "screenshot_path": "artifacts/skytab-data-path-probe-20261112/left-half-selected.png",
+        "dom_path": "artifacts/skytab-data-path-probe-20261112/small-settled.html",
+        "dom_sha256": "848b255b4a51d4203020583fd4434a7e557fc42b71f91a6124721ac9a6d3d85f"
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-13T00:07:32.162959+00:00",
+          "method": "proxied_headed_native_dom_and_browser_loaded_catalog_api",
+          "finding": "The ordering page and item catalog both spell the name Large Squaure; a likely transposition of Square. Intent has not been confirmed with the restaurant."
+        }
+      ],
+      "unknowns": [
+        "Whether the spelling is intentional; no confirmed restaurant correction."
+      ],
+      "suggested_followup": "Recheck current source and confirm the intended spelling before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "shish-garden-skytab-caesar-spelling",
+      "restaurant_id": "skytab:31026653962024423300632065d4a7a8",
+      "restaurant_name": "Shish Garden",
+      "source": "skytab",
+      "source_url": "https://online.skytab.com/31026653962024423300632065d4a7a8",
+      "type": "possible_menu_name_typos",
+      "summary": "Menu item Caesar sallad and salad option Sm Casear Salad use apparent misspellings; intended spelling has not been confirmed.",
+      "verification_status": "observed_live",
+      "issue_status": "potential_cleanup",
+      "severity": "low",
+      "recorded_at": "2026-11-13T07:23:45.818317+00:00",
+      "evidence": {
+        "capture_path": "artifacts/skytab-coverage-step1-20261113/shish/items-payload.json",
+        "capture_sha256": "a4fc08ba07c19950dc3a88a3467ab8ee6524cc27c832111399bc71ee319ed7b7",
+        "capture_complete": false,
+        "capture_limitations": [
+          "Source investigation with manually scheduled pickup; all option trees and other contexts were not captured."
+        ],
+        "items": [
+          {
+            "item_id": "43dc0478-15c5-418f-bba3-160a04eba220",
+            "name": "Caesar sallad",
+            "section": "Salad New",
+            "price_cents": 1000
+          },
+          {
+            "item_id": "6e75e84d-b4bc-4c02-9707-4ea61653e952",
+            "platform_group_id": "8ec7baea-60fb-487c-a381-c87d471a5bfe,315f5f0f-0213-4b6b-a39b-52035728779d,2ed1cbc5-9e21-416b-8e51-827954b17b8f",
+            "platform_option_id": "8ec7baea-60fb-487c-a381-c87d471a5bfe,315f5f0f-0213-4b6b-a39b-52035728779d,2ed1cbc5-9e21-416b-8e51-827954b17b8f,101f6cb6-6c95-4d25-9583-5a3848bc464f",
+            "name": "Sm Casear Salad",
+            "price_cents": 150
+          }
+        ],
+        "dom_path": "artifacts/skytab-coverage-step1-20261113/shish/menu.html",
+        "dom_sha256": "6dae83d000380f6275111bc975f122301af048f19a8988c755e706d1df93cad8",
+        "option_payload_path": "artifacts/skytab-coverage-step1-20261113/shish/lunch-payload.json",
+        "option_payload_sha256": "c0b983162974649aea9b19bd6ea94addfbd718a1d9ef19d84bca6ef88660d4b6",
+        "option_dom_path": "artifacts/skytab-coverage-step1-20261113/shish/salad-child-settled.html",
+        "option_dom_sha256": "2d3483315dff963d569427c2182a480998bc66e32e54b1f30e003e1619b23efc",
+        "screenshot_path": "artifacts/skytab-coverage-step1-20261113/shish/salad-child-settled.png"
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-13T07:23:45.818317+00:00",
+          "method": "proxied_headed_official_camoufox_native_menu_dialog_and_browser_session_api",
+          "finding": "Both spellings match the native menu/dialog and structured API; these are source text, not scraper alterations."
+        }
+      ],
+      "unknowns": [
+        "Whether the restaurant intends different wording or considers the spellings errors."
+      ],
+      "suggested_followup": "Recheck current source and confirm intended spelling before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "cafe58-slice-soda-catalog-size-price-difference",
+      "restaurant_id": "slice:106758",
+      "restaurant_name": "Cafe 58 Pizzeria & Grill",
+      "source": "slice",
+      "source_url": "https://slicelife.com/restaurants/ny/brooklyn/11220/cafe-58/menu",
+      "type": "retired_visible_price_false_positive",
+      "summary": "Native Soda menu and dialog agree at $2.75 original / $2.48 discounted. The lower embedded $2 price belongs to an unavailable Can variant; it was incorrectly described as the visible card price.",
+      "verification_status": "no_longer_reproduced",
+      "issue_status": "resolved",
+      "severity": "low",
+      "recorded_at": "2026-11-14T13:49:03.075244+00:00",
+      "evidence": {
+        "capture_path": "/home/tbsisan/Projects/restaurant-menu-search/artifacts/slice-fleet-step4-20261114/cafe58-price-discrepancy.json",
+        "capture_sha256": "4f3d7c684f4d6c5e1c84678d766ccb00c189abaded3d66b85dfe1d4618fbf4dd",
+        "capture_complete": false,
+        "source_response": {
+          "path": "/home/tbsisan/Projects/restaurant-menu-search/artifacts/slice-fleet-step4-20261114/outputs/slice/pickup/6e629412fdf56cd0792a1a3111a7ee7f9bd333040bf921d2a84f72f22b703efb-raw/catalog-response-09f2819af0cb48c395beea3dcecce937.json",
+          "sha256": "e7155dcd934aaf335aea570ed7792ee8411cae7a42100d67ba29cc26672aed92"
+        },
+        "items": [
+          {
+            "item_id": "16648510",
+            "name": "Soda",
+            "category": "Beverages",
+            "catalog_original_price_cents": 200,
+            "catalog_discounted_price_cents": 180,
+            "variant_ids": [
+              "20384177",
+              "19666416"
+            ],
+            "embedded_variant_original_price_cents": [
+              275,
+              450
+            ]
+          }
+        ],
+        "step6_recheck": {
+          "native_menu": {
+            "path": "artifacts/slice-coverage-step6-20261114/cafe58/initial.html",
+            "sha256": "bcd78d22e5ebe7f570606c8f24a051b980237ec938bf19122961cc5a48011350"
+          },
+          "native_dialog": {
+            "path": "artifacts/slice-coverage-step6-20261114/cafe58/soda-native-small.html",
+            "sha256": "553b95edfa1830da96b384b91513e460ed9f91dd097ea43a1a9d2a280ef6ab99"
+          },
+          "full_catalog": {
+            "path": "artifacts/slice-coverage-step6-20261114/cafe58/live-catalog-api.body",
+            "sha256": "24c2e21ce9b87296d864ea97fc7c022ad4865c9c5ae26f6d399538384711328f"
+          },
+          "item_options": {
+            "path": "artifacts/slice-coverage-step6-20261114/cafe58/soda-options.body",
+            "sha256": "e648e91fd6fe7b02f6b8b9f5b6af0ab0732a0f8c913d14e97fc74e3b71807b9c"
+          }
+        }
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-14T13:49:03.075244+00:00",
+          "method": "proxied_headed_browser_HTML_catalog_normalized_state_and_menu_card",
+          "finding": "Saved catalog/card original price and embedded size prices differ. No native Soda dialog or cart selection performed."
+        },
+        {
+          "recorded_at": "2026-11-14T15:49:30.685100+00:00",
+          "method": "headed_proxied_native_menu_before_item_open_and_native_dialog_plus_full_catalog_API",
+          "finding": "False positive as a visible-menu error. The saved step-4 card text already says $2.75 / $2.48; the earlier register summary incorrectly attributed the $2 embedded base price to the card. Current native menu before opening the item and its dialog agree at $2.75 original / $2.48 discounted. Full catalog has an unavailable Can variant at $2, explaining the lower base/JSON-LD price.",
+          "evidence": {
+            "native_menu": {
+              "path": "artifacts/slice-coverage-step6-20261114/cafe58/initial.html",
+              "sha256": "bcd78d22e5ebe7f570606c8f24a051b980237ec938bf19122961cc5a48011350"
+            },
+            "native_dialog": {
+              "path": "artifacts/slice-coverage-step6-20261114/cafe58/soda-native-small.html",
+              "sha256": "553b95edfa1830da96b384b91513e460ed9f91dd097ea43a1a9d2a280ef6ab99"
+            },
+            "full_catalog": {
+              "path": "artifacts/slice-coverage-step6-20261114/cafe58/live-catalog-api.body",
+              "sha256": "24c2e21ce9b87296d864ea97fc7c022ad4865c9c5ae26f6d399538384711328f"
+            },
+            "item_options": {
+              "path": "artifacts/slice-coverage-step6-20261114/cafe58/soda-options.body",
+              "sha256": "e648e91fd6fe7b02f6b8b9f5b6af0ab0732a0f8c913d14e97fc74e3b71807b9c"
+            }
+          },
+          "unavailable_variant_id": "20384176",
+          "unavailable_variant_name": "Can",
+          "unavailable_variant_price_cents": 200
+        }
+      ],
+      "unknowns": [
+        "No checkout/order submitted; discount and coupon rules remain outside production scraper support."
+      ],
+      "suggested_followup": "No restaurant-menu outreach from this finding. Preserve the metadata/hidden-variant evidence for scraper development.",
+      "outreach": {
+        "status": "closed",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": [
+          "False-positive restaurant-menu lead; do not prepare outreach from the old price claim."
+        ]
+      },
+      "resolution": {
+        "resolved_at": "2026-11-14T15:49:30.685100+00:00",
+        "notes": "Retired as a restaurant-visible menu-error lead, not a restaurant correction. Original source evidence and the erroneous interpretation remain in history. Source metadata/hidden-variant price semantics belong to scraper coverage work."
+      }
+    },
+    {
+      "id": "dexters-slice-sugar-freestrawberry-spacing",
+      "restaurant_id": "slice:107751",
+      "restaurant_name": "Dexters Grill",
+      "source": "slice",
+      "source_url": "https://slicelife.com/restaurants/mi/southgate/48195/dexters-grill/menu",
+      "type": "possible_option_name_spacing",
+      "summary": "All Drinks includes the visible variant name Sugar Freestrawberry Lemonade; spacing may be unintended.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-11-14T15:49:30.685100+00:00",
+      "evidence": {
+        "capture": {
+          "path": "artifacts/slice-coverage-step6-20261114/dexters/drinks-options.body",
+          "sha256": "0cc360a2e35775cd6a74e9fb58458ce34acd658321b07812f2cbd11113a0db8a"
+        },
+        "native": {
+          "path": "artifacts/slice-coverage-step6-20261114/dexters/drinks-native.html",
+          "sha256": "d18abe43bc1b5519ffa8d078b4c2e69a6be945895d341379d8d4f4d111655dcb"
+        },
+        "capture_complete": false,
+        "item_id": "17274379",
+        "variant_id": "21414179",
+        "observed_name": "Sugar Freestrawberry Lemonade"
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-14T15:49:30.685100+00:00",
+          "method": "proxied_headed_native_dialog_and_API",
+          "finding": "Native size label matches API text exactly; no scraper text correction applied."
+        }
+      ],
+      "unknowns": [
+        "Whether this wording/spacing is intentional."
+      ],
+      "suggested_followup": "Verify current wording and intended spacing before any outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "bubbies-slice-house-salad-chicken-label-ambiguity",
+      "restaurant_id": "slice:113101",
+      "restaurant_name": "Bubbies Pizza",
+      "source": "slice",
+      "source_url": "https://slicelife.com/restaurants/mi/romulus/48174/bubbies-pizza/menu",
+      "type": "ambiguous_modifier_portion_labels",
+      "summary": "For Half House Salad, Chicken appears under Add Extra at $4 and under Add Toppings at $1.50. Portion differences may be intentional but are not explained by those labels.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-11-14T15:49:30.685100+00:00",
+      "evidence": {
+        "capture": {
+          "path": "artifacts/slice-coverage-step6-20261114/bubbies/salad-options.body",
+          "sha256": "fdf199aa4366142a92d1f1a8fc2f311f0c78e53b65cd270f581d88a6a8906d8d"
+        },
+        "native": {
+          "path": "artifacts/slice-coverage-step6-20261114/bubbies/salad-native-half.html",
+          "sha256": "9401e48fe7fa77073b1a7c0fd19ab200ae928ba30a1d5efb916268584869f201"
+        },
+        "capture_complete": false,
+        "item_id": "1000588219",
+        "variant_id": "1000878142",
+        "options": [
+          {
+            "group_id": "1215913",
+            "group": "Add Extra",
+            "option_id": "17389155",
+            "name": "Chicken  ",
+            "price_cents": 400
+          },
+          {
+            "group_id": "1215919",
+            "group": "Add Toppings",
+            "option_id": "17389181",
+            "name": "Chicken   ",
+            "price_cents": 150
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-14T15:49:30.685100+00:00",
+          "method": "proxied_headed_native_half_salad_dialog_and_API",
+          "finding": "Both labels and displayed charges are present in the same selected size. No cart/order submitted."
+        }
+      ],
+      "unknowns": [
+        "Whether these choices represent different portions or recipes; no pricing error is asserted."
+      ],
+      "suggested_followup": "Confirm portion intent before outreach; possible label clarification only.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "the-sushi-bar-taylor-menufy-possible-label-spelling",
+      "restaurant_id": "menufy:52986",
+      "restaurant_name": "The Sushi Bar (Taylor)",
+      "source": "menufy",
+      "source_url": "https://www.orderthesushibartaylor.com/",
+      "type": "possible_item_name_spelling",
+      "summary": "Native menu and API list Picked Redish Roll (V) and Mountian Dew; possible spelling corrections need merchant review.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-11-15T19:02:01.208899+00:00",
+      "evidence": {
+        "catalog": {
+          "path": "/home/tbsisan/Projects/restaurant-menu-search/artifacts/menufy-probe-20261115/categories-payload.json",
+          "sha256": "835f47f4190c7c875dd29670025028e566113428350feb8fc3aea0e43e220859"
+        },
+        "native": {
+          "path": "/home/tbsisan/Projects/restaurant-menu-search/artifacts/menufy-probe-20261115/loaded.html",
+          "sha256": "e224c433cbf904771c4f8ad32ef26fbbddba856f600252bbb28d613c7a62fed2"
+        },
+        "capture_complete": false,
+        "items": [
+          {
+            "item_id": "13141669",
+            "observed_name": "Picked Redish Roll (V)"
+          },
+          {
+            "item_id": "12063202",
+            "observed_name": "Mountian Dew"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-15T19:02:01.208899+00:00",
+          "method": "headed_direct_native_menu_DOM_and_browser_API",
+          "finding": "Exact labels occur in the live rendered menu and catalog response. Possible spelling issues only; no pricing mistake asserted."
+        }
+      ],
+      "unknowns": [
+        "Whether these spellings are intentional."
+      ],
+      "suggested_followup": "Recheck current labels and intended spelling before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "new-hunan-menufy-possible-monday-lunch-hours",
+      "restaurant_id": "menufy:9985",
+      "restaurant_name": "New Hunan Chinese Restaurant (Southgate)",
+      "source": "menufy",
+      "source_url": "https://www.newhunansouthgatemi.com/order",
+      "type": "possible_category_hours_error",
+      "summary": "LUNCHEON SPECIAL declares a Monday 11 PM–11:59 PM interval in addition to 11 AM–3 PM, while its description says lunch ends at 3 PM.",
+      "verification_status": "suspected",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-11-15T23:00:32.600811+00:00",
+      "evidence": {
+        "catalog": {
+          "path": "/home/tbsisan/Projects/restaurant-menu-search/external-data/scripts/fixtures/menufy-coverage-v1/hunan-catalog.json",
+          "sha256": "37823bd76ace02ef971698b7345936d94bbe40d294ddc7c901219d81e3b49d0b"
+        },
+        "native_inventory": {
+          "path": "/home/tbsisan/Projects/restaurant-menu-search/external-data/scripts/fixtures/menufy-coverage-v1/hunan-native-catalog.json",
+          "sha256": "d1a9b57d5012ee6fb628fce224aeba622d7e00eceaed045f253507c976a8a236"
+        },
+        "section_ids": [
+          "187321",
+          "1089692"
+        ],
+        "capture_complete": false,
+        "affected_item_ids": [
+          "1882599",
+          "1882600",
+          "1882601",
+          "1882602",
+          "1882603",
+          "1882604",
+          "1882605",
+          "1882606",
+          "1882607",
+          "1882608",
+          "1882609",
+          "1882610",
+          "1882611",
+          "1882612",
+          "1882613",
+          "1882614",
+          "1882615",
+          "1882616",
+          "1882617",
+          "1882618",
+          "1882619",
+          "1882620",
+          "1882621",
+          "1882622",
+          "1882623",
+          "1882624",
+          "1882625",
+          "1882626",
+          "11705659",
+          "11705660",
+          "11705661",
+          "11705662",
+          "11705663",
+          "11705664",
+          "11705665",
+          "11705666",
+          "11705667",
+          "11705668",
+          "11705669",
+          "11705670",
+          "11705671",
+          "11705672",
+          "11705673",
+          "11705674",
+          "11705675",
+          "11705676",
+          "11705677",
+          "11705678",
+          "11705679",
+          "11705680",
+          "11705681",
+          "11705682",
+          "11705683",
+          "11705684",
+          "11705685",
+          "11705686"
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-15T23:00:32.600811+00:00",
+          "method": "headed_proxied_browser_loaded_API_and_native_catalog_comparison",
+          "finding": "The extra late Monday interval is present in both pickup and delivery category declarations. Native Sunday menu omits lunch; Monday late-night enforcement was not tested. No confirmed merchant mistake asserted."
+        }
+      ],
+      "unknowns": [
+        "Whether the late interval is intentional or a provider representation artifact.",
+        "Whether late Monday pickup is offered and this category actually renders then."
+      ],
+      "suggested_followup": "Recheck native Monday late-night availability and ask the merchant about intended lunch hours before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "bells-greek-pizza-menufy-possible-size-label",
+      "restaurant_id": "menufy:11940",
+      "restaurant_name": "Bell's Greek Pizza (East Lansing)",
+      "source": "menufy",
+      "source_url": "https://www.bellspizzami.com/order",
+      "type": "possible_item_size_label_error",
+      "summary": "Medium Pizza 12' uses an apostrophe, while Small Pizza 10\" and Large Pizza 14\" use inch marks.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-11-15T23:00:32.600811+00:00",
+      "evidence": {
+        "catalog": {
+          "path": "/home/tbsisan/Projects/restaurant-menu-search/external-data/scripts/fixtures/menufy-coverage-v1/bells-catalog.json",
+          "sha256": "534cc7edb5008bc450e5ad4267e3c61fd301d23b967f58f532455d65a7990e52"
+        },
+        "native_inventory": {
+          "path": "/home/tbsisan/Projects/restaurant-menu-search/external-data/scripts/fixtures/menufy-coverage-v1/bells-native-catalog.json",
+          "sha256": "e6f4e516d98d673eaeabb7f1684119942172eee905690500c582fdeb8fdcf8b1"
+        },
+        "capture_complete": false,
+        "items": [
+          {
+            "item_id": "14726147",
+            "observed_name": "Medium Pizza 12'"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-15T23:00:32.600811+00:00",
+          "method": "headed_proxied_browser_API_and_full_native_catalog_field_comparison",
+          "finding": "The exact size label occurs in the source and rendered menu. Possible punctuation correction only; actual portion and intended merchant label were not verified."
+        }
+      ],
+      "unknowns": [
+        "Whether the punctuation is intentional; no incorrect physical portion or price is established."
+      ],
+      "suggested_followup": "Recheck the current label and confirm the intended size notation before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "tony-cannoli-square-possible-topping-label-typo",
+      "restaurant_id": "tony-cannoli",
+      "restaurant_name": "Tony Cannoli Sweets & Eats",
+      "source": "square",
+      "source_url": "https://tony-cannoli-sweets-eats.square.site/",
+      "type": "possible_menu_text_typo",
+      "summary": "The 16-inch Whole Pizza topping is labeled “Cheddar Cheee” in both the native dialog and source catalog.",
+      "verification_status": "observed_live_unconfirmed_error",
+      "issue_status": "needs_confirmation",
+      "severity": "low",
+      "recorded_at": "2026-11-16T14:20:36.891964+00:00",
+      "evidence": {
+        "capture_path": "artifacts/square-coverage-step6-20261116/tony/pizza-default.json",
+        "capture_sha256": "11c907a1948d2d29d081428727a956321f624631359d5281c2a3817b9d068ffc",
+        "capture_complete": false,
+        "items": [
+          {
+            "item_id": "MC75HNFKS3UWEP33K2D74F3M",
+            "group_id": "MJXJ2UNACD34SMXW2OON5S5B",
+            "choice_id": "EI2OGM34ODJAONUKZRDFMOPF",
+            "name": "Cheddar Cheee"
+          }
+        ],
+        "screenshot_path": "artifacts/square-coverage-step6-20261116/tony/pizza-default.png",
+        "source_artifacts": [
+          {
+            "path": "artifacts/square-coverage-step6-20261116/tony/raw-products.json",
+            "sha256": "3d2ccf16655927af9dc8635f5885d7d09da01b35e2bf1e19512d4b71f69efd47"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-16T14:20:36.891964+00:00",
+          "method": "headed_official_camoufox_native_dialog_and_api",
+          "finding": "The 16-inch Whole Pizza topping is labeled “Cheddar Cheee” in both the native dialog and source catalog."
+        }
+      ],
+      "unknowns": [
+        "Whether the spelling is intentional; the restaurant has not confirmed a mistake."
+      ],
+      "suggested_followup": "Recheck the source and clarify configuration before suggesting a change.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": [
+          "No outreach authorized or performed; reverify before contacting."
+        ]
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "cafe-de-casa-wharf-square-possible-unselectable-fruit-bowl-price",
+      "restaurant_id": "cafe-de-casa-wharf",
+      "restaurant_name": "Cafe de Casa Fisherman’s Wharf",
+      "source": "square",
+      "source_url": "https://cafedecasa.square.site/?location=DASY1MB5Z9YVH",
+      "type": "possible_price_option_configuration",
+      "summary": "Fruit Bowl advertises $9.35–$13.50, but the native required size controls show only 12oz. ($10.15 after selection) and 16oz. ($13.50). The API also retains Small/Large SKUs without option links.",
+      "verification_status": "observed_live_unconfirmed_error",
+      "issue_status": "needs_confirmation",
+      "severity": "low",
+      "recorded_at": "2026-11-16T14:20:36.891964+00:00",
+      "evidence": {
+        "capture_path": "artifacts/square-coverage-step6-20261116/casa-wharf/fruit-bowl-default.json",
+        "capture_sha256": "1b4eba206d224a91b21e33f13592f885be3f2062383fb7c2da09e5708110feff",
+        "capture_complete": false,
+        "items": [
+          {
+            "item_id": "MTEBK5IZWTKH22NV32YN6NPY",
+            "name": "Fruit Bowl",
+            "sku_ids": [
+              "66QBNWMBV2EVNTT2WGDGKXEK",
+              "MF6TMSNQJWMHP5B22IMQRLOL",
+              "CA6BW35JUED2DA4JGX4YEVYR",
+              "PAIDV5NBWJFMAKZKMPVYLBA4"
+            ]
+          }
+        ],
+        "screenshot_path": "artifacts/square-coverage-step6-20261116/casa-wharf/fruit-bowl-default.png",
+        "source_artifacts": [
+          {
+            "path": "artifacts/square-coverage-step6-20261116/casa-wharf/raw-products.json",
+            "sha256": "415a3b93d0d2af3f341e4cbe4b26672027b3ff986adf54ed6e97593d15cf3740"
+          },
+          {
+            "path": "artifacts/square-coverage-step6-20261116/casa-wharf/fruit-bowl-12oz.json",
+            "sha256": "ec86389a9659b376de72e26600cb735352efe89439cbe81295122a239831a525"
+          },
+          {
+            "path": "artifacts/square-coverage-step6-20261116/casa-wharf/fruit-bowl-16oz.json",
+            "sha256": "a8d54d645a223972ec1082992b76c204445e18d8bebb180130263d1f36760a3f"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-16T14:20:36.891964+00:00",
+          "method": "headed_official_camoufox_native_dialog_and_api",
+          "finding": "Fruit Bowl advertises $9.35–$13.50, but the native required size controls show only 12oz. ($10.15 after selection) and 16oz. ($13.50). The API also retains Small/Large SKUs without option links."
+        }
+      ],
+      "unknowns": [
+        "Whether the legacy Small/Large SKUs are intentional or should be excluded from the displayed price range.",
+        "No cart was submitted; an implicit legacy selection at checkout was not tested.",
+        "Source data was retained with incomplete option coverage; this is not a confirmed restaurant mistake."
+      ],
+      "suggested_followup": "Recheck the source and clarify configuration before suggesting a change.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": [
+          "No outreach authorized or performed; reverify before contacting."
+        ]
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "gregorios-spoton-soup-substitution-description-prices",
+      "restaurant_id": "gregorios-wyandotte",
+      "restaurant_name": "Gregorio's Italian Restaurant",
+      "source": "spoton",
+      "source_url": "https://order.spoton.com/gregorios-212/wyandotte-mi/BL-CFED-9C78-6BFB/pickup",
+      "type": "possible_description_option_price_mismatch",
+      "summary": "Pasta category prose lists cup/bowl soup substitutions at $1.50/$2.50, while Garlic Butter native options and item API show $2/$3.",
+      "verification_status": "observed_live_unconfirmed_error",
+      "issue_status": "needs_confirmation",
+      "severity": "low",
+      "recorded_at": "2026-11-16T16:17:35.088570+00:00",
+      "evidence": {
+        "capture_path": "artifacts/spoton-probe-20261116/garlic-butter.json",
+        "capture_sha256": "798eab9c65a5072b985f7fe028c7018e29083266266c29a5b364ee9ab50cd38e",
+        "capture_complete": false,
+        "items": [
+          {
+            "item_id": "2rue4of4zvaezhpw3upga0fyw2",
+            "menu_item_location_id": "f4fv1z22qzf1jp3fcmqxmxtnwy",
+            "name": "Garlic Butter",
+            "subitem_group_id": "hvmwnxelhbe0dcqsbza25ixxli"
+          }
+        ],
+        "screenshot_path": "artifacts/spoton-probe-20261116/garlic-butter.png",
+        "source_artifacts": [
+          {
+            "path": "artifacts/spoton-probe-20261116/page.txt",
+            "sha256": "1e4127b3786c60cb64506eba74d2224ddfbd6d1b5f62044d6b81518a58c2f115"
+          },
+          {
+            "path": "artifacts/spoton-probe-20261116/next-data.json",
+            "sha256": "b39d27afac626f2cd544cf2f8bb5aeebeb162490ffdf56b75060ebef122ea567"
+          },
+          {
+            "path": "artifacts/spoton-probe-20261116/garlic-butter-api.json",
+            "sha256": "ec930fcb946d6d4d09baee915f8db4e96440b09e4a5182dc05eda6b2f283f8e7"
+          },
+          {
+            "path": "artifacts/spoton-probe-20261116/catalog-1700-api.json",
+            "sha256": "bbd39e54e1086cd2048e4beff2d0d85ba58d67495e0b31df47432ef7e231766f"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-16T16:17:35.088570+00:00",
+          "method": "headed_official_camoufox_native_dialog_and_browser_api",
+          "finding": "Pasta category prose lists cup/bowl soup substitutions at $1.50/$2.50, while Garlic Butter native options and item API show $2/$3.",
+          "pickup_context": "2026-11-17T16:30:00-05:00"
+        },
+        {
+          "recorded_at": "2026-11-17T04:27:34.703Z",
+          "method": "headed_official_camoufox_native_dialog_and_browser_api",
+          "finding": "Reobserved pasta category prose $1.50/$2.50 and Garlic Butter soup options $2/$3; source detail bytes match the earlier body.",
+          "source_url": "https://order.spoton.com/gregorios-212/wyandotte-mi/BL-CFED-9C78-6BFB/pickup",
+          "pickup_context": "2026-11-17T16:30:00-05:00",
+          "route_id": "webshare-static-06",
+          "source_artifacts": [
+            {
+              "path": "artifacts/spoton-coverage-step6-20261116/gregorio/garlic-ready.json",
+              "sha256": "d7a1e3f64fe327e3f987af0df6d39659d4ae7eb09e6d196a2a0218207cffb7a8"
+            },
+            {
+              "path": "artifacts/spoton-coverage-step6-20261116/gregorio/garlic-ready.png",
+              "sha256": "ac8a385f46c47944cbd6496e55f4016a90e6668fd3e2319dc2f68dcf9bb39191"
+            },
+            {
+              "path": "artifacts/spoton-coverage-step6-20261116/gregorio/catalog-default.json",
+              "sha256": "57544c543a53b7725eafb8ff207bab846191ea840a697cc8d4e13b0a61d07e16"
+            },
+            {
+              "path": "artifacts/spoton-coverage-step6-20261116/gregorio/detail-f4fv1z22qzf1jp3fcmqxmxtnwy.json",
+              "sha256": "124b26bbfa868212256a6efd6506bd0eed10afa27b075c169d84025e3af22c2b"
+            },
+            {
+              "path": "/home/tbsisan/Projects/restaurant-menu-search/artifacts/spoton-coverage-step6-20261116/gregorio/pickup/probe-raw/catalog-28dfd1e3a6964b4688ec00933e966cb3.json",
+              "sha256": "7465a6d451bb01ad99613136e464adf8f16220807ff2f2fea63533815a4ced26"
+            }
+          ],
+          "uncertainty": "Intentional per-item pricing versus outdated category prose remains unconfirmed; no bag addition or order."
+        }
+      ],
+      "unknowns": [
+        "Whether category prose is outdated or the per-item substitution is intentionally different.",
+        "Other pasta items were not checked for this discrepancy.",
+        "No item was added to bag and no checkout/order was submitted."
+      ],
+      "suggested_followup": "Recheck native category prose and substitution prices before confirming a restaurant mistake.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "bcs-pizza-lincoln-park-hungerrush-water-size-label",
+      "restaurant_id": "bcs-pizza-lincoln-park",
+      "restaurant_name": "BC's Pizza - Lincoln Park",
+      "source": "hungerrush",
+      "source_url": "https://bcpizza.hungerrush.com/Order/Menu/1#beverages",
+      "type": "possible_size_label_mismatch",
+      "summary": "Native Water item title and description say 16.9oz; its only required, preselected size is 20OZ at $1.00. Fresh source envelope and native dialog agree.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-11-17T12:50:17.786Z",
+      "evidence": {
+        "capture_path": "artifacts/hungerrush-data-path-probe-20261117/bcpizza/water-source.json",
+        "capture_sha256": "530164598d38031fa17d204ed920d3c90cae88b7821d054514c30a084557db9c",
+        "capture_complete": false,
+        "items": [
+          {
+            "item_id": "i36",
+            "size_id": "i36_size_none_sz0",
+            "size_value": "None_20oz",
+            "name": "(16.9oz)Water",
+            "description": "16.9oz",
+            "size_label": "20OZ",
+            "price_cents": 100
+          }
+        ],
+        "screenshot_path": "artifacts/hungerrush-data-path-probe-20261117/bcpizza/water-options.png",
+        "source_artifacts": [
+          {
+            "path": "artifacts/hungerrush-data-path-probe-20261117/bcpizza/water-options.png",
+            "sha256": "857840c94eb0226aab3851398b2c56194364c307b1b7dad3d9db538ad012414c"
+          },
+          {
+            "path": "artifacts/hungerrush-data-path-probe-20261117/bcpizza/water-options.html",
+            "sha256": "537e296802e82b88656d9737a515c707b81dfa2f85c42eb6013b5bc50fce6b4b"
+          },
+          {
+            "path": "artifacts/hungerrush-data-path-probe-20261117/bcpizza/water-options.json",
+            "sha256": "d506510ab931d51523f453185e7e7d8cb155c96fd305eb153b5d5460825c4898"
+          },
+          {
+            "path": "artifacts/hungerrush-data-path-probe-20261117/bcpizza/water-source.json",
+            "sha256": "530164598d38031fa17d204ed920d3c90cae88b7821d054514c30a084557db9c"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-17T12:50:17.786Z",
+          "method": "headed_official_camoufox_native_dialog_and_browser_item_get",
+          "finding": "Native Water item title and description say 16.9oz; its only required, preselected size is 20OZ at $1.00. Fresh source envelope and native dialog agree.",
+          "route_id": "webshare-static-08"
+        },
+        {
+          "recorded_at": "2026-11-17T12:54:52.098454+00:00",
+          "method": "saved_screenshot_and_evidence_hash_review",
+          "finding": "Root reviewed water-options.png showing the 16.9oz heading/description and required 20OZ/$1.00 size; all four candidate evidence hashes match."
+        },
+        {
+          "recorded_at": "2026-11-17T15:05:33.274271+00:00",
+          "source_observed_at": "2026-11-17T14:52:20.320Z",
+          "method": "proxied_browser_safe_item_get_and_schema_revalidation",
+          "finding": "Current item i36 source still labels Water16.9oz while selected size value None_20oz is20oz/$1.00; compared with original native fixture, without a fresh native-dialog comparison.",
+          "source_artifacts": [
+            {
+              "path": "artifacts/hungerrush-step3f-20261117/pickup/bcpizza.json.raw/detail-response-3568f05ea969241ce6cf689536f301d3378d12bdb04deb5b4ae2416125c55737.json",
+              "sha256": "4069baedfe3f804335a245409296e64eb95db2660a5a021be896da8bb4867ee8"
+            }
+          ],
+          "uncertainty": "Actual supplied bottle size and merchant intent remain unknown; source recheck still required before outreach."
+        }
+      ],
+      "unknowns": [
+        "Actual supplied bottle size and intent are unknown; shared drink-size configuration may explain the 20oz label. No order was placed.",
+        "A visible label conflict is confirmed; a restaurant mistake is not confirmed."
+      ],
+      "suggested_followup": "Recheck the live listing and actual intended bottle size before confirming a mistake or preparing outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "fish-station-detroit-eatstreet-cake-savory-sauces",
+      "restaurant_id": "fish-station-detroit",
+      "restaurant_name": "Fish Station",
+      "source": "eatstreet",
+      "source_url": "https://eatstreet.com/detroit-mi/restaurants/fish-station-south-fort-st/options/36056918",
+      "type": "possible_irrelevant_option_group",
+      "summary": "Cake flavor selection visibly includes a Sauce group offering Honey Garlic, BBQ, Buffalo, Honey Mustard and Homemade Ranch for $0.99 each. Native detail and item-options API agree.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-11-17T12:52:18.222Z",
+      "evidence": {
+        "capture_path": "artifacts/eatstreet-data-path-probe-20261117/fish-station/cake-options.json",
+        "capture_sha256": "1ca817a18a261fa8804cb34c868212ca9778dc2a0b82f6402959cce62d2801fc",
+        "capture_complete": false,
+        "items": [
+          {
+            "item_id": "36056918",
+            "name": "Cake",
+            "option_group_id": "45100232",
+            "option_group_name": "Sauce"
+          }
+        ],
+        "screenshot_path": "artifacts/eatstreet-data-path-probe-20261117/fish-station/cake-ready.png",
+        "source_artifacts": [
+          {
+            "path": "artifacts/eatstreet-data-path-probe-20261117/fish-station/cake-options.json",
+            "sha256": "1ca817a18a261fa8804cb34c868212ca9778dc2a0b82f6402959cce62d2801fc"
+          },
+          {
+            "path": "artifacts/eatstreet-data-path-probe-20261117/fish-station/cake-ready.png",
+            "sha256": "50716e8934fbf009b09118b94187f0a2932b50a3eaf01c2be4878526d5047b95"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-17T12:52:18.222Z",
+          "method": "headed_official_camoufox_native_detail_preview_and_browser_options_get",
+          "finding": "Cake flavor selection visibly includes a Sauce group offering Honey Garlic, BBQ, Buffalo, Honey Mustard and Homemade Ranch for $0.99 each. Native detail and item-options API agree.",
+          "route_id": "webshare-static-07"
+        },
+        {
+          "recorded_at": "2026-11-17T12:57:23.461613+00:00",
+          "method": "saved_screenshot_and_evidence_hash_review",
+          "finding": "Root reviewed cake-ready.png showing Cake flavors and the savory Sauce group; both candidate evidence hashes match."
+        }
+      ],
+      "unknowns": [
+        "Restaurant intent is unknown. Shared sauce group could be intentional. Closed-store preview only; no order, no restaurant confirmation. This is not a confirmed restaurant mistake or a scraper error.",
+        "Only the visible option group is verified; merchant intent and a restaurant mistake remain unconfirmed."
+      ],
+      "suggested_followup": "Recheck the live item and ask whether savory sauces are intentionally offered with Cake before confirming a mistake or preparing outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "sukho-thai-dearborn-blizzfull-nigiri-sake-alcohol-badges",
+      "restaurant_id": "sukho-thai-dearborn",
+      "restaurant_name": "Sukho Thai of Dearborn",
+      "source": "blizzfull",
+      "source_url": "https://sukhothai.blizzfull.com/?orderType=take-out",
+      "type": "possible_food_alcohol_misclassification",
+      "summary": "Nigiri (2 pcs) items 05. Sake and 06. Sake (Smoked) visibly show Alcohol / 21+ badges and source alcoholic=true; their same-named sashimi counterparts have no such badge. Sushi detail options support a possible classification mistake, but intent remains unconfirmed.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-11-17T18:41:50.676086+00:00",
+      "evidence": {
+        "capture_path": "artifacts/four-long-tail-probes-20261117/175906Z/blizzfull/embedded-catalog.json",
+        "capture_sha256": "5e6bdd6cd054d38fcbff8932466a8e9c7599e56393ed02d9b780dfb97415390a",
+        "capture_complete": false,
+        "items": [
+          {
+            "item_id": "87268",
+            "name": "05. Sake",
+            "category_id": "62508",
+            "category_name": "Nigiri (2 pcs)"
+          },
+          {
+            "item_id": "87269",
+            "name": "06. Sake (Smoked)",
+            "category_id": "62508",
+            "category_name": "Nigiri (2 pcs)"
+          }
+        ],
+        "source_artifacts": [
+          {
+            "path": "artifacts/four-long-tail-probes-20261117/175906Z/blizzfull/native-sake-card-proof.json",
+            "sha256": "2b7a3f214f4b5b35d5eadb4ee92ea1b3779593a5957d864fbb3c3d4fcd8f6782"
+          },
+          {
+            "path": "artifacts/four-long-tail-probes-20261117/175906Z/blizzfull/embedded-catalog.json",
+            "sha256": "5e6bdd6cd054d38fcbff8932466a8e9c7599e56393ed02d9b780dfb97415390a"
+          },
+          {
+            "path": "artifacts/four-long-tail-probes-20261117/175906Z/blizzfull/sake-api.response.json",
+            "sha256": "9a80822674007e82050aef2a32b124e93053ce1f9f86859d125ed30766d21e7f"
+          },
+          {
+            "path": "artifacts/four-long-tail-probes-20261117/175906Z/blizzfull/sake-settled.png",
+            "sha256": "773a5345026930df62db242e5208d691d1bdbbd9925ff2ab41176d2323864449"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-17T18:41:50.676086+00:00",
+          "method": "headed_official_camoufox_native_card_text_and_detail_with_embedded_catalog",
+          "finding": "Alcohol/21+ is present in native card text, not inferred from item names. Detail has sushi add/remove groups.",
+          "route_id": "webshare-static-07"
+        }
+      ],
+      "unknowns": [
+        "Source display and flags are verified; restaurant intent, age-verification consequences and a merchant mistake are unconfirmed. A provider classification issue is also possible."
+      ],
+      "suggested_followup": "Recheck both nigiri items and confirm their intended classification with the merchant before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "seminole-subs-dunedin-dinevate-blt-seo-ordering-price-discrepancy",
+      "restaurant_id": "seminole-subs-dunedin",
+      "restaurant_name": "Seminole Subs & Gyros — Dunedin",
+      "source": "dinevate",
+      "source_url": "https://seminolesubs.com/restaurants/cml9weet90001acbk2kqovmhl/online-order/dishes/cmlwqyi32006hqyquo468jytp/",
+      "type": "public_metadata_price_discrepancy",
+      "summary": "The B.L.T. SEO dish page advertises $9.40 visibly but its JSON-LD offer and embedded Half choice are $7.99. The actual ordering document and native Half preview agree at $9.40; Whole is $13.75 there versus $11.69 in the SEO embedded item.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-11-17T18:41:50.676086+00:00",
+      "evidence": {
+        "capture_path": "artifacts/four-long-tail-probes-20261117/175906Z/dinevate/seminole-jsonld.json",
+        "capture_sha256": "ae080ca45285d2a6f7275dfd710bc53d52e33bb0d59a150b7ef928c12f3c6d03",
+        "capture_complete": false,
+        "items": [
+          {
+            "item_id": "cmlwqyi32006hqyquo468jytp",
+            "name": "B.L.T.",
+            "restaurant_id": "cml9weet90001acbk2kqovmhl"
+          }
+        ],
+        "source_artifacts": [
+          {
+            "path": "artifacts/four-long-tail-probes-20261117/175906Z/dinevate/seminole-jsonld.json",
+            "sha256": "ae080ca45285d2a6f7275dfd710bc53d52e33bb0d59a150b7ef928c12f3c6d03"
+          },
+          {
+            "path": "artifacts/four-long-tail-probes-20261117/175906Z/dinevate/seminole-initial.json",
+            "sha256": "0e9993367e071c4fe7c9321c7cd652b490e5980fadcde64395ffce912f253bed"
+          },
+          {
+            "path": "artifacts/four-long-tail-probes-20261117/175906Z/dinevate/menu-initial-document.response.json",
+            "sha256": "f8b6066a9b5a4f97796ae3b5591316365f5dec6089845d9b3cfe455440ab5d86"
+          },
+          {
+            "path": "artifacts/four-long-tail-probes-20261117/175906Z/dinevate/blt-half-selected.json",
+            "sha256": "82a358184bfd788814dd5818f419db27940939a3c40f62a487e4244141f4d039"
+          },
+          {
+            "path": "artifacts/four-long-tail-probes-20261117/175906Z/dinevate/blt-extra-cheese-selected.png",
+            "sha256": "2d8d9bfd4dc9ac64d8928de2a1123e6acfbb914917f1640b8fc09e4e9f6cb5bc"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-17T18:41:50.676086+00:00",
+          "method": "headed_official_camoufox_seo_jsonld_ordering_document_and_native_preview",
+          "finding": "Actual ordering Half $9.40 and Half plus cheese $10.90 agree with ordering Flight payload. SEO JSON-LD differs from the same SEO page visible starting price. No markup formula inferred.",
+          "route_id": "webshare-static-08"
+        },
+        {
+          "recorded_at": "2026-11-17T20:26:01.929454+00:00",
+          "method": "read_only_raw_server_document_loaded_pricing_function_and_existing_native_response",
+          "finding": "Native response explicitly provides adjustmentRate17.65; public threshold function reproduces all five changed choices. Server-rendered HTML already displays9.40 while JSON-LD retains7.99. This is a same-page metadata representation mismatch, not an ordinary cross-provider markup lead.",
+          "artifact": "artifacts/dinevate-price-trace-20261117/202027Z/findings.json",
+          "artifact_sha256": "8dfe1d4bd0f9ec4e627d577f57b45dae505b2e5dc6c5e4a944538559d92af46e"
+        }
+      ],
+      "unknowns": [
+        "Technical adjustment is verified:17.65% plus source-specific price-ending thresholds. Merchant rationale and whether unadjusted JSON-LD is intentional are unknown. A merchant mistake remains unconfirmed."
+      ],
+      "suggested_followup": "Before any metadata-cleanup outreach, confirm the intended advertised online price and whether JSON-LD should include the known adjustment.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "pita-to-go-etab-zero-card-nonzero-detail-price",
+      "restaurant_id": "pita-to-go-lincoln-park",
+      "restaurant_name": "Pita To Go — Lincoln Park",
+      "source": "priority-commerce",
+      "source_url": "https://pitatogo.e-tab.com/pitatogo/venue/67780976c4187d82e3740730/menu",
+      "type": "public_menu_card_price_discrepancy",
+      "summary": "After confirmation of Carryout/ASAP, the e|tab cards for Topped Hummus and 6pc Falafel displayed $0.00. The timed catalog summary prices were null. The native dialogs and detail responses showed $12.48 and $9.36, respectively.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-11-18T17:33:34.063643+00:00",
+      "evidence": {
+        "capture_path": "artifacts/lunch-menu-spot-check-20261118/etab-pickup-catalog-prices.json",
+        "capture_sha256": "28a46ae446b982cf790cebc1da0b8b8cd484a11c9295473250a17a707cd37f2d",
+        "capture_complete": false,
+        "items": [
+          {
+            "item_id": "677b74ef73090404de60de74",
+            "name": "TOPPED HUMMUS",
+            "card_price": "0.00",
+            "detail_price": "12.48"
+          },
+          {
+            "item_id": "677b74ef73090404de60de78",
+            "name": "6PC FALAFEL",
+            "card_price": "0.00",
+            "detail_price": "9.36"
+          }
+        ],
+        "source_artifacts": [
+          {
+            "path": "artifacts/lunch-menu-spot-check-20261118/etab-pickup-catalog-prices.json",
+            "sha256": "28a46ae446b982cf790cebc1da0b8b8cd484a11c9295473250a17a707cd37f2d"
+          },
+          {
+            "path": "artifacts/lunch-menu-spot-check-20261118/etab-accepted.txt",
+            "sha256": "4a34e519696b17e62162872e68f223334db9ae94d2bab952bc7311d01c112df8"
+          },
+          {
+            "path": "artifacts/lunch-menu-spot-check-20261118/etab-topped-hummus-detail.json",
+            "sha256": "d39a83cd0992a57586d82f483b0e4b61ab7e12d99e11fdcd62d260614d4773c1"
+          },
+          {
+            "path": "artifacts/lunch-menu-spot-check-20261118/etab-falafel-detail.json",
+            "sha256": "3bae6de90c5e8bcb233403449faaca946fd349ee4392830de43f2beddc30059a"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-18T17:33:34.063643+00:00",
+          "method": "headed_camoufox_native_carryout_and_read_only_catalog_detail_comparison",
+          "finding": "Both sampled card-to-detail discrepancies reproduced in an accepted Carryout/ASAP session.",
+          "route_id": "webshare-static-07"
+        }
+      ],
+      "unknowns": [
+        "The cause of the missing summary prices and responsibility for the display mismatch are unconfirmed. Other zero-price cards were outside this spot check."
+      ],
+      "suggested_followup": "Recheck the storefront if preparing an issue report. Verify whether summary price configuration or e|tab display logic needs correction.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "gus-us-grill-kwickpos-mac-cheese-card-variant-price",
+      "restaurant_id": "gus-us-grill-allen-park",
+      "restaurant_name": "Gus & Us Grill — Allen Park",
+      "source": "kwickpos",
+      "source_url": "https://gusus.kwickmenu.com/",
+      "type": "public_menu_card_price_discrepancy",
+      "summary": "Specials lists MAC-N-CHEESE at $14.49. The only observed required variants in the native chooser showed $28.98 and $30.48. The plain variant dialog retained $28.98. The catalog advertises $14.49 on the parent, adds a $14.49 or $15.99 increment, and publishes composite totals that match the native picker.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-11-18T18:06:02.025429+00:00",
+      "evidence": {
+        "capture_path": "artifacts/provider-buildouts-20261117/kwickpos/coverage/mac-variants.txt",
+        "capture_sha256": "3c51ec5f899f983665b98f4b1d08caf009d428e6fa6981857e64ee1cb565b1e7",
+        "capture_complete": false,
+        "items": [
+          {
+            "item_id": "473",
+            "name": "MAC-N-CHEESE",
+            "variant_ids": [
+              "84",
+              "85"
+            ]
+          }
+        ],
+        "source_artifacts": [
+          {
+            "path": "artifacts/provider-buildouts-20261117/kwickpos/coverage/specials.txt",
+            "sha256": "917b8ae7c98e628102fd116c32546cea8486301ab1e7d6a735fa6ae2207a31cb"
+          },
+          {
+            "path": "artifacts/provider-buildouts-20261117/kwickpos/coverage/mac-variants.txt",
+            "sha256": "3c51ec5f899f983665b98f4b1d08caf009d428e6fa6981857e64ee1cb565b1e7"
+          },
+          {
+            "path": "artifacts/provider-buildouts-20261117/kwickpos/coverage/mac-configured.txt",
+            "sha256": "abbfacc02dc2bf4b9ef16f9a62f8d273d6827c002bc3ce0e86974e6f8993344d"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-18T18:06:02.025429+00:00",
+          "method": "headed_camoufox_native_pickup_menu_card_variant_and_configured_total",
+          "finding": "The parent card was $14.49. The options were $28.98 and $30.48, and the configured plain choice stayed $28.98. No cart submission occurred.",
+          "route_id": "webshare-static-08"
+        }
+      ],
+      "unknowns": [
+        "The intended merchant prices and the cause of the parent-versus-required-variant discrepancy are unconfirmed."
+      ],
+      "suggested_followup": "Recheck the listing and confirm the intended base and required variant price configuration if preparing an issue report.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "el-sabor-de-mi-tierra-504-fox-breakfast-repeated-listings",
+      "restaurant_id": "468f8802-1071-4f08-889c-e4ca0a292992",
+      "restaurant_name": "El sabor de mi tierra 504",
+      "source": "fromtherestaurant",
+      "source_url": "https://fromtherestaurant.com/el-sabor-de-mi-tierra-504/menu/8928-Vernor-Hwy/",
+      "type": "duplicate_listing_same_category",
+      "summary": "Three dish names each appear twice under Desayunos, with matching listed prices and distinct source IDs.",
+      "verification_status": "confirmed_in_saved_capture",
+      "issue_status": "potential_cleanup",
+      "severity": "low",
+      "recorded_at": "2026-11-19T17:34:19.909655+00:00",
+      "evidence": {
+        "capture_path": "external-data/scripts/fixtures/fromtherestaurant-v1/el-sabor-catalog.html",
+        "capture_sha256": "96184bd81dfc496730023ea2f680433db54a9fa25ce5025648a4c42b25fefa45",
+        "capture_complete": false,
+        "capture_limitations": [
+          "browse_only",
+          "options_not_compared"
+        ],
+        "screenshot_path": "artifacts/three-provider-source-probes-20261119/fromtherestaurant/second-merchant.png",
+        "screenshot_sha256": "13f21e9fdb842d97d01e6932af811674b9c6ad8838e849f5d1137972c0b7dd1f",
+        "items": [
+          {
+            "item_id": "6",
+            "name": "Tortillas con Quesillo",
+            "price_cents": 1365,
+            "description": "(queso con chimol y aderezo)",
+            "category": "Desayunos"
+          },
+          {
+            "item_id": "9",
+            "name": "Tortillas con Quesillo",
+            "price_cents": 1365,
+            "description": "(Queso con chimol y aderezo)",
+            "category": "Desayunos"
+          },
+          {
+            "item_id": "7",
+            "name": "Enchiladas de Carne Molida",
+            "price_cents": 1470,
+            "description": "",
+            "category": "Desayunos"
+          },
+          {
+            "item_id": "10",
+            "name": "Enchiladas de Carne Molida",
+            "price_cents": 1470,
+            "description": "",
+            "category": "Desayunos"
+          },
+          {
+            "item_id": "8",
+            "name": "Orden Catrachitas",
+            "price_cents": 840,
+            "description": "(frijoles y queso en tortilla de harina)",
+            "category": "Desayunos"
+          },
+          {
+            "item_id": "15",
+            "name": "Orden Catrachitas",
+            "price_cents": 840,
+            "description": "(Frijoles y queso en tortilla de harina)",
+            "category": "Desayunos"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-11-19T17:34:19.909655+00:00",
+          "method": "saved_native_screenshot_and_catalog_analysis",
+          "finding": "The breakfast category rendered all six listings. The item forms identify three same-name pairs with matching prices and distinct IDs."
+        }
+      ],
+      "unknowns": [
+        "Whether the repeated items are intentional or carry different options."
+      ],
+      "suggested_followup": "Compare the configuration of each pair and confirm merchant intent before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    }
+  ]
+}

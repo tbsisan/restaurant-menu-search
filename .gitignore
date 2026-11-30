@@ -46,3 +46,5 @@ __pycache__/
 /artifacts/
 /external-data/derived/downriver-restaurants.lock
 /external-data/scripts/orchestrate_menu_harvests.py.integration.lock
+/menu-quality/issues.json.lock
+/menu-quality/issues.lock
