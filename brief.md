@@ -158,12 +158,6 @@ The weird edge is not just "restaurant search"; it is search-first ordering at t
 
 ---
 
-## Raw concept
-
-Users search for specific dishes across nearby restaurant menus, search results show all matching dishes at nearby restaurants, the user clicks to order one of the results, then an AI phone agent places pickup orders at normal in-store prices.
-
----
-
 ## Current thesis
 This may be worth pursuing because it starts from a concrete user behavior: craving a specific dish and wanting to compare nearby offerings. The interesting twist is combining dish-level search with an AI phone ordering agent to access normal restaurant pickup prices instead of defaulting to delivery-app marketplaces. The biggest uncertainties are practical rather than conceptual: menu freshness, phone-order reliability, restaurant tolerance, business model, and whether enough users have this dish-first search habit to support a product.
 
