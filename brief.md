@@ -6,7 +6,9 @@ Downriver discovery, provider menu capture, and cross-source item matching are w
 
 We paused targeted Maps sweeps to check what Foursquare could add. Check candidates against our Google Maps, OpenStreetMap, and Overture catalogs before counting them as fresh finds. The Foursquare catalog now includes Shatila Bakery in Dearborn and Mama Lade Bakery in Flat Rock. A November 26 recheck of 59 unresolved listings found one permanent closure. The other 58 still have unknown status. [Foursquare catalog](external-data/derived/downriver-foursquare-food-businesses.jsonl) · [Recheck results](artifacts/provider-discovery-foursquare-overture-unmatched-100-20261125/unresolved-recheck-20261126/results.md)
 
-The matcher proposes links between menus from the same restaurant location. Two pairs have confirmed dish identities, and both still need a judgment on whether their portions and included options make the prices comparable. Label more pairs in the [local review sheet](menu_matcher/evaluation/ground_truth_review_v1.html) before tuning the matcher or relying on its price comparisons.
+The offline branch matcher estimates whether two listings from Google Maps, Foursquare, Overture, or OpenStreetMap describe the same physical location. For exact names it reports what the name alone establishes and what the distance between pins adds. The saved discovery-queue comparison currently covers Overture and OpenStreetMap. [Branch matching](external-data/branch-matching/README.md)
+
+The dish matcher proposes links between menus from the same restaurant location. Two pairs have confirmed dish identities, and both still need a judgment on whether their portions and included options make the prices comparable. Label more pairs in the [local review sheet](menu_matcher/evaluation/ground_truth_review_v1.html) before tuning the matcher or relying on its price comparisons.
 
 ## Core
 
