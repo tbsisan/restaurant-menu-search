@@ -1,8 +1,11 @@
 import json
 import random
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+import google_maps_provider_fleet as fleet
 from google_maps_provider_fleet import Batch, datacenter_profiles, listing, make_plan, statuses
 from google_maps_provider_session import d, provider_urls
 
@@ -57,3 +60,39 @@ def test_signed_chooser_links_preserve_vendor_but_do_not_invent_store_urls():
     assert record.doordash and record.pos == 'SpotOn' and record.pos_identified
     assert record.pos_url == record.doordash_url == ''
     assert not d.is_google_order_redirect('https://another.example/goto?url=signed')
+
+
+@pytest.mark.parametrize('error', [d.SearchSubmissionError, d.BotCheckError])
+def test_worker_preserves_progress_and_only_holds_challenged_listings(tmp_path, monkeypatch, error):
+    args = SimpleNamespace(workspace=tmp_path, profile='profile-a', job='attempt-1')
+    entries = [listing({'name': name, 'listing_id': name}) for name in ('Cafe', 'Checkers')]
+    batch = Batch('batch-1', entries)
+    job = tmp_path/'jobs'/args.job
+    job.mkdir(parents=True)
+    settings = {'CAMOFOX_PROXY_'+k: v for k, v in {
+        'HOST':'proxy.test', 'PORT':'1234', 'USERNAME':'user', 'PASSWORD':'test',
+        'ROUTE_ID':'route-a', 'KIND':'datacenter'}.items()}
+    monkeypatch.setattr(fleet, 'load_export_file', lambda _: {})
+    monkeypatch.setattr(fleet, 'resolve_profile', lambda *_: settings)
+    monkeypatch.setattr(fleet.signal, 'signal', lambda *_: None)
+    monkeypatch.setattr(d, 'pause', lambda *_: None)
+    session = Mock()
+    session.evidence_paths = []
+    session.client.egress_evidence = {'verified': True}
+    session.investigate.side_effect = [(d.Record(name='Cafe', city='', result='no_chooser'), []), error('test')]
+    monkeypatch.setattr(fleet, 'DiscoverySession', lambda *_: session)
+    now = fleet.utcnow()
+    monkeypatch.setattr(fleet, 'utcnow', lambda: now)
+
+    code = fleet.work(args, batch, {}, {}, 'fixture')
+    done = json.loads((job/'done.json').read_text())
+    assert done['metrics'] == {'checked': 1}
+    session.client.close_session.assert_called_once_with(strict=True)
+    if error is d.SearchSubmissionError:
+        assert code == 75 and done['unproductive'] is False
+        assert done['retry_at'] == fleet.iso(now + fleet.SEARCH_SUBMISSION_COOLDOWN)
+        assert done['listing_id'] == 'Checkers'
+        assert list(statuses(tmp_path, batch)) == ['checked', 'pending']
+    else:
+        assert code != 0 and done['unproductive'] is True and 'retry_at' not in done
+        assert list(statuses(tmp_path, batch)) == ['checked', 'hold']

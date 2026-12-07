@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from dataclasses import asdict, dataclass
+from datetime import timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -18,8 +19,9 @@ import requests
 
 from google_maps_provider_session import DiscoverySession, d
 from menu_capture_storage import atomic_json, capture_lock
-from menu_harvest_orchestrator_core import (HarvestProvider, iso, profile_tabs, read_state, reap_jobs,
-                                            run_dispatch, scheduler_lock, work_key, write_state)
+from menu_harvest_orchestrator_core import (HarvestProvider, active_profile_cooldowns, iso, profile_tabs,
+                                            read_state, reap_jobs, run_dispatch, scheduler_lock, utcnow,
+                                            work_key, write_state)
 from resolve_proxy_env import DEFAULT_POOL, DEFAULT_PROFILE_MAP, DEFAULT_SECRETS, load_export_file, resolve_profile
 from scrape_network_policy import require_resolved_route
 
@@ -28,6 +30,7 @@ CATALOG = ROOT/'external-data/derived-untracked/downriver-google-maps-food-busin
 WORKSPACE = ROOT/'external-data/raw-untracked/google-maps-provider-discovery'
 SERVER = 'http://127.0.0.1:9377'
 MODE = 'discovery'
+SEARCH_SUBMISSION_COOLDOWN = timedelta(minutes=15)
 
 
 def read(path):
@@ -139,6 +142,7 @@ def work(args, batch, pool, mapping, server):
     counts = Counter()
     code = 1
     pause_profile = True
+    retry = {}
     session = None
     signal.signal(signal.SIGTERM, stop_worker)
     try:
@@ -162,6 +166,11 @@ def work(args, batch, pool, mapping, server):
                 counts['checked'] += 1
                 print(f"saved {entry['name']}: {result.result} {result.platforms}", flush=True)
             code, pause_profile = 0, False
+    except d.SearchSubmissionError as exc:
+        code, pause_profile = 75, False
+        retry = {'retry_at': iso(utcnow() + SEARCH_SUBMISSION_COOLDOWN),
+                 'reason': 'search_submission_failed', 'listing_id': entry['id']}
+        print(f"{exc}; {entry['name']} and {args.profile} eligible again at {retry['retry_at']}", flush=True)
     except d.BotCheckError:
         hold = {'at': iso(), 'reason': 'Google requested manual verification', 'profile': args.profile,
                 'job': args.job, 'listing_id': entry['id'], 'name': entry['name'],
@@ -181,7 +190,7 @@ def work(args, batch, pool, mapping, server):
                 session.client.close_session(strict=True)
         finally:
             atomic_json(job/'done.json', {'finished_at': iso(), 'exit_code': code, 'metrics': counts,
-                                         'unproductive': pause_profile})
+                                         'unproductive': pause_profile, **retry})
     return code
 
 
@@ -245,7 +254,8 @@ def main():
                           'pending': counts['pending'], 'held': counts['hold'], 'with_providers': sum(bool(r['platforms']) for r in results),
                           'results': Counter(r['result'] for r in results), 'active_jobs': len(state['jobs']),
                           'profiles': [j['profile_id'] for j in state['jobs'].values()],
-                          'paused_profiles': list(state['paused_profiles']), 'blocked_batches': list(state['blocked_work'])}, indent=2))
+                          'paused_profiles': list(state['paused_profiles']), 'profile_cooldowns': active_profile_cooldowns(state),
+                          'blocked_batches': list(state['blocked_work'])}, indent=2))
         return 0
     pool, mapping = read(args.pool), read(args.profile_map)
     args.profile_id = datacenter_profiles(pool, mapping)

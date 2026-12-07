@@ -87,6 +87,38 @@ def test_reaping_failed_worker_blocks_qualified_work_and_releases_other_provider
     assert remaining['provider']!=job['provider']
 
 
+def test_timed_retry_survives_restart_and_releases_profile_and_work_at_deadline(setup, tmp_path, monkeypatch):
+    now = core.utcnow().replace(microsecond=0)
+    monkeypatch.setattr(core, 'utcnow', lambda: now)
+    adapter = provider(tmp_path, 'doordash')
+    setup.profile_id = ['a']
+    assert core.run_dispatch(setup, [adapter], namespaced=True) == 0
+    job, = core.read_state(setup.state)['jobs'].values()
+    deadline = now + timedelta(minutes=15)
+    Path(job['done_file']).write_text(json.dumps({
+        'finished_at': core.iso(now), 'exit_code': 75, 'unproductive': False, 'retry_at': core.iso(deadline)}))
+
+    # Each poll starts a fresh dispatch process from the saved state.
+    assert core.run_dispatch(setup, [adapter], namespaced=True) == 0
+    state = core.read_state(setup.state)
+    assert not state['jobs'] and not state['paused_profiles'] and not state['blocked_work']
+    assert not state['unproductive_attempts']
+    assert core.active_profile_cooldowns(state)['a']['retry_at'] == core.iso(deadline)
+    setup.profile_id.append('b')
+    now = deadline - timedelta(seconds=1)
+    assert core.run_dispatch(setup, [adapter], namespaced=True) == 0
+    assert not core.read_state(setup.state)['jobs']
+    adapters = [adapter, provider(tmp_path, 'toast')]
+    assert core.run_dispatch(setup, adapters, namespaced=True) == 0
+    other, = core.read_state(setup.state)['jobs'].values()
+    assert (other['profile_id'], other['provider']) == ('b', 'toast')
+    now = deadline
+    assert core.run_dispatch(setup, adapters, namespaced=True) == 0
+    state = core.read_state(setup.state)
+    assert not state['profile_cooldowns']
+    assert {(j['profile_id'], j['provider']) for j in state['jobs'].values()} == {('a','doordash'), ('b','toast')}
+
+
 def test_terminal_item_failures_block_target_without_pausing_profile(setup,tmp_path):
     adapter=provider(tmp_path,'toast',blocked={('same-source-key','takeout'):{'reason':'terminal_toast_modal_failures','item_ids':['bad']}})
     assert core.run_dispatch(setup,[adapter],namespaced=True)==2

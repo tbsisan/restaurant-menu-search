@@ -170,6 +170,12 @@ def job_target_name(job: dict[str, Any]) -> str:
     return str(job.get("target_name", job.get("restaurant_name", job_target_key(job))))
 
 
+def active_profile_cooldowns(state: dict[str, Any]) -> dict[str, dict]:
+    now = iso()
+    return {profile: delay for profile, delay in state.get('profile_cooldowns', {}).items()
+            if delay['retry_at'] > now}
+
+
 def reap_jobs(state: dict[str, Any], *, ema_alpha: float, max_unproductive_attempts: int) -> list[str]:
     """Move completed worker records into history and enforce health guards."""
     messages: list[str] = []
@@ -189,6 +195,14 @@ def reap_jobs(state: dict[str, Any], *, ema_alpha: float, max_unproductive_attem
         job["finished_at"] = iso(finished_at)
         job["exit_code"] = exit_code
         job["status"] = "finished" if exit_code == 0 and not unproductive else "interrupted_or_failed"
+        if done and not unproductive and isinstance(done.get('retry_at'), str):
+            retry_at = parse_iso(done['retry_at'])
+            if retry_at and retry_at.utcoffset() is not None:
+                job['retry_at'] = iso(retry_at.astimezone(dt.timezone.utc))
+                job['status'] = 'retry_scheduled'
+                state.setdefault('profile_cooldowns', {})[job['profile_id']] = {
+                    'retry_at': job['retry_at'], 'target_key': job_target_key(job),
+                    'mode': job['mode'], 'job_id': job_id}
         target_failure = done.get('target_failure') if done else None
         if isinstance(target_failure, dict) and isinstance(target_failure.get('reason'), str):
             # A provider can identify bad source data/local evidence without
@@ -421,6 +435,8 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
             print(f"running  {job['profile_id']:<42} {job_target_name(job)} ({job['mode']})")
         for profile, detail in state['paused_profiles'].items():
             print(f"paused   {profile:<42} {detail.get('reason','unknown')}")
+        for profile, detail in active_profile_cooldowns(state).items():
+            print(f"cooldown {profile:<42} retry eligible at {detail['retry_at']}")
         print(f"active={len(state['jobs'])}; paused={len(state['paused_profiles'])}; blocked={len(state['blocked_work'])}; duration_ema={state['duration_ema_seconds']:.0f}s")
         return 0
 
@@ -471,10 +487,13 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
 
         active = len(state['jobs'])
         healthy = [p for p in profiles if p not in state['paused_profiles']]
+        cooldowns = active_profile_cooldowns(state)
+        if 'profile_cooldowns' in state:
+            state['profile_cooldowns'] = cooldowns
         busy = active_profile_ids(state)
         idle, external_busy = [], []
         for profile in healthy:
-            if profile not in busy:
+            if profile not in busy and profile not in cooldowns:
                 is_busy = profile_tabs(profile) if profile_busy is None else profile_busy(profile)
                 (external_busy if is_busy else idle).append(profile)
         blocked = {pair for pair in requested if work_key(*pair) in state['blocked_work']}
@@ -496,7 +515,8 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
         selection_state = state
         if recent:
             selection_state = {**state,'history':list(state['history']) + [{'target_key':k,'started_at':iso()} for k in recent]}
-        selected = choose_work(targets,lambda t:t.provider.modes,selection_state,cooldown,rng,completed) if can_start else None
+        deferred = {(delay['target_key'], delay['mode']) for delay in cooldowns.values()}
+        selected = choose_work(targets,lambda t:t.provider.modes,selection_state,cooldown,rng,completed | deferred) if can_start else None
         print(f"active={active}/{cap} target={args.average_concurrency:g}; idle_profiles={len(idle)}; held_tabs={len(external_busy)}; paused_profiles={len(state['paused_profiles'])}; duration_ema={state['duration_ema_seconds']:.0f}s")
         if selected:
             target, mode = selected
@@ -516,6 +536,8 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
                 state['next_dispatch_at'] = iso(now + dt.timedelta(seconds=interval))
         elif active >= cap:
             print('at concurrency cap; waiting for a worker to finish')
+        elif cooldowns and (not idle or can_start):
+            print(f"waiting for available work and profiles; earliest retry at {min(d['retry_at'] for d in cooldowns.values())}")
         elif not idle:
             print('no available profile: tabs open or profiles already assigned')
         elif not can_start:
