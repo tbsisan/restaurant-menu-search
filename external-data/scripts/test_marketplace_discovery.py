@@ -1,0 +1,637 @@
+"""Offline unit and regression tests for marketplace_discovery."""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from marketplace_discovery.doordash import (  # noqa: E402
+    DoorDashBrowseAdapter,
+    classify_doordash_store,
+    extract_facet_stores,
+    is_non_restaurant_carousel_title,
+    parse_flight_stream,
+)
+from marketplace_discovery.engine import resolve_datacenter_proxy  # noqa: E402
+from marketplace_discovery.grubhub import (  # noqa: E402
+    GrubhubBrowseAdapter,
+    classify_grubhub_store,
+    extract_grubhub_stores,
+    is_non_restaurant_grubhub_label,
+)
+from marketplace_discovery.models import DiscoveredStore, SurfaceTarget, merge_store_records  # noqa: E402
+from marketplace_discovery.pacing import BrowsePacer  # noqa: E402
+from marketplace_discovery.storage import DiscoveryStorage  # noqa: E402
+
+
+def _make_sample_json_card(
+    *,
+    store_id: str = "51045167",
+    name: str = "Manuels Taco Hut",
+    desc: str = "$ • Mexican, Casual Dining",
+    is_retail: str = "false",
+    bvid: str | None = "0",
+    spvid: str | None = "1",
+    uri: str = "store/51045167/?pickup=false",
+    lat: float | None = 42.257008,
+    lng: float | None = -83.21954,
+    stringify_graphql: bool = False,
+) -> dict:
+    logging = {
+        "store_id": store_id,
+        "business_id": "24454441",
+        "place_id": "place-123",
+        "store_name": name,
+        "star_rating": "4.7",
+        "num_star_rating": "67",
+        "price_range": 1.0,
+        "store_distance_in_miles": 5.2,
+        "delivery_available": True,
+        "pickup_available": True,
+        "next_open_time": "2026-12-06T21:26:49Z",
+        "next_close_time": "2026-12-07T01:40:00Z",
+        "delivery_fee_amount": 0.0,
+        "final_delivery_fee_line_str": "$0 delivery fee",
+        "display_image_url": "https://img.cdn4dd.com/sample.png",
+        "store_primary_vertical_ids": "1,192",
+    }
+    if bvid is not None:
+        logging["business_vertical_id"] = bvid
+    if spvid is not None:
+        logging["store_primary_vertical_id"] = spvid
+    if lat is not None:
+        logging["store_latitude"] = lat
+    if lng is not None:
+        logging["store_longitude"] = lng
+
+    custom = {
+        "store_id": store_id,
+        "is_currently_available": True,
+        "rating": {"average_rating": 4.7, "display_num_ratings": "(50+)"},
+        "window_shopping": {
+            "cards": [{"card_id": "card.preview_item:1", "name": "Taco Dinner", "price": "$17.40"}]
+        },
+    }
+    click_data = {"uri": uri, "domain": "https://www.doordash.com/"}
+
+    if stringify_graphql:
+        text_custom = [
+            {"key": "is_retail", "value": is_retail},
+            {"key": "eta_display_string", "value": "5.2 mi • 36 min"},
+        ]
+        return {
+            "id": f"row.store:{store_id}:0",
+            "component": {"id": "row.store", "category": "row"},
+            "text": {"title": name, "description": desc, "custom": text_custom},
+            "events": {"click": {"name": "navigate", "data": json.dumps(click_data)}},
+            "logging": json.dumps(logging),
+            "custom": json.dumps(custom),
+        }
+
+    return {
+        "id": f"row.store:{store_id}:0",
+        "component": {"id": "row.store", "category": "row"},
+        "text": {
+            "title": name,
+            "description": desc,
+            "custom": {"is_retail": is_retail, "eta_display_string": "5.2 mi • 36 min"},
+        },
+        "events": {"click": {"name": "navigate", "data": click_data}},
+        "logging": logging,
+        "custom": custom,
+    }
+
+
+def test_extract_homepage_and_graphql_cards():
+    adapter = DoorDashBrowseAdapter()
+
+    # 1. Dict-style homepage gateway JSON
+    home_payload = {"body": [{"id": "store_feed", "body": [_make_sample_json_card()]}]}
+    stores = adapter.parse_response(
+        "https://www.doordash.com/unified-gateway/cx/v3/feed/homepage?cursor=abc",
+        "application/json",
+        json.dumps(home_payload).encode("utf-8"),
+        surface_label="homepage",
+    )
+    assert len(stores) == 1
+    st = stores[0]
+    assert st.store_id == "51045167"
+    assert st.business_id == "24454441"
+    assert st.name == "Manuels Taco Hut"
+    assert st.latitude == pytest.approx(42.257008)
+    assert st.longitude == pytest.approx(-83.21954)
+    assert st.cuisines == ["Mexican", "Casual Dining"]
+    assert st.rating == pytest.approx(4.7)
+    assert st.rating_count == 67
+    assert st.is_restaurant is True
+    assert st.featured_items == [{"card_id": "card.preview_item:1", "name": "Taco Dinner", "price": "$17.40"}]
+
+    # 2. Stringified GraphQL searchWithFilterFacetFeed JSON
+    gql_payload = {
+        "data": {
+            "searchWithFilterFacetFeed": {
+                "body": [
+                    {
+                        "id": "Search Results",
+                        "body": [
+                            _make_sample_json_card(
+                                store_id="44202345",
+                                name="Dearborn Pizza Kitchen",
+                                desc="$$ • Pizza, Italian",
+                                stringify_graphql=True,
+                            )
+                        ],
+                    }
+                ]
+            }
+        }
+    }
+    gql_stores = adapter.parse_response(
+        "https://www.doordash.com/graphql/searchWithFilterFacetFeed?operation=searchWithFilterFacetFeed",
+        "application/json",
+        json.dumps(gql_payload).encode("utf-8"),
+        surface_label="top_bar:pizza",
+    )
+    assert len(gql_stores) == 1
+    g = gql_stores[0]
+    assert g.store_id == "44202345"
+    assert g.cuisines == ["Pizza", "Italian"]
+    assert g.is_restaurant is True
+    assert g.discovered_via == ["top_bar:pizza"]
+
+
+def test_parse_flight_stream_with_utf8_t_chunks_and_refs():
+    logging_json = json.dumps(
+        {
+            "store_id": "998877",
+            "store_name": "Café Olé",
+            "store_latitude": 42.21,
+            "store_longitude": -83.20,
+            "business_vertical_id": "0",
+            "star_rating": "4.8",
+            "num_star_rating": "142",
+        },
+        ensure_ascii=False,
+    )
+    logging_bytes_len = len(logging_json.encode("utf-8"))
+    row_obj = {
+        "id": "row.store:998877:0",
+        "component": {"id": "row.store", "category": "row"},
+        "text": {"title": "Café Olé", "description": "$$ • Mexican, Coffee", "custom": {"is_retail": "false"}},
+        "events": {"click": {"name": "navigate", "data": {"uri": "store/998877/?pickup=false"}}},
+        "logging": "$9a",
+        "custom": {"store_id": "998877", "is_currently_available": True},
+    }
+    stream = f"9a:T{logging_bytes_len:x},{logging_json}10:{json.dumps(row_obj)}\n"
+    html = f"<html><body><script>self.__next_f.push([1,{json.dumps(stream)}])</script></body></html>"
+
+    rows = parse_flight_stream(html)
+    assert "9a" in rows
+    assert "10" in rows
+
+    stores = extract_facet_stores(rows, surface_label="homepage", flight_rows=rows)
+    assert len(stores) == 1
+    assert stores[0].name == "Café Olé"
+    assert stores[0].latitude == pytest.approx(42.21)
+    assert stores[0].rating_count == 142
+    assert stores[0].is_restaurant is True
+
+
+def test_classification_excludes_grocery_retail_liquor_and_gift_cards():
+    # Grocery (bvid=68)
+    assert classify_doordash_store(
+        business_vertical_id="68", is_retail_flag=True, uri_prefix="convenience/store",
+        cuisines=["Grocery", "Convenience"], description="$$$ • Grocery, Convenience"
+    )[0] is False
+
+    # Gift Card Store (tricky: is_retail=false and store/ URI, caught by bvid=398)
+    is_rest, reason = classify_doordash_store(
+        business_vertical_id="398", is_retail_flag=False, uri_prefix="store",
+        cuisines=["Gift Card", "Gift"], description="$$ • Gift Card, Gift"
+    )
+    assert is_rest is False
+    assert "398" in reason
+
+    # Alcohol store (bvid=168)
+    assert classify_doordash_store(
+        business_vertical_id="168", is_retail_flag=True, uri_prefix="convenience/store",
+        cuisines=["Alcohol", "Beer"], description="$$$ • Alcohol, Beer"
+    )[0] is False
+
+    # Restaurant with bvid=None (like Thai Place / Culver's)
+    assert classify_doordash_store(
+        business_vertical_id=None, is_retail_flag=False, uri_prefix="store",
+        cuisines=["Thai", "Fried Rice"], description="$$ • Thai, Fried Rice"
+    )[0] is True
+
+    # Non-restaurant carousel titles
+    assert is_non_restaurant_carousel_title("See All Grocery") is True
+    assert is_non_restaurant_carousel_title("See All Home essentials") is True
+    assert is_non_restaurant_carousel_title("See All Local liquor stores") is True
+    assert is_non_restaurant_carousel_title("See All Retail stores delivered") is True
+    assert is_non_restaurant_carousel_title("See All Most popular local restaurants") is False
+    assert is_non_restaurant_carousel_title("See All Quick and affordable dinners") is False
+    assert is_non_restaurant_carousel_title("See All Deals for you") is False
+    assert is_non_restaurant_carousel_title("Healthy") is False
+
+
+def test_parse_rsc_x_component_response():
+    adapter = DoorDashBrowseAdapter()
+    assert adapter.should_capture_response(
+        "https://www.doordash.com/search/store/Pizza?suggestion_type=cuisine&_rsc=4ztgw",
+        "fetch",
+        "text/x-component",
+    ) is True
+    logging_json = json.dumps(
+        {"store_id": "555111", "store_name": "Metro Pizza", "store_latitude": 42.22, "store_longitude": -83.19, "business_vertical_id": "0"}
+    )
+    row_obj = {
+        "id": "row.store:555111:0",
+        "component": {"id": "row.store", "category": "row"},
+        "text": {"title": "Metro Pizza", "description": "$$ • Pizza", "custom": {"is_retail": "false"}},
+        "events": {"click": {"name": "navigate", "data": {"uri": "store/555111/?pickup=false"}}},
+        "logging": "$a1",
+        "custom": {"store_id": "555111"},
+    }
+    rsc_body = f"a1:T{len(logging_json.encode('utf-8')):x},{logging_json}b2:{json.dumps(row_obj)}\n".encode("utf-8")
+    stores = adapter.parse_response(
+        "https://www.doordash.com/search/store/Pizza?suggestion_type=cuisine&_rsc=4ztgw",
+        "text/x-component",
+        rsc_body,
+        surface_label="top_bar:pizza",
+    )
+    assert len(stores) == 1
+    assert stores[0].name == "Metro Pizza"
+    assert stores[0].latitude == pytest.approx(42.22)
+    assert stores[0].is_restaurant is True
+
+
+def test_merge_store_records_enriches_and_preserves_non_restaurant():
+    # Initial lighter observation from categories page (no lat/lon, no bvid)
+    light = DiscoveredStore(
+        platform="doordash",
+        store_id="12345",
+        name="Thai Place",
+        store_url="https://www.doordash.com/store/12345/",
+        rating=4.6,
+        rating_count=120,
+        is_restaurant=True,
+        classification_reason="store_uri_default",
+        discovered_via=["see_all:most_loved"],
+    ).to_dict()
+    rich = DiscoveredStore(
+        platform="doordash",
+        store_id="12345",
+        name="Thai Place",
+        store_url="https://www.doordash.com/store/12345/",
+        business_id="999",
+        latitude=42.201,
+        longitude=-83.205,
+        cuisines=["Thai", "Fried Rice"],
+        description="$$ • Thai, Fried Rice",
+        business_vertical_id="0",
+        is_restaurant=True,
+        classification_reason="business_vertical_id=0",
+        discovered_via=["homepage"],
+    ).to_dict()
+    merged = merge_store_records(light, rich)
+    assert merged["latitude"] == pytest.approx(42.201)
+    assert merged["business_id"] == "999"
+    assert merged["cuisines"] == ["Thai", "Fried Rice"]
+    assert merged["discovered_via"] == ["see_all:most_loved", "homepage"]
+    assert merged["is_restaurant"] is True
+
+    # Non-restaurant signal from another view wins over weak default
+    retail_obs = DiscoveredStore(
+        platform="doordash",
+        store_id="777",
+        name="Target",
+        business_vertical_id="10610006",
+        is_retail_flag=True,
+        uri_prefix="convenience/store",
+        is_restaurant=False,
+        classification_reason="non_restaurant_bvid:10610006",
+        discovered_via=["homepage"],
+    ).to_dict()
+    weak_obs = DiscoveredStore(
+        platform="doordash",
+        store_id="777",
+        name="Target",
+        is_restaurant=True,
+        classification_reason="store_uri_default",
+        discovered_via=["see_all:deals"],
+    ).to_dict()
+    assert merge_store_records(weak_obs, retail_obs)["is_restaurant"] is False
+    assert merge_store_records(retail_obs, weak_obs)["is_restaurant"] is False
+
+
+def test_pacer_covers_human_regimes_and_scales_cleanly():
+    pacer = BrowsePacer(seed=42, scale=0.0)
+    scroll_regimes = set()
+    for _ in range(400):
+        ev = asyncio.run(pacer.sleep_scroll())
+        assert ev.seconds == 0.0
+        scroll_regimes.add(ev.regime)
+    assert {"dedicated_scroll", "reading_card", "tv_distraction_short"}.issubset(scroll_regimes)
+
+    trans_regimes = set()
+    for _ in range(300):
+        ev = asyncio.run(pacer.sleep_transition())
+        assert ev.seconds == 0.0
+        trans_regimes.add(ev.regime)
+    assert {"dedicated_browsing", "distracted_by_tv", "using_bathroom", "getting_food"} == trans_regimes
+
+    # Scale 1.0 samples stay within realistic positive bounds
+    live_pacer = BrowsePacer(seed=7, scale=1.0)
+    t_ev = live_pacer.sample_transition_pause()
+    assert 5.0 <= t_ev.seconds <= 480.0
+
+
+def test_storage_atomic_checkpoint_resume_and_exports(tmp_path: Path):
+    raw_dir = tmp_path / "raw"
+    derived_dir = tmp_path / "derived"
+    st = DiscoveryStorage(
+        raw_dir=raw_dir,
+        derived_dir=derived_dir,
+        output_prefix="doordash-test",
+        platform="doordash",
+        address="Southgate, MI, USA",
+        route_id="webshare-static-05",
+    )
+    with st.lock():
+        st.load_or_init(resume=False)
+        st.merge_discovered_surfaces(
+            [
+                SurfaceTarget("homepage", "homepage", "Homepage", "https://www.doordash.com/home"),
+                SurfaceTarget("top_bar:pizza", "top_bar", "Top bar: Pizza", "https://www.doordash.com/search/store/Pizza"),
+            ]
+        )
+        new_tot, new_rest = st.upsert_stores(
+            [
+                DiscoveredStore(platform="doordash", store_id="1", name="Joe's Pizza", latitude=42.2, longitude=-83.2, is_restaurant=True, discovered_via=["homepage"]),
+                DiscoveredStore(platform="doordash", store_id="2", name="Meijer", business_vertical_id="68", is_restaurant=False, classification_reason="non_restaurant_bvid:68", discovered_via=["homepage"]),
+            ]
+        )
+        assert (new_tot, new_rest) == (2, 1)
+        st.save_checkpoint(pacing_summary={"total_sleep_s": 12.5})
+        outputs = st.export_derived()
+
+    rest_lines = Path(outputs["restaurants_jsonl"]).read_text().strip().splitlines()
+    all_lines = Path(outputs["all_stores_jsonl"]).read_text().strip().splitlines()
+    assert len(rest_lines) == 1
+    assert json.loads(rest_lines[0])["name"] == "Joe's Pizza"
+    assert len(all_lines) == 2
+    assert "Joe's Pizza" in Path(outputs["restaurants_csv"]).read_text()
+    assert "Meijer" not in Path(outputs["restaurants_csv"]).read_text()
+
+    # Resume reloads persisted state cleanly
+    st2 = DiscoveryStorage(
+        raw_dir=raw_dir,
+        derived_dir=derived_dir,
+        output_prefix="doordash-test",
+        platform="doordash",
+        address="Southgate, MI, USA",
+        route_id="webshare-static-05",
+    )
+    with st2.lock():
+        loaded = st2.load_or_init(resume=True)
+        assert len(loaded["stores"]) == 2
+        assert len(loaded["surfaces"]) == 2
+
+
+def test_proxy_policy_refuses_missing_and_residential_routes(tmp_path: Path):
+    pool_path = tmp_path / "pool.json"
+    secrets_path = tmp_path / "secrets.env"
+    pool_path.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "dc": {
+                        "kind": "static",
+                        "auth": {"username_env": "U_DC", "password_env": "P_DC"},
+                        "endpoints": [{"id": "dc-1", "host": "10.0.0.1", "port": 8080, "label": "Test DC"}],
+                    },
+                    "res-detroit": {
+                        "kind": "rotating_residential",
+                        "host": "10.0.0.2",
+                        "port": 9090,
+                        "auth": {"username_template_env": "U_RES", "password_env": "P_RES"},
+                    },
+                }
+            }
+        )
+    )
+    secrets_path.write_text('export U_DC="user1"\nexport P_DC="pass1"\nexport U_RES="res-{session_code}"\nexport P_RES="respass"\n')
+
+    with pytest.raises(RuntimeError, match="requires a configured datacenter proxy"):
+        resolve_datacenter_proxy("", pool_path=pool_path, secrets_path=secrets_path)
+
+    with pytest.raises(RuntimeError, match="residential proxy"):
+        resolve_datacenter_proxy("res-detroit", pool_path=pool_path, secrets_path=secrets_path)
+
+    pw_proxy, meta = resolve_datacenter_proxy("dc-1", pool_path=pool_path, secrets_path=secrets_path)
+    assert pw_proxy["server"] == "http://10.0.0.1:8080"
+    assert meta == {"route_id": "dc-1", "proxy_kind": "static", "proxy_label": "Test DC"}
+    assert "pass1" not in json.dumps(meta)
+
+
+def test_interruption_detection():
+    adapter = DoorDashBrowseAdapter()
+    assert adapter.detect_interruption("https://identity.doordash.com/auth?foo=1", "Sign In", "", 200).kind == "login_required"
+    assert adapter.detect_interruption("https://www.doordash.com/home", "Just a moment...", "Checking your browser", 200).kind == "challenge"
+    assert adapter.detect_interruption("https://www.doordash.com/home", "DoorDash", "", 429).kind == "rate_limited"
+    assert adapter.detect_interruption("https://www.doordash.com/home", "DoorDash", "Restaurants near you", 200) is None
+
+
+def _make_grubhub_entity(
+    *,
+    restaurant_id: str = "975290",
+    name: str = "Taco Bell",
+    merchant_types: list[str] | None = None,
+    cuisines: list[str] | None = None,
+    open_now: bool = True,
+) -> dict:
+    return {
+        "restaurant_id": restaurant_id,
+        "merchant_id": "WRJWQMDzEei6aPmP2RjRcQ",
+        "restaurant_hash": "d6c11c502ea9ed3727f994d5dd1d20a8",
+        "brand_id": "brand-1",
+        "brand_name": name,
+        "chain_id": "chain-1",
+        "chain_name": name,
+        "name": name,
+        "merchant_url_path": "taco-bell-12260-fort-st-southgate",
+        "pickup": True,
+        "delivery": True,
+        "open": open_now,
+        "next_closed_at": "2026-12-07T05:00:00.000Z",
+        "price_rating": 1.0,
+        "distance_from_location": "0.64",
+        "delivery_time_estimate_lower_bound": 26,
+        "delivery_time_estimate_upper_bound": 41,
+        "delivery_fee": {"price": 299, "currency": "USD"},
+        "delivery_minimum": {"price": 0, "currency": "USD"},
+        "ratings": {"rating_count": 1415.0, "rating_bayesian10_point": 4.6, "actual_rating_value": 4.55},
+        "cuisines": cuisines if cuisines is not None else ["Mexican", "Fast Food", "Tacos"],
+        "merchant_types": merchant_types if merchant_types is not None else [],
+        "phone_number": {"country_code": "1", "phone_number": "7342851061"},
+        "address": {
+            "street_address": "12260 Fort St",
+            "address_locality": "Southgate",
+            "address_region": "MI",
+            "postal_code": "48195",
+            "latitude": "42.21570968",
+            "longitude": "-83.18160248",
+        },
+        "media_image": {
+            "base_url": "https://res.cloudinary.com/grubhub/image/upload/",
+            "public_id": "sample123",
+            "format": "jpg",
+        },
+        "menu_items": [{"id": 101, "name": "Crunchwrap Supreme", "price": {"price": 599}}],
+    }
+
+
+def test_grubhub_topics_and_search_listing_parsing():
+    adapter = GrubhubBrowseAdapter()
+
+    # 1. topics-gateway/v1/topic/content response
+    topics_url = "https://api-gtm.grubhub.com/topics-gateway/v1/topic/content?pageSource=HOME&topicSource=search%2Flisting"
+    assert adapter.should_capture_response(topics_url, "fetch", "application/json") is True
+    topics_payload = {
+        "object": {
+            "data": {
+                "content": [
+                    {"entity": _make_grubhub_entity()},
+                    {"entity": {"non_restaurant_promo": True}},  # skipped cleanly
+                ],
+                "pagination": {"current": 1, "total_pages": 9},
+            }
+        }
+    }
+    stores = adapter.parse_response(
+        topics_url, "application/json", json.dumps(topics_payload).encode("utf-8"), surface_label="homepage"
+    )
+    assert len(stores) == 1
+    st = stores[0]
+    assert st.platform == "grubhub"
+    assert st.store_id == "975290"
+    assert st.store_url == "https://www.grubhub.com/restaurant/taco-bell-12260-fort-st-southgate/975290"
+    assert st.street_address == "12260 Fort St"
+    assert st.city == "Southgate"
+    assert st.state == "MI"
+    assert st.postal_code == "48195"
+    assert st.phone == "7342851061"
+    assert st.latitude == pytest.approx(42.21570968)
+    assert st.longitude == pytest.approx(-83.18160248)
+    assert st.delivery_fee_amount == pytest.approx(2.99)
+    assert st.eta_str == "26-41 min"
+    assert st.rating == pytest.approx(4.6)
+    assert st.rating_count == 1415
+    assert st.is_restaurant is True
+    assert st.featured_items == [{"card_id": "101", "name": "Crunchwrap Supreme", "price": "$5.99"}]
+
+    # 2. restaurants/search/search_listing response (including closed store + sponsored + retail exclusion)
+    listing_url = (
+        "https://api-gtm.grubhub.com/restaurants/search/search_listing?"
+        "location=POINT(-83.19381714%2042.21392822)&geohash=dpsb4uu1gw9f&pageSize=36"
+    )
+    assert adapter.should_capture_response(listing_url, "fetch", "application/json") is True
+    listing_payload = {
+        "pager": {"current_page": 1, "total_pages": 2},
+        "results": [
+            _make_grubhub_entity(restaurant_id="1001", name="Closed Pizza Spot", cuisines=["Pizza"], open_now=False),
+            _make_grubhub_entity(
+                restaurant_id="1002",
+                name="7-Eleven",
+                merchant_types=["CONVENIENCE", "ALCOHOL_STORE"],
+                cuisines=["Convenience", "Alcohol", "Pizza"],
+            ),
+        ],
+    }
+    res = adapter.parse_response(
+        listing_url, "application/json", json.dumps(listing_payload).encode("utf-8"), surface_label="cuisine:pizza"
+    )
+    assert len(res) == 2
+    assert res[0].is_restaurant is True
+    assert res[0].is_currently_available is False
+    assert res[1].is_restaurant is False
+    assert "ALCOHOL_STORE" in res[1].classification_reason
+    assert adapter._location_coords == {"longitude": "-83.19381714", "latitude": "42.21392822", "geohash": "dpsb4uu1gw9f"}
+    assert adapter._last_pager == {"current_page": 1, "total_pages": 2}
+
+
+def test_grubhub_classification_facets_and_interruption():
+    assert classify_grubhub_store(merchant_types=[], cuisines=["Pizza", "Italian"])[0] is True
+    assert classify_grubhub_store(merchant_types=["ALCOHOL_STORE"], cuisines=["Alcohol", "American"])[0] is False
+    assert classify_grubhub_store(merchant_types=[], cuisines=["Convenience", "Candy", "Pizza"])[0] is False
+    assert classify_grubhub_store(merchant_types=[], cuisines=["Alcohol"])[0] is False
+    assert is_non_restaurant_grubhub_label("Grocery") is True
+    assert is_non_restaurant_grubhub_label("Alcohol") is True
+    assert is_non_restaurant_grubhub_label("Healthy") is False
+    assert is_non_restaurant_grubhub_label("Pizza") is False
+
+    adapter = GrubhubBrowseAdapter()
+    # Metadata facet_list capture merges open_now:true (/lets-eat) + open_now:false (/search)
+    meta_open_only = {
+        "search_result": {
+            "facet_list": [
+                {
+                    "id": "cuisine",
+                    "values": [
+                        {"value": "Pizza", "count": 46, "link_fragment": "facet=cuisine%3APizza"},
+                        {"value": "Steak", "count": 12, "link_fragment": "facet=cuisine%3ASteak"},
+                    ],
+                }
+            ]
+        }
+    }
+    assert adapter.parse_response(
+        "https://api-gtm.grubhub.com/restaurants/search?pageSize=0&geohash=dpsb4uu1gw9f",
+        "application/json",
+        json.dumps(meta_open_only).encode("utf-8"),
+        surface_label="homepage",
+    ) == []
+    assert adapter._saw_include_closed_facets is False
+    assert [f["value"] for f in adapter._cuisine_facets] == ["Pizza", "Steak"]
+
+    meta_include_closed = {
+        "search_result": {
+            "facet_list": [
+                {
+                    "id": "cuisine",
+                    "values": [
+                        {"value": "Pizza", "count": 154, "link_fragment": "facet=cuisine%3APizza"},
+                        {"value": "Seafood", "count": 42, "link_fragment": "facet=cuisine%3ASeafood"},
+                    ],
+                }
+            ]
+        }
+    }
+    assert adapter.parse_response(
+        "https://api-gtm.grubhub.com/restaurants/search?pageSize=0&facet=open_now%3Afalse&geohash=dpsb4uu1gw9f",
+        "application/json",
+        json.dumps(meta_include_closed).encode("utf-8"),
+        surface_label="search:all_restaurants",
+    ) == []
+    assert adapter._saw_include_closed_facets is True
+    assert adapter._cuisine_facets == [
+        {"value": "Pizza", "count": 154, "link_fragment": "facet=cuisine%3APizza"},
+        {"value": "Steak", "count": 12, "link_fragment": "facet=cuisine%3ASteak"},
+        {"value": "Seafood", "count": 42, "link_fragment": "facet=cuisine%3ASeafood"},
+    ]
+    built_url = adapter._build_search_url(cuisine_facet="Fast Food")
+    assert "facet=open_now%3Afalse" in built_url
+    assert "facet=cuisine%3AFast+Food" in built_url
+
+    # Interruption checks (harmless 403 on sub-API is not passed here; 403 on www.grubhub.com is blocked)
+    assert adapter.detect_interruption("https://www.grubhub.com/search", "Access to this page has been denied", "Press & Hold", 200).kind == "challenge"
+    assert adapter.detect_interruption("https://www.grubhub.com/search", "Grubhub", "", 429).kind == "rate_limited"
+    assert adapter.detect_interruption("https://www.grubhub.com/lets-eat", "Grubhub", "Local restaurants", 200) is None
