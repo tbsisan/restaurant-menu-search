@@ -1466,6 +1466,55 @@
         "resolved_at": null,
         "notes": null
       }
+    },
+    {
+      "id": "xushi-ko-dearborn-orderstart-timeout",
+      "restaurant_id": "0x883b34e0dbbc449f:0xdecf9cbfade6a42a",
+      "restaurant_name": "Xushi Ko",
+      "source": "Restaurant website / OrderStart",
+      "source_url": "http://xushi-ko.com/",
+      "type": "ordering_link_unavailable",
+      "summary": "The restaurant’s Order Online link redirected to a session-timeout page before the menu appeared.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "needs_review",
+      "severity": "unknown",
+      "recorded_at": "2026-12-07T03:13:26.384742+00:00",
+      "evidence": {
+        "address": "16351 Ford Rd, Dearborn, MI 48126",
+        "ordering_url": "https://www.orderstart.com/xushiko",
+        "landed_url": "https://www.orderstart.com/",
+        "landing_title": "Online Ordering Timed Out",
+        "capture_path": "external-data/raw-untracked/google-maps-provider-discovery/jobs/017b1f72c6c348018525547280b3b7a9/bcdeb85444bfb1c2d5aaebd91b76186bbcd5235629e57fb9dc3c899730952e24/1796610007162-google-panel/page.txt",
+        "capture_sha256": "b84a9aa1ef05410bdc6b97f6b836ad47af633964f3eb2f92fd38437c07f1a0b9",
+        "capture_scope": "The saved Google page documents the advertised sitelink. The checkout outcome was observed separately in a live browser.",
+        "items": []
+      },
+      "verification_history": [
+        {
+          "date": "2026-12-06",
+          "method": "saved_google_result",
+          "finding": "The restaurant’s own search result displayed an Order Online sitelink."
+        },
+        {
+          "date": "2026-12-06",
+          "method": "fresh_official_camoufox_browser",
+          "finding": "Following the homepage’s Order Online link and opening its destination directly both led to the OrderStart timeout page before a menu appeared."
+        }
+      ],
+      "unknowns": [
+        "Whether the failure was temporary or specific to the browser session."
+      ],
+      "suggested_followup": "Recheck via the restaurant homepage during service hours before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
     }
   ]
 }

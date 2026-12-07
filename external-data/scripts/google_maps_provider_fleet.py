@@ -18,6 +18,7 @@ from uuid import uuid4
 import requests
 
 from google_maps_provider_session import DiscoverySession, d
+from google_maps_ordering_review import ordering_review
 from menu_capture_storage import atomic_json, capture_lock
 from menu_harvest_orchestrator_core import (HarvestProvider, active_profile_cooldowns, iso, profile_tabs,
                                             read_state, reap_jobs, run_dispatch, scheduler_lock, utcnow,
@@ -63,7 +64,7 @@ def listing(row):
     return {'name': name, 'id': identity, 'file_key': sha256(identity.encode()).hexdigest(),
             'source': 'google_maps', 'source_id': identity, 'address': address, 'street': street,
             'city': city_match[1].strip() if city_match else '', 'phone': row.get('phone') or '',
-            'point': row.get('point'), 'maps_url': row.get('url')}
+            'point': row.get('point'), 'maps_url': row.get('url'), 'website': row.get('website') or ''}
 
 
 def make_plan(catalog, rng):
@@ -220,9 +221,10 @@ def resume_profile(args, batches, route):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--workspace', type=Path, default=WORKSPACE)
-    p.add_argument('--catalog', type=Path, default=CATALOG)
+    p.add_argument('--catalog', type=Path)
     p.add_argument('--run', action='store_true')
     p.add_argument('--status', action='store_true')
+    p.add_argument('--ordering-review', action='store_true', help='list ordering flags from saved evidence')
     p.add_argument('--resume-profile', help='release a reviewed profile and its held listings with the fleet stopped')
     p.add_argument('--worker', help=argparse.SUPPRESS)
     p.add_argument('--job', help=argparse.SUPPRESS)
@@ -233,8 +235,8 @@ def main():
                    same_restaurant_cooldown_hours=0, random_seed=None, poll_seconds=5, once=False,
                    unpause_profile=[], clear_blocked_work=False)
     args = p.parse_args()
-    if sum([args.run, args.status, bool(args.worker), bool(args.resume_profile)]) != 1:
-        p.error('Choose --run, --status or --resume-profile')
+    if sum([args.run, args.status, args.ordering_review, bool(args.worker), bool(args.resume_profile)]) != 1:
+        p.error('Choose --run, --status, --ordering-review or --resume-profile')
     args.workspace = args.workspace.resolve()
     args.state = args.workspace/'scheduler.json'
     saved_bindings = args.workspace/'profile-map.json'
@@ -244,14 +246,22 @@ def main():
     if not manifest.exists() and args.run:
         with capture_lock(args.workspace/'plan.lock'):
             if not manifest.exists():
-                atomic_json(manifest, make_plan(args.catalog, random.SystemRandom()))
-    batches = [Batch(f'batch-{index:04}', entries) for index, entries in enumerate(read(manifest)['batches'], 1)]
-    if args.status:
-        results = [read(f)['record'] for f in (args.workspace/'results').glob('*.json')]
+                atomic_json(manifest, make_plan(args.catalog or CATALOG, random.SystemRandom()))
+    plan = read(manifest)
+    batches = [Batch(f'batch-{index:04}', entries) for index, entries in enumerate(plan['batches'], 1)]
+    if args.status or args.ordering_review:
+        receipts = [read(f) for f in (args.workspace/'results').glob('*.json')]
+        flags = ordering_review(args.workspace, args.catalog or Path(plan.get('catalog', CATALOG)),
+                                receipts, read(ROOT/'menu-quality/issues.json')['issues'])
+        if args.ordering_review:
+            print(json.dumps(flags, ensure_ascii=False, indent=2))
+            return 0
+        results = [receipt['record'] for receipt in receipts]
         counts = Counter(s for b in batches for s in statuses(args.workspace, b))
         state = read_state(args.state)
         print(json.dumps({'total': sum(len(b.entries) for b in batches), 'checked': counts['checked'],
                           'pending': counts['pending'], 'held': counts['hold'], 'with_providers': sum(bool(r['platforms']) for r in results),
+                          'flagged_for_ordering_review': len(flags),
                           'results': Counter(r['result'] for r in results), 'active_jobs': len(state['jobs']),
                           'profiles': [j['profile_id'] for j in state['jobs'].values()],
                           'paused_profiles': list(state['paused_profiles']), 'profile_cooldowns': active_profile_cooldowns(state),
