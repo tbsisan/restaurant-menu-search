@@ -1,0 +1,302 @@
+"""One listing investigation in a verified, worker-owned Google Search tab."""
+from html import unescape
+import ipaddress
+import json
+from pathlib import Path
+import re
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+import google_provider_discovery as d
+from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
+from menu_browser_interactions import poll_until
+from menu_capture_storage import atomic_json, atomic_write
+
+EXCLUDED_RESULTS = {'permanently_closed', 'temporarily_closed', 'resolution_failed'}
+
+
+def event(kind, **values):
+    print(json.dumps({'event': kind, **values}), flush=True)
+
+
+def provider_urls(markup):
+    urls = set()
+    for url in re.findall(r'https?://[^\s<>"\x27\\]+', unescape(markup)):
+        try:
+            if d.match_domain(url, d.POS_DOMAINS) or d.match_domain(url, d.MARKETPLACE_DOMAINS):
+                urls.add(url)
+        except ValueError:
+            continue
+    return sorted(urls)
+
+
+class StaticClient(CamoufoxRestClient):
+    def verify_proxy_egress(self, tab, direct_ip):
+        observed = super().verify_proxy_egress(tab, direct_ip)
+        if ipaddress.ip_address(observed) != ipaddress.ip_address(self.proxy['host']):
+            raise ProxyVerificationError('Browser IP differs from assigned static endpoint')
+        self.egress_evidence['assigned_endpoint_matched'] = True
+        event('verified_egress', profile=self.user_id)
+        return observed
+
+
+def read_ready_chooser(tab, ref):
+    """Click once, then wait for semantic provider readiness using shared bounds."""
+    tab.click(ref)
+    d.pause(d.ACTION_PAUSE_RANGE, 'chooser render')
+    def links(value):
+        url, snap = value
+        if is_google_challenge(url, snap):
+            d.wait_out_bot_check(tab)
+        return [link for link in d.ordering_provider_links(url, snap)
+                if link.url.startswith(('https://', 'http://')) or d.is_google_order_redirect(link.url)]
+    result = poll_until(tab.snapshot, ready=lambda value: bool(links(value)))
+    return links(result.value), result.value[1]
+
+
+def close_current_chooser(tab):
+    _, snap = tab.snapshot()
+    if not d.dialog_links(snap):
+        return True
+    close_ref = d.find_button(snap, 'Close')
+    if close_ref:
+        tab.click(close_ref)
+    else:
+        tab.press('Escape')
+    d.pause(d.ACTION_PAUSE_RANGE, 'close prior chooser')
+    return poll_until(tab.snapshot, ready=lambda value: not d.dialog_links(value[1])).ready
+
+
+def is_retained_action_failure(error):
+    return '/click' in str(error) and any(code in str(error) for code in ('HTTP 409', 'HTTP 504'))
+
+
+def is_google_challenge(url, snapshot):
+    return d.is_google_url(url) and d.is_bot_check(url, snapshot)
+
+
+def read(path, default=None):
+    return json.loads(path.read_text()) if path.exists() else default
+
+
+class DiscoverySession:
+    """Configure the legacy parser inside a dedicated worker process."""
+    def __init__(self, server, profile, proxy, job):
+        self.client = StaticClient(server, profile, proxy, geo_mode='explicit-wins')
+        self.tab = d.Tab()
+        self.job = job
+        self.current = None
+        if self.client.current_tab():
+            raise RuntimeError('Assigned browser profile already has an open tab')
+        d.USER_ID, d.CAMOFOX = profile, server
+        d.open_tab = lambda url: self.client.open_tab(url, d.REGION_LAT, d.REGION_LON, 'America/Detroit')
+        d.read_chooser = read_ready_chooser
+        d.wait_out_bot_check = self.require_manual_check
+        original_inspect = d.inspect_first_party_site
+
+        def inspect(tab, url):
+            result = original_inspect(tab, url)
+            self.inspected_sites.append(url)
+            resolved_url, snap = self.evidence('first-party')
+            if not d.is_google_url(resolved_url) and d.is_bot_check(resolved_url, snap):
+                self.blocked_sites.append({'url': resolved_url, 'reason': 'first-party verification'})
+                return False, '', ''
+            self.site_platforms.update(d.organic_platforms(snap, self.current['name'],
+                city=self.current['city'], street=self.current['street']))
+            return result
+
+        d.inspect_first_party_site = inspect
+
+    def require_manual_check(self, tab):
+        url, snapshot = d.snapshot(tab.tab_id)
+        atomic_write(self.directory/'verification.txt', f'# url: {url}\n{snapshot}'.encode())
+        raise d.BotCheckError('Google requested manual verification')
+
+    def evidence(self, stage):
+        self.sequence += 1
+        folder = self.directory / f'{self.sequence}-{stage}'
+        folder.mkdir(parents=True, exist_ok=True)
+        url, snap = d.snapshot(self.tab.tab_id)
+        atomic_write(folder/'snapshot.txt', snap.encode())
+        links = [{'text': link.text, 'url': d.canonical_url(link.url) if link.url.startswith('http') else link.url}
+                 for link in d.parse_links(snap.splitlines())
+                 if link.url.startswith('http') or d.is_google_order_redirect(link.url)]
+        errors = []
+        try:
+            body = self.client.evaluate(self.tab.tab_id, 'document.body.innerText')
+            atomic_write(folder/'page.txt', body.encode())
+        except Exception as exc:
+            errors.append(['page.txt', type(exc).__name__])
+        if stage == 'google-panel' and d.is_google_url(url):
+            try:
+                self.embedded = provider_urls(self.client.evaluate(self.tab.tab_id, 'document.documentElement.outerHTML'))
+                atomic_json(folder/'provider-urls.json', self.embedded)
+            except Exception as exc:
+                errors.append(['provider-urls.json', type(exc).__name__])
+        try:
+            atomic_write(folder/'page.png', self.client.screenshot(self.tab.tab_id))
+        except Exception as exc:
+            errors.append(['page.png', type(exc).__name__])
+        atomic_json(folder/'evidence.json', {'stage': stage, 'url': url, 'checked_at': d.now(),
+                   'listing_id': self.current['id'], 'links': links, 'errors': errors})
+        self.evidence_paths.append(str(folder.relative_to(self.job)))
+        if is_google_challenge(url, snap):
+            raise d.BotCheckError('Google requested manual verification')
+        return url, snap
+
+    def investigate(self, entry):
+        self.current = entry
+        self.evidence_paths = []
+        self.inspected_sites = []
+        self.blocked_sites = []
+        self.site_platforms = set()
+        self.sequence = int(time.time() * 1000)
+        self.directory = self.job / entry['file_key']
+        d.SNAPSHOT_DIR = self.directory / 'parser'
+        self.embedded = []
+        unresolved_searches = []
+        resolved = d.resolve_restaurant(self.tab, entry, unresolved_searches)
+        saved_url, saved_snapshot = self.evidence('google-panel')
+        if resolved is None:
+            evidence_dir = self.job / self.evidence_paths[-1]
+            if d.is_google_url(saved_url):
+                unresolved_searches.append((saved_url, saved_snapshot))
+            for search_url, search_snapshot in unresolved_searches:
+                if closure := d.panel_closure_with_omitted_direction(entry, search_snapshot):
+                    result, title = closure
+                    atomic_write(evidence_dir / 'google-closure.txt', f'# url: {search_url}\n{search_snapshot}'.encode())
+                    return d.record_from_directional_closure(entry, *closure), [{
+                        'label': 'Google closure with corroborated street direction',
+                        'result': result, 'corroborating_title': title}]
+                if title := d.address_matched_yelp_closure(entry, search_snapshot):
+                    atomic_write(evidence_dir / 'yelp-closure.txt', f'# url: {search_url}\n{search_snapshot}'.encode())
+                    return d.record_from_yelp_closure(entry, title), [{
+                        'label': 'Address-matched Yelp closure', 'result': 'permanently_closed', 'title': title}]
+                if record := d.google_overview_closure(entry, search_snapshot):
+                    atomic_write(evidence_dir / 'google-overview-closure.txt',
+                                 f'# url: {search_url}\n{search_snapshot}'.encode())
+                    return record, [{'label': 'Address-matched Google AI Overview closure',
+                                     'result': record.result, 'note': record.note}]
+            listings = d.address_matched_organic_listings(
+                entry, saved_snapshot, '\n'.join(self.embedded))
+            if listings:
+                atomic_json(evidence_dir / 'organic-listing-identity.json', listings)
+                return d.record_from_address_matched_listings(entry, listings), [{
+                    'label': 'Organic provider listing', 'result': 'organic_links_only',
+                    'listings': listings}]
+            return d.Record(name=entry['name'], city=entry['city'], result='resolution_failed',
+                osm_id=entry['id'], checked_at=d.now(), note='Google identity unresolved; providers unknown.'), []
+        # Evidence snapshots can replace the REST reference map; never click
+        # references from the older resolver snapshot after capturing evidence.
+        resolved = self.tab.snapshot()
+        card = d.matching_location(entry, resolved[1])
+        if card:
+            # The shared Locations path handles pickup and delivery. Do not
+            # merge the other branches' organic links or follow their Website.
+            record = d.investigate(self.tab, entry, cached=resolved)
+            self.evidence('locations-result')
+            receipt = read(d.snapshot_path(entry['name'], entry['city'], 'locations-providers').with_suffix('.json'), {})
+            return record, [{'label': 'Locations Order', 'result': record.result,
+                             'address': card.address, 'modes': receipt.get('modes', []),
+                             'incomplete': receipt.get('incomplete', [])}]
+        if not d.restaurant_matches_target(entry, resolved[1]):
+            resolved = d.settle_local_panel(self.tab, entry['name'], entry['city'], *resolved)
+            if not d.restaurant_matches_target(entry, resolved[1]):
+                return d.Record(name=entry['name'], city=entry['city'], result='resolution_failed',
+                    osm_id=entry['id'], checked_at=d.now(),
+                    note='Verified panel changed while saving evidence; providers unknown.'), []
+        _, panel = resolved
+        primary_failure = None
+        try:
+            baseline = d.investigate(self.tab, entry, cached=resolved)
+        except RuntimeError as exc:
+            if not is_retained_action_failure(exc):
+                raise
+            primary_failure = type(exc).__name__
+            baseline = d.Record(name=entry['name'], city=entry['city'],
+                result='chooser_did_not_open', osm_id=entry['id'], checked_at=d.now())
+            event('primary_chooser_action_incomplete', restaurant=entry['name'])
+        self.evidence('primary-result')
+        if baseline.result in EXCLUDED_RESULTS:
+            return baseline, []
+        # Always retain ALL organic provider observations, including when the
+        # legacy classifier returns early after finding DoorDash plus one POS.
+        platforms = set(baseline.platforms) | set(d.organic_platforms(panel, entry['name'],
+            city=entry.get('city',''), street=entry.get('street','')))
+        labels = set(baseline.providers)
+        surfaces = []
+        original_find = d.find_order_button
+        primary = original_find(panel)
+        if primary:
+            surfaces.append({'label': primary[0], 'result': baseline.result,
+                             'action_error_type': primary_failure})
+        # Read every ordering surface exposed on the verified panel. One
+        # provider/qualifying pair never terminates a restaurant or the run.
+        remaining = list(dict.fromkeys(label for label, _ in d.find_buttons(panel)
+            if label.strip() in {'Order pickup', 'Order online', 'Order', 'Order delivery'}
+            and (not primary or label.strip() != primary[0])))
+        try:
+            for label in remaining:
+                if not close_current_chooser(self.tab):
+                    surfaces.append({'label': label, 'result': 'prior_chooser_remained_open'})
+                    break
+                url, snap = self.tab.snapshot()
+                if not d.is_google_url(url):
+                    url, snap = d.load_result(self.tab, resolved[0])
+                if not d.restaurant_matches_target(entry, snap):
+                    surfaces.append({'label': label, 'result': 'panel_not_available'})
+                    continue
+                ref = d.find_button(snap, label)
+                if not ref:
+                    surfaces.append({'label': label, 'result': 'control_not_available'})
+                    continue
+                d.find_order_button = lambda _snapshot, selected=(label, ref): selected
+                try:
+                    extra = d.investigate(self.tab, entry, cached=(url, snap))
+                except RuntimeError as exc:
+                    if not is_retained_action_failure(exc):
+                        raise
+                    surfaces.append({'label': label, 'result': 'action_incomplete',
+                                     'error_type': type(exc).__name__})
+                    self.evidence('additional-chooser-error')
+                    event('additional_chooser_action_incomplete', restaurant=entry['name'], surface=label)
+                    break
+                self.evidence('additional-chooser')
+                platforms.update(extra.platforms)
+                labels.update(extra.providers)
+                surfaces.append({'label': label, 'result': extra.result})
+                if not baseline.pos and extra.pos:
+                    baseline.pos, baseline.pos_url = extra.pos, extra.pos_url
+                    baseline.pos_identified = extra.pos_identified
+                if not baseline.doordash_url and extra.doordash_url:
+                    baseline.doordash_url = extra.doordash_url
+        finally:
+            d.find_order_button = original_find
+        website = d.business_website(panel, entry['name'])
+        if website and website not in self.inspected_sites:
+            takes_orders, platform, order_url = d.inspect_first_party_site(self.tab, website)
+            if takes_orders:
+                provider = platform or d.domain_of(website)
+                platforms.add(provider)
+                labels.add(provider)
+                if not baseline.pos or platform:
+                    baseline.pos, baseline.pos_url = provider, d.canonical_url(order_url)
+                    baseline.pos_identified = platform in set(d.POS_DOMAINS.values())
+        platforms.update(self.site_platforms)
+        baseline.platforms = sorted(platforms)
+        baseline.providers = sorted(labels)
+        baseline.doordash = 'DoorDash' in platforms
+        observed = [surface for surface in surfaces
+                    if surface['result'] in {'pickup_chooser', 'order_online_chooser'}]
+        if observed and baseline.result not in {'pickup_chooser', 'order_online_chooser'}:
+            baseline.result = observed[0]['result']
+        baseline.note = ('Provider observations combine Google organic results, attempted exposed '
+                         'ordering surfaces and first-party links. ')
+        if observed:
+            baseline.note += 'Observed chooser surfaces: ' + ', '.join(s['label'] for s in observed) + '. '
+        baseline.note += 'Observed presence only; unobserved providers and full coverage remain unknown.'
+        if self.blocked_sites:
+            baseline.note += ' First-party human verification prevented inspection; provider coverage is incomplete.'
+        return baseline, surfaces

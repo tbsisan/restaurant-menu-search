@@ -42,6 +42,7 @@ from scrape_network_policy import block_unverified_capture
 from menu_browser_interactions import poll_until
 from menu_capture_storage import atomic_json, atomic_write
 from restaurant_discovery_eligibility import canadian_address
+from restaurant_address_matching import address_in_text
 
 CAMOFOX = "http://localhost:9377"
 USER_ID = os.environ.get("CAMOFOX_USER_ID", "google-order-provider-sample-20260812")
@@ -164,6 +165,9 @@ POS_DOMAINS = {
 # store pages, so it is counted as its own provider and does not by itself
 # satisfy the "has a DoorDash listing" requirement.
 DOORDASH_PLATFORM_DOMAINS = {"doordash.com", "order.online"}
+CHOOSER_PROVIDER_NAMES = {re.sub(r'[^a-z0-9]', '', p.lower()): p
+                          for p in (*POS_DOMAINS.values(), *MARKETPLACE_DOMAINS.values())}
+CHOOSER_PROVIDER_NAMES['onlineorderingbydoordash'] = 'DoorDash'
 
 # Query parameters Google and the marketplaces append for attribution. Dropped
 # so a stored link is the stable store URL, not one run's tracking token.
@@ -478,6 +482,13 @@ def is_ordering_viewer(url: str) -> bool:
             and parts.path.startswith('/searchviewer/'))
 
 
+def is_google_order_redirect(url: str) -> bool:
+    parts = urllib.parse.urlsplit(url)
+    if parts.path != '/goto' or (parts.netloc and not is_google_url(url)):
+        return False
+    return bool(urllib.parse.parse_qs(parts.query).get('url'))
+
+
 def ordering_provider_links(url: str, snapshot_text: str) -> list[Link]:
     """The existing dialog, or the scoped provider block on Google's viewer.
 
@@ -506,7 +517,8 @@ def ordering_provider_links(url: str, snapshot_text: str) -> list[Link]:
         return []
     end = _subtree_end(lines, container)
     return [link for link in parse_links(lines[heading + 1:end])
-            if link.url.startswith(('https://', 'http://')) and not is_google_url(link.url)]
+            if is_google_order_redirect(link.url)
+            or (link.url.startswith(('https://', 'http://')) and not is_google_url(link.url))]
 
 
 @dataclass
@@ -693,6 +705,13 @@ def canonical_platform(url: str, text: str) -> str:
     same platform can appear on different subdomains. Resolving to the platform
     is what makes the per-provider statistics count each one once.
     """
+    if is_google_order_redirect(url):
+        label = clean_provider_name(text)
+        domain = re.fullmatch(r'([\w.-]+\.[a-z]{2,})(?:\s+business website)?', label, re.I)
+        if domain:
+            host = domain[1].lower()
+            return match_domain('https://'+host, POS_DOMAINS) or match_domain('https://'+host, MARKETPLACE_DOMAINS) or host
+        return CHOOSER_PROVIDER_NAMES.get(re.sub(r'[^a-z0-9]', '', label.lower()), label)
     return (match_domain(url, POS_DOMAINS)
             or match_domain(url, MARKETPLACE_DOMAINS)
             or clean_provider_name(text))
@@ -700,7 +719,7 @@ def canonical_platform(url: str, text: str) -> str:
 
 PROVIDER_SUFFIX_RE = re.compile(
     r"\s*(No fee|Fees? (?:may )?apply|Service fees?\b|Delivery fees?\b|Ready in .*|"
-    r"Preferred by business|Free delivery|\$[\d.]+ delivery fee).*$",
+    r"Preferred by business|Free delivery|Delivers in .*|\$[\d.]+ delivery fee).*$",
     re.IGNORECASE,
 )
 
@@ -807,6 +826,64 @@ def address_matched_yelp_closure(entry: dict, snapshot_text: str) -> str | None:
 def record_from_yelp_closure(entry: dict, title: str) -> Record:
     return Record(name=entry['name'], city=entry['city'], result='permanently_closed',
                   osm_id=entry['id'], checked_at=now(), note=f'Address-matched Yelp search result: {title}')
+
+
+def google_overview_closure(entry: dict, snapshot: str) -> Record | None:
+    """Read a direct closure statement for the requested branch in AI Overview."""
+    name = ' '.join(_street_tokens(entry['name'].replace("'", '').replace('’', '')))
+    city = ' '.join(_street_tokens(entry.get('city', '')))
+    street = ' '.join(_street_tokens(entry.get('street', '').replace('#', ' unit ')))
+    if not name or not city or not street or not street.split()[0].isdigit():
+        return None
+    state_zip = r'(?: (?:mi|michigan)(?: \d{5}(?: \d{4})?)?)?'
+    # Some directory rows already include the city and state in the street field.
+    street = re.sub(rf' {re.escape(city)}{state_zip}(?: us| united states)?$', '', street)
+    location = rf'at {re.escape(street)}(?: in)? {re.escape(city)}{state_zip}'
+    status = (r'(?:(?:is|has been) (?:now )?(?:(permanently|temporarily) )?closed'
+              r'|has closed|is no longer operating)')
+    closure = re.compile(
+        rf'(?:the )?{re.escape(name)}(?: location)? '
+        rf'(?:{location} {status}|is no longer operating {location})'
+    )
+
+    lines = snapshot.splitlines()
+    for i, line in enumerate(lines):
+        heading = re.match(r'^\s*- heading(?: "(AI Overview)")? \[level=2\]', line)
+        if not heading:
+            continue
+        start = _subtree_end(lines, i)
+        if not heading[1] and not any(re.match(r'^\s*- strong(?: \[[^\]]+\])?: AI Overview$', child)
+                                     for child in lines[i + 1:start]):
+            continue
+        parent = next((j for j in range(i - 1, -1, -1)
+                       if lines[j].strip() and _indent(lines[j]) < _indent(line)), None)
+        end = _subtree_end(lines, parent) if parent is not None else len(lines)
+        prose = []
+        for child in lines[start:end]:
+            if re.match(r'^\s*- heading .*\[level=2\]', child):
+                break
+            if part := re.match(r'^\s*- (?:text|strong|emphasis|generic)(?: \[[^\]]+\])?:\s*(\S.*)$', child):
+                value = part[1].strip('"')
+                if value not in {'[Highlight start]', '[Highlight end]'}:
+                    prose.append(value)
+            elif label := re.match(r'^\s*- (?:button|link) "([^"]+)"', child):
+                prose.append(label[1])
+            elif not re.match(r'^\s*- (?:mark|strong|emphasis)\b', child):
+                # Keep neighboring paragraphs, cards, and headings separate.
+                prose.append('\n')
+
+        text = re.sub(r' +([.,!?;])', r'\1', ' '.join(prose))
+        for statement in re.split(r'(?<=[.!?;])\s+|\n', text):
+            statement = statement.strip()
+            if not statement.endswith('.'):
+                continue
+            words = ' '.join(_street_tokens(statement.replace("'", '').replace('’', '')))
+            match = closure.fullmatch(words)
+            if match and address_in_text(entry['street'], entry['city'], statement):
+                result = 'temporarily_closed' if match[1] == 'temporarily' else 'permanently_closed'
+                return Record(name=entry['name'], city=entry['city'], result=result, osm_id=entry['id'],
+                              checked_at=now(), note=f'Address-matched Google AI Overview: {statement}')
+    return None
 
 
 def panel_closure_with_omitted_direction(entry: dict, snapshot: str) -> tuple[str, str] | None:
@@ -1559,6 +1636,14 @@ def restaurant_matches_target(entry: dict, snap: str) -> bool:
         return matching_location(entry, snap) is not None
     if not panel_matches_target(entry['name'], entry['city'], snap):
         return False
+    if entry.get('source') == 'google_maps' and not panel_street_matches(entry, snap):
+        if entry.get('street'):
+            return False
+        phone = _phone_digits(entry.get('phone') or entry.get('tel') or '')
+        panel_phones = {_phone_digits(link.text) for link in parse_links(snap.splitlines())
+                        if link.text.casefold().startswith(('call phone number', 'phone:'))}
+        if len(phone) != 10 or panel_phones != {phone}:
+            return False
     return entry.get('source') != 'overture' or panel_street_matches(entry, snap)
 
 
@@ -1986,7 +2071,7 @@ def investigate_location_ordering(tab: Tab, entry: dict) -> Record:
         save_snapshot(entry['name'], entry['city'], 'locations-' + mode.casefold(), page_url, page_snap)
         source['modes'].append({'mode': mode, 'url': page_url, 'providers': [
             {'label': link.text, 'url': canonical_url(link.url),
-             'platform': domain_of(link.url) if 'business website' in link.text.casefold()
+             'platform': domain_of(link.url) if 'business website' in link.text.casefold() and not is_google_order_redirect(link.url)
              else canonical_platform(link.url, link.text)} for link in observed]})
         links.extend(observed)
         if not observed:
@@ -2178,6 +2263,23 @@ def record_from_provider_links(entry: dict, links: list[Link], label: str, *,
     pos_platform = pos_url = dd_url = ""
     pos_identified = False
     for link in links:
+        # New Google pickers can expose only a signed relative redirect. The
+        # visible provider name is evidence; the destination URL is unknown.
+        if is_google_order_redirect(link.url):
+            provider = clean_provider_name(link.text)
+            if not provider:
+                continue
+            providers.append(provider)
+            canonical = canonical_platform(link.url, link.text)
+            if not pos_platform and provider.lower().endswith(' business website'):
+                pos_platform = canonical
+            if canonical.casefold() != 'business website' and canonical not in platforms:
+                platforms.append(canonical)
+            if not pos_identified and canonical in POS_DOMAINS.values():
+                if pos_platform != canonical:
+                    pos_url = ''
+                pos_platform, pos_identified = canonical, True
+            continue
         if not link.url.startswith("http"):
             continue
         provider = clean_provider_name(link.text)
@@ -2215,7 +2317,7 @@ def record_from_provider_links(entry: dict, links: list[Link], label: str, *,
         if canonical not in platforms:
             platforms.append(canonical)
 
-    doordash = any(is_doordash_platform(l.url) for l in links if l.url.startswith("http"))
+    doordash = 'DoorDash' in platforms or any(is_doordash_platform(l.url) for l in links if l.url.startswith("http"))
     providers = list(dict.fromkeys(providers))
 
     result = result or ("pickup_chooser" if "pickup" in label.lower() else "order_online_chooser")
