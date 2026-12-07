@@ -77,9 +77,17 @@ class MarketplaceAdapter(ABC):
     async def advance_pagination(
         self, page: Any, engine: "MarketplaceBrowseEngine"
     ) -> bool:
-        """Optional hook for button-paginated feeds (e.g. Grubhub 'See more').
+        """Optional hook for button-paginated feeds (e.g. Grubhub 'See more', Uber Eats 'Show more').
 
         Called when scrolling reaches the bottom without auto-loading more items.
         Return True if pagination was triggered so the engine keeps browsing.
         """
         return False
+
+    def should_scroll_surface(self, target: SurfaceTarget) -> bool:
+        """Optional hook to skip scrolling when open_surface already loaded a complete single-page feed."""
+        return True
+
+    def reconcile_stores(self, stores: dict[str, dict[str, Any]]) -> int:
+        """Optional hook to reconcile cross-store metadata/classification before exporting."""
+        return 0

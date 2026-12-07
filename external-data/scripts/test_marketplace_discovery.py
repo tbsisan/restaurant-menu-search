@@ -29,6 +29,12 @@ from marketplace_discovery.grubhub import (  # noqa: E402
 from marketplace_discovery.models import DiscoveredStore, SurfaceTarget, merge_store_records  # noqa: E402
 from marketplace_discovery.pacing import BrowsePacer  # noqa: E402
 from marketplace_discovery.storage import DiscoveryStorage  # noqa: E402
+from marketplace_discovery.ubereats import (  # noqa: E402
+    UberEatsBrowseAdapter,
+    decode_pl_param,
+    extract_ubereats_stores,
+    is_non_restaurant_ubereats_label,
+)
 
 
 def _make_sample_json_card(
@@ -635,3 +641,258 @@ def test_grubhub_classification_facets_and_interruption():
     assert adapter.detect_interruption("https://www.grubhub.com/search", "Access to this page has been denied", "Press & Hold", 200).kind == "challenge"
     assert adapter.detect_interruption("https://www.grubhub.com/search", "Grubhub", "", 429).kind == "rate_limited"
     assert adapter.detect_interruption("https://www.grubhub.com/lets-eat", "Grubhub", "Local restaurants", 200) is None
+
+
+def _make_ubereats_store(
+    *,
+    uuid: str = "e82b7c52-1c6c-426f-adc7-6873bca808e5",
+    name: str = "Taco Bell",
+    action_url: str = "/store/taco-bell-13865-eureka-rd/6Ct8UhxsQm-tx2hzvKgI5Q?diningMode=DELIVERY",
+    lat: float = 42.1988,
+    lng: float = -83.1925,
+    is_orderable: bool = True,
+    avail_state: str = "NOT_ACCEPTING_ORDERS",
+) -> dict:
+    return {
+        "storeUuid": uuid,
+        "title": {"text": name},
+        "actionUrl": action_url,
+        "mapMarker": {"latitude": lat, "longitude": lng},
+        "meta": [{"text": "10 min", "badgeType": "ETD"}],
+        "meta2": [{"text": "Opens 8:00 AM • Schedule ahead"}] if not is_orderable else None,
+        "rating": {"text": "4.4", "accessibilityText": "Rated 4.4 out of 5 stars based on more than 260 reviews."},
+        "image": {"items": [{"url": "https://tb-static.uber.com/img-550.jpg", "width": 550, "height": 440}]},
+        "endorsements": [{"viewData": {"metadata": {"badge_type": "in_store_prices"}}}],
+        "signposts": [{"text": "Buy 1, get 1"}],
+        "tracking": {
+            "metaInfo": {"verticalType": "UNKNOWN"},
+            "storePayload": {
+                "storeUUID": uuid,
+                "isOrderable": is_orderable,
+                "storeAvailablityState": avail_state,
+                "etdInfo": {"dropoffETARange": {"min": 10, "max": 31}},
+                "ratingInfo": {"storeRatingScore": 4.401, "ratingCount": "260+"},
+            },
+        },
+    }
+
+
+def test_ubereats_feed_search_and_exclusion_parsing():
+    adapter = UberEatsBrowseAdapter()
+    feed_url = "https://www.ubereats.com/_p/api/getFeedV1?localeCode=en-US"
+    assert adapter.should_capture_response(feed_url, "fetch", "application/json; charset=utf-8") is True
+    assert adapter.should_capture_response("https://www.ubereats.com/_p/api/setRobotEventsV1", "xhr", "application/json") is False
+
+    feed_payload = {
+        "status": "success",
+        "data": {
+            "cacheKey": "JTdCJTIyYWRkcmVzcyUyMiUzQSUyMlNvdXRoZ2F0ZSUyMiU3RA==/DELIVERY///",
+            "meta": {"offset": 120, "hasMore": True},
+            "feedHeader": {
+                "headerFeedItems": [
+                    {
+                        "payload": {
+                            "sortAndFiltersPayload": {
+                                "type": "multiVerticalDesktopSidebar",
+                                "sortAndFilters": [
+                                    {
+                                        "values": [
+                                            {
+                                                "options": [
+                                                    {
+                                                        "value": "Convenience",
+                                                        "title": {"accessibilityText": "Convenience"},
+                                                        "action": {"getFeedAction": {"feedID": "convenience_feed"}},
+                                                    },
+                                                    {
+                                                        "value": "Deals",
+                                                        "title": {"accessibilityText": "Offers"},
+                                                        "action": {"getFeedAction": {"feedID": "offershub"}},
+                                                    },
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                ],
+                            }
+                        }
+                    },
+                    {
+                        "payload": {
+                            "sortAndFiltersPayload": {
+                                "type": "cuisines",
+                                "sortAndFilters": [
+                                    {
+                                        "values": [
+                                            {
+                                                "options": [
+                                                    {"value": "Pizza", "title": {"accessibilityText": "Pizza"}, "action": {"type": "getFeedAction"}},
+                                                    {"value": "Gifts", "title": {"accessibilityText": "Gifts"}, "action": {"type": "deepLinkAction"}},
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                ],
+                            }
+                        }
+                    },
+                ]
+            },
+            "feedItems": [
+                {"type": "REGULAR_STORE", "store": _make_ubereats_store()},
+                {
+                    "type": "REGULAR_CAROUSEL",
+                    "carousel": {
+                        "header": {
+                            "title": {"text": "Save big on groceries"},
+                            "callToAction": {"actionUrl": "ubereats://eatswebfeed?id=MerchantCollectionSeeAllPlugin&serializedRequestContext=abc"},
+                        },
+                        "stores": [_make_ubereats_store(uuid="uuid-kroger", name="Kroger", action_url="/store/kroger/abc")],
+                    },
+                },
+                {
+                    "type": "REGULAR_CAROUSEL",
+                    "carousel": {
+                        "header": {
+                            "title": {"text": "Popular in your area"},
+                            "callToAction": {"actionUrl": "ubereats://eatswebfeed?id=TopStoresByCityV2IGSeeAllPlugin&serializedRequestContext=xyz"},
+                        },
+                        "stores": [_make_ubereats_store(uuid="uuid-pop", name="Guys Pizza", action_url="/store/guys-pizza/def")],
+                    },
+                },
+                {
+                    "type": "FEATURED_STORES",
+                    "payload": {
+                        "header": {"title": {"text": "Stores near you"}},
+                        "stores": [{"storeUuid": "uuid-cvs", "title": "CVS", "actionUrl": "/store/cvs/ghi"}],
+                    },
+                },
+            ],
+        },
+    }
+    stores = adapter.parse_response(
+        feed_url, "application/json", json.dumps(feed_payload).encode("utf-8"), surface_label="homepage"
+    )
+    by_id = {s.store_id: s for s in stores}
+    assert by_id["e82b7c52-1c6c-426f-adc7-6873bca808e5"].is_restaurant is True
+    assert by_id["e82b7c52-1c6c-426f-adc7-6873bca808e5"].latitude == pytest.approx(42.1988)
+    assert by_id["e82b7c52-1c6c-426f-adc7-6873bca808e5"].rating == pytest.approx(4.4)
+    assert by_id["e82b7c52-1c6c-426f-adc7-6873bca808e5"].rating_count == 260
+    assert by_id["e82b7c52-1c6c-426f-adc7-6873bca808e5"].eta_str == "10-31 min"
+    assert by_id["e82b7c52-1c6c-426f-adc7-6873bca808e5"].store_url == "https://www.ubereats.com/store/taco-bell-13865-eureka-rd/6Ct8UhxsQm-tx2hzvKgI5Q"
+    assert by_id["e82b7c52-1c6c-426f-adc7-6873bca808e5"].raw_extra["endorsements"] == ["in_store_prices"]
+    assert by_id["uuid-kroger"].is_restaurant is False
+    assert "non_restaurant_carousel" in by_id["uuid-kroger"].classification_reason
+    assert by_id["uuid-cvs"].is_restaurant is False
+    assert by_id["uuid-pop"].is_restaurant is True
+    assert adapter._pl_param == "JTdCJTIyYWRkcmVzcyUyMiUzQSUyMlNvdXRoZ2F0ZSUyMiU3RA=="
+    assert adapter._sidebar_exclusion_feeds == [("convenience_feed", "Convenience")]
+    assert adapter._cuisine_shortcuts == [("Pizza", "Pizza")]
+    assert len(adapter._restaurant_see_all) == 1
+    assert adapter._restaurant_see_all[0][0] == "Popular in your area"
+
+    # Search response (REGULAR_STORE_WITH_ITEMS with dishes + vertical=RESTAURANTS)
+    search_payload = {
+        "data": {
+            "meta": {"offset": 80, "hasMore": False},
+            "feedItems": [
+                {
+                    "type": "REGULAR_STORE_WITH_ITEMS",
+                    "store": _make_ubereats_store(
+                        uuid="uuid-pizza",
+                        name="Papa Johns Pizza (12841 Michigan Ave)",
+                        is_orderable=False,
+                        avail_state="STORE_CLOSED",
+                    ),
+                    "dishes": [{"title": "Cheese Pizza", "price": "$10.80", "dishUuid": "dish-1"}],
+                }
+            ],
+        }
+    }
+    search_stores = adapter.parse_response(
+        "https://www.ubereats.com/_p/api/getSearchFeedV1",
+        "application/json",
+        json.dumps(search_payload).encode("utf-8"),
+        surface_label="cuisine:pizza",
+    )
+    assert len(search_stores) == 1
+    ps = search_stores[0]
+    assert ps.is_restaurant is True
+    assert ps.classification_reason == "vertical_restaurants"
+    assert ps.is_currently_available is False
+    assert ps.next_open_time == "Opens 8:00 AM • Schedule ahead"
+    assert ps.featured_items == [{"card_id": "dish-1", "name": "Cheese Pizza", "price": "$10.80"}]
+
+    # Exclusion feed (MINI_STORE, hasMore=False -> should_scroll_surface returns False)
+    excl_payload = {
+        "data": {
+            "meta": {"offset": 0, "hasMore": False},
+            "feedItems": [{"type": "MINI_STORE", "store": _make_ubereats_store(uuid="uuid-711", name="7-Eleven")}],
+        }
+    }
+    excl_stores = adapter.parse_response(
+        "https://www.ubereats.com/_p/api/getFeedByIdV1",
+        "application/json",
+        json.dumps(excl_payload).encode("utf-8"),
+        surface_label="exclude:convenience_feed",
+    )
+    assert len(excl_stores) == 1
+    assert excl_stores[0].is_restaurant is False
+    assert excl_stores[0].classification_reason == "non_restaurant_vertical:convenience_feed"
+    assert adapter.should_scroll_surface(SurfaceTarget("exclude:convenience_feed", "exclusion", "Convenience", "https://www.ubereats.com/feeds/convenience_feed")) is False
+
+
+def test_ubereats_classification_merge_and_interruption():
+    assert is_non_restaurant_ubereats_label("Save big on groceries") is True
+    assert is_non_restaurant_ubereats_label("Flowers near you") is True
+    assert is_non_restaurant_ubereats_label("Health") is True
+    assert is_non_restaurant_ubereats_label("Healthy") is False
+    assert is_non_restaurant_ubereats_label("Popular in your area") is False
+    assert is_non_restaurant_ubereats_label("Offers for late night") is False
+    assert is_non_restaurant_ubereats_label("Today’s offers") is False
+
+    # Convenience exclusion beats feed_default (sticky non-restaurant)
+    from_feed = DiscoveredStore(
+        platform="ubereats", store_id="s1", name="Party Palace", is_restaurant=True, classification_reason="feed_default"
+    ).to_dict()
+    from_conv = DiscoveredStore(
+        platform="ubereats", store_id="s1", name="Party Palace", is_restaurant=False, is_retail_flag=True,
+        classification_reason="non_restaurant_vertical:convenience_feed",
+    ).to_dict()
+    assert merge_store_records(from_feed, from_conv)["is_restaurant"] is False
+    assert merge_store_records(from_conv, from_feed)["is_restaurant"] is False
+
+    # vertical_restaurants beats alcohol_feed so real restaurants selling beer aren't dropped
+    from_alc = DiscoveredStore(
+        platform="ubereats", store_id="s2", name="Mexican Grill", is_restaurant=False, is_retail_flag=True,
+        classification_reason="non_restaurant_vertical:alcohol_feed",
+    ).to_dict()
+    from_rest = DiscoveredStore(
+        platform="ubereats", store_id="s2", name="Mexican Grill", is_restaurant=True, is_retail_flag=False,
+        classification_reason="vertical_restaurants",
+    ).to_dict()
+    merged_alc = merge_store_records(from_alc, from_rest)
+    assert merged_alc["is_restaurant"] is True
+    assert merged_alc["is_retail_flag"] is False
+    assert merged_alc["classification_reason"] == "vertical_restaurants_overrides_alcohol_feed"
+
+    adapter = UberEatsBrowseAdapter()
+    # reconcile_stores catches second retail chain branches on /feed without touching verified restaurants
+    reconcile_map = {
+        "u1": DiscoveredStore(platform="ubereats", store_id="u1", name="Family Dollar", is_restaurant=False, is_retail_flag=True, classification_reason="non_restaurant_vertical:retail_feed").to_dict(),
+        "u2": DiscoveredStore(platform="ubereats", store_id="u2", name="Family Dollar", is_restaurant=True, classification_reason="feed_default").to_dict(),
+        "u3": DiscoveredStore(platform="ubereats", store_id="u3", name="Family Dollar", is_restaurant=True, classification_reason="vertical_restaurants").to_dict(),
+    }
+    assert adapter.reconcile_stores(reconcile_map) == 1
+    assert reconcile_map["u2"]["is_restaurant"] is False
+    assert reconcile_map["u2"]["classification_reason"] == "non_restaurant_chain_match"
+    assert reconcile_map["u3"]["is_restaurant"] is True
+
+    pl_sample = "JTdCJTIyYWRkcmVzcyUyMiUzQSUyMjE0NjgyJTIwRm9yZGxpbmUlMjBTdCUyQyUyMFNvdXRoZ2F0ZSUyQyUyME1JJTIwNDgxOTUlMjIlMkMlMjJsYXRpdHVkZSUyMiUzQTQyLjIwMTclMkMlMjJsb25naXR1ZGUlMjIlM0EtODMuMjAwMCU3RA=="
+    decoded = decode_pl_param(pl_sample)
+    assert "Southgate, MI" in decoded["address"]
+    assert decoded["latitude"] == pytest.approx(42.2017)
+    assert adapter.detect_interruption("https://auth.uber.com/v2/", "Sign in", "", 200).kind == "login_required"
+    assert adapter.detect_interruption("https://www.ubereats.com/feed", "Uber Eats", "Verify you are human", 200).kind == "challenge"
+    assert adapter.detect_interruption("https://www.ubereats.com/feed", "Uber Eats", "", 429).kind == "rate_limited"
+    assert adapter.detect_interruption("https://www.ubereats.com/feed", "Uber Eats", "Local restaurants", 200) is None

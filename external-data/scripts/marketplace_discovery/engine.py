@@ -392,10 +392,11 @@ class MarketplaceBrowseEngine:
                             prev_y = after["y"]
                             prev_hits = self._surface_api_hits
                             continue
-                no_growth_streak += 1
                 if at_bottom or not moved:
+                    no_growth_streak += 1
                     stable_bottom += 1
                 else:
+                    no_growth_streak = 0
                     stable_bottom = 0
 
             prev_height = max(prev_height, after["sh"])
@@ -521,13 +522,16 @@ class MarketplaceBrowseEngine:
                                 processed_this_run += 1
                                 continue
 
-                            if target.kind == "homepage":
-                                max_sc = self.homepage_max_scrolls
-                            elif target.kind == "search_all":
-                                max_sc = max(self.homepage_max_scrolls, self.surface_max_scrolls)
-                            else:
-                                max_sc = self.surface_max_scrolls
-                            await self.scroll_surface_to_exhaustion(page, target, max_scrolls=max_sc)
+                            if self.adapter.should_scroll_surface(target):
+                                if target.kind == "homepage":
+                                    max_sc = self.homepage_max_scrolls
+                                elif target.kind == "search_all":
+                                    max_sc = max(self.homepage_max_scrolls, self.surface_max_scrolls)
+                                elif target.kind == "exclusion":
+                                    max_sc = min(30, self.surface_max_scrolls)
+                                else:
+                                    max_sc = self.surface_max_scrolls
+                                await self.scroll_surface_to_exhaustion(page, target, max_scrolls=max_sc)
 
                             if target.status != "login_required":
                                 target.status = "completed"
@@ -543,6 +547,7 @@ class MarketplaceBrowseEngine:
                             target.total_cards_seen = self._surface_cards_seen
                             target.new_stores_added = self._surface_new_stores
                             target.finished_at = utc_now_iso()
+                            self.adapter.reconcile_stores(self.storage.state["stores"])
                             self.storage.update_surface(target)
                             self.storage.save_checkpoint(pacing_summary=self.pacer.summary())
                             self.storage.export_derived()
@@ -573,6 +578,7 @@ class MarketplaceBrowseEngine:
                     )
                 finally:
                     await self.drain_responses()
+                    self.adapter.reconcile_stores(self.storage.state["stores"])
                     self.storage.save_checkpoint(pacing_summary=self.pacer.summary())
                     outputs = self.storage.export_derived()
 

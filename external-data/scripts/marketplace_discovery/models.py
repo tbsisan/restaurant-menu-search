@@ -147,11 +147,20 @@ def _pick_classification(
     in_is_rest = bool(incoming.get("is_restaurant", True))
     ex_reason = str(existing.get("classification_reason") or "")
     in_reason = str(incoming.get("classification_reason") or "")
+    # An explicit Uber Eats vertical=RESTAURANTS observation beats an alcohol_feed tag
+    # (restaurants that sell beer/margaritas can appear in alcohol_feed without being liquor stores).
+    if (
+        (not ex_is_rest and ex_reason == "non_restaurant_vertical:alcohol_feed" and in_is_rest and in_reason == "vertical_restaurants")
+        or (not in_is_rest and in_reason == "non_restaurant_vertical:alcohol_feed" and ex_is_rest and ex_reason == "vertical_restaurants")
+    ):
+        return True, "vertical_restaurants_overrides_alcohol_feed"
     if not ex_is_rest:
         return False, ex_reason
     if not in_is_rest:
         return False, in_reason
-    # Both say restaurant; prefer more specific reason (e.g. business_vertical_id=0).
+    # Both say restaurant; prefer stronger verified vertical evidence over weaker defaults.
+    if "vertical_restaurants" in in_reason and "vertical_restaurants" not in ex_reason:
+        return True, in_reason
     if "business_vertical_id" in in_reason and "business_vertical_id" not in ex_reason:
         return True, in_reason
     return True, ex_reason or in_reason
@@ -245,6 +254,8 @@ def merge_store_records(existing: dict[str, Any], incoming: dict[str, Any]) -> d
     is_rest, reason = _pick_classification(merged, incoming)
     merged["is_restaurant"] = is_rest
     merged["classification_reason"] = reason
+    if is_rest and reason == "vertical_restaurants_overrides_alcohol_feed":
+        merged["is_retail_flag"] = False
 
     merged["last_seen_at"] = incoming.get("last_seen_at") or utc_now_iso()
     if not merged.get("first_seen_at"):
@@ -252,7 +263,7 @@ def merge_store_records(existing: dict[str, Any], incoming: dict[str, Any]) -> d
 
     ex_extra = dict(merged.get("raw_extra") or {})
     for k, v in (incoming.get("raw_extra") or {}).items():
-        if k not in ex_extra or ex_extra[k] in (None, ""):
+        if k not in ex_extra or ex_extra[k] in (None, "", []):
             ex_extra[k] = v
     merged["raw_extra"] = ex_extra
     return merged
