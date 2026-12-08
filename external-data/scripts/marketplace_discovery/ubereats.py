@@ -869,19 +869,25 @@ class UberEatsBrowseAdapter(MarketplaceAdapter):
 
         first_token, state_token = _extract_address_tokens(address)
         if "/feed" in page.url:
+            await engine.drain_responses()
             pl = self._extract_pl_from_url(page.url)
             if pl:
                 self._pl_param = pl
             pl_info = decode_pl_param(self._pl_param)
             pl_addr = str(pl_info.get("address") or "")
-            if first_token.lower() in pl_addr.lower() and (
-                not state_token or re.search(rf"\b{re.escape(state_token)}\b", pl_addr, flags=re.I)
-            ):
-                await engine.drain_responses()
+            header_txt = await page.evaluate("() => (document.querySelector('header')?.innerText || '').slice(0, 600)")
+            combined_existing = f"{pl_addr} {header_txt}"
+            has_other_state = bool(
+                state_token
+                and re.search(r",\s*([A-Z]{2})\b", combined_existing)
+                and not re.search(rf"\b{re.escape(state_token)}\b", combined_existing, flags=re.I)
+            )
+            if first_token.lower() in combined_existing.lower() and not has_other_state:
                 return {
                     "address": address,
-                    "matched_existing": pl_addr,
+                    "matched_existing": pl_addr or first_token,
                     "pl_decoded": pl_info,
+                    "has_pl": bool(self._pl_param),
                     "url": page.url,
                 }
 
@@ -892,7 +898,7 @@ class UberEatsBrowseAdapter(MarketplaceAdapter):
             'input[aria-label*="delivery address" i]',
             '#seo-address-entry-input',
             'input[placeholder*="Search for an address" i]',
-            'input[role="combobox"]',
+            'input[role="combobox"]:not([placeholder*="Uber Eats" i]):not([aria-label*="Uber Eats" i])',
         )
         addr_input = None
         for sel in input_selectors:
