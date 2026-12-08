@@ -86,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--homepage-max-scrolls", type=int, default=160)
     p.add_argument("--surface-max-scrolls", type=int, default=90)
     p.add_argument("--stable-bottom-checks", type=int, default=3)
-    p.add_argument("--pacing-scale", type=float, default=1.0, help="Multiplier on human pause durations (default 1.0)")
+    p.add_argument("--pacing-scale", type=float, default=0.25, help="Multiplier on human pause durations (default 0.25)")
     p.add_argument("--seed", type=int, default=None, help="Optional RNG seed for pacing")
     p.add_argument("--no-raw-responses", action="store_true", help="Skip saving raw response body files")
     return p

@@ -774,8 +774,9 @@ class UberEatsBrowseAdapter(MarketplaceAdapter):
         return extract_ubereats_stores(parsed, url=url, surface_label=surface_label)
 
     def should_scroll_surface(self, target: SurfaceTarget) -> bool:
-        # Single-page exclusion feeds (hasMore=False) are already fully downloaded on open_surface.
-        if target.kind == "exclusion" and self._last_has_more is False:
+        # Whenever Uber Eats' latest feed/search response explicitly reports hasMore=False,
+        # all items on this surface are already downloaded; skip further scrolling.
+        if self._last_has_more is False:
             return False
         return True
 

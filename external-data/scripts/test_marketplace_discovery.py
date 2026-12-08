@@ -1034,3 +1034,34 @@ def test_ubereats_existing_feed_location_matches_landmark_checkpoint():
     assert _matches_existing_feed_location("Southgate, MI, USA", cur_pl, "Delivery • Shisha Wholesale USA", saved) is None
     # Still rejects wrong-state text when no checkpoint match
     assert _matches_existing_feed_location("Wayne, MI 48184, USA", {"address": "Wayne, NJ"}, "Wayne, NJ", None) is None
+
+
+def test_pacing_tuning_defaults_and_ubereats_skip_when_has_more_false():
+    from scrape_marketplace_discovery import build_parser
+
+    # CLI default pacing scale is 0.25
+    args = build_parser().parse_args(["--address", "Wayne, MI", "--route", "webshare-static-05"])
+    assert args.pacing_scale == pytest.approx(0.25)
+
+    # Pacer glance-up default is 8.5% and stride covers 0.8-1.4x viewport height
+    pacer = BrowsePacer(seed=123, scale=0.25)
+    assert pacer.scroll_up_probability == pytest.approx(0.085)
+    strides = [pacer.sample_scroll_distance(1000) for _ in range(100)]
+    assert all(800 <= dy <= 1400 and 4 <= ticks <= 6 for dy, ticks in strides)
+    assert min(dy for dy, _ in strides) < 900
+    assert max(dy for dy, _ in strides) > 1300
+
+    # Uber Eats skips scrolling for any surface once meta.hasMore is False
+    ue = UberEatsBrowseAdapter()
+    cuisine_surf = SurfaceTarget("cuisine:vietnamese", "top_bar", "Vietnamese", "https://www.ubereats.com/search?q=Vietnamese")
+    see_all_surf = SurfaceTarget("see_all:local", "see_all", "Local", "https://www.ubereats.com/feeds/local")
+    assert ue.should_scroll_surface(cuisine_surf) is True
+
+    has_more_true = json.dumps({"data": {"meta": {"hasMore": True, "offset": 80}, "feedItems": []}}).encode("utf-8")
+    ue.parse_response("https://www.ubereats.com/_p/api/getSearchFeedV1", "application/json", has_more_true, surface_label="cuisine:vietnamese")
+    assert ue.should_scroll_surface(cuisine_surf) is True
+
+    has_more_false = json.dumps({"data": {"meta": {"hasMore": False, "offset": 0}, "feedItems": []}}).encode("utf-8")
+    ue.parse_response("https://www.ubereats.com/_p/api/getSearchFeedV1", "application/json", has_more_false, surface_label="cuisine:vietnamese")
+    assert ue.should_scroll_surface(cuisine_surf) is False
+    assert ue.should_scroll_surface(see_all_surf) is False

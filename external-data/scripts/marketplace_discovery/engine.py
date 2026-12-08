@@ -372,6 +372,12 @@ class MarketplaceBrowseEngine:
 
             if api_grew:
                 self.storage.save_checkpoint(pacing_summary=self.pacer.summary())
+                if not self.adapter.should_scroll_surface(target):
+                    self._log(
+                        f"  [{target.surface_id}] stopped scrolling (adapter reported no more pages after {step} scrolls, "
+                        f"api_batches={self._surface_api_hits}, new_stores={self._surface_new_stores})"
+                    )
+                    break
 
             if api_grew or height_grew:
                 stable_bottom = 0
@@ -386,6 +392,12 @@ class MarketplaceBrowseEngine:
                         )
                         if self._surface_api_hits > prev_hits or after["sh"] > prev_height + 20:
                             self.storage.save_checkpoint(pacing_summary=self.pacer.summary())
+                            if not self.adapter.should_scroll_surface(target):
+                                self._log(
+                                    f"  [{target.surface_id}] stopped scrolling after pagination (no more pages after {step} scrolls, "
+                                    f"api_batches={self._surface_api_hits}, new_stores={self._surface_new_stores})"
+                                )
+                                break
                             stable_bottom = 0
                             no_growth_streak = 0
                             prev_height = max(prev_height, after["sh"])

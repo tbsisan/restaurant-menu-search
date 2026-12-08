@@ -68,7 +68,7 @@ class BrowsePacer:
         scale: float = 1.0,
         scroll_regimes: tuple[PauseRegime, ...] = DEFAULT_SCROLL_REGIMES,
         transition_regimes: tuple[PauseRegime, ...] = DEFAULT_TRANSITION_REGIMES,
-        scroll_up_probability: float = 0.12,
+        scroll_up_probability: float = 0.085,
     ) -> None:
         if scale < 0:
             raise ValueError("scale must be >= 0")
@@ -111,9 +111,9 @@ class BrowsePacer:
         return round(self.rng.uniform(0.08, 0.22) * self.scale, 3)
 
     def sample_scroll_distance(self, viewport_height: int) -> tuple[int, int]:
-        """Return (total_dy, wheel_ticks) covering ~55-85% of viewport height."""
-        base = max(420, int(viewport_height * self.rng.uniform(0.58, 0.85)))
-        ticks = self.rng.randint(3, 5)
+        """Return (total_dy, wheel_ticks) covering ~80-140% of viewport height."""
+        base = max(560, int(viewport_height * self.rng.uniform(0.80, 1.40)))
+        ticks = self.rng.randint(4, 6)
         return base, ticks
 
     def should_glance_up(self) -> bool:
