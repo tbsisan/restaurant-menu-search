@@ -29,6 +29,11 @@ from marketplace_discovery.grubhub import (  # noqa: E402
 from marketplace_discovery.models import DiscoveredStore, SurfaceTarget, merge_store_records  # noqa: E402
 from marketplace_discovery.pacing import BrowsePacer  # noqa: E402
 from marketplace_discovery.storage import DiscoveryStorage  # noqa: E402
+from marketplace_discovery.toast import (  # noqa: E402
+    ToastBrowseAdapter,
+    extract_toast_restaurants,
+    parse_place_details,
+)
 from marketplace_discovery.ubereats import (  # noqa: E402
     UberEatsBrowseAdapter,
     decode_pl_param,
@@ -896,3 +901,110 @@ def test_ubereats_classification_merge_and_interruption():
     assert adapter.detect_interruption("https://www.ubereats.com/feed", "Uber Eats", "Verify you are human", 200).kind == "challenge"
     assert adapter.detect_interruption("https://www.ubereats.com/feed", "Uber Eats", "", 429).kind == "rate_limited"
     assert adapter.detect_interruption("https://www.ubereats.com/feed", "Uber Eats", "Local restaurants", 200) is None
+
+
+def test_toast_place_details_flight_parsing_and_interruption():
+    adapter = ToastBrowseAdapter()
+    assert adapter.should_capture_response(
+        "https://toast.app/api/place-details?place_id=ChIJ123", "fetch", "application/json"
+    ) is True
+    assert adapter.should_capture_response(
+        "https://toast.app/pickup/search?lat=42.2&long=-83.1&_rsc=abc", "fetch", "text/x-component"
+    ) is True
+    assert adapter.should_capture_response(
+        "https://toast.app/cdn-cgi/challenge-platform/foo", "xhr", "text/plain"
+    ) is False
+
+    # GeoIP homepage cards before /api/place-details must be ignored
+    pre_loc_rsc = f"10:{json.dumps({'results': [{'restaurant': {'guid': '00000000-0000-0000-0000-000000000001', 'guestFacingInfo': {'restaurantDisplayName': 'DC GeoIP Spot'}}}]})}\n".encode("utf-8")
+    assert adapter.parse_response("https://toast.app/", "text/x-component", pre_loc_rsc, surface_label="homepage") == []
+
+    # 1. /api/place-details parsing
+    place_payload = {
+        "address_components": [
+            {"long_name": "Southgate", "short_name": "Southgate", "types": ["locality", "political"]},
+            {"long_name": "Michigan", "short_name": "MI", "types": ["administrative_area_level_1", "political"]},
+        ],
+        "formatted_address": "Southgate, MI, USA",
+        "geometry": {"location": {"lat": 42.2139284, "lng": -83.1938147}},
+        "name": "Southgate",
+        "place_id": "ChIJlUic83Y3O4gR7z4J9yU9gJM",
+    }
+    assert adapter.parse_response(
+        "https://toast.app/api/place-details?place_id=ChIJlUic83Y3O4gR7z4J9yU9gJM",
+        "application/json",
+        json.dumps(place_payload).encode("utf-8"),
+        surface_label="homepage",
+    ) == []
+    assert adapter._place_info["place"] == "Southgate, MI"
+    assert adapter._place_info["city_slug"] == "southgate-mi"
+    assert adapter._place_info["latitude"] == pytest.approx(42.2139284)
+
+    url = adapter._build_search_url(mode="pickup", cuisine_slug="italian")
+    assert "toast.app/pickup/search?" in url
+    assert "cuisine=italian" in url
+    assert "place=Southgate%2C+MI" in url
+
+    # 2. Next.js Flight RSC payload with full restaurant object + closed brunch spot + bookingConfig
+    r1 = {
+        "guid": "3a607836-1e27-4e00-9e0d-ead87955ef7d",
+        "managementSetGuid": "463e7081-0e65-4bc2-b4f6-b17d80499139",
+        "shortUrl": "3-nicks-taproom-14594-eureka-rd",
+        "location": {"latitude": 42.19938, "longitude": -83.20185, "city": "Southgate", "state": "MI", "country": "US"},
+        "guestFacingInfo": {
+            "restaurantDisplayName": "3 Nicks Taproom - Taproom",
+            "categoryType": "Burgers",
+            "bannerImage": {"small": "https://cdn.example/3nicks.jpg"},
+        },
+        "aggregatedExperienceRatingForDisplay": {"average": {"average": 4.8611, "count": 36}},
+        "priceTier": {"label": "$$", "range": "$1-15"},
+        "minimumDeliveryTime": 45,
+        "minimumTakeoutTime": 35,
+        "onlineOrderingEnabled": True,
+        "schedule": {"asapAvailableForDelivery": True, "asapAvailableForTakeout": True},
+        "promoBanners": {"promoCodeBanners": [{"bannerText": "Save 10%"}]},
+        "bookingConfig": {"onlineReservationsEnabled": True, "bookingHours": {"friday": [{"start": "11:00", "end": "21:30"}]}},
+    }
+    r2 = {
+        "guid": "db02efd8-e264-4812-94bc-21bc8595a3f6",
+        "shortUrl": "the-corner-brunch-house-12250-dix-toledo",
+        "location": {"latitude": 42.218628, "longitude": -83.194259, "city": "Southgate", "state": "MI"},
+        "guestFacingInfo": {"restaurantDisplayName": "The corner brunch house", "categoryType": "Breakfast"},
+        "schedule": {"asapAvailableForDelivery": False, "asapAvailableForTakeout": False},
+    }
+    rsc_stream = f"10:{json.dumps({'results': [{'restaurant': r1}, {'restaurant': r2}]})}\n".encode("utf-8")
+    stores = adapter.parse_response(
+        "https://toast.app/pickup/search?lat=42.2139&_rsc=abc",
+        "text/x-component",
+        rsc_stream,
+        surface_label="search:pickup",
+    )
+    by_id = {s.store_id: s for s in stores}
+    assert len(by_id) == 2
+    s1 = by_id["3a607836-1e27-4e00-9e0d-ead87955ef7d"]
+    assert s1.platform == "toast"
+    assert s1.name == "3 Nicks Taproom - Taproom"
+    assert s1.store_url == "https://toast.app/r/3-nicks-taproom-14594-eureka-rd"
+    assert s1.raw_extra["toast_order_url"] == "https://order.toasttab.com/online/3-nicks-taproom-14594-eureka-rd"
+    assert s1.latitude == pytest.approx(42.19938)
+    assert s1.longitude == pytest.approx(-83.20185)
+    assert s1.city == "Southgate"
+    assert s1.state == "MI"
+    assert s1.cuisines == ["Burgers"]
+    assert s1.price_range == 2
+    assert s1.rating == pytest.approx(4.86)
+    assert s1.rating_count == 36
+    assert s1.is_restaurant is True
+    assert s1.is_currently_available is True
+    assert s1.pickup_available is True
+    assert s1.raw_extra["reservations_listed"] is True
+
+    s2 = by_id["db02efd8-e264-4812-94bc-21bc8595a3f6"]
+    assert s2.is_currently_available is False
+    assert adapter.should_scroll_surface(SurfaceTarget("search:pickup", "search_all", "Pickup", url)) is False
+
+    # 3. Interruption checks
+    assert adapter.detect_interruption("https://toast.app/pickup/search", "Just a moment...", "Checking your browser", 200).kind == "challenge"
+    assert adapter.detect_interruption("https://toast.app/pickup/search", "Toast", "", 429).kind == "rate_limited"
+    assert adapter.detect_interruption("https://auth.toasttab.com/u/login", "Log in", "", 200).kind == "login_required"
+    assert adapter.detect_interruption("https://toast.app/pickup/search", "Toast Local", "100 restaurants", 200) is None

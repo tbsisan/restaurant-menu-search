@@ -35,6 +35,7 @@ from marketplace_discovery.engine import (  # noqa: E402
 from marketplace_discovery.grubhub import GrubhubBrowseAdapter  # noqa: E402
 from marketplace_discovery.pacing import BrowsePacer  # noqa: E402
 from marketplace_discovery.storage import DiscoveryStorage  # noqa: E402
+from marketplace_discovery.toast import ToastBrowseAdapter  # noqa: E402
 from marketplace_discovery.ubereats import UberEatsBrowseAdapter  # noqa: E402
 from resolve_proxy_env import DEFAULT_POOL, DEFAULT_SECRETS  # noqa: E402
 
@@ -42,6 +43,7 @@ from resolve_proxy_env import DEFAULT_POOL, DEFAULT_SECRETS  # noqa: E402
 ADAPTERS = {
     "doordash": DoorDashBrowseAdapter,
     "grubhub": GrubhubBrowseAdapter,
+    "toast": ToastBrowseAdapter,
     "ubereats": UberEatsBrowseAdapter,
 }
 

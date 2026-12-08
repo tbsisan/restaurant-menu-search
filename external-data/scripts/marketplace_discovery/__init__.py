@@ -10,6 +10,7 @@ from .grubhub import GrubhubBrowseAdapter
 from .models import DiscoveredStore, PageInterruption, SurfaceTarget, merge_store_records
 from .pacing import BrowsePacer, PauseEvent
 from .storage import DiscoveryStorage
+from .toast import ToastBrowseAdapter
 from .ubereats import UberEatsBrowseAdapter
 
 __all__ = [
@@ -22,6 +23,7 @@ __all__ = [
     "PageInterruption",
     "PauseEvent",
     "SurfaceTarget",
+    "ToastBrowseAdapter",
     "UberEatsBrowseAdapter",
     "merge_store_records",
 ]
