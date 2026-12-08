@@ -440,6 +440,7 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
         self._ribbon_items: list[dict[str, Any]] = []
         self._last_pager: dict[str, Any] | None = None
         self._last_has_more: bool | None = None
+        self._suppress_store_capture: bool = False
 
     def should_capture_response(self, url: str, resource_type: str, content_type: str) -> bool:
         low_url = url.lower()
@@ -562,6 +563,8 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
         except Exception:
             return []
         self._capture_metadata_from_url_and_payload(url, parsed)
+        if self._suppress_store_capture:
+            return []
         return extract_grubhub_stores(parsed, surface_label=surface_label)
 
     def detect_interruption(
@@ -652,116 +655,207 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
         self, page: Any, address: str, engine: "MarketplaceBrowseEngine"
     ) -> dict[str, Any]:
         """Enter the delivery address on Grubhub landing page and land on /lets-eat."""
-        await page.goto(self.home_url, wait_until="domcontentloaded", timeout=60000)
-        await engine.pacer.sleep_seconds(max(3.5, engine.pacer.sample_nav_settle()), context="nav_settle")
-        await engine.check_interruption(page)
-        await self.dismiss_known_blockers(page, engine)
+        parts = [p.strip() for p in address.split(",") if p.strip()]
+        first_token = parts[0] if parts else address.strip()
+        state_token: str | None = None
+        if len(parts) >= 2:
+            m_st = re.match(r"^([A-Za-z]{2})\b", parts[1])
+            if m_st and m_st.group(1).upper() not in ("US",):
+                state_token = m_st.group(1).upper()
 
-        # If warm profile already landed on /lets-eat for this city, confirm and return
-        first_token = address.split(",")[0].strip()
-        if "/lets-eat" in page.url:
-            nav_txt = await page.evaluate("() => (document.querySelector('nav')?.innerText || '')")
-            if first_token.lower() in nav_txt.lower():
-                await engine.drain_responses()
-                if not self._location_coords and hasattr(engine, "storage"):
-                    prev_loc = engine.storage.state.get("location_result") or {}
-                    prev_coords = prev_loc.get("coords") if isinstance(prev_loc, dict) else None
-                    if isinstance(prev_coords, dict) and prev_coords.get("latitude") and prev_coords.get("longitude"):
+        prev_coords: dict[str, Any] = {}
+        if hasattr(engine, "storage"):
+            prev_loc = engine.storage.state.get("location_result") or {}
+            prev_addr = str(prev_loc.get("address") or "") if isinstance(prev_loc, dict) else ""
+            if (
+                prev_addr
+                and first_token.lower() in prev_addr.lower()
+                and isinstance(prev_loc.get("coords"), dict)
+                and prev_loc["coords"].get("latitude")
+                and prev_loc["coords"].get("longitude")
+            ):
+                prev_coords = dict(prev_loc["coords"])
+
+        def _coords_match(c1: dict[str, Any], c2: dict[str, Any], tol_deg: float = 0.5) -> bool:
+            la1, lo1 = _parse_float(c1.get("latitude")), _parse_float(c1.get("longitude"))
+            la2, lo2 = _parse_float(c2.get("latitude")), _parse_float(c2.get("longitude"))
+            if None in (la1, lo1, la2, lo2):
+                return False
+            return abs(la1 - la2) <= tol_deg and abs(lo1 - lo2) <= tol_deg
+
+        # Suppress store ingestion until target city/coords are verified (prevents GeoIP leaks).
+        self._suppress_store_capture = True
+        self._location_coords = {}
+        try:
+            await page.goto(self.home_url, wait_until="domcontentloaded", timeout=60000)
+            await engine.pacer.sleep_seconds(max(3.5, engine.pacer.sample_nav_settle()), context="nav_settle")
+            await engine.check_interruption(page)
+            await self.dismiss_known_blockers(page, engine)
+            await engine.drain_responses()
+
+            # If warm profile already landed on /lets-eat for this city (and coords agree when known), return cleanly.
+            if "/lets-eat" in page.url:
+                nav_txt = await page.evaluate("() => (document.querySelector('nav')?.innerText || '')")
+                coords_ok = (not prev_coords) or (not self._location_coords) or _coords_match(self._location_coords, prev_coords)
+                if first_token.lower() in nav_txt.lower() and coords_ok:
+                    if not self._location_coords and prev_coords:
                         self._location_coords.update(prev_coords)
+                    self._suppress_store_capture = False
+                    return {
+                        "address": address,
+                        "matched_existing": first_token,
+                        "coords": dict(self._location_coords),
+                        "url": page.url,
+                    }
+
+                # Warm profile landed on /lets-eat with a different/expired GeoIP location (e.g. Sacramento).
+                # Open the address modal rather than matching /lets-eat's food search box.
+                for opener_sel in (
+                    'button[data-testid="address-button"]',
+                    'button[data-testid*="address" i]',
+                    'button[aria-label*="address" i]',
+                    'a[href*="address"]',
+                ):
+                    opener = page.locator(opener_sel).first
+                    try:
+                        if await opener.is_visible():
+                            await engine.human_click_locator(page, opener)
+                            await engine.pacer.sleep_seconds(1.2, context="address_modal_open")
+                            break
+                    except Exception:
+                        continue
+
+            input_selectors = (
+                'input[data-testid="address-input"]',
+                'input[data-testid*="address" i]',
+                'input[placeholder*="address" i]',
+                'input[aria-label*="address" i]',
+                'input[placeholder*="street" i]',
+            )
+            addr_input = None
+            for sel in input_selectors:
+                loc = page.locator(sel).first
+                try:
+                    await loc.wait_for(state="visible", timeout=5000)
+                    addr_input = loc
+                    break
+                except Exception:
+                    continue
+
+            # If on /lets-eat with saved checkpoint coords and no address modal found, reuse exact saved coords
+            # (all /search URLs carry explicit latitude/longitude/geohash query parameters).
+            if addr_input is None and prev_coords and "/lets-eat" in page.url:
+                self._location_coords = dict(prev_coords)
+                self._suppress_store_capture = False
                 return {
                     "address": address,
-                    "matched_existing": first_token,
+                    "reused_checkpoint_coords": True,
                     "coords": dict(self._location_coords),
                     "url": page.url,
                 }
 
-        input_selectors = (
-            'input[data-testid="address-input"]',
-            'input[data-testid*="address" i]',
-            'input[placeholder*="address" i]',
-            'input[aria-label*="address" i]',
-            'input[placeholder*="street" i]',
-            'input[role="combobox"]',
-            'input[type="search"]',
-        )
-        addr_input = None
-        for sel in input_selectors:
-            loc = page.locator(sel).first
-            try:
-                await loc.wait_for(state="visible", timeout=5000)
-                addr_input = loc
-                break
-            except Exception:
-                continue
-        if addr_input is None:
-            raise RuntimeError(f"Could not find Grubhub address input on {page.url}")
+            if addr_input is None:
+                raise RuntimeError(f"Could not find Grubhub address input on {page.url}")
 
-        # Strip ", USA" if supplied so Grubhub autocomplete matches cleanly (e.g. "Southgate, MI")
-        query_addr = re.sub(r",\s*USA\s*$", "", address.strip(), flags=re.I)
-        await engine.human_type_locator(page, addr_input, query_addr)
-        await engine.pacer.sleep_seconds(2.2, context="autocomplete_wait")
+            # Strip ", USA" if supplied so Grubhub autocomplete matches cleanly (e.g. "Southgate, MI 48195")
+            query_addr = re.sub(r",\s*USA\s*$", "", address.strip(), flags=re.I)
+            self._location_coords = {}
+            await engine.human_type_locator(page, addr_input, query_addr)
+            await engine.pacer.sleep_seconds(2.2, context="autocomplete_wait")
 
-        option_selectors = (
-            f'[role="option"]:has-text("{first_token}")',
-            f'[data-testid*="autocomplete"] li:has-text("{first_token}")',
-            f'[data-testid*="autocomplete"] button:has-text("{first_token}")',
-            f'ul li:has-text("{first_token}")',
-            '[role="option"]',
-        )
-        clicked_option = None
-        for sel in option_selectors:
-            opt = page.locator(sel).first
-            try:
-                await opt.wait_for(state="visible", timeout=3500)
-                clicked_option = (await opt.inner_text()).strip().replace("\n", ", ")
-                await engine.human_click_locator(page, opt)
-                break
-            except Exception:
-                continue
-
-        if clicked_option is None:
-            await page.keyboard.press("ArrowDown")
-            await engine.pacer.sleep_seconds(0.35, context="address_key")
-            await page.keyboard.press("Enter")
-            clicked_option = "(keyboard_enter)"
-
-        await engine.pacer.sleep_seconds(1.5, context="address_select_settle")
-
-        # Click "Search nearby" / "Find food" if still on landing page
-        for submit_sel in (
-            'button[data-testid="start-order-search-btn"]',
-            'button:has-text("Search nearby")',
-            'button:has-text("Find food")',
-            'button[type="submit"]',
-        ):
-            if "/lets-eat" in page.url or "/search" in page.url:
-                break
-            btn = page.locator(submit_sel).first
-            try:
-                if await btn.is_visible():
-                    await engine.human_click_locator(page, btn)
+            # Prefer autocomplete options matching BOTH city and state tokens!
+            option_selectors: list[str] = []
+            if state_token:
+                option_selectors.extend(
+                    [
+                        f'[role="option"]:has-text("{first_token}"):has-text("{state_token}")',
+                        f'[data-testid*="autocomplete"] li:has-text("{first_token}"):has-text("{state_token}")',
+                        f'[data-testid*="autocomplete"] button:has-text("{first_token}"):has-text("{state_token}")',
+                        f'ul li:has-text("{first_token}"):has-text("{state_token}")',
+                    ]
+                )
+            option_selectors.extend(
+                [
+                    f'[role="option"]:has-text("{first_token}")',
+                    f'[data-testid*="autocomplete"] li:has-text("{first_token}")',
+                    f'[data-testid*="autocomplete"] button:has-text("{first_token}")',
+                    f'ul li:has-text("{first_token}")',
+                    '[role="option"]',
+                ]
+            )
+            clicked_option = None
+            for sel in option_selectors:
+                opt = page.locator(sel).first
+                try:
+                    await opt.wait_for(state="visible", timeout=2500)
+                    clicked_option = (await opt.inner_text()).strip().replace("\n", ", ")
+                    await engine.human_click_locator(page, opt)
                     break
-            except Exception:
-                continue
+                except Exception:
+                    continue
 
-        for _ in range(25):
-            if "/lets-eat" in page.url or "/search" in page.url:
-                break
-            await asyncio.sleep(1.0)
-        await engine.pacer.sleep_seconds(max(3.5, engine.pacer.sample_nav_settle()), context="home_hydrate")
-        await engine.check_interruption(page)
-        await self.dismiss_known_blockers(page, engine)
-        await engine.drain_responses()
+            if clicked_option is None:
+                await page.keyboard.press("ArrowDown")
+                await engine.pacer.sleep_seconds(0.35, context="address_key")
+                await page.keyboard.press("Enter")
+                clicked_option = "(keyboard_enter)"
 
-        if "/lets-eat" not in page.url and "/search" not in page.url:
-            raise RuntimeError(f"Failed to reach Grubhub /lets-eat after setting address; url={page.url}")
+            await engine.pacer.sleep_seconds(1.5, context="address_select_settle")
 
-        return {
-            "address": address,
-            "selected_suggestion": clicked_option,
-            "coords": dict(self._location_coords),
-            "url": page.url,
-        }
+            # Click "Search nearby" / "Find food" / "Save" if still on landing page or modal
+            for submit_sel in (
+                'button[data-testid="start-order-search-btn"]',
+                'button:has-text("Search nearby")',
+                'button:has-text("Find food")',
+                'button:has-text("Save")',
+                'button[type="submit"]',
+            ):
+                if "/lets-eat" in page.url or "/search" in page.url:
+                    if not await page.locator('div[role="dialog"]').first.is_visible():
+                        break
+                btn = page.locator(submit_sel).first
+                try:
+                    if await btn.is_visible():
+                        await engine.human_click_locator(page, btn)
+                        break
+                except Exception:
+                    continue
+
+            for _ in range(25):
+                if "/lets-eat" in page.url or "/search" in page.url:
+                    break
+                await asyncio.sleep(1.0)
+            await engine.pacer.sleep_seconds(max(3.5, engine.pacer.sample_nav_settle()), context="home_hydrate")
+            await engine.check_interruption(page)
+            await self.dismiss_known_blockers(page, engine)
+            await engine.drain_responses()
+
+            if "/lets-eat" not in page.url and "/search" not in page.url:
+                raise RuntimeError(f"Failed to reach Grubhub /lets-eat after setting address; url={page.url}")
+
+            # Fail closed if resolved suggestion or coordinates contradict target state / saved checkpoint
+            if state_token and clicked_option and clicked_option != "(keyboard_enter)":
+                m_opt_st = re.search(r",\s*([A-Z]{2})\b", clicked_option)
+                if m_opt_st and m_opt_st.group(1).upper() != state_token:
+                    raise RuntimeError(
+                        f"Grubhub resolved to wrong state ({clicked_option!r}) for requested {address!r}"
+                    )
+            if prev_coords and self._location_coords and not _coords_match(self._location_coords, prev_coords):
+                raise RuntimeError(
+                    f"Grubhub resolved coords {self._location_coords} disagree with saved checkpoint coords "
+                    f"{prev_coords} for {address!r} (selected={clicked_option!r})"
+                )
+
+            self._suppress_store_capture = False
+            return {
+                "address": address,
+                "selected_suggestion": clicked_option,
+                "coords": dict(self._location_coords),
+                "url": page.url,
+            }
+        except Exception:
+            self._suppress_store_capture = False
+            raise
 
     def should_scroll_surface(self, target: SurfaceTarget) -> bool:
         if target.kind == "homepage":

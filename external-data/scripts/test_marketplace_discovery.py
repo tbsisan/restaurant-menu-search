@@ -1124,3 +1124,18 @@ def test_grubhub_supplementary_cuisines_pickup_pass_and_pagination_stop():
     merged = merge_store_records(a, b)
     assert merged["delivery_available"] is True
     assert merged["pickup_available"] is True
+
+    # Store capture suppression during set_location prevents GeoIP-default leaks while keeping metadata capture
+    gh._suppress_store_capture = True
+    sac_payload = json.dumps({
+        "results": [{"restaurant_id": "ca-1", "name": "Sacramento Spot", "address": {"address_region": "CA"}}],
+        "stats": {"total_results": 1, "result_count": 1, "page_size": 36},
+    }).encode("utf-8")
+    assert gh.parse_response(
+        "https://api-gtm.grubhub.com/restaurants/search/search_listing?location=POINT(-121.49%2038.58)",
+        "application/json",
+        sac_payload,
+        surface_label="homepage",
+    ) == []
+    assert gh._location_coords["latitude"] == "38.58"
+    gh._suppress_store_capture = False
