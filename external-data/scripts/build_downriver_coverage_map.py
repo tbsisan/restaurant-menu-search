@@ -35,6 +35,7 @@ ANCHORS = [
     {"id": "southgate", "name": "Southgate, MI", "lat": 42.2142, "lon": -83.1941, "color": "#2563eb"},
     {"id": "wayne", "name": "Wayne, MI", "lat": 42.2814, "lon": -83.3863, "color": "#059669"},
     {"id": "flat-rock", "name": "Flat Rock, MI", "lat": 42.0964, "lon": -83.2924, "color": "#ea580c"},
+    {"id": "dearborn", "name": "Dearborn, MI", "lat": 42.3383, "lon": -83.1756, "color": "#db2777"},
 ]
 
 
@@ -192,11 +193,14 @@ def build_datasets() -> dict[str, Any]:
     dd_sg = load_jsonl(DISC_DIR / "doordash-southgate-mi-restaurants.jsonl")
     dd_wy = load_jsonl(DISC_DIR / "doordash-wayne-mi-restaurants.jsonl")
     dd_fr = load_jsonl(DISC_DIR / "doordash-flat-rock-mi-restaurants.jsonl")
+    dd_db = load_jsonl(DISC_DIR / "doordash-dearborn-mi-restaurants.jsonl")
     dd_sg_ids = {r["store_id"] for r in dd_sg}
     dd_wy_new = [r for r in dd_wy if r["store_id"] not in dd_sg_ids]
     dd_prev_ids = dd_sg_ids | {r["store_id"] for r in dd_wy}
     dd_fr_new = [r for r in dd_fr if r["store_id"] not in dd_prev_ids]
-    dd_all = list({r["store_id"]: r for r in dd_sg + dd_wy + dd_fr}.values())
+    dd_prev3_ids = dd_prev_ids | {r["store_id"] for r in dd_fr}
+    dd_db_new = [r for r in dd_db if r["store_id"] not in dd_prev3_ids]
+    dd_all = list({r["store_id"]: r for r in dd_sg + dd_wy + dd_fr + dd_db}.values())
 
     # Grubhub
     gh_sg_map = {
@@ -205,8 +209,14 @@ def build_datasets() -> dict[str, Any]:
         + load_jsonl(DISC_DIR / "grubhub-southgate-mi-midday-restaurants.jsonl")
     }
     gh_wy = load_jsonl(DISC_DIR / "grubhub-wayne-mi-restaurants.jsonl")
+    gh_fr = load_jsonl(DISC_DIR / "grubhub-flat-rock-mi-restaurants.jsonl")
+    gh_db = load_jsonl(DISC_DIR / "grubhub-dearborn-mi-restaurants.jsonl")
     gh_wy_new = [r for r in gh_wy if r["store_id"] not in gh_sg_map]
-    gh_all = list({**gh_sg_map, **{r["store_id"]: r for r in gh_wy}}.values())
+    gh_sgwy_ids = set(gh_sg_map) | {r["store_id"] for r in gh_wy}
+    gh_fr_new = [r for r in gh_fr if r["store_id"] not in gh_sgwy_ids]
+    gh_prev3_ids = gh_sgwy_ids | {r["store_id"] for r in gh_fr}
+    gh_db_new = [r for r in gh_db if r["store_id"] not in gh_prev3_ids]
+    gh_all = list({**gh_sg_map, **{r["store_id"]: r for r in gh_wy + gh_fr + gh_db}}.values())
 
     # Uber Eats
     ue_sg = load_jsonl(DISC_DIR / "ubereats-southgate-mi-restaurants.jsonl")
@@ -230,23 +240,32 @@ def build_datasets() -> dict[str, Any]:
         name = names.get("primary") if isinstance(names, dict) else str(props.get("name") or "")
         addrs = props.get("addresses") or []
         city = str(addrs[0].get("locality") or "") if addrs and isinstance(addrs[0], dict) else ""
+        region = str(addrs[0].get("region") or "") if addrs and isinstance(addrs[0], dict) else ""
         ov_feats.append(
             {
                 "type": "Feature",
                 "geometry": {"type": "Point", "coordinates": [round(float(coords[0]), 5), round(float(coords[1]), 5)]},
-                "properties": {"name": str(name or "")[:80], "city": city, "source": "Overture baseline", "in_bbox": True},
+                "properties": {"name": str(name or "")[:80], "city": city, "region": region, "source": "Overture baseline", "in_bbox": True},
             }
         )
 
-    dd_gaps = compute_uncovered_overture(ov_feats, dd_all, source_label="Overture gap (no DoorDash <=0.15mi)")
-    gh_gaps = compute_uncovered_overture(ov_feats, gh_all, source_label="Overture gap (no Grubhub <=0.15mi)")
+    ov_us_feats = [
+        f for f in ov_feats
+        if f["properties"]["region"] not in ("ON", "Ontario")
+        and f["properties"]["city"].lower() not in ("amherstburg", "lasalle", "windsor")
+    ]
+    dd_gaps = compute_uncovered_overture(ov_us_feats, dd_all, source_label="Overture MI gap (no DoorDash <=0.15mi)")
+    gh_gaps = compute_uncovered_overture(ov_us_feats, gh_all, source_label="Overture MI gap (no Grubhub <=0.15mi)")
 
     layers = {
         "dd_sg": {"label": "DoorDash — Southgate", "color": "#2563eb", "defaultOn": True, "features": to_point_features(dd_sg, source_label="DoorDash (Southgate)")},
         "dd_wy_new": {"label": "DoorDash — Wayne (new)", "color": "#10b981", "defaultOn": True, "features": to_point_features(dd_wy_new, source_label="DoorDash (Wayne new)")},
         "dd_fr_new": {"label": "DoorDash — Flat Rock (new)", "color": "#f97316", "defaultOn": True, "features": to_point_features(dd_fr_new, source_label="DoorDash (Flat Rock new)")},
+        "dd_db_new": {"label": "DoorDash — Dearborn (new)", "color": "#ec4899", "defaultOn": True, "features": to_point_features(dd_db_new, source_label="DoorDash (Dearborn new)")},
         "gh_sg": {"label": "Grubhub — Southgate union", "color": "#7c3aed", "defaultOn": False, "features": to_point_features(list(gh_sg_map.values()), source_label="Grubhub (Southgate)")},
         "gh_wy_new": {"label": "Grubhub — Wayne (new)", "color": "#c026d3", "defaultOn": False, "features": to_point_features(gh_wy_new, source_label="Grubhub (Wayne new)")},
+        "gh_fr_new": {"label": "Grubhub — Flat Rock (new)", "color": "#f59e0b", "defaultOn": False, "features": to_point_features(gh_fr_new, source_label="Grubhub (Flat Rock new)")},
+        "gh_db_new": {"label": "Grubhub — Dearborn (new)", "color": "#e879f9", "defaultOn": False, "features": to_point_features(gh_db_new, source_label="Grubhub (Dearborn new)")},
         "ue_sg": {"label": "Uber Eats — Southgate", "color": "#0284c7", "defaultOn": False, "features": to_point_features(ue_sg, source_label="Uber Eats (Southgate)")},
         "ue_wy_new": {"label": "Uber Eats — Wayne (new)", "color": "#06b6d4", "defaultOn": False, "features": to_point_features(ue_wy_new, source_label="Uber Eats (Wayne new)")},
         "toast_all": {"label": "Toast Local — SG + Wayne", "color": "#d97706", "defaultOn": False, "features": to_point_features(to_all, source_label="Toast Local")},
