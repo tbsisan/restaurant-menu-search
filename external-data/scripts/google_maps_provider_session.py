@@ -2,6 +2,7 @@
 from html import unescape
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -15,6 +16,7 @@ from menu_browser_interactions import poll_until
 from menu_capture_storage import atomic_json, atomic_write
 
 EXCLUDED_RESULTS = {'permanently_closed', 'temporarily_closed', 'resolution_failed'}
+DIAGNOSTIC_RESULTS = {'resolution_failed', 'chooser_did_not_open'}
 
 
 def event(kind, **values):
@@ -101,6 +103,7 @@ class DiscoverySession:
             self.inspected_sites.append(url)
             resolved_url, snap = self.evidence('first-party')
             if not d.is_google_url(resolved_url) and d.is_bot_check(resolved_url, snap):
+                self.debug_screenshot('merchant-verification')
                 self.blocked_sites.append({'url': resolved_url, 'reason': 'first-party verification'})
                 return False, '', ''
             self.site_platforms.update(d.organic_platforms(snap, self.current['name'],
@@ -112,9 +115,22 @@ class DiscoverySession:
     def require_manual_check(self, tab):
         url, snapshot = d.snapshot(tab.tab_id)
         atomic_write(self.directory/'verification.txt', f'# url: {url}\n{snapshot}'.encode())
+        self.debug_screenshot('google-verification')
         raise d.BotCheckError('Google requested manual verification')
 
-    def evidence(self, stage):
+    def debug_screenshot(self, stage):
+        """Best-effort image of the page that failed, kept in the expiring local cache."""
+        cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')
+        path = cache/'restaurant-menu-search/provider-screenshots'/f'{self.job.name}-{self.directory.name}-{self.sequence}-{stage}.png'
+        try:
+            atomic_write(path, self.client.screenshot(self.tab.tab_id))
+        except Exception as exc:
+            event('debug_screenshot_failed', stage=stage, error=type(exc).__name__)
+            return None
+        event('debug_screenshot', stage=stage, path=str(path))
+        return str(path)
+
+    def evidence(self, stage, *, diagnostic=False):
         self.sequence += 1
         folder = self.directory / f'{self.sequence}-{stage}'
         folder.mkdir(parents=True, exist_ok=True)
@@ -135,14 +151,14 @@ class DiscoverySession:
                 atomic_json(folder/'provider-urls.json', self.embedded)
             except Exception as exc:
                 errors.append(['provider-urls.json', type(exc).__name__])
-        try:
-            atomic_write(folder/'page.png', self.client.screenshot(self.tab.tab_id))
-        except Exception as exc:
-            errors.append(['page.png', type(exc).__name__])
-        atomic_json(folder/'evidence.json', {'stage': stage, 'url': url, 'checked_at': d.now(),
-                   'listing_id': self.current['id'], 'links': links, 'errors': errors})
+        challenge = is_google_challenge(url, snap)
+        metadata = {'stage': stage, 'url': url, 'checked_at': d.now(),
+                    'listing_id': self.current['id'], 'links': links, 'errors': errors}
+        if diagnostic or challenge or errors:
+            metadata['debug_screenshot'] = self.debug_screenshot(stage)
+        atomic_json(folder/'evidence.json', metadata)
         self.evidence_paths.append(str(folder.relative_to(self.job)))
-        if is_google_challenge(url, snap):
+        if challenge:
             raise d.BotCheckError('Google requested manual verification')
         return url, snap
 
@@ -157,7 +173,11 @@ class DiscoverySession:
         d.SNAPSHOT_DIR = self.directory / 'parser'
         self.embedded = []
         unresolved_searches = []
-        resolved = d.resolve_restaurant(self.tab, entry, unresolved_searches)
+        try:
+            resolved = d.resolve_restaurant(self.tab, entry, unresolved_searches)
+        except d.SearchSubmissionError:
+            self.debug_screenshot('search-submission-failed')
+            raise
         saved_url, saved_snapshot = self.evidence('google-panel')
         if resolved is None:
             evidence_dir = self.job / self.evidence_paths[-1]
@@ -186,6 +206,7 @@ class DiscoverySession:
                 return d.record_from_address_matched_listings(entry, listings), [{
                     'label': 'Organic provider listing', 'result': 'organic_links_only',
                     'listings': listings}]
+            self.debug_screenshot('unresolved-panel')
             return d.Record(name=entry['name'], city=entry['city'], result='resolution_failed',
                 osm_id=entry['id'], checked_at=d.now(), note='Google identity unresolved; providers unknown.'), []
         # Evidence snapshots can replace the REST reference map; never click
@@ -196,7 +217,7 @@ class DiscoverySession:
             # The shared Locations path handles pickup and delivery. Do not
             # merge the other branches' organic links or follow their Website.
             record = d.investigate(self.tab, entry, cached=resolved)
-            self.evidence('locations-result')
+            self.evidence('locations-result', diagnostic=record.result in DIAGNOSTIC_RESULTS)
             receipt = read(d.snapshot_path(entry['name'], entry['city'], 'locations-providers').with_suffix('.json'), {})
             return record, [{'label': 'Locations Order', 'result': record.result,
                              'address': card.address, 'modes': receipt.get('modes', []),
@@ -204,6 +225,7 @@ class DiscoverySession:
         if not d.restaurant_matches_target(entry, resolved[1]):
             resolved = d.settle_local_panel(self.tab, entry['name'], entry['city'], *resolved)
             if not d.restaurant_matches_target(entry, resolved[1]):
+                self.debug_screenshot('panel-changed')
                 return d.Record(name=entry['name'], city=entry['city'], result='resolution_failed',
                     osm_id=entry['id'], checked_at=d.now(),
                     note='Verified panel changed while saving evidence; providers unknown.'), []
@@ -218,7 +240,7 @@ class DiscoverySession:
             baseline = d.Record(name=entry['name'], city=entry['city'],
                 result='chooser_did_not_open', osm_id=entry['id'], checked_at=d.now())
             event('primary_chooser_action_incomplete', restaurant=entry['name'])
-        self.evidence('primary-result')
+        self.evidence('primary-result', diagnostic=baseline.result in DIAGNOSTIC_RESULTS)
         if baseline.result in EXCLUDED_RESULTS:
             return baseline, []
         # Always retain ALL organic provider observations, including when the
@@ -260,10 +282,10 @@ class DiscoverySession:
                         raise
                     surfaces.append({'label': label, 'result': 'action_incomplete',
                                      'error_type': type(exc).__name__})
-                    self.evidence('additional-chooser-error')
+                    self.evidence('additional-chooser-error', diagnostic=True)
                     event('additional_chooser_action_incomplete', restaurant=entry['name'], surface=label)
                     break
-                self.evidence('additional-chooser')
+                self.evidence('additional-chooser', diagnostic=extra.result in DIAGNOSTIC_RESULTS)
                 platforms.update(extra.platforms)
                 labels.update(extra.providers)
                 surfaces.append({'label': label, 'result': extra.result})

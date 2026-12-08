@@ -1,0 +1,9 @@
+[Unit]
+Description=Expire Google provider discovery debug screenshots
+
+[Service]
+Type=oneshot
+CacheDirectory=restaurant-menu-search/provider-screenshots
+ExecStart=/usr/bin/find %C/restaurant-menu-search/provider-screenshots -maxdepth 1 -type f -name "*.png" ! -newermt "48 hours ago" -delete
+# Earlier fleet workers wrote one page.png per evidence stage inside the job.
+ExecStart=/bin/sh -ec 'if [ -d "$$1" ]; then exec /usr/bin/find "$$1" -mindepth 4 -maxdepth 4 -type f -name page.png ! -newermt "48 hours ago" -delete; fi' sh %h/Projects/restaurant-menu-search/external-data/raw-untracked/google-maps-provider-discovery/jobs
