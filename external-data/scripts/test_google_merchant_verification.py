@@ -1,0 +1,68 @@
+import pytest
+
+from google_maps_provider_session import DiscoverySession, d
+
+
+HOME = 'https://thejaggedfork.com/'
+LOCATOR = 'https://jagged-fork.curated.menu/restaurant-locator/69964ffe926819e20a30a6e7'
+HEADER = f'- banner:\n  - link "Order Now" [e1]:\n    - /url: {LOCATOR}\n'
+WIDGET = '''  - iframe [e3]:
+    - checkbox "I'm not a robot" [e4]
+    - generic: I'm not a robot
+    - generic: reCAPTCHA
+'''
+SIGNUP = ('- generic:\n  - heading "REWARDS PROGRAM"\n  - textbox "Email *" [e2]\n'
+          + WIDGET + '  - button "Submit" [e5]')
+
+
+def test_public_order_link_survives_rewards_widget_in_fleet_receipt(monkeypatch):
+    raw = HEADER + SIGNUP
+    entry = {'name': 'The Jagged Fork', 'city': 'Dearborn Heights', 'street': '27235 Ford Rd'}
+    session = object.__new__(DiscoverySession)
+    session.tab, session.current = object(), entry
+    session.inspected_sites, session.blocked_sites, session.site_platforms = [], [], set()
+    saved = []
+
+    def save(stage, *, observed):
+        saved.append((stage, observed))
+        return observed
+
+    session.evidence = save
+    monkeypatch.setattr(d, 'visit_external_link', lambda tab, url: (HOME, raw))
+    assert d.inspect_first_party_site(session.tab, HOME) == (True, '', LOCATOR)
+    monkeypatch.setattr(d, 'inspect_first_party_site', session.inspect_first_party_site)
+    record = d.Record(entry['name'], entry['city'], 'no_chooser')
+    pending = d.GoogleOrderingLinks()
+    session.inspect_website(entry, f'- link "Website" [e6]:\n  - /url: {HOME}',
+                            'https://www.google.com/search?q=the+jagged+fork+order', record, pending)
+    pending.finish(session.tab, entry, record)
+    assert record.pos_url == LOCATOR and record.platforms == ['jagged-fork.curated.menu']
+    assert not record.pos_identified and not session.blocked_sites
+    assert saved == [('first-party', (HOME, raw))]
+    row, = record.provider_sources['jagged-fork.curated.menu']
+    assert (row['query'], row['method']) == ('the jagged fork order', 'merchant_website')
+    assert row['source_url'] == HOME and row['link_url'] == LOCATOR and row['website_found_via'] == 'google_sidebar'
+
+
+@pytest.mark.parametrize('snapshot', [
+    SIGNUP,
+    '- heading "Verify you are human"\n' + HEADER + SIGNUP,
+    '- link "Privacy" [e1]:\n  - /url: /privacy\n' + SIGNUP,
+    '- link "Menu" [e1]:\n  - /url: #\n' + SIGNUP,
+])
+def test_verification_screen_has_no_usable_merchant_content(snapshot):
+    assert d.readable_merchant_content(HOME, snapshot) is None
+
+
+def test_named_contact_form_does_not_contribute_provider_links():
+    contact = ('- form "Contact us":\n  - checkbox "I\'m not a robot"\n'
+               '  - link "Order" [e3]:\n    - /url: https://toasttab.com/unrelated')
+    menu = '- link "Our Menu" [e1]:\n  - /url: /menu'
+    assert d.readable_merchant_content(HOME, menu + '\n' + contact) == menu
+    assert d.is_bot_check('https://www.google.com/sorry/index', HEADER + SIGNUP)
+
+
+def test_placeholder_order_button_does_not_hide_real_ordering_link():
+    snap = '- link "Order" [e7]:\n  - /url: #\n' + HEADER + SIGNUP
+    content = d.readable_merchant_content(HOME, snap)
+    assert d.first_party_ordering(HOME, content) == (True, '', LOCATOR)

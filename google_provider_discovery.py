@@ -32,17 +32,20 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
+from functools import lru_cache
 from datetime import datetime, timezone
 from html import unescape
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "external-data/scripts"))
+from discovery_storefronts import CHOOSER_HOSTS, CUSTOM_PROVIDERS, MARKETPLACES, ROUTE_PROVIDERS, storefront
 from scrape_network_policy import block_unverified_capture
 from menu_browser_interactions import poll_until
 from menu_capture_storage import atomic_json, atomic_write
 from restaurant_discovery_eligibility import canadian_address
-from restaurant_address_matching import address_in_text
+from restaurant_address_matching import address_in_text, compare_streets, parse_street
+from restaurant_name_matching import compare_names, name_words
 
 CAMOFOX = "http://localhost:9377"
 USER_ID = os.environ.get("CAMOFOX_USER_ID", "google-order-provider-sample-20260812")
@@ -121,9 +124,15 @@ MARKETPLACE_DOMAINS = {
     "postmates.com": "Postmates",
     "grubhub.com": "Grubhub",
     "seamless.com": "Seamless",
+    "bringmethat.com": "BringMeThat",
     "slicelife.com": "Slice",
     "ezordernow.com": "EzOrderNow",
+    # Five Star Food Express hosts the storefront Google labels ActiveMenus.
+    "fivestar.express": "ActiveMenus",
+    # A separately branded DeliverLogic storefront, with its own canonical URLs.
+    "takeoutstar.com": "TakeoutStar",
 }
+DELIVERLOGIC_STOREFRONTS = {"ActiveMenus", "TakeoutStar"}
 
 # First-party ordering platforms: the restaurant's own storefront, where it sets
 # its own prices. Includes commission-free direct-ordering services (ChowNow,
@@ -136,6 +145,8 @@ POS_DOMAINS = {
     "beyondmenu.com": "BeyondMenu",
     "toasttab.com": "Toast",
     "toastweb.com": "Toast",
+    "toast.app": "Toast",
+    "toast.site": "Toast",
     "clover.com": "Clover",
     "order.clover.com": "Clover",
     "squareup.com": "Square",
@@ -152,6 +163,7 @@ POS_DOMAINS = {
     "olo.com": "Olo",
     "revelup.com": "Revel",
     "lightspeedapp.com": "Lightspeed",
+    "app.upserve.com": "Upserve",
     "touchbistro.com": "TouchBistro",
     "hungerrush.com": "HungerRush",
     "hrpos.heartland.us": "Heartland Restaurant",
@@ -161,13 +173,26 @@ POS_DOMAINS = {
     "togoorder.com": "ToGo Order",
 }
 
+# These ordering sites can list several restaurants with the same name in one city.
+STOREFRONT_PATHS = {"Upserve": ("/s/",), "BringMeThat": ("/t/", "/restaurant/")}
+# The address is the result heading on these first-party branch pages. Their
+# root domains are the ordering channels, not names of POS vendors.
+BRANCH_ORDERING_HOSTS = {
+    "restaurants.subway.com": "subway.com",
+    "locations.timhortons.com": "timhortons.com",
+}
+
 # Caviar is DoorDash-owned but a separate consumer marketplace with its own
 # store pages, so it is counted as its own provider and does not by itself
 # satisfy the "has a DoorDash listing" requirement.
 DOORDASH_PLATFORM_DOMAINS = {"doordash.com", "order.online"}
+DIRECT_PROVIDERS = frozenset(POS_DOMAINS.values()) | (ROUTE_PROVIDERS - MARKETPLACES) | CUSTOM_PROVIDERS
+KNOWN_PROVIDERS = DIRECT_PROVIDERS | MARKETPLACES | set(MARKETPLACE_DOMAINS.values())
 CHOOSER_PROVIDER_NAMES = {re.sub(r'[^a-z0-9]', '', p.lower()): p
-                          for p in (*POS_DOMAINS.values(), *MARKETPLACE_DOMAINS.values())}
+                          for p in KNOWN_PROVIDERS}
 CHOOSER_PROVIDER_NAMES['onlineorderingbydoordash'] = 'DoorDash'
+CHOOSER_PROVIDER_NAMES.update({'fivestarfoodexpress': 'ActiveMenus', 'fivestarexpress': 'ActiveMenus'})
+CHOOSER_PROVIDER_NAMES.update({'toastonlineordering': 'Toast', 'toastlocal': 'Toast', 'orderclover': 'Clover'})
 
 # Query parameters Google and the marketplaces append for attribution. Dropped
 # so a stored link is the stable store URL, not one run's tracking token.
@@ -367,6 +392,29 @@ class Tab:
             raise RuntimeError("snapshot before any page was loaded")
         return snapshot(self.tab_id)
 
+    def ordering_surfaces(self, page_url):
+        expression = f'({ordering_surface_script()})({json.dumps(page_url)})'
+        try:
+            data = _request('POST', f'/tabs/{self.tab_id}/evaluate', {'userId': USER_ID, 'expression': expression})
+        except CamofoxDown:
+            raise
+        except RuntimeError:
+            return []
+        return data['result'] if isinstance(data.get('result'), list) else []
+
+    def checkout_asset_hosts(self, page_url):
+        """Read loaded resource hosts only while still on the inspected merchant page."""
+        expression = """() => location.href !== %s ? [] : [...new Set(
+            Array.from(document.querySelectorAll('script[src], link[href]'), el => el.src || el.href)
+                .filter(url => URL.canParse(url)).map(url => new URL(url).hostname))]""" % json.dumps(page_url)
+        try:
+            data = _request('POST', f'/tabs/{self.tab_id}/evaluate', {'userId': USER_ID, 'expression': expression})
+        except CamofoxDown:
+            raise
+        except RuntimeError:
+            return set()  # Keep the observed checkout URL if this optional attribution read fails.
+        return set(data['result']) if isinstance(data.get('result'), list) else set()
+
     def click(self, ref: str) -> None:
         if not self.tab_id:
             raise RuntimeError("click before any page was loaded")
@@ -424,12 +472,16 @@ class Link:
     ref: str
     url: str = ""
     indent: int = 0
+    line_index: int = field(default=-1, compare=False, repr=False)
 
 
 def parse_links(lines: list[str]) -> list[Link]:
     """Collect every link in the snapshot with its /url child when present."""
     links: list[Link] = []
     for i, line in enumerate(lines):
+        # Playwright YAML-quotes an accessibility entry containing e.g. ": ".
+        if line.lstrip().startswith("- 'link ") and line.endswith("':"):
+            line = line.replace("- 'link ", "- link ", 1)[:-2].replace("''", "'") + ":"
         m = LINK_RE.match(line) or LINK_INLINE_RE.match(line)
         if not m:
             continue
@@ -440,28 +492,21 @@ def parse_links(lines: list[str]) -> list[Link]:
             if um:
                 url = um.group(1).strip()
                 break
-        links.append(Link(text=text, ref=ref, url=url, indent=indent))
+        links.append(Link(text=text, ref=ref, url=url, indent=indent, line_index=i))
     return links
+
+
+def dialog_snapshot(snapshot_text: str) -> str:
+    lines = snapshot_text.splitlines()
+    for i, line in enumerate(lines):
+        if DIALOG_RE.match(line):
+            return '\n'.join(lines[i:_subtree_end(lines, i)])
+    return ''
 
 
 def dialog_links(snapshot_text: str) -> list[Link]:
     """Links inside the ordering dialog, i.e. the provider chooser entries."""
-    lines = snapshot_text.splitlines()
-    start = None
-    base_indent = 0
-    for i, line in enumerate(lines):
-        m = DIALOG_RE.match(line)
-        if m:
-            start, base_indent = i, len(m.group(1))
-            break
-    if start is None:
-        return []
-    block: list[str] = []
-    for line in lines[start + 1:]:
-        if line.strip() and (len(line) - len(line.lstrip())) <= base_indent:
-            break
-        block.append(line)
-    return parse_links(block)
+    return parse_links(dialog_snapshot(snapshot_text).splitlines())
 
 
 def _indent(line: str) -> int:
@@ -483,10 +528,47 @@ def is_ordering_viewer(url: str) -> bool:
 
 
 def is_google_order_redirect(url: str) -> bool:
-    parts = urllib.parse.urlsplit(url)
-    if parts.path != '/goto' or (parts.netloc and not is_google_url(url)):
+    """Google Search uses both readable destinations and opaque signed redirects."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+    except ValueError:
         return False
-    return bool(urllib.parse.parse_qs(parts.query).get('url'))
+    if parts.path not in {'/goto', '/url'} or parts.scheme not in {'', 'https', 'http'}:
+        return False
+    if parts.username or (parts.netloc and not (host == 'google.com' or (host or '').endswith('.google.com'))):
+        return False
+    params = urllib.parse.parse_qs(parts.query)
+    return bool(params.get('url') or params.get('q'))
+
+
+def external_url(url: str) -> str:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme in {'http', 'https'} and parts.hostname and not parts.username and not is_google_url(url):
+            return url
+    except ValueError:
+        pass
+    return ''
+
+
+def google_link_destination(href: str) -> str:
+    """Return only an explicit external URL. A signed token is never a store URL."""
+    if not is_google_order_redirect(href):
+        return external_url(href)
+    params = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
+    return next((url for key in ('url', 'q') for url in params.get(key, []) if external_url(url)), '')
+
+
+def google_navigation_url(href: str, page_url: str) -> str:
+    direct = google_link_destination(href)
+    if direct:
+        return direct
+    if is_google_order_redirect(href):
+        joined = urllib.parse.urljoin(page_url, href)
+        if is_google_order_redirect(joined) and urllib.parse.urlsplit(joined).scheme in {'http', 'https'}:
+            return joined
+    return ''
 
 
 def ordering_provider_links(url: str, snapshot_text: str) -> list[Link]:
@@ -495,7 +577,7 @@ def ordering_provider_links(url: str, snapshot_text: str) -> list[Link]:
     A standalone picker has no dialog role. Never treat arbitrary links on a
     search results page (or an unrelated site's similar heading) as providers.
     """
-    links = dialog_links(snapshot_text)
+    links = [link for link in dialog_links(snapshot_text) if google_navigation_url(link.url, url)]
     if links:
         return links
     if not is_ordering_viewer(url) or not re.search(r'heading "Order online"', snapshot_text):
@@ -682,6 +764,13 @@ def match_domain(url: str, table: dict[str, str]) -> str | None:
     return None
 
 
+def ordering_platform(url, *, host_hint=False):
+    if domain_of(url) in {'owner.com', 'prioritycommerce.com'}:
+        return None  # The saved customer sites use branded domains and e-tab.com respectively.
+    return (storefront(url, host_hint=host_hint) or match_domain(url, POS_DOMAINS)
+            or match_domain(url, MARKETPLACE_DOMAINS))
+
+
 def is_doordash_platform(url: str) -> bool:
     host = domain_of(url)
     return any(host == d or host.endswith("." + d) for d in DOORDASH_PLATFORM_DOMAINS)
@@ -705,15 +794,21 @@ def canonical_platform(url: str, text: str) -> str:
     same platform can appear on different subdomains. Resolving to the platform
     is what makes the per-provider statistics count each one once.
     """
+    url = google_link_destination(url) or url
     if is_google_order_redirect(url):
-        label = clean_provider_name(text)
+        label = re.sub(r'\s+(?:No|May offer (?:pickup|delivery)(?: Business website)?|Business website)$',
+                       '', clean_provider_name(text), flags=re.I)
         domain = re.fullmatch(r'([\w.-]+\.[a-z]{2,})(?:\s+business website)?', label, re.I)
         if domain:
             host = domain[1].lower()
-            return match_domain('https://'+host, POS_DOMAINS) or match_domain('https://'+host, MARKETPLACE_DOMAINS) or host
+            return (ordering_platform('https://'+host, host_hint=True)
+                    or CHOOSER_HOSTS.get(host) or BRANCH_ORDERING_HOSTS.get(host, host))
         return CHOOSER_PROVIDER_NAMES.get(re.sub(r'[^a-z0-9]', '', label.lower()), label)
-    return (match_domain(url, POS_DOMAINS)
-            or match_domain(url, MARKETPLACE_DOMAINS)
+    label = clean_provider_name(text)
+    return (ordering_platform(url)
+            or CHOOSER_HOSTS.get(label.lower())
+            or BRANCH_ORDERING_HOSTS.get(domain_of(url))
+            or (domain_of(url) if 'business website' in text.casefold() else '')
             or clean_provider_name(text))
 
 
@@ -983,14 +1078,8 @@ def normalize(text: str) -> set[str]:
     return {w for w in re.sub(r"[^a-z0-9 ]", " ", text.lower()).split() if len(w) > 2}
 
 
-def name_matches(expected: str, found: str) -> bool:
-    if not found:
-        return False
-    a, b = normalize(expected), normalize(found)
-    if not a or not b:
-        return False
-    overlap = len(a & b) / min(len(a), len(b))
-    return overlap >= 0.5
+def name_matches(expected: str, found: str, city: str = '') -> bool:
+    return compare_names(expected, found, city).matches
 
 
 STREET_SUFFIXES = {
@@ -1097,6 +1186,29 @@ class Record:
     source: str = ""
     source_id: str = ""
     source_release: str = ""
+    provider_observations: InitVar[list[dict] | None] = None  # Read previous flat receipts.
+    provider_sources: dict[str, list[dict]] = field(default_factory=dict)
+
+    def __post_init__(self, provider_observations):
+        if provider_observations:
+            self.add_provider_sources(provider_observations)
+
+    def add_provider_sources(self, observations):
+        """Group by provider. Only store a separate search or destination URL when it differs."""
+        for row in observations:
+            source = row.copy()
+            sources = self.provider_sources.setdefault(source.pop('platform'), [])
+            if source.get('search_url') == source.get('source_url'):
+                source.pop('search_url', None)
+            target = source.pop('target_url', '')
+            # A confirmed redirect enriches the original observation even if the
+            # opaque link was seen repeatedly before its destination was known.
+            previous = next((s for s in sources if {k: v for k, v in s.items() if k != 'target_url'} == source), None)
+            if previous is None:
+                previous = source
+                sources.append(previous)
+            if target and target != source.get('link_url'):
+                previous['target_url'] = target
 
     def qualifies(self) -> bool:
         """DoorDash plus the restaurant's own ordering page, which is what a
@@ -1107,7 +1219,7 @@ class Record:
         d = self.__dict__.copy()
         # Keep historical OSM records byte-for-field compatible. External
         # source identifiers must never be stored as invented OSM IDs.
-        for key in ('source', 'source_id', 'source_release'):
+        for key in ('source', 'source_id', 'source_release', 'provider_sources'):
             if not d[key]:
                 d.pop(key)
         return d
@@ -1733,8 +1845,65 @@ def resolve_restaurant(tab: Tab, entry: dict, unresolved_searches: list[tuple[st
     return None
 
 
+def organic_result_name_matches(name, title, city):
+    # Breadcrumbs and slugs can mention the target even when the visible
+    # business is different. Score the listing label before the metadata.
+    title = re.sub(r'^Order Online\s*[|–—-]\s*', '', title, flags=re.I)
+    label = re.split(r'https?://|›', title, maxsplit=1, flags=re.I)[0]
+    label = re.split(r'\s+[-–—|]\s+|\s+(?:Delivery Menu|Menu Delivery)\b', label,
+                     maxsplit=1, flags=re.I)[0]
+    label = re.sub(r'^Order\s+', '', label, flags=re.I)
+    words, expected = name_words(label), name_words(name)
+    if expected and any(words[i:i+len(expected)] == expected for i in range(len(words)-len(expected)+1)):
+        return True
+    return name_matches(name, label, city)
+
+
+def panel_field_links(lines, fields):
+    """Links within one labelled panel field, including a nested list of links."""
+    for i, line in enumerate(lines):
+        label = re.fullmatch(r'\s*- text: "([^"]+):"', line)
+        if not label or label[1].casefold() not in fields:
+            continue
+        depth = _indent(line)
+        end = i + 1
+        while end < len(lines):
+            sibling = lines[end]
+            if sibling.strip() and (_indent(sibling) < depth or re.fullmatch(r'\s*- text: "[^"]+:"', sibling)):
+                break
+            end += 1
+        yield from parse_links(lines[i + 1:end])
+
+
+def storefront_path_matches(platform, url):
+    path = urllib.parse.urlsplit(url).path.rstrip('/')
+    return any(path.startswith(prefix) for prefix in STOREFRONT_PATHS[platform])
+
+
+def storefront_address_matches(entry, url, snap):
+    header = re.split(r'\b(?:nearby restaurants|other locations|you may also like)\b', snap,
+                      maxsplit=1, flags=re.I)[0]
+    slug = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rstrip('/').rsplit('/', 1)[-1]).replace('-', ' ')
+    names = [slug, *re.findall(r'^\s*- heading "([^"]+)"', header, re.M)]
+    street, city = entry.get('street', ''), entry.get('city', '')
+    return ((address_in_text(street, city, header) or address_in_text(street, city, organic_snippet(header.splitlines())))
+            and any(organic_result_name_matches(entry['name'], label, city) for label in names))
+
+
+def branch_ordering_result(channel, title, snippet, name, street, city):
+    """Require the branch's own heading; snippets can advertise nearby branches."""
+    if not street or not city or ''.join(name_words(name)) != channel.split('.')[0]:
+        return False
+    fields = re.split(r'\s+[/|–—-]\s+', title)
+    snippet = re.split(r'\b(?:Missing:|Must include:|Show results with:)', snippet, maxsplit=1, flags=re.I)[0]
+    return (city.casefold() in {field.casefold() for field in fields}
+            and any(compare_streets(street, field, city=city).supports_branch() for field in fields)
+            and bool(re.search(r'\b(?:order (?:pickup|pick up|delivery|ahead|now)|online ordering|'
+                               r'order(?:ing|ed)?\b[^.!?…]*?\bonline)\b', snippet, re.I)))
+
+
 def organic_provider_observations(snap: str, name: str = '', *, city: str = '', street: str = '',
-                                  require_opaque_location: bool = True) -> list[dict]:
+                                  require_opaque_location: bool = True, ordering_leads=False) -> list[dict]:
     """Read provider domains, retaining opaque Google URLs as evidence only.
 
     A visible provider breadcrumb can establish presence when Google hides the
@@ -1745,38 +1914,98 @@ def organic_provider_observations(snap: str, name: str = '', *, city: str = '', 
         return bool(expected) and any(tokens[i:i+len(expected)] == expected
                                       for i in range(len(tokens)-len(expected)+1))
     city_tokens = _street_tokens(city)
+    expected_words = name_words(name) if ordering_leads else ()
     address_tokens = _street_tokens(re.split(r'\b(?:ste|suite|unit|apt)\b', street, flags=re.I)[0])
     if not address_tokens or not address_tokens[0][0].isdigit():
         address_tokens = []
-    for link in parse_links(snap.splitlines()):
+    lines = snap.splitlines()
+    reservation_links = {(link.ref, link.url) for link in panel_field_links(lines, {'reservations'})}
+    panel_links = {(link.ref, link.url) for link in panel_field_links(lines, {'menu', 'order'})}
+    for link in parse_links(lines):
+        if (link.ref, link.url) in reservation_links:
+            continue
         if ('grubhub.com' in (link.url+' '+link.text).casefold()
                 and re.search(r'(?:/|›\s*)chains(?:/|\b)', link.url+' '+link.text, re.I)):
             continue
         if ('doordash.com' in (link.url+' '+link.text).casefold()
                 and re.search(r'(?:/|›\s*)products(?:/|\b)', link.url+' '+link.text, re.I)):
             continue
-        target = link.url
-        parts = urllib.parse.urlsplit(target)
-        google_wrapper = (parts.path in {'/url', '/goto'} and
-                          (not parts.netloc or domain_of(target) == 'google.com'
-                           or domain_of(target).endswith('.google.com')))
-        if google_wrapper:
-            params = urllib.parse.parse_qs(parts.query)
-            target = next((v for key in ('url', 'q') for v in params.get(key, [])
-                           if v.startswith(('https://', 'http://'))), '')
+        google_wrapper = is_google_order_redirect(link.url)
+        target = google_link_destination(link.url)
         target_parts = urllib.parse.urlsplit(target)
-        if ((domain_of(target).endswith('doordash.com') and target_parts.path.startswith('/products/'))
+        if (domain_of(target) == 'tables.toasttab.com'
+                or (domain_of(target).endswith('doordash.com') and target_parts.path.startswith('/products/'))
                 or (domain_of(target).endswith('grubhub.com') and target_parts.path.lower().startswith('/chains/'))):
             continue
-        platform = (match_domain(target, POS_DOMAINS) or match_domain(target, MARKETPLACE_DOMAINS)) if target.startswith(('https://', 'http://')) else None
+        platform = ordering_platform(target) if target.startswith(('https://', 'http://')) else None
+        if platform in DELIVERLOGIC_STOREFRONTS and (
+                not target_parts.path.startswith(('/order/restaurant/', '/glue/express/'))
+                or (name and not organic_result_name_matches(name, link.text, city))):
+            continue
         kind = 'decoded_google_result_url' if google_wrapper and target else 'direct_provider_url'
         visible_domain = ''
-        if not platform and google_wrapper and name and name_matches(name, link.text):
-            # The final displayed URL is Google's source breadcrumb. Merely
-            # mentioning a provider/review without that URL is insufficient.
+        shown = ''
+        if google_wrapper and not target:
             visible = re.findall(r'https?://[^\s"<>›]+', link.text)
             shown = visible[-1].rstrip('.,;') if visible else ''
-            platform = match_domain(shown, POS_DOMAINS) or match_domain(shown, MARKETPLACE_DOMAINS)
+        source = target or shown
+        host = domain_of(source)
+        channel = BRANCH_ORDERING_HOSTS.get(host)
+        vendor = platform
+        if shown:
+            vendor = ordering_platform(shown, host_hint=True)
+        route_vendor = storefront(source, host_hint=True)
+        if route_vendor and not vendor:
+            if not ordering_leads:
+                continue
+            vendor = route_vendor
+        if channel or vendor in STOREFRONT_PATHS or route_vendor:
+            card = organic_result_content(lines, link.line_index, link)
+            if not card:
+                continue
+            title, snippet, _ = card
+            if channel:
+                if not branch_ordering_result(channel, title, snippet, name, street, city):
+                    continue
+                if target:
+                    slug = urllib.parse.unquote(target_parts.path.rstrip('/').rsplit('/', 1)[-1])
+                    if not compare_streets(street, slug.replace('-', ' '), city=city).supports_branch():
+                        continue
+                platform, identity = channel, 'organic_branch_location'
+            else:
+                if (not name or not organic_result_name_matches(name, title, city)
+                        or vendor in STOREFRONT_PATHS and target and not storefront_path_matches(vendor, target)):
+                    continue
+                matched = bool(street and city and address_in_text(street, city, title + ' ' + snippet))
+                # A signed Cash App (or similar) card may only expose the host.
+                # Verify the actual checkout path before counting that result.
+                if route_vendor and storefront(source) != vendor:
+                    matched = False
+                if not matched and not ordering_leads:
+                    continue
+                platform, identity = vendor, 'organic_result_address' if matched else ''
+            observations.append(dict(platform=platform, target_url=target, method='google_organic_result',
+                                     result_url=link.url, title=link.text, visible_domain=host if shown else '',
+                                     evidence_kind=kind if target else 'visible_provider_domain_opaque_google_redirect',
+                                     identity=identity))
+            continue
+        if not platform and google_wrapper and name:
+            if not organic_result_name_matches(name, link.text, city):
+                # A provider's explicit order result may use the venue's other name.
+                # This is only a navigation lead. The landing page must identify the branch.
+                if not ordering_leads or not re.search(r'›\s*order\b|\border online\b', link.text, re.I):
+                    continue
+                label_words = name_words(link.text.split('https://', 1)[0])
+                if not any(includes(label_words, pair) for pair in zip(expected_words, expected_words[1:])):
+                    continue
+            # The final displayed URL is Google's source breadcrumb. Merely
+            # mentioning a provider/review without that URL is insufficient.
+            if domain_of(shown) == 'tables.toasttab.com':
+                continue
+            platform = vendor
+            if platform in DELIVERLOGIC_STOREFRONTS and not re.search(
+                    r'›\s*(?:order|glue)\b|\border online\b|\bdelivery menu\b', link.text, re.I):
+                continue
             location_tokens = _street_tokens(link.text)
             location_matches = includes(location_tokens, city_tokens) or includes(location_tokens, address_tokens)
             if platform and (location_matches or not require_opaque_location):
@@ -1786,10 +2015,21 @@ def organic_provider_observations(snap: str, name: str = '', *, city: str = '', 
             else:
                 platform = None
         if platform:
-            observations.append({'platform':platform, 'target_url':target,
+            if (link.ref, link.url) in panel_links or link.text.casefold() == 'website':
+                method = 'google_sidebar'
+            elif organic_result_content(lines, link.line_index, link):
+                method = 'google_organic_result'
+            else:
+                method = 'google_results_page'
+            observations.append({'platform':platform, 'target_url':target, 'method':method,
                                  'result_url':link.url, 'title':link.text,
                                  'visible_domain':visible_domain, 'evidence_kind':kind})
     return observations
+
+
+def is_storefront_observation(row):
+    url = row.get('target_url') or 'https://' + (row.get('visible_domain') or '')
+    return bool(row['platform'] and storefront(url, host_hint=True) == row['platform'])
 
 
 def organic_ordering_links(snap: str, name: str = '', *, city: str = '', street: str = '') -> tuple[str, str, str]:
@@ -1799,7 +2039,7 @@ def organic_ordering_links(snap: str, name: str = '', *, city: str = '', street:
         target = observed['target_url']
         if not dd_url and target and is_doordash_platform(target):
             dd_url = target
-        platform = observed['platform'] if observed['platform'] in set(POS_DOMAINS.values()) else ''
+        platform = observed['platform'] if observed['platform'] in DIRECT_PROVIDERS else ''
         if platform and (not pos_platform or (not pos_url and target)):
             pos_url, pos_platform = target, platform
     return dd_url, pos_url, pos_platform
@@ -1819,9 +2059,8 @@ def organic_platforms(snap: str, name: str = '', *, city: str = '', street: str 
 def address_matched_organic_listings(entry: dict, snapshot: str, page_html: str = '') -> list[dict]:
     """Verify listing identity independently of a Google business panel."""
     name = _street_tokens(entry['name'])
-    street = _street_tokens(entry.get('street', '').replace('#', ' unit '))
-    city = _street_tokens(entry.get('city', ''))
-    if not name or not street or not street[0].isdigit() or not city:
+    street, city = entry.get('street', ''), entry.get('city', '')
+    if not name or not parse_street(street, city).number or not city:
         return []
 
     def contains(tokens, phrase):
@@ -1829,7 +2068,9 @@ def address_matched_organic_listings(entry: dict, snapshot: str, page_html: str 
 
     observations = organic_provider_observations(
         snapshot, entry['name'], city=entry['city'], street=entry['street'], require_opaque_location=False)
-    by_url = {row['result_url']: row for row in observations if contains(_street_tokens(row['title']), name)}
+    listings = {(row['platform'], row['result_url']): row for row in observations if row.get('identity')}
+    by_url = {row['result_url']: row for row in observations
+              if not row.get('identity') and organic_result_name_matches(entry['name'], row['title'], entry['city'])}
     qualified = []
     lines = snapshot.splitlines()
     for index, line in enumerate(lines):
@@ -1848,11 +2089,10 @@ def address_matched_organic_listings(entry: dict, snapshot: str, page_html: str 
         if not any('button "About this result"' in line for line in block):
             continue
         snippets = (re.match(r'^\s*- (?:text|emphasis(?: \[[^\]]+\])?):\s*(.*)$', line) for line in block)
-        snippet = _street_tokens(' '.join(match[1] for match in snippets if match))
-        title = _street_tokens(observation['title'])
-        qualified.append((observation,
-                          (contains(title, street) or contains(snippet, street))
-                          and (contains(title, city) or contains(snippet, city))))
+        snippet = ' '.join(match[1].strip('"') for match in snippets if match)
+        title = observation['title'].split('https://', 1)[0]
+        qualified.append((observation, any(address_in_text(street, city, text)
+                                           for text in (title, snippet))))
 
     embedded = {}
     if qualified:
@@ -1864,12 +2104,13 @@ def address_matched_organic_listings(entry: dict, snapshot: str, page_html: str 
             tokens = _street_tokens(urllib.parse.unquote(parsed.path))
             if tokens[:1] in (['products'], ['chains']):
                 continue
-            if all(contains(tokens, part) for part in (name, street, city)):
-                platform = match_domain(url, POS_DOMAINS) or match_domain(url, MARKETPLACE_DOMAINS)
+            # A dash between numbers can denote a house range in a provider slug.
+            slug = re.sub(r'(?<!\d)-|-(?!\d)', ' ', urllib.parse.unquote(parsed.path))
+            if contains(tokens, name) and address_in_text(street, city, slug):
+                platform = ordering_platform(url)
                 if platform:
                     embedded.setdefault(platform, set()).add(canonical_url(url))
 
-    listings = {}
     for observation, snippet_matches in qualified:
         platform = observation['platform']
         direct = embedded.get(platform, set())
@@ -1879,19 +2120,34 @@ def address_matched_organic_listings(entry: dict, snapshot: str, page_html: str 
             evidence = {**observation, 'identity': 'organic_result_address'}
         else:
             continue
-        listings.setdefault(platform, evidence)
+        listings.setdefault((platform, evidence['result_url']), evidence)
     return [listings[key] for key in sorted(listings)]
 
 
-def record_from_address_matched_listings(entry: dict, listings: list[dict], *, checked_at=None) -> Record:
+def provider_observation(platform, method, search_url, source_url, label, link_url, **details):
+    search = urllib.parse.urlsplit(search_url)
+    params = urllib.parse.parse_qs(search.query)
+    offset = params.get('start', ['0'])[0]
+    if search.path == '/search' and params.get('q') and offset.isascii() and offset.isdigit():
+        details['search_page'] = int(offset) // 10 + 1
+    return dict(platform=platform, method=method, query=params.get('q', [''])[0],
+                search_url=search_url, source_url=source_url, label=label, link_url=link_url,
+                **{key: value for key, value in details.items() if value})
+
+
+def record_from_address_matched_listings(entry: dict, listings: list[dict], *, checked_at=None, search_url='') -> Record:
     platforms = sorted({row['platform'] for row in listings})
     dd = next((row for row in listings if row['platform'] == 'DoorDash'), {})
-    pos = next((row for row in listings if row['platform'] in set(POS_DOMAINS.values())), {})
+    pos = next((row for row in listings if row['platform'] in DIRECT_PROVIDERS), {})
     return Record(name=entry['name'], city=entry['city'], result='organic_links_only',
                   providers=platforms, platforms=platforms, doordash=bool(dd),
                   doordash_url=dd.get('target_url', ''), pos=pos.get('platform'),
                   pos_url=pos.get('target_url', ''), pos_identified=bool(pos),
                   osm_id=entry['id'], checked_at=checked_at or now(),
+                  provider_observations=[provider_observation(
+                      row['platform'], 'google_organic_result', search_url, search_url,
+                      row['title'], row['result_url'], target_url=row['target_url'], identity=row['identity'])
+                      for row in listings],
                   note='Name and street address matched in organic provider listings. '
                        'Google panel and current orderability unverified.')
 
@@ -1911,44 +2167,116 @@ NOT_OWN_SITE = {
 }
 
 
-def business_website(snap: str, name: str = "") -> str:
-    """The restaurant's own site: the panel's Website link, else inferred.
+def business_website(snap: str, name: str = "", *, page_url: str = "https://www.google.com/",
+                     catalog_website: str = "") -> str:
+    return business_website_candidate(snap, name, page_url=page_url, catalog_website=catalog_website)[0]
 
-    Some panel layouts have no link labelled "Website". Falling back to the
-    first organic domain that is not on a blocklist proved useless — it picked
-    aggregators, and once a commercial-property listing — so the fallback
-    instead requires the domain to contain a distinctive word from the
-    restaurant's name, which its own domain almost always does.
-    """
-    for link in parse_links(snap.splitlines()):
-        if link.text == "Website" and link.url.startswith("http"):
-            return link.url
+
+def business_website_candidate(snap, name, *, page_url, catalog_website):
+    """Prefer the Website control, then the catalog, then a name token in a result hostname."""
+    links = parse_links(snap.splitlines())
+    for link in links:
+        if link.text.casefold() == "website" and (target := google_navigation_url(link.url, page_url)):
+            return target, 'google_sidebar'
+    if external_url(catalog_website):
+        return catalog_website, 'catalog'
     if not name:
-        return ""
+        return "", ""
     tokens = {t for t in normalize(name) if len(t) >= 4}
     if not tokens:
-        return ""
-    for link in parse_links(snap.splitlines()):
-        if not link.url.startswith("http"):
+        return "", ""
+    for link in links:
+        target = google_link_destination(link.url)
+        if not target and is_google_order_redirect(link.url):
+            # The result breadcrumb can identify the merchant while the href is signed.
+            shown = re.findall(r'https?://[^\s"<>›]+', link.text)
+            target = external_url(shown[-1]) if shown else ''
+        if not target:
             continue
-        host = domain_of(link.url)
+        host = domain_of(target)
         if not host or "google" in host or "gstatic" in host:
             continue
         if any(host == d or host.endswith("." + d) for d in NOT_OWN_SITE):
             continue
-        if match_domain(link.url, MARKETPLACE_DOMAINS):
+        if match_domain(target, MARKETPLACE_DOMAINS) or storefront(target, host_hint=True) in ROUTE_PROVIDERS:
             continue
         flat = re.sub(r"[^a-z0-9]", "", host.rsplit(".", 1)[0])
         if any(t in flat for t in tokens):
-            return link.url
-    return ""
+            return google_navigation_url(link.url, page_url), 'search_result_hostname'
+    return "", ""
 
 
-POWERED_BY_RE = re.compile(r'- link "Powered by ([A-Za-z0-9 .&\'-]+)"')
-ORDER_LINK_RE = re.compile(r'- link "(Order online|Order Now|Order Here|Start Order|Order)"', re.I)
+@lru_cache(maxsize=1)
+def ordering_surface_script():
+    return (ROOT/'external-data/scripts/discovery_ordering_surface.js').read_text()
 
 
-def inspect_first_party_site(tab: "Tab", url: str) -> tuple[bool, str, str]:
+ORDER_LINK_LABELS = {'order online', 'order now', 'order here', 'start order', 'order',
+                     'order pickup', 'order pick up', 'start your order', 'start my order', 'order ahead',
+                     'see menu & order', 'online ordering'}
+
+
+def merchant_link_url(landed: str, href: str) -> str:
+    href = href.strip()
+    url = external_url(urllib.parse.urljoin(landed, href)) if href and href != '#' else ''
+    return '' if url.endswith('#') else url
+
+
+def readable_merchant_content(url: str, snap: str) -> str | None:
+    """Return public merchant content, or None when human verification prevents inspection."""
+    if not is_bot_check(url, snap):
+        return snap
+    lines = snap.splitlines()
+    outside = []
+    i = 0
+    while i < len(lines):
+        if re.match(r'\s*- (?:iframe\b|form "[^"]*\b(?:newsletter|rewards|contact|sign[ -]?up|email club)\b)',
+                    lines[i], re.I):
+            end = _subtree_end(lines, i)
+            if is_bot_check('', '\n'.join(lines[i:end])):
+                i = end
+                continue
+        outside.append(lines[i])
+        i += 1
+    public = '\n'.join(outside)
+    if is_bot_check(url, public):
+        return None
+    for link in parse_links(outside):
+        label = link.text.strip().casefold()
+        if (label in ORDER_LINK_LABELS or label in {'menu', 'our menu'}) and merchant_link_url(url, link.url):
+            return public
+    return None
+
+
+def visit_external_link(tab: "Tab", url: str) -> tuple[str, str]:
+    """Follow in the existing browser session and return the actual landing page."""
+    try:
+        tab.load(url)
+        pause(ACTION_PAUSE_RANGE, "site load")
+        landed, snap = tab.snapshot()
+        if is_google_order_redirect(url) and is_google_url(landed):
+            def settled(value):
+                dest, text = value
+                return not is_google_order_redirect(dest) or 'redirect notice' in text.casefold() or is_bot_check(dest, text)
+            landed, snap = poll_until(tab.snapshot, ready=settled).value
+            if is_google_url(landed) and is_bot_check(landed, snap):
+                wait_out_bot_check(tab)
+                landed, snap = tab.snapshot()
+            if is_google_url(landed) and 'redirect notice' in snap.casefold():
+                # Google's notice displays the outbound URL as its link text.
+                onward = next((link.url for link in parse_links(snap.splitlines())
+                               if external_url(link.url) and link.text == link.url), '')
+                if onward:
+                    tab.load(onward)
+                    landed, snap = tab.snapshot()
+    except (CamofoxDown, TabOpenError, BotCheckError):
+        raise
+    except RuntimeError:
+        return '', ''
+    return (landed, snap) if external_url(landed) else ('', '')
+
+
+def inspect_first_party_site(tab: "Tab", url: str, *, observe=None) -> tuple[bool, str, str]:
     """Visit the restaurant's own site to see whether it takes orders.
 
     Google's chooser does not list ordering that lives only on the restaurant's
@@ -1956,40 +2284,336 @@ def inspect_first_party_site(tab: "Tab", url: str) -> tuple[bool, str, str]:
     site itself is the only place that evidence exists. Returns
     (takes_orders, platform, ordering_url).
     """
-    try:
-        tab.load(url)
-    except RuntimeError:
+    landed, snap = visit_external_link(tab, url)
+    content = readable_merchant_content(landed, snap) if landed else None
+    if content is None:
         return False, "", ""
-    pause(ACTION_PAUSE_RANGE, "site load")
-    try:
-        _, snap = tab.snapshot()
-    except RuntimeError:
-        return False, "", ""
+    result = first_party_ordering(landed, content)
+    if observe:
+        observe(landed, content, result)
+    return result
 
+
+def merchant_branch_content(snapshot, entry):
+    """On a locations directory, inspect ordering links inside the matching branch section."""
+    # Location cards in merchant directories commonly have a heading, street
+    # and Order Now link. Keep ordinary single-venue menus intact.
+    sections = re.split(r'(?=^\s*- heading ")', snapshot, flags=re.M)
+    address_line = re.compile(r'\b\d{1,6}\s+[\w .’\'-]+?\b(?:rd|road|st|street|ave|avenue|blvd|drive|dr|hwy|highway)\b', re.I)
+    locations = [section for section in sections
+                 if address_line.search(section) and any(link.text.strip().casefold() in ORDER_LINK_LABELS
+                                                         for link in parse_links(section.splitlines()))]
+    if len(locations) < 2:
+        return snapshot
+    return '\n'.join(section for section in locations if address_in_text(
+        entry.get('street', ''), entry.get('city', ''), section))
+
+
+def first_party_ordering(landed: str, snap: str) -> tuple[bool, str, str]:
     links = parse_links(snap.splitlines())
-    platform = ""
-    for link in links:
-        named = match_domain(link.url, POS_DOMAINS) if link.url.startswith("http") else None
-        if named:
-            platform = named
-            break
-    if not platform:
-        m = POWERED_BY_RE.search(snap)
-        if m:
-            platform = m.group(1).strip()
+    order_links = [(link.text.strip().casefold(), url) for link in links
+                   if link.text.strip().casefold() in ORDER_LINK_LABELS
+                   and (url := merchant_link_url(landed, link.url))]
+    ordering_url = next((url for label, url in order_links if label in {'order pickup', 'order pick up'}),
+                        order_links[0][1] if order_links else '')
+    hosted = storefront(ordering_url)
+    if hosted:
+        return True, hosted, ordering_url
+    order_platform = ordering_platform(ordering_url)
+    if order_platform not in DIRECT_PROVIDERS:
+        order_platform = None
+    if order_platform and (order_platform not in STOREFRONT_PATHS or storefront_path_matches(order_platform, ordering_url)):
+        return True, order_platform, ordering_url
 
-    ordering_url = ""
+    # A checkout may be labelled with the restaurant or the pickup location.
     for link in links:
-        if ORDER_LINK_RE.match(f'- link "{link.text}"') and link.url:
-            ordering_url = link.url if link.url.startswith("http") else url.rstrip("/") + link.url
-            break
-    return bool(ordering_url), platform, ordering_url
+        url = merchant_link_url(landed, link.url)
+        if provider := storefront(url):
+            return True, provider, url
+    if provider := storefront(landed):
+        return True, provider, landed
+
+    if ordering_url and related_merchant_hosts(landed, ordering_url):
+        for link in links:
+            label = link.text.strip().lower()
+            host = domain_of(link.url)
+            if host == 'owner.com' and (label == 'powered by owner' or
+                    urllib.parse.parse_qs(urllib.parse.urlsplit(link.url).query).get('utm_medium') == ['powered-by']):
+                return True, 'Owner', ordering_url
+            known = match_domain(link.url, POS_DOMAINS)
+            if known and label == 'powered by ' + known.casefold():
+                return True, known, ordering_url
+            if host == 'zay-os.com' and label == 'powered by zay-os':
+                return True, 'Zay-OS', ordering_url
+        if ('Powered by Dinevate' in snap and
+                re.match(r'/restaurants/[a-z0-9_-]+/online-order(?:/|$)', urllib.parse.urlsplit(ordering_url).path, re.I)):
+            return True, 'Dinevate US', ordering_url
+
+    return bool(ordering_url), '', ordering_url
+
+
+def related_merchant_hosts(homepage, checkout):
+    site = domain_of(homepage).removeprefix('locations.')
+    host = domain_of(checkout)
+    return bool(site and host and (host == site or host.endswith('.' + site) or site.endswith('.' + host)))
+
+
+
+def inspect_merchant_homepage(tab, website, catalog_website='', *, observe=None, website_method=''):
+    def visit(url, method):
+        callback = (lambda landed, content, result: observe(method, landed, content, result)) if observe else None
+        return inspect_first_party_site(tab, url, observe=callback)
+
+    result = visit(website, website_method)
+    if (not result[0] and is_google_order_redirect(website) and external_url(catalog_website)
+            and not external_url(tab.current_url())):
+        return visit(catalog_website, 'catalog')
+    return result
+
+
+@dataclass
+class GoogleOrderingLinks:
+    # Follow outbound links after all Google surfaces have been read, so navigating
+    # the existing tab never discards a chooser or invalidates its native refs.
+    targets: dict[tuple[str, str], bool] = field(default_factory=dict)
+    observations: list[dict] = field(default_factory=list)
+    redirect_sources: dict[tuple[str, str], list[dict]] = field(default_factory=dict)
+
+    def checkout_provider(self, tab, landed, order_url, *, allow_navigation=True):
+        host = domain_of(order_url)
+        site = domain_of(landed)
+        chooser = {row['platform'] for row in self.observations
+                   if row['method'] in {'google_chooser', 'google_locations_chooser'}}
+        for label in chooser:
+            if label.casefold().endswith(' ordering channel'):
+                domain = ''.join(name_words(label.casefold().removesuffix(' ordering channel'))) + '.com'
+                if host == 'order.' + domain and (site == domain or site.endswith('.' + domain)):
+                    return label, 'named_merchant_checkout'
+
+        if not hasattr(tab, 'checkout_asset_hosts'):
+            return '', ''
+        if host != site:
+            # A merchant can link its hosted checkout from a separate marketing
+            # site. Only inspect that same merchant's order subdomain and only
+            # to corroborate a vendor already identified by its pickup chooser.
+            if not allow_navigation or host != 'order.' + site or not chooser.intersection({'Toast', 'Menufy'}):
+                return '', ''
+            landed, snap = visit_external_link(tab, order_url)
+            if domain_of(landed) != host or readable_merchant_content(landed, snap) is None:
+                return '', ''
+        hosts = tab.checkout_asset_hosts(landed)
+        processors = {'checkout.menufy.com': 'Menufy', 'payments.toasttab.com': 'Toast'}
+        signals = processors.keys() & hosts
+        if len(signals) == 1:
+            signal, = signals
+            return processors[signal], signal
+        if not signals and host.startswith('order.') and 'Toast' in chooser and 'toast.fides-cdn.ethyca.com' in hosts:
+            return 'Toast', 'pickup_chooser_and_toast_checkout_asset'
+        return '', ''
+
+    def merchant_homepage(self, tab, entry, website, method, search_url):
+        detected = None
+        def observe(via, landed, content, result):
+            nonlocal detected
+            scoped = merchant_branch_content(content, entry)
+            directory = scoped != content
+            if directory:
+                content = scoped
+                result = first_party_ordering(landed, scoped)
+                detected = result
+            links = parse_links(content.splitlines())
+            for link in links:
+                target = merchant_link_url(landed, link.url)
+                if vendor := storefront(target):
+                    self.observations.append(provider_observation(
+                        vendor, 'merchant_website', search_url, landed, link.text, link.url,
+                        target_url=target, website_found_via=via, identity='hosted_ordering_route'))
+            for row in organic_provider_observations(content, entry['name'], city=entry.get('city', ''),
+                                                     street=entry.get('street', '')):
+                if row['platform'] == 'Owner' and result[1] != 'Owner':
+                    continue
+                self.observations.append(provider_observation(
+                    row['platform'], 'merchant_website', search_url, landed, row['title'],
+                    row['result_url'], target_url=row['target_url'], website_found_via=via))
+            takes_orders, platform, order_url = result
+            signal = ''
+            source = landed
+            followed_checkout = False
+            if not directory and hasattr(tab, 'ordering_surfaces'):
+                surfaces = tab.ordering_surfaces(landed)
+                if len(surfaces) == 1 and (platform or order_url and not related_merchant_hosts(landed, order_url)):
+                    # A merchant can embed its own ordering app alongside an external order button.
+                    widget = surfaces[0]
+                    widget_url = widget.get('url') or landed
+                    self.observations.append(provider_observation(
+                        widget['provider'], 'merchant_website', search_url, landed, 'Embedded ordering',
+                        widget_url, target_url=widget_url, website_found_via=via, identity=widget['evidence']))
+                if (not platform and not surfaces and order_url and related_merchant_hosts(landed, order_url)
+                        and urllib.parse.urldefrag(landed)[0] != urllib.parse.urldefrag(order_url)[0]):
+                    followed_checkout = True
+                    dest, page = visit_external_link(tab, order_url)
+                    page = readable_merchant_content(dest, page) if dest else None
+                    if page is not None:
+                        if vendor := storefront(dest):
+                            platform, signal, order_url, source = vendor, 'resolved_ordering_route', dest, dest
+                        elif related_merchant_hosts(landed, dest):
+                            source = dest
+                            surfaces = tab.ordering_surfaces(dest)
+                            if not surfaces:
+                                scoped = merchant_branch_content(page, entry)
+                                _, platform, nested_url = first_party_ordering(dest, scoped)
+                                if platform:
+                                    order_url = nested_url
+                                    signal = 'checkout_page_ordering_link'
+                if len(surfaces) == 1 and not platform and (not order_url or related_merchant_hosts(landed, order_url)):
+                    platform, signal = surfaces[0]['provider'], surfaces[0]['evidence']
+                    takes_orders, order_url = True, surfaces[0].get('url') or order_url or source
+            if takes_orders:
+                if not platform:
+                    platform, signal = self.checkout_provider(tab, source, order_url, allow_navigation=not followed_checkout)
+                link = next((link for link in links if merchant_link_url(landed, link.url) == order_url), None)
+                self.observations.append(provider_observation(
+                    platform or domain_of(order_url), 'merchant_website', search_url, source,
+                    link.text if link else 'Ordering surface', link.url if link else order_url,
+                    target_url=order_url, website_found_via=via, identity=signal))
+                detected = True, platform, order_url
+
+        result = inspect_merchant_homepage(tab, website, entry.get('website', ''), observe=observe, website_method=method)
+        return detected if detected is not None else result
+
+    def remember(self, vendor, href, page_url, *, verify_branch=False, observation=None):
+        url = google_navigation_url(href, page_url)
+        if not vendor or not url:
+            return
+        key = (vendor, url)
+        self.targets[key] = self.targets.get(key, True) and verify_branch
+        if observation:
+            self.redirect_sources.setdefault(key, []).append(observation)
+
+    def chooser(self, links, page_url, *, search_url=None, control='', mode='', method='google_chooser'):
+        for link in links:
+            if not google_navigation_url(link.url, page_url):
+                continue
+            vendor = canonical_platform(link.url, link.text)
+            row = provider_observation(vendor, method, search_url or page_url, page_url, link.text,
+                                       link.url, target_url=google_link_destination(link.url), control=control, mode=mode)
+            self.observations.append(row)
+            if is_google_order_redirect(link.url) and not google_link_destination(link.url):
+                self.remember(vendor, link.url, page_url, observation=row)
+
+    def panel(self, snap, page_url, entry):
+        for link in panel_field_links(snap.splitlines(), {'menu', 'order'}):
+            if re.fullmatch(r'[\w.-]+\.[a-z]{2,}', link.text, re.I):
+                host_url = 'https://' + link.text
+                vendor = ordering_platform(google_link_destination(link.url) or host_url)
+                if vendor:
+                    row = provider_observation(vendor, 'google_sidebar', page_url, page_url, link.text,
+                                               link.url, target_url=google_link_destination(link.url))
+                    self.observations.append(row)
+                    self.remember(vendor, link.url, page_url, observation=row)
+        args = dict(city=entry.get('city', ''), street=entry.get('street', ''))
+        confirmed = organic_provider_observations(snap, entry['name'], **args)
+        confirmed_urls = {o['result_url'] for o in confirmed}
+        def observation(row):
+            return provider_observation(row['platform'], row['method'], page_url, page_url,
+                                        row['title'], row['result_url'], target_url=row['target_url'],
+                                        identity=row.get('identity'))
+        self.observations.extend(observation(row) for row in confirmed)
+        for row in organic_provider_observations(snap, entry['name'], require_opaque_location=False,
+                                                 ordering_leads=True, **args):
+            if row['platform'] in BRANCH_ORDERING_HOSTS.values():
+                continue  # The branch heading and ordering text already identify this channel.
+            if is_google_order_redirect(row['result_url']) or row['platform'] in STOREFRONT_PATHS or is_storefront_observation(row):
+                self.remember(row['platform'], row['result_url'], page_url,
+                              verify_branch=row['result_url'] not in confirmed_urls, observation=observation(row))
+
+    def finish(self, tab, entry, record):
+        visits = []
+        known = KNOWN_PROVIDERS
+        for row in self.observations:
+            if row.get('identity') and row['platform'] not in record.platforms:
+                record.platforms.append(row['platform'])
+                if row['platform'] not in record.providers:
+                    record.providers.append(row['platform'])
+        for (vendor, url), verify_branch in sorted(self.targets.items(), key=lambda pair: pair[1]):
+            is_pos = vendor in DIRECT_PROVIDERS
+            if not verify_branch and vendor in known and vendor not in record.platforms:
+                record.platforms.append(vendor)
+                if vendor not in record.providers:
+                    record.providers.append(vendor)
+            merchant = vendor.casefold() == 'business website' or (
+                '.' in vendor and (not record.pos or record.pos == vendor) and not record.pos_identified)
+            need_pos = not record.pos_url and (merchant or (is_pos and (not record.pos_identified or record.pos == vendor)))
+            need_dd = vendor == 'DoorDash' and not record.doordash_url
+            need_identity = verify_branch and vendor not in record.platforms
+            if not (need_pos or need_dd or need_identity):
+                continue
+            landed = google_link_destination(url)
+            if not landed or verify_branch:
+                landed, snap = visit_external_link(tab, url)
+                matched = True
+                if verify_branch:
+                    if vendor in STOREFRONT_PATHS or storefront(landed, host_hint=True) == vendor:
+                        matched = storefront_address_matches(entry, landed, snap)
+                    else:
+                        matched = address_in_text(entry.get('street', ''), entry.get('city', ''), snap)
+                visits.append({'provider': vendor, 'source_url': url, 'landed_url': landed,
+                               'required_address_check': verify_branch, 'address_matched': matched if verify_branch else None})
+                if not matched:
+                    continue
+            if not landed or domain_of(landed) == 'tables.toasttab.com':
+                continue
+            observed = ordering_platform(landed)
+            if verify_branch and not observed and vendor in ROUTE_PROVIDERS:
+                # A directory menu can lead to an actual checkout. Accept only
+                # that provider's order route on the same matched merchant host.
+                checkout = next((target for link in parse_links(snap.splitlines())
+                                 if (target := merchant_link_url(landed, link.url))
+                                 and domain_of(target) == domain_of(landed) and storefront(target) == vendor), '')
+                if checkout:
+                    landed, observed = checkout, vendor
+            if not merchant and observed != vendor:
+                continue
+            if observed in STOREFRONT_PATHS and not storefront_path_matches(observed, landed):
+                continue
+            if not merchant and urllib.parse.urlsplit(landed).path in ('', '/') and not (
+                    storefront(landed) or vendor == 'Toast' and domain_of(landed).endswith('.toast.site')):
+                continue  # A generic provider homepage does not identify a branch.
+            platform = observed or BRANCH_ORDERING_HOSTS.get(domain_of(landed), domain_of(landed))
+            for row in self.redirect_sources.get((vendor, url), []):
+                resolved = {**row, 'platform': platform, 'target_url': landed}
+                if verify_branch:
+                    resolved['identity'] = 'storefront_name_address' if vendor in STOREFRONT_PATHS or storefront(landed) == vendor else 'landing_page_address'
+                self.observations.append(resolved)
+            if platform not in record.platforms:
+                record.platforms.append(platform)
+                if platform not in record.providers:
+                    record.providers.append(platform)
+            if platform == 'DoorDash':
+                record.doordash = True
+                if not record.doordash_url:
+                    record.doordash_url = canonical_url(landed)
+            elif platform in DIRECT_PROVIDERS or (merchant and not observed):
+                if not record.pos_url:
+                    record.pos, record.pos_url = platform, canonical_url(landed)
+                    record.pos_identified = bool(observed)
+        record.doordash = record.doordash or 'DoorDash' in record.platforms
+        if self.targets and not record.pos:
+            record.pos = next((vendor for (vendor, _url) in self.targets
+                               if vendor in record.platforms and vendor in DIRECT_PROVIDERS), None)
+            record.pos_identified = bool(record.pos)
+        if visits:
+            atomic_json(snapshot_path(entry['name'], entry['city'], 'provider-redirects').with_suffix('.json'), visits)
+        record.add_provider_sources(row for row in self.observations if row['platform'] in record.platforms)
+
+
+DISCOVERY_ORDER_CONTROLS = ('Order pickup', 'Order online', 'Order')
 
 
 def find_order_button(snap: str) -> tuple[str, str] | None:
     """Prefer pickup, then a generic online chooser. Delivery-only is skipped."""
     buttons = find_buttons(snap)
-    for wanted in ("Order pickup", "Order online", "Order"):
+    for wanted in DISCOVERY_ORDER_CONTROLS:
         for text, ref in buttons:
             if text.strip() == wanted:
                 return text.strip(), ref
@@ -2010,6 +2634,27 @@ def _links_match_mode(links: list[Link], mode: str) -> bool:
         if mode == 'Pickup' and (query.get('delivery') == ['true'] or query.get('diningmode') == ['delivery']):
             return False
     return True
+
+
+def verified_organic_fallback(tab, entry, snapshot, search_url, listings):
+    """Only verified branch-specific organic evidence can resolve an unmatched Google panel."""
+    if not entry.get('street') or not entry.get('city') or not is_google_url(search_url):
+        return None
+    pending = GoogleOrderingLinks()
+    for row in organic_provider_observations(snapshot, entry['name'], street=entry['street'],
+                                              city=entry['city'], ordering_leads=True):
+        if (not is_storefront_observation(row) or row.get('identity')
+                or row['method'] != 'google_organic_result'):
+            continue
+        evidence = provider_observation(row['platform'], row['method'], search_url, search_url,
+                                        row['title'], row['result_url'])
+        pending.remember(row['platform'], row['result_url'], search_url, verify_branch=True,
+                         observation=evidence)
+    if not pending.targets:
+        return None
+    record = record_from_address_matched_listings(entry, listings, search_url=search_url)
+    pending.finish(tab, entry, record)
+    return record if record.platforms else None
 
 
 def wait_for_ordering_providers(tab: Tab, *, expected_viewer: str = '', mode: str = '',
@@ -2047,7 +2692,7 @@ def read_chooser(tab: Tab, ref: str) -> tuple[list[Link], str]:
     return links, snap
 
 
-def investigate_location_ordering(tab: Tab, entry: dict) -> Record:
+def investigate_location_ordering(tab: Tab, entry: dict, followups=None) -> Record:
     """Open only the uniquely matched card and retain both exposed modes."""
     url, snap = tab.snapshot()  # Refresh native refs after earlier evidence reads.
     save_snapshot(entry['name'], entry['city'], 'locations', url, snap)
@@ -2068,6 +2713,8 @@ def investigate_location_ordering(tab: Tab, entry: dict) -> Record:
     receipt = snapshot_path(entry['name'], entry['city'], 'locations-providers').with_suffix('.json')
 
     def retain(mode, page_url, page_snap, observed):
+        if followups is not None:
+            followups.chooser(observed, page_url, search_url=url, control="Locations Order", mode=mode, method="google_locations_chooser")
         save_snapshot(entry['name'], entry['city'], 'locations-' + mode.casefold(), page_url, page_snap)
         source['modes'].append({'mode': mode, 'url': page_url, 'providers': [
             {'label': link.text, 'url': canonical_url(link.url),
@@ -2143,7 +2790,18 @@ def investigate_location_ordering(tab: Tab, entry: dict) -> Record:
                                       result='pickup_chooser' if 'Pickup' in modes else 'order_online_chooser')
 
 
-def investigate(tab: Tab, entry: dict, cached: tuple[str, str] | None = None) -> Record:
+def investigate(tab: Tab, entry: dict, cached: tuple[str, str] | None = None, *, followups=None) -> Record:
+    # The fleet finishes the same collection after it has inspected the other discovery sources.
+    if followups is not None:
+        return _investigate(tab, entry, cached, followups)
+    pending = GoogleOrderingLinks()
+    record = _investigate(tab, entry, cached, pending)
+    pending.finish(tab, entry, record)
+    return record
+
+
+
+def _investigate(tab, entry, cached, followups):
     """Classify one restaurant, from a saved snapshot when one is supplied."""
     name = entry["name"]
     print(f"\n=== {name} ({entry['city'] or 'city unknown'}){' [cached]' if cached else ''} ===")
@@ -2164,17 +2822,19 @@ def investigate(tab: Tab, entry: dict, cached: tuple[str, str] | None = None) ->
                     return record_from_yelp_closure(entry, title)
             if is_google_url(url):
                 listings = address_matched_organic_listings(entry, snapshot_text)
+                if recovered := verified_organic_fallback(tab, entry, snapshot_text, url, listings):
+                    return recovered
                 if listings:
-                    return record_from_address_matched_listings(entry, listings)
+                    return record_from_address_matched_listings(entry, listings, search_url=url)
         print("  could not resolve to this restaurant — skipping")
         return Record(name=name, city=entry["city"], result="resolution_failed", osm_id=entry["id"],
-                      note="Google did not resolve to this business even with a quoted search.",
+                      note="Google did not resolve to this business after location-qualified searches.",
                       checked_at=now())
-    _, snap = resolved
+    page_url, snap = resolved
 
     if location_cards(snap):
         if matching_location(entry, snap):
-            return investigate_location_ordering(tab, entry)
+            return investigate_location_ordering(tab, entry, followups)
         return Record(name=name, city=entry['city'], result='resolution_failed',
                       osm_id=entry['id'], checked_at=now(),
                       note='Locations results do not uniquely match the directory address/phone; providers unknown.')
@@ -2190,12 +2850,16 @@ def investigate(tab: Tab, entry: dict, cached: tuple[str, str] | None = None) ->
         return Record(name=name, city=city, result=closure, osm_id=entry["id"],
                       note=f"{source} marks this business {label}.", checked_at=now())
 
+    followups.panel(snap, page_url, entry)
     button = find_order_button(snap)
     if button is None:
         # The address can arrive before the ordering row. This is a second
         # bounded read of the already-correct panel, not a new Google query.
         pause(PANEL_HYDRATION_PAUSE_RANGE, "ordering controls")
-        _, snap = tab.snapshot()
+        refreshed_url, refreshed = tab.snapshot()
+        if refreshed_url == page_url:
+            snap = refreshed
+            followups.panel(snap, page_url, entry)
         button = find_order_button(snap)
     if button is None:
         dd_url, organic_pos_url, organic_pos = organic_ordering_links(snap, name, city=entry.get('city',''), street=entry.get('street',''))
@@ -2210,7 +2874,7 @@ def investigate(tab: Tab, entry: dict, cached: tuple[str, str] | None = None) ->
                           note="No Google ordering chooser; DoorDash and a POS ordering page were both "
                                "present in the organic results.", checked_at=now())
         organic = organic_platforms(snap, name, city=entry.get('city',''), street=entry.get('street',''))
-        website = business_website(snap, name)
+        website, via = business_website_candidate(snap, name, page_url=page_url, catalog_website=entry.get('website', ''))
         print(f"  no Google ordering chooser; organic platforms: {', '.join(organic) or 'none'}")
 
         # A POS link in the organic results is already first-party evidence —
@@ -2220,22 +2884,20 @@ def investigate(tab: Tab, entry: dict, cached: tuple[str, str] | None = None) ->
         pos_identified = bool(organic_pos)
         if website:
             print(f"  checking own site {domain_of(website)} for direct ordering")
-            takes_orders, platform, order_url = inspect_first_party_site(tab, website)
+            takes_orders, platform, order_url = followups.merchant_homepage(tab, entry, website, via, page_url)
             if takes_orders and (not pos_identified or platform):
-                pos_platform = platform or pos_platform or domain_of(website)
-                pos_identified = platform in set(POS_DOMAINS.values())
+                pos_platform = platform or pos_platform or domain_of(order_url)
+                pos_identified = platform in DIRECT_PROVIDERS
                 pos_url = canonical_url(order_url)
                 if pos_platform not in organic:
                     organic.append(pos_platform)
                 print(f"  own site takes orders via {pos_platform}")
 
-        note = ("Google's panel showed no pickup/delivery chooser. Platforms were read from the organic "
-                "results, so the list may be incomplete.")
-        if pos_platform:
-            note += (f" The restaurant's own site takes orders directly via {pos_platform}"
-                     f"{'' if pos_identified else ' (vendor inferred from the site)'}.")
+        note = "Google's panel showed no pickup or generic ordering chooser. Provider coverage may be incomplete."
+        if website and takes_orders:
+            note += f" Its website linked to ordering at {domain_of(order_url)}."
         elif website:
-            note += f" Its own site ({domain_of(website)}) showed no ordering link."
+            note += " The website check yielded no ordering link."
         return Record(name=name, city=city, result="no_chooser", providers=list(organic),
                       platforms=list(organic), pos=pos_platform or None, pos_identified=pos_identified,
                       doordash=any(p == "DoorDash" for p in organic),
@@ -2244,13 +2906,17 @@ def investigate(tab: Tab, entry: dict, cached: tuple[str, str] | None = None) ->
 
     label, ref = button
     print(f"  clicking \"{label}\"")
-    links, _ = read_chooser(tab, ref)
+    links, chooser_snap = read_chooser(tab, ref)
+    chooser_url = tab.current_url()
     if not links:
         print("  chooser did not open")
         return Record(name=name, city=city, result="chooser_did_not_open", osm_id=entry["id"],
-                      note=f"The \"{label}\" control was present but its provider chooser did not render.",
+                      note=f'The "{label}" control yielded no verified pickup or generic ordering list.',
                       checked_at=now())
 
+    followups.chooser(links, chooser_url, search_url=page_url, control=label,
+                     mode=selected_order_mode(chooser_snap)
+                     or ('Pickup' if label == 'Order pickup' else ''))
     return record_from_provider_links({**entry, 'city': city}, links, label)
 
 
@@ -2263,6 +2929,9 @@ def record_from_provider_links(entry: dict, links: list[Link], label: str, *,
     pos_platform = pos_url = dd_url = ""
     pos_identified = False
     for link in links:
+        target = google_link_destination(link.url)
+        if target and target != link.url:
+            link = Link(link.text, link.ref, target, link.indent)
         # New Google pickers can expose only a signed relative redirect. The
         # visible provider name is evidence; the destination URL is unknown.
         if is_google_order_redirect(link.url):
@@ -2275,7 +2944,7 @@ def record_from_provider_links(entry: dict, links: list[Link], label: str, *,
                 pos_platform = canonical
             if canonical.casefold() != 'business website' and canonical not in platforms:
                 platforms.append(canonical)
-            if not pos_identified and canonical in POS_DOMAINS.values():
+            if not pos_identified and canonical in DIRECT_PROVIDERS:
                 if pos_platform != canonical:
                     pos_url = ''
                 pos_platform, pos_identified = canonical, True
@@ -2283,8 +2952,9 @@ def record_from_provider_links(entry: dict, links: list[Link], label: str, *,
         if not link.url.startswith("http"):
             continue
         provider = clean_provider_name(link.text)
-        marketplace = match_domain(link.url, MARKETPLACE_DOMAINS)
-        platform = match_domain(link.url, POS_DOMAINS)
+        vendor = ordering_platform(link.url)
+        platform = vendor if vendor in DIRECT_PROVIDERS else None
+        marketplace = vendor and not platform
         preferred = "preferred by business" in link.text.lower()
         website = "business website" in link.text.lower()
 
@@ -2313,7 +2983,7 @@ def record_from_provider_links(entry: dict, links: list[Link], label: str, *,
         # The picker itself is the provider-discovery source.  Include every
         # valid link in its canonical provider set; retain an own-site link as
         # its domain rather than Google's generic "Business website" label.
-        canonical = domain_of(link.url) if website else canonical_platform(link.url, link.text)
+        canonical = canonical_platform(link.url, link.text)
         if canonical not in platforms:
             platforms.append(canonical)
 

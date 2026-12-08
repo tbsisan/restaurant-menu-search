@@ -27,7 +27,7 @@ def provider_urls(markup):
     urls = set()
     for url in re.findall(r'https?://[^\s<>"\x27\\]+', unescape(markup)):
         try:
-            if d.match_domain(url, d.POS_DOMAINS) or d.match_domain(url, d.MARKETPLACE_DOMAINS):
+            if d.ordering_platform(url):
                 urls.add(url)
         except ValueError:
             continue
@@ -56,6 +56,7 @@ def read_ready_chooser(tab, ref):
                 if link.url.startswith(('https://', 'http://')) or d.is_google_order_redirect(link.url)]
     result = poll_until(tab.snapshot, ready=lambda value: bool(links(value)))
     return links(result.value), result.value[1]
+
 
 
 def close_current_chooser(tab):
@@ -96,21 +97,43 @@ class DiscoverySession:
         d.open_tab = lambda url: self.client.open_tab(url, d.REGION_LAT, d.REGION_LON, 'America/Detroit')
         d.read_chooser = read_ready_chooser
         d.wait_out_bot_check = self.require_manual_check
-        original_inspect = d.inspect_first_party_site
+        d.inspect_first_party_site = self.inspect_first_party_site
 
-        def inspect(tab, url):
-            result = original_inspect(tab, url)
-            self.inspected_sites.append(url)
-            resolved_url, snap = self.evidence('first-party')
-            if not d.is_google_url(resolved_url) and d.is_bot_check(resolved_url, snap):
-                self.debug_screenshot('merchant-verification')
-                self.blocked_sites.append({'url': resolved_url, 'reason': 'first-party verification'})
-                return False, '', ''
-            self.site_platforms.update(d.organic_platforms(snap, self.current['name'],
-                city=self.current['city'], street=self.current['street']))
-            return result
+    def inspect_first_party_site(self, tab, url, *, observe=None):
+        landing = d.visit_external_link(tab, url)
+        self.inspected_sites.append(url)
+        # Classify and extract from the same snapshot that we save.
+        resolved_url, snap = self.evidence('first-party', observed=landing if landing[0] else None)
+        if not d.external_url(resolved_url):
+            return False, '', ''
+        content = d.readable_merchant_content(resolved_url, snap)
+        if content is None:
+            self.debug_screenshot('merchant-verification')
+            self.blocked_sites.append({'url': resolved_url, 'reason': 'first-party verification'})
+            return False, '', ''
+        if not landing[0]:
+            return False, '', ''
+        scoped = d.merchant_branch_content(content, self.current)
+        result = d.first_party_ordering(resolved_url, scoped)
+        mentioned = d.organic_platforms(scoped, self.current['name'], city=self.current['city'], street=self.current['street'])
+        self.site_platforms.update(p for p in mentioned if p != 'Owner' or result[1] == 'Owner')
+        if observe:
+            observe(resolved_url, content, result)
+        return result
 
-        d.inspect_first_party_site = inspect
+    def inspect_website(self, entry, panel, search_url, record, followups):
+        website, via = d.business_website_candidate(panel, entry['name'], page_url=search_url,
+                                                    catalog_website=entry.get('website', ''))
+        if website and website not in self.inspected_sites:
+            takes_orders, platform, order_url = followups.merchant_homepage(self.tab, entry, website, via, search_url)
+            if takes_orders:
+                provider = platform or d.domain_of(order_url)
+                record.platforms = sorted(set(record.platforms) | {provider})
+                record.providers = sorted(set(record.providers) | {provider})
+                if not record.pos or platform:
+                    record.pos, record.pos_url = provider, d.canonical_url(order_url)
+                    record.pos_identified = platform in d.DIRECT_PROVIDERS
+        record.platforms = sorted(set(record.platforms) | self.site_platforms)
 
     def require_manual_check(self, tab):
         url, snapshot = d.snapshot(tab.tab_id)
@@ -130,11 +153,11 @@ class DiscoverySession:
         event('debug_screenshot', stage=stage, path=str(path))
         return str(path)
 
-    def evidence(self, stage, *, diagnostic=False):
+    def evidence(self, stage, *, observed=None, diagnostic=False):
         self.sequence += 1
         folder = self.directory / f'{self.sequence}-{stage}'
         folder.mkdir(parents=True, exist_ok=True)
-        url, snap = d.snapshot(self.tab.tab_id)
+        url, snap = observed if observed is not None else d.snapshot(self.tab.tab_id)
         atomic_write(folder/'snapshot.txt', snap.encode())
         links = [{'text': link.text, 'url': d.canonical_url(link.url) if link.url.startswith('http') else link.url}
                  for link in d.parse_links(snap.splitlines())
@@ -201,9 +224,13 @@ class DiscoverySession:
                                      'result': record.result, 'note': record.note}]
             listings = d.address_matched_organic_listings(
                 entry, saved_snapshot, '\n'.join(self.embedded))
+            if recovered := d.verified_organic_fallback(
+                    self.tab, entry, saved_snapshot, saved_url, listings):
+                return recovered, [{'label':'Verified organic storefront', 'result':recovered.result,
+                                    'platforms':recovered.platforms}]
             if listings:
                 atomic_json(evidence_dir / 'organic-listing-identity.json', listings)
-                return d.record_from_address_matched_listings(entry, listings), [{
+                return d.record_from_address_matched_listings(entry, listings, search_url=saved_url), [{
                     'label': 'Organic provider listing', 'result': 'organic_links_only',
                     'listings': listings}]
             self.debug_screenshot('unresolved-panel')
@@ -212,13 +239,16 @@ class DiscoverySession:
         # Evidence snapshots can replace the REST reference map; never click
         # references from the older resolver snapshot after capturing evidence.
         resolved = self.tab.snapshot()
+        followups = d.GoogleOrderingLinks()
         card = d.matching_location(entry, resolved[1])
         if card:
-            # The shared Locations path handles pickup and delivery. Do not
-            # merge the other branches' organic links or follow their Website.
-            record = d.investigate(self.tab, entry, cached=resolved)
+            # Only inspect the ordering picker and website for the matched branch.
+            record = d.investigate(self.tab, entry, cached=resolved, followups=followups)
             self.evidence('locations-result', diagnostic=record.result in DIAGNOSTIC_RESULTS)
             receipt = read(d.snapshot_path(entry['name'], entry['city'], 'locations-providers').with_suffix('.json'), {})
+            if record.result not in EXCLUDED_RESULTS:
+                self.inspect_website(entry, card.snapshot, resolved[0], record, followups)
+                followups.finish(self.tab, entry, record)
             return record, [{'label': 'Locations Order', 'result': record.result,
                              'address': card.address, 'modes': receipt.get('modes', []),
                              'incomplete': receipt.get('incomplete', [])}]
@@ -232,7 +262,7 @@ class DiscoverySession:
         _, panel = resolved
         primary_failure = None
         try:
-            baseline = d.investigate(self.tab, entry, cached=resolved)
+            baseline = d.investigate(self.tab, entry, cached=resolved, followups=followups)
         except RuntimeError as exc:
             if not is_retained_action_failure(exc):
                 raise
@@ -276,7 +306,7 @@ class DiscoverySession:
                     continue
                 d.find_order_button = lambda _snapshot, selected=(label, ref): selected
                 try:
-                    extra = d.investigate(self.tab, entry, cached=(url, snap))
+                    extra = d.investigate(self.tab, entry, cached=(url, snap), followups=followups)
                 except RuntimeError as exc:
                     if not is_retained_action_failure(exc):
                         raise
@@ -296,20 +326,10 @@ class DiscoverySession:
                     baseline.doordash_url = extra.doordash_url
         finally:
             d.find_order_button = original_find
-        website = d.business_website(panel, entry['name'])
-        if website and website not in self.inspected_sites:
-            takes_orders, platform, order_url = d.inspect_first_party_site(self.tab, website)
-            if takes_orders:
-                provider = platform or d.domain_of(website)
-                platforms.add(provider)
-                labels.add(provider)
-                if not baseline.pos or platform:
-                    baseline.pos, baseline.pos_url = provider, d.canonical_url(order_url)
-                    baseline.pos_identified = platform in set(d.POS_DOMAINS.values())
-        platforms.update(self.site_platforms)
         baseline.platforms = sorted(platforms)
         baseline.providers = sorted(labels)
-        baseline.doordash = 'DoorDash' in platforms
+        self.inspect_website(entry, panel, resolved[0], baseline, followups)
+        followups.finish(self.tab, entry, baseline)
         observed = [surface for surface in surfaces
                     if surface['result'] in {'pickup_chooser', 'order_online_chooser'}]
         if observed and baseline.result not in {'pickup_chooser', 'order_online_chooser'}:

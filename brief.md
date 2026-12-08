@@ -4,7 +4,7 @@
 
 Downriver discovery, provider menu capture, and cross-source item matching are working tools. The diner-facing search and pickup flow are still proposed for a pilot. [Current state](current_state.md)
 
-The discovery fleet checks listings in the saved Google Maps food-business catalog for ordering providers and records the evidence by Maps listing ID. [Discovery fleet](external-data/scripts/google_maps_provider_fleet.py)
+The discovery fleet checks listings in the saved Google Maps food-business catalog for ordering providers and records the evidence by Maps listing ID. It recognizes provider-hosted order links and ordering software on restaurant-owned websites. [Discovery fleet](external-data/scripts/google_maps_provider_fleet.py) · [Provider website formats](docs/ordering-provider-formats.md)
 
 A reusable marketplace browse-discovery framework now supports proxied DoorDash, Grubhub (delivery + pickup pass + supplementary cuisines), Uber Eats (vertical-verified search + sidebar retail exclusion), and Toast Local (`toast.app` pickup/delivery/reserve) discovery via official Camoufox network interception and resumable checkpoints. Completed multi-anchor runs across Southgate, Wayne, and Flat Rock captured 1,334 DoorDash (SG+Wayne+Flat Rock), 927 Uber Eats (SG+Wayne), 588 Grubhub (SG+Wayne), and 220 Michigan Toast Local (SG+Wayne) restaurants inside the Downriver bounding box (with an interactive coverage map generator to inspect municipal gaps). [Marketplace discovery](external-data/scripts/scrape_marketplace_discovery.py) · [Discovery adapters](external-data/scripts/marketplace_discovery/) · [Coverage map builder](external-data/scripts/build_downriver_coverage_map.py)
 

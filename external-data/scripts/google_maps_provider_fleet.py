@@ -85,6 +85,20 @@ def make_plan(catalog, rng):
             'sha256': sha256(source).hexdigest(), 'batches': batches}
 
 
+def catalog_websites(workspace, entries):
+    """Older frozen jobs omitted the Maps website. Join by stable listing ID."""
+    missing = {entry['id'] for entry in entries if not entry.get('website')}
+    manifest = workspace/'plan.json'
+    if not missing or not manifest.is_file():
+        return {}
+    catalog = Path(read(manifest).get('catalog') or CATALOG)
+    if not catalog.is_file():
+        return {}
+    with catalog.open() as stream:
+        return {row['listing_id']: row['website'] for line in stream if line.strip()
+                if (row := json.loads(line)).get('website') and row['listing_id'] in missing}
+
+
 @dataclass
 class Batch:
     key: str
@@ -149,9 +163,12 @@ def work(args, batch, pool, mapping, server):
     try:
         with capture_lock(args.workspace/'locks'/batch.key):
             session = DiscoverySession(server, args.profile, proxy, job)
+            websites = catalog_websites(args.workspace, batch.entries)
             for entry, status in zip(batch.entries, statuses(args.workspace, batch)):
                 if status != 'pending':
                     continue
+                if entry['id'] in websites:
+                    entry = {**entry, 'website': websites[entry['id']]}
                 if counts['checked']:
                     d.pause(d.SEARCH_PAUSE_RANGE, 'between restaurants')
                 atomic_json(job/'current.json', {'at': iso(), 'name': entry['name'], 'listing_id': entry['id']})
