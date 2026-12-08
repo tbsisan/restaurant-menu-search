@@ -74,6 +74,15 @@ class MarketplaceAdapter(ABC):
     async def return_home(self, page: Any, engine: "MarketplaceBrowseEngine") -> None:
         """Return to the home feed cleanly before clicking the next surface."""
 
+    async def get_scroll_metrics(self, page: Any) -> dict[str, Any] | None:
+        """Optional hook for feeds scrolling inside a nested container instead of window.
+
+        Return a dict with integer keys `y` (scrollTop), `h` (clientHeight), `sh` (scrollHeight),
+        plus optional `rect` (`left`, `right`, `top`, `bottom`, `width`, `height`), `vp_w`, `vp_h`,
+        and `is_container` bool. Return None to use default window scrolling.
+        """
+        return None
+
     async def advance_pagination(
         self, page: Any, engine: "MarketplaceBrowseEngine"
     ) -> bool:

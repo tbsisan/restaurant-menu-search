@@ -1139,3 +1139,206 @@ def test_grubhub_supplementary_cuisines_pickup_pass_and_pagination_stop():
     ) == []
     assert gh._location_coords["latitude"] == "38.58"
     gh._suppress_store_capture = False
+
+
+def test_grubhub_split_pane_pickup_scroll_targets_side_panel_and_paginates(tmp_path: Path):
+    """Regression test for Grubhub Pickup split-pane layout (map left, searchResults-sidePanel right)."""
+    from marketplace_discovery.engine import MarketplaceBrowseEngine
+
+    adapter = GrubhubBrowseAdapter(include_closed=True)
+    # Seed page 1 stats (36 of 108 -> 3 pages exact multiple)
+    page1_payload = json.dumps(
+        {
+            "pager": {"current_page": 1, "total_pages": 3},
+            "stats": {"total_results": 108, "result_count": 36, "page_size": 36},
+            "results": [_make_grubhub_entity(restaurant_id="1", name="Pickup Spot 1")],
+        }
+    ).encode("utf-8")
+    adapter.parse_response(
+        "https://api-gtm.grubhub.com/restaurants/search/search_listing?orderMethod=pickup&pageNum=1",
+        "application/json",
+        page1_payload,
+        surface_label="search:pickup_all",
+    )
+
+    storage = DiscoveryStorage(
+        raw_dir=tmp_path / "raw",
+        derived_dir=tmp_path / "derived",
+        output_prefix="gh-pickup-test",
+        platform="grubhub",
+        address="Southgate, MI, USA",
+        route_id="webshare-static-08",
+    )
+    storage.load_or_init(resume=False)
+    pacer = BrowsePacer(seed=11, scale=0.0, scroll_up_probability=0.0)
+    engine = MarketplaceBrowseEngine(
+        adapter=adapter,
+        storage=storage,
+        pacer=pacer,
+        playwright_proxy={"server": "http://10.0.0.1:8080"},
+        proxy_meta={"route_id": "webshare-static-08", "proxy_kind": "static", "proxy_label": "Test"},
+        profile_dir=tmp_path / "profile",
+    )
+    # Simulate pointer left in viewport center (over the Google Map!) from a prior Delivery surface
+    engine._last_pointer = (960.0, 500.0)
+    engine._surface_api_hits = 1
+
+    # Fake Playwright page reproducing exact observed Grubhub Pickup split-pane geometry:
+    # Page 1: split-pane (map x:0..1152, sidePanel x:1152..1920, y:78..906, clientH=828, scrollH=5086).
+    # Page 2+: transitions to full-width window scroll (sh=4200, shorter than narrow 1-col sidePanel!),
+    # verifying container->window baseline reset and second pagination click through exact-multiple page 3/3.
+    state = {
+        "vp_w": 1920,
+        "vp_h": 906,
+        "is_container": True,
+        "panel": {"left": 1152.0, "right": 1920.0, "top": 78.0, "bottom": 906.0, "width": 768.0, "height": 828.0},
+        "scroll_top": 0.0,
+        "scroll_h": 5086.0,
+        "btn_x": 1473.5,
+        "btn_content_y": 4927.0,
+        "mouse": [960.0, 500.0],
+        "move_calls": [],
+        "wheel_over_map": 0,
+        "wheel_over_panel": 0,
+        "wheel_on_window": 0,
+        "see_more_clicks": 0,
+    }
+
+    class FakeMouse:
+        async def move(self, x: float, y: float) -> None:
+            state["mouse"] = [x, y]
+            state["move_calls"].append((x, y))
+
+        async def wheel(self, dx: float, dy: float) -> None:
+            mx, my = state["mouse"]
+            if state["is_container"]:
+                p = state["panel"]
+                if p["left"] <= mx <= p["right"] and p["top"] <= my <= p["bottom"]:
+                    state["wheel_over_panel"] += 1
+                    max_st = max(0.0, state["scroll_h"] - p["height"])
+                    state["scroll_top"] = max(0.0, min(max_st, state["scroll_top"] + dy))
+                else:
+                    state["wheel_over_map"] += 1
+            else:
+                state["wheel_on_window"] += 1
+                max_st = max(0.0, state["scroll_h"] - state["vp_h"])
+                state["scroll_top"] = max(0.0, min(max_st, state["scroll_top"] + dy))
+
+        async def down(self) -> None:
+            pass
+
+        async def up(self) -> None:
+            btn_top = state["btn_content_y"] - state["scroll_top"]
+            mx, my = state["mouse"]
+            if state["btn_x"] <= mx <= state["btn_x"] + 125.0 and btn_top <= my <= btn_top + 48.0:
+                state["see_more_clicks"] += 1
+                engine._surface_api_hits += 1
+                if state["see_more_clicks"] == 1:
+                    # Transition from narrow split-pane to full-width window scroll (sh drops 5086 -> 4200)
+                    state["is_container"] = False
+                    state["scroll_top"] = 0.0
+                    state["scroll_h"] = 4200.0
+                    state["btn_x"] = 890.0
+                    state["btn_content_y"] = 4020.0
+                    payload = {
+                        "pager": {"current_page": 2, "total_pages": 3},
+                        "stats": {"total_results": 108, "result_count": 36, "page_size": 36},
+                        "results": [_make_grubhub_entity(restaurant_id="2", name="Pickup Spot 2")],
+                    }
+                else:
+                    state["scroll_h"] += 3200.0
+                    state["btn_content_y"] += 3200.0
+                    payload = {
+                        "pager": {"current_page": 3, "total_pages": 3},
+                        "stats": {"total_results": 108, "result_count": 36, "page_size": 36},
+                        "results": [_make_grubhub_entity(restaurant_id="3", name="Pickup Spot 3")],
+                    }
+                adapter.parse_response(
+                    f"https://api-gtm.grubhub.com/restaurants/search/search_listing?orderMethod=pickup&pageNum={state['see_more_clicks'] + 1}",
+                    "application/json",
+                    json.dumps(payload).encode("utf-8"),
+                    surface_label="search:pickup_all",
+                )
+
+    class FakeLocator:
+        def __init__(self, selector: str) -> None:
+            self.selector = selector
+
+        @property
+        def first(self) -> "FakeLocator":
+            return self
+
+        async def count(self) -> int:
+            return 1 if "see-more-button" in self.selector else 0
+
+        async def is_visible(self) -> bool:
+            return "see-more-button" in self.selector
+
+        async def is_disabled(self) -> bool:
+            return False
+
+        async def wait_for(self, *, state: str = "visible", timeout: int = 15000) -> None:
+            return None
+
+        async def bounding_box(self) -> dict[str, float] | None:
+            if "see-more-button" not in self.selector:
+                return None
+            return {
+                "x": state["btn_x"],
+                "y": state["btn_content_y"] - state["scroll_top"],
+                "width": 125.0,
+                "height": 48.0,
+            }
+
+    class FakePage:
+        url = "https://www.grubhub.com/search?orderMethod=pickup&locationMode=PICKUP"
+        mouse = FakeMouse()
+
+        async def title(self) -> str:
+            return "Search Results"
+
+        def locator(self, selector: str) -> FakeLocator:
+            return FakeLocator(selector)
+
+        async def evaluate(self, script: str) -> object:
+            if "searchResults-sidePanel" in script:
+                if state["is_container"]:
+                    return {
+                        "is_container": True,
+                        "y": round(state["scroll_top"]),
+                        "h": round(state["panel"]["height"]),
+                        "sh": round(state["scroll_h"]),
+                        "rect": dict(state["panel"]),
+                        "vp_w": state["vp_w"],
+                        "vp_h": state["vp_h"],
+                    }
+                return {
+                    "is_container": False,
+                    "y": round(state["scroll_top"]),
+                    "h": state["vp_h"],
+                    "sh": round(state["scroll_h"]),
+                    "rect": None,
+                    "vp_w": state["vp_w"],
+                    "vp_h": state["vp_h"],
+                }
+            if "document.body" in script:
+                return "Pickup restaurants near Southgate"
+            if "window.innerHeight" in script:
+                return state["vp_h"]
+            return {}
+
+    target = SurfaceTarget("search:pickup_all", "search_all", "Pickup: All", FakePage.url)
+    asyncio.run(engine.scroll_surface_to_exhaustion(FakePage(), target, max_scrolls=30))
+
+    assert state["wheel_over_map"] == 0
+    assert state["wheel_over_panel"] > 0
+    assert state["wheel_on_window"] > 0
+    assert state["see_more_clicks"] == 2
+    assert engine._surface_api_hits == 3
+    # Exact multiple last page (current_page == total_pages == 3) stops immediately after pagination
+    assert adapter.should_scroll_surface(target) is False
+    # Pointer only retargeted once into the sidePanel + once per See more click (no twitchy jumps)
+    assert len(state["move_calls"]) == 3
+    first_x, first_y = state["move_calls"][0]
+    assert 1152.0 < first_x < 1920.0 - 30.0
+    assert 78.0 < first_y < 906.0

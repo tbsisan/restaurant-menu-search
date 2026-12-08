@@ -148,6 +148,7 @@ class MarketplaceBrowseEngine:
 
         self._current_surface_label: str = "startup"
         self._pending_tasks: set[asyncio.Task] = set()
+        self._last_pointer: tuple[float, float] | None = None
         self._attached_pages: set[int] = set()
         self._last_http_status: int | None = None
         self._surface_api_hits: int = 0
@@ -298,6 +299,7 @@ class MarketplaceBrowseEngine:
         tx = box["x"] + box["width"] * random.uniform(0.28, 0.72)
         ty = box["y"] + box["height"] * random.uniform(0.28, 0.72)
         await page.mouse.move(tx, ty)
+        self._last_pointer = (tx, ty)
         await self.pacer.sleep_seconds(self.pacer.sample_click_reaction(), context="click_reaction")
         await page.mouse.down()
         await self.pacer.sleep_seconds(self.pacer.sample_mouse_hold(), context="mouse_hold")
@@ -311,6 +313,54 @@ class MarketplaceBrowseEngine:
         for ch in text:
             await page.keyboard.type(ch)
             await self.pacer.sleep_seconds(self.pacer.sample_keystroke_gap(), context="keystroke")
+
+    async def _read_scroll_metrics(self, page: Any) -> dict[str, Any]:
+        custom = await self.adapter.get_scroll_metrics(page)
+        if isinstance(custom, dict) and {"y", "h", "sh"}.issubset(custom):
+            return custom
+        return await page.evaluate(
+            "() => ({is_container: false, y: Math.round(window.scrollY), h: window.innerHeight, "
+            "sh: document.documentElement.scrollHeight, rect: null, vp_w: window.innerWidth, vp_h: window.innerHeight})"
+        )
+
+    async def ensure_pointer_in_rect(
+        self, page: Any, rect: dict[str, float], *, force: bool = False
+    ) -> tuple[float, float]:
+        """Keep the browser pointer inside a scrollable pane so wheel events target it (not an adjacent map)."""
+        left = float(rect["left"])
+        right = float(rect["right"])
+        top = float(rect["top"])
+        bottom = float(rect["bottom"])
+        width = max(1.0, right - left)
+        height = max(1.0, bottom - top)
+
+        pad_left = min(64.0, width * 0.15)
+        pad_right = min(72.0, max(32.0, width * 0.15))
+        pad_y = min(72.0, height * 0.15)
+
+        safe_left = left + pad_left
+        safe_right = right - pad_right
+        if safe_right <= safe_left + 10.0:
+            safe_left = left + width * 0.2
+            safe_right = right - width * 0.2
+
+        safe_top = top + pad_y
+        safe_bottom = bottom - pad_y
+        if safe_bottom <= safe_top + 10.0:
+            safe_top = top + height * 0.2
+            safe_bottom = bottom - height * 0.2
+
+        if not force and self._last_pointer is not None:
+            px, py = self._last_pointer
+            if safe_left <= px <= safe_right and safe_top <= py <= safe_bottom:
+                return self._last_pointer
+
+        tx = random.uniform(safe_left, safe_right)
+        ty = random.uniform(safe_top, safe_bottom)
+        await page.mouse.move(tx, ty)
+        self._last_pointer = (tx, ty)
+        await self.pacer.sleep_seconds(self.pacer.sample_wheel_chunk_gap(), context="pointer_retarget")
+        return (tx, ty)
 
     async def human_wheel(self, page: Any, dy: int, *, ticks: int | None = None) -> None:
         if ticks is None:
@@ -330,6 +380,7 @@ class MarketplaceBrowseEngine:
         prev_height = 0
         prev_y = -1
         prev_hits = self._surface_api_hits
+        prev_is_container: bool | None = None
 
         for step in range(1, max_scrolls + 1):
             await self.drain_responses()
@@ -341,9 +392,9 @@ class MarketplaceBrowseEngine:
 
             await self.adapter.dismiss_known_blockers(page, self)
 
-            metrics = await page.evaluate(
-                "() => ({y: Math.round(window.scrollY), h: window.innerHeight, sh: document.documentElement.scrollHeight})"
-            )
+            metrics = await self._read_scroll_metrics(page)
+            if metrics.get("rect"):
+                await self.ensure_pointer_in_rect(page, metrics["rect"])
             dy, ticks = self.pacer.sample_scroll_distance(metrics["h"])
             await self.human_wheel(page, dy, ticks=ticks)
             target.scroll_steps = step
@@ -351,6 +402,8 @@ class MarketplaceBrowseEngine:
             # Occasional natural glance back up
             if step > 2 and self.pacer.should_glance_up():
                 await self.pacer.sleep_seconds(0.6, context="glance_pause")
+                if metrics.get("rect"):
+                    await self.ensure_pointer_in_rect(page, metrics["rect"])
                 await self.human_wheel(page, -self.pacer.sample_glance_up_distance(), ticks=2)
 
             pause_ev = self.pacer.sample_scroll_pause()
@@ -361,9 +414,16 @@ class MarketplaceBrowseEngine:
                 await asyncio.sleep(pause_ev.seconds)
 
             await self.drain_responses()
-            after = await page.evaluate(
-                "() => ({y: Math.round(window.scrollY), h: window.innerHeight, sh: document.documentElement.scrollHeight})"
-            )
+            after = await self._read_scroll_metrics(page)
+
+            cur_is_container = bool(after.get("is_container", False))
+            if prev_is_container is not None and cur_is_container != prev_is_container:
+                # Scroll container transitioned (e.g. Grubhub split-pane -> window scroll); reset baseline
+                prev_height = after["sh"]
+                prev_y = after["y"]
+                stable_bottom = 0
+                no_growth_streak = 0
+            prev_is_container = cur_is_container
 
             api_grew = self._surface_api_hits > prev_hits
             height_grew = after["sh"] > prev_height + 20
@@ -387,10 +447,11 @@ class MarketplaceBrowseEngine:
                     clicked_more = await self.adapter.advance_pagination(page, self)
                     if clicked_more:
                         await self.drain_responses()
-                        after = await page.evaluate(
-                            "() => ({y: Math.round(window.scrollY), h: window.innerHeight, sh: document.documentElement.scrollHeight})"
-                        )
-                        if self._surface_api_hits > prev_hits or after["sh"] > prev_height + 20:
+                        after = await self._read_scroll_metrics(page)
+                        cur_is_container = bool(after.get("is_container", False))
+                        switched_container = prev_is_container is not None and cur_is_container != prev_is_container
+                        prev_is_container = cur_is_container
+                        if self._surface_api_hits > prev_hits or after["sh"] > prev_height + 20 or switched_container:
                             self.storage.save_checkpoint(pacing_summary=self.pacer.summary())
                             if not self.adapter.should_scroll_surface(target):
                                 self._log(
@@ -400,7 +461,7 @@ class MarketplaceBrowseEngine:
                                 break
                             stable_bottom = 0
                             no_growth_streak = 0
-                            prev_height = max(prev_height, after["sh"])
+                            prev_height = after["sh"] if switched_container else max(prev_height, after["sh"])
                             prev_y = after["y"]
                             prev_hits = self._surface_api_hits
                             continue

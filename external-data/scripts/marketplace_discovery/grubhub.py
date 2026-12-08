@@ -862,7 +862,87 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
             return True
         if self._last_has_more is False:
             return False
+        if self._last_pager:
+            cur = _parse_int(self._last_pager.get("current_page"))
+            tot = _parse_int(self._last_pager.get("total_pages"))
+            if cur is not None and tot is not None and cur >= tot:
+                return False
         return True
+
+    async def get_scroll_metrics(self, page: Any) -> dict[str, Any] | None:
+        """Detect Grubhub's split-pane scrollable side panel (Pickup map+list view) or fall back to window."""
+        return await page.evaluate(
+            """() => {
+                const vpW = window.innerWidth;
+                const vpH = window.innerHeight;
+                const winY = Math.round(window.scrollY);
+                const winSH = document.documentElement.scrollHeight;
+                const winScrolls = winSH > vpH + 40;
+
+                const seen = new Set();
+                const candidates = [];
+                const pushUnique = (el, preferWhenWindowStatic) => {
+                    if (!el || seen.has(el)) return;
+                    seen.add(el);
+                    candidates.push({ el, preferWhenWindowStatic });
+                };
+
+                const sidePanel = document.querySelector(
+                    '[data-testid="searchResults-sidePanel"], .searchResults-sidePanel'
+                );
+                if (sidePanel) pushUnique(sidePanel, true);
+
+                const anchor =
+                    document.querySelector('button[data-testid="see-more-button"]') ||
+                    document.querySelector('[data-testid="search-result-card"], [data-testid="restaurant-card"]');
+                if (anchor) {
+                    let p = anchor.parentElement;
+                    while (p && p !== document.body && p !== document.documentElement) {
+                        pushUnique(p, false);
+                        p = p.parentElement;
+                    }
+                }
+
+                for (const { el, preferWhenWindowStatic } of candidates) {
+                    const cs = getComputedStyle(el);
+                    if (!['auto', 'scroll', 'overlay'].includes(cs.overflowY)) continue;
+                    const elScrolls = el.scrollHeight > el.clientHeight + 40;
+                    if (!elScrolls && !(preferWhenWindowStatic && !winScrolls)) continue;
+                    const r = el.getBoundingClientRect();
+                    const left = Math.max(0, r.left);
+                    const right = Math.min(vpW, r.right);
+                    const top = Math.max(0, r.top);
+                    const bottom = Math.min(vpH, r.bottom);
+                    if (right - left < 180 || bottom - top < 180) continue;
+                    return {
+                        is_container: true,
+                        y: Math.round(el.scrollTop),
+                        h: Math.round(el.clientHeight),
+                        sh: Math.round(el.scrollHeight),
+                        rect: {
+                            left,
+                            right,
+                            top,
+                            bottom,
+                            width: right - left,
+                            height: bottom - top,
+                        },
+                        vp_w: vpW,
+                        vp_h: vpH,
+                    };
+                }
+
+                return {
+                    is_container: false,
+                    y: winY,
+                    h: vpH,
+                    sh: winSH,
+                    rect: null,
+                    vp_w: vpW,
+                    vp_h: vpH,
+                };
+            }"""
+        )
 
     def _build_search_url(
         self,
@@ -1063,7 +1143,7 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
     async def advance_pagination(
         self, page: Any, engine: "MarketplaceBrowseEngine"
     ) -> bool:
-        """Scroll Grubhub's bottom 'See more' button clear of the sticky header and click it."""
+        """Scroll Grubhub's bottom 'See more' button clear of sticky headers (including split-pane pickup) and click it."""
         if self._last_has_more is False:
             return False
         if self._last_pager:
@@ -1081,24 +1161,62 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
         except Exception:
             return False
 
-        # Position button safely below Grubhub's ~120px sticky top header before clicking!
-        for _ in range(8):
+        metrics = await self.get_scroll_metrics(page)
+        pane_rect = metrics.get("rect") if isinstance(metrics, dict) else None
+        if pane_rect:
+            await engine.ensure_pointer_in_rect(page, pane_rect)
+
+        vp_h = int((metrics or {}).get("vp_h") or await page.evaluate("() => window.innerHeight"))
+        pane_top = float(pane_rect["top"]) if pane_rect else 0.0
+        pane_bottom = float(pane_rect["bottom"]) if pane_rect else float(vp_h)
+        pane_h = max(200.0, pane_bottom - pane_top)
+
+        safe_top = max(150.0, pane_top + 60.0)
+        safe_bottom = min(float(vp_h) - 80.0, pane_bottom - 50.0)
+        if safe_bottom <= safe_top + 40.0:
+            safe_top = max(125.0, pane_top + 20.0)
+            safe_bottom = min(float(vp_h) - 24.0, pane_bottom - 16.0)
+        click_min_y = max(125.0, pane_top + 12.0)
+        click_max_bottom = min(float(vp_h) - 8.0, pane_bottom - 4.0)
+
+        # Position button safely below Grubhub's ~120px sticky top header inside the active scroll pane.
+        prev_cy: float | None = None
+        for _ in range(12):
             box = await btn.bounding_box()
-            vp_h = await page.evaluate("() => window.innerHeight")
             if not box:
                 return False
             cy = box["y"] + box["height"] / 2.0
-            if 150 <= cy <= vp_h - 80:
+            if safe_top <= cy <= safe_bottom:
                 break
-            if cy < 150:
-                await engine.human_wheel(page, -max(180, int(vp_h * 0.45 - cy)), ticks=2)
+            in_clickable_zone = (
+                box["y"] >= click_min_y and (box["y"] + box["height"]) <= click_max_bottom
+            )
+            if prev_cy is not None and abs(cy - prev_cy) < 2.0:
+                if in_clickable_zone:
+                    break
+                fresh_metrics = await self.get_scroll_metrics(page)
+                fresh_rect = fresh_metrics.get("rect") if isinstance(fresh_metrics, dict) else None
+                if fresh_rect:
+                    pane_rect = fresh_rect
+                    await engine.ensure_pointer_in_rect(page, pane_rect, force=True)
+            prev_cy = cy
+
+            if pane_rect:
+                await engine.ensure_pointer_in_rect(page, pane_rect)
+
+            target_cy = (safe_top + safe_bottom) / 2.0
+            max_step = max(480, int(pane_h * 1.25))
+            if cy < safe_top:
+                dy = -min(max_step, max(180, int(target_cy - cy)))
             else:
-                await engine.human_wheel(page, max(180, int(cy - vp_h * 0.55)), ticks=2)
+                dy = min(max_step, max(180, int(cy - target_cy)))
+            await engine.human_wheel(page, dy, ticks=3 if abs(dy) > 500 else 2)
             await engine.pacer.sleep_seconds(0.45, context="scroll_to_see_more")
 
         box = await btn.bounding_box()
-        vp_h = await page.evaluate("() => window.innerHeight")
-        if not box or box["y"] < 125 or box["y"] > vp_h - 20:
+        if not box or box["y"] < click_min_y or (box["y"] + box["height"]) > click_max_bottom:
+            return False
+        if pane_rect and (box["x"] < pane_rect["left"] or (box["x"] + box["width"]) > pane_rect["right"]):
             return False
 
         await engine.human_click_locator(page, btn)
