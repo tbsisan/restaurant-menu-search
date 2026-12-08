@@ -60,9 +60,15 @@ The “Google card” column describes saved organic results in the November dis
 | CookieChimp | — | SNOWFOX had an order link and an unrelated “Powered by CookieChimp” credit. Cookie consent software is excluded from automated checkout attribution. |
 | Dinevate US | — | `onlineorderforrestaurants.com/restaurants/<id>/online-order/` or a custom host such as `seminolesubs.com`. On a custom site verify the merchant-specific path plus the Dinevate credit or the location's availability request. |
 | KwickPOS | Hosted | `<merchant>.kwickmenu.com/`; Gus & Us Grill and Drinks Saloon appeared organically. The central state directory provides no branch evidence. |
-| Priority Commerce | — | `<merchant>.e-tab.com/<merchant>/venue/<id>/menu`, confirmed for Pita To Go. |
+| Priority Commerce | — | `<merchant>.e-tab.com/<merchant>/venue/<id>/menu`. Pita To Go's August 12 pickup record supplied this URL, and the November 17 menu probe verified the venue. The December 6 pickup chooser listed `disoo.com`. Dates are local to Michigan. |
 | SKIP | Other | The historical example is Stacked Pancake & Breakfast House in Amherstburg, Ontario. Branches have `skipthedishes.com/<restaurant-slug>` pages. The archived Tim Hortons card is a brand directory. |
 | Zay-OS | Merchant | Blazin' Shawarma's merchant domain links to `/brand-order` and explicitly credits Zay-OS with a link to `zay-os.com`. |
+
+## Provider names and checkout URLs
+
+Count the provider once per restaurant. For a domain used as a provider label, discovery groups subdomains under the registrable domain using the system’s offline Public Suffix List (libpsl). It keeps the exact branch URL and the label from each source. Pita To Go’s Google picker listed `disoo.com` and its homepage linked to `order.disoo.com/store/<id>`. Both identify Disoo. [Pita To Go](https://pitatogolp.com/) · [Combined evidence](../artifacts/longtail-provider-search-20261208/pita-disoo-combined/result.json)
+
+Amo Sami’s homepage links **Start Your Order** directly to Per Diem. A homepage-only worker test found the provider without any Google results or picker entries. The franchise page was the result Google returned on page two of the earlier search experiment. [Homepage](https://amosamis.com/) · [Homepage-only capture](../artifacts/longtail-provider-search-20261208/amo-homepage-only/result.json)
 
 ## How to interpret coverage
 

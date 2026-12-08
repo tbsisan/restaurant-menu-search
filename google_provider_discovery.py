@@ -39,7 +39,7 @@ from html import unescape
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "external-data/scripts"))
-from discovery_storefronts import CHOOSER_HOSTS, CUSTOM_PROVIDERS, MARKETPLACES, ROUTE_PROVIDERS, storefront
+from discovery_storefronts import CHOOSER_HOSTS, CUSTOM_PROVIDERS, MARKETPLACES, ROUTE_PROVIDERS, provider_key, storefront
 from scrape_network_policy import block_unverified_capture
 from menu_browser_interactions import poll_until
 from menu_capture_storage import atomic_json, atomic_write
@@ -140,6 +140,7 @@ DELIVERLOGIC_STOREFRONTS = {"ActiveMenus", "TakeoutStar"}
 # what matters is whose prices are shown, not whether the vendor sells hardware.
 POS_DOMAINS = {
     "owner.com": "Owner",
+    "disoo.com": "Disoo",
     "chownow.com": "ChowNow",
     "menufy.com": "Menufy",
     "beyondmenu.com": "BeyondMenu",
@@ -765,10 +766,12 @@ def match_domain(url: str, table: dict[str, str]) -> str | None:
 
 
 def ordering_platform(url, *, host_hint=False):
-    if domain_of(url) in {'owner.com', 'prioritycommerce.com'}:
-        return None  # The saved customer sites use branded domains and e-tab.com respectively.
-    return (storefront(url, host_hint=host_hint) or match_domain(url, POS_DOMAINS)
-            or match_domain(url, MARKETPLACE_DOMAINS))
+    if vendor := storefront(url, host_hint=host_hint):
+        return vendor
+    pos = match_domain(url, POS_DOMAINS)
+    if pos == 'Disoo' or domain_of(url) in {'owner.com', 'prioritycommerce.com'}:
+        return None  # Marketing pages alone do not establish a customer checkout.
+    return pos or match_domain(url, MARKETPLACE_DOMAINS)
 
 
 def is_doordash_platform(url: str) -> bool:
@@ -802,14 +805,14 @@ def canonical_platform(url: str, text: str) -> str:
         if domain:
             host = domain[1].lower()
             return (ordering_platform('https://'+host, host_hint=True)
-                    or CHOOSER_HOSTS.get(host) or BRANCH_ORDERING_HOSTS.get(host, host))
+                    or BRANCH_ORDERING_HOSTS.get(host) or provider_key(host))
         return CHOOSER_PROVIDER_NAMES.get(re.sub(r'[^a-z0-9]', '', label.lower()), label)
     label = clean_provider_name(text)
     return (ordering_platform(url)
             or CHOOSER_HOSTS.get(label.lower())
             or BRANCH_ORDERING_HOSTS.get(domain_of(url))
-            or (domain_of(url) if 'business website' in text.casefold() else '')
-            or clean_provider_name(text))
+            or (provider_key(domain_of(url)) if 'business website' in text.casefold() else '')
+            or provider_key(label))
 
 
 PROVIDER_SUFFIX_RE = re.compile(
@@ -1212,6 +1215,14 @@ class Record:
     provider_sources: dict[str, list[dict]] = field(default_factory=dict)
 
     def __post_init__(self, provider_observations):
+        self.platforms = list(dict.fromkeys(provider_key(label) for label in self.platforms))
+        if self.pos:
+            self.pos = provider_key(self.pos)
+        if any(provider_key(key) != key for key in self.provider_sources):
+            previous = self.provider_sources
+            self.provider_sources = {}
+            self.add_provider_sources(dict(source, platform=key) for key, sources in previous.items()
+                                      for source in sources)
         if provider_observations:
             self.add_provider_sources(provider_observations)
 
@@ -1219,7 +1230,7 @@ class Record:
         """Group by provider. Only store a separate search or destination URL when it differs."""
         for row in observations:
             source = row.copy()
-            sources = self.provider_sources.setdefault(source.pop('platform'), [])
+            sources = self.provider_sources.setdefault(provider_key(source.pop('platform')), [])
             if source.get('search_url') == source.get('source_url'):
                 source.pop('search_url', None)
             target = source.pop('target_url', '')
@@ -2152,7 +2163,7 @@ def provider_observation(platform, method, search_url, source_url, label, link_u
     offset = params.get('start', ['0'])[0]
     if search.path == '/search' and params.get('q') and offset.isascii() and offset.isdigit():
         details['search_page'] = int(offset) // 10 + 1
-    return dict(platform=platform, method=method, query=params.get('q', [''])[0],
+    return dict(platform=provider_key(platform), method=method, query=params.get('q', [''])[0],
                 search_url=search_url, source_url=source_url, label=label, link_url=link_url,
                 **{key: value for key, value in details.items() if value})
 
@@ -2601,7 +2612,7 @@ class GoogleOrderingLinks:
             if not merchant and urllib.parse.urlsplit(landed).path in ('', '/') and not (
                     storefront(landed) or vendor == 'Toast' and domain_of(landed).endswith('.toast.site')):
                 continue  # A generic provider homepage does not identify a branch.
-            platform = observed or BRANCH_ORDERING_HOSTS.get(domain_of(landed), domain_of(landed))
+            platform = observed or BRANCH_ORDERING_HOSTS.get(domain_of(landed)) or provider_key(domain_of(landed))
             for row in self.redirect_sources.get((vendor, url), []):
                 resolved = {**row, 'platform': platform, 'target_url': landed}
                 if verify_branch:
@@ -2908,7 +2919,7 @@ def _investigate(tab, entry, cached, followups):
             print(f"  checking own site {domain_of(website)} for direct ordering")
             takes_orders, platform, order_url = followups.merchant_homepage(tab, entry, website, via, page_url)
             if takes_orders and (not pos_identified or platform):
-                pos_platform = platform or pos_platform or domain_of(order_url)
+                pos_platform = platform or pos_platform or provider_key(domain_of(order_url))
                 pos_identified = platform in DIRECT_PROVIDERS
                 pos_url = canonical_url(order_url)
                 if pos_platform not in organic:
@@ -2992,7 +3003,7 @@ def record_from_provider_links(entry: dict, links: list[Link], label: str, *,
         if website or platform or (preferred and not marketplace):
             if not pos_url or (platform and not pos_identified):
                 pos_url = canonical_url(link.url)
-                pos_platform = platform or domain_of(link.url)
+                pos_platform = platform or provider_key(domain_of(link.url))
                 pos_identified = bool(platform)
         # Prefer the canonical doordash.com store URL over an order.online mirror.
         if is_doordash_platform(link.url) and (not dd_url or not domain_of(dd_url).endswith("doordash.com")):

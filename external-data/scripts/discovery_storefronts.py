@@ -1,4 +1,6 @@
 """Customer ordering routes seen in discovery. A signed result can hide the route."""
+import ctypes
+import ctypes.util
 import re
 from dataclasses import dataclass
 from functools import lru_cache
@@ -28,6 +30,7 @@ class Storefront:
 # Preserve branded channel identity on white labels (e.g. OrderingHere's GloriaFood-shaped URL).
 ROUTES = (
     Storefront('Ressto', r'order\.ressto\.co', r'/[a-z0-9][a-z0-9-]*'),
+    Storefront('Disoo', r'order\.disoo\.com', rf'/store/{UUID}'),
     Storefront('Clover', TENANT+r'\.cloveronline\.com', r'(?:/menu/all)?'),
     Storefront('Uber Eats', r'order\.store', rf'/store/{SLUG}/{ID}'),
     Storefront('NetWaiter', TENANT+r'\.netwaiter\.com', rf'/{SLUG}/order/placeorder'),
@@ -69,6 +72,8 @@ CUSTOM_PROVIDERS = {'Wix', 'Owner', 'Dinevate US', 'Zay-OS', 'GloriaFood', 'Appf
 # The matched pickup chooser explicitly identifies the provider via its label.
 # A bare provider host elsewhere (e.g. a payment or support link) carries less evidence.
 CHOOSER_HOSTS = {
+    'disoo.com': 'Disoo',
+    'ordering.app': 'Ordering.app',
     'alohaorderonline.com': 'Aloha Online Ordering', 'cake.net': 'CAKE',
     'cash.app': 'Cash App', 'cloveronline.com': 'Clover', 'foodtecsolutions.com': 'FoodTec Solutions',
     'heartland.us': 'Heartland Restaurant', 'incentivio.com': 'Incentivio', 'netwaiter.com': 'NetWaiter',
@@ -76,6 +81,29 @@ CHOOSER_HOSTS = {
     'snappyeats.com': 'SnappyEats', 'takeout7.com': 'TakeOut7', 'tapmango.com': 'TapMango',
     'thanx.com': 'Thanx', 'touchpoint.io': 'Touchpoint', 'tryperdiem.com': 'Per Diem',
 }
+
+
+@lru_cache(maxsize=1)
+def _public_suffix_lookup():
+    """Use the fleet OS's offline Public Suffix List, including private hosting suffixes."""
+    lib = ctypes.CDLL(ctypes.util.find_library('psl') or 'libpsl.so.5')
+    lib.psl_builtin.restype = ctypes.c_void_p
+    lib.psl_registrable_domain.argtypes = (ctypes.c_void_p, ctypes.c_char_p)
+    lib.psl_registrable_domain.restype = ctypes.c_char_p
+    return lib.psl_registrable_domain, lib.psl_builtin()
+
+
+@lru_cache(maxsize=4096)
+def provider_key(label):
+    """Group domain labels for counting. Keep checkout URLs and Google's source labels intact."""
+    if not re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+\.?(?::(?:80|443))?', label, re.I | re.ASCII):
+        return label
+    host = label.lower().split(':')[0].rstrip('.')
+    root = host
+    if host.count('.') > 1:
+        lookup, suffixes = _public_suffix_lookup()
+        root = (lookup(suffixes, host.encode('ascii')) or host.encode('ascii')).decode('ascii')
+    return CHOOSER_HOSTS.get(host) or CHOOSER_HOSTS.get(root) or root
 
 
 @lru_cache(maxsize=2048)

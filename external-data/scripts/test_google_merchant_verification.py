@@ -36,10 +36,10 @@ def test_public_order_link_survives_rewards_widget_in_fleet_receipt(monkeypatch)
     session.inspect_website(entry, f'- link "Website" [e6]:\n  - /url: {HOME}',
                             'https://www.google.com/search?q=the+jagged+fork+order', record, pending)
     pending.finish(session.tab, entry, record)
-    assert record.pos_url == LOCATOR and record.platforms == ['jagged-fork.curated.menu']
+    assert record.pos_url == LOCATOR and record.platforms == ['curated.menu']
     assert not record.pos_identified and not session.blocked_sites
     assert saved == [('first-party', (HOME, raw))]
-    row, = record.provider_sources['jagged-fork.curated.menu']
+    row, = record.provider_sources['curated.menu']
     assert (row['query'], row['method']) == ('the jagged fork order', 'merchant_website')
     assert row['source_url'] == HOME and row['link_url'] == LOCATOR and row['website_found_via'] == 'google_sidebar'
 

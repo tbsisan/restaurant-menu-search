@@ -9,6 +9,7 @@ from discovery_storefronts import ROUTE_PROVIDERS, storefront
 # Customer-facing forms from the discovery receipts, provider probes and linked
 # examples in docs/ordering-provider-formats.md. Opaque IDs are shortened where allowed.
 EXAMPLES = {
+    'Disoo': 'https://order.disoo.com/store/88f5fb24-2d40-4ade-8fc2-08e9c8b77578',
     'Ressto': 'https://order.ressto.co/rockys-chinese-restaurant',
     'Clover': 'https://tiliani-dearborn.cloveronline.com/menu/all',
     'Uber Eats': 'https://www.order.store/store/coronados-southwest-tacos/Xd0O9phiT0Gj63du29BKow',
@@ -48,6 +49,25 @@ HOME = 'https://local-cafe.example/'
 
 def test_all_route_families_have_examples():
     assert EXAMPLES.keys() == ROUTE_PROVIDERS
+
+
+def test_provider_subdomains_share_identity_and_keep_both_sources():
+    checkout = EXAMPLES['Disoo']
+    home = dict(method='merchant_website', label='Order', link_url=checkout)
+    chooser = dict(method='google_chooser', label='disoo.com', link_url='/goto?url=opaque')
+    assert d.canonical_platform(chooser['link_url'], chooser['label']) == 'Disoo'
+    assert d.first_party_ordering(HOME, f'- link "Order":\n  - /url: {checkout}') == (
+        True, 'Disoo', checkout)
+    record = d.Record('Pita To Go', 'Lincoln Park', 'pickup_chooser',
+                      platforms=['disoo.com', 'order.disoo.com'], pos='order.disoo.com',
+                      pos_url=checkout, provider_sources={'disoo.com': [chooser], 'order.disoo.com': [home]})
+    assert record.platforms == ['Disoo'] and record.pos_url == checkout
+    assert record.provider_sources == {'Disoo': [chooser, home]}
+    assert d.provider_key('order.one.example.co.uk') == 'example.co.uk'
+    assert d.provider_key('order.cafe.github.io') == 'cafe.github.io'
+    assert d.provider_key('bakery.github.io') == 'bakery.github.io'
+    assert d.provider_key('Ordering.app') == 'Ordering.app'
+    assert d.ordering_platform('https://disoo.com/about') is None
 
 
 @pytest.mark.parametrize('provider,url', EXAMPLES.items())

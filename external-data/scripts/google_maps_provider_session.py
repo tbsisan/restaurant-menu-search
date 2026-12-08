@@ -127,7 +127,7 @@ class DiscoverySession:
         if website and website not in self.inspected_sites:
             takes_orders, platform, order_url = followups.merchant_homepage(self.tab, entry, website, via, search_url)
             if takes_orders:
-                provider = platform or d.domain_of(order_url)
+                provider = platform or d.provider_key(d.domain_of(order_url))
                 record.platforms = sorted(set(record.platforms) | {provider})
                 record.providers = sorted(set(record.providers) | {provider})
                 if not record.pos or platform:
