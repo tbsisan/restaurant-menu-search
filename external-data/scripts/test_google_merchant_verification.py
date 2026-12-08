@@ -62,6 +62,19 @@ def test_named_contact_form_does_not_contribute_provider_links():
     assert d.is_bot_check('https://www.google.com/sorry/index', HEADER + SIGNUP)
 
 
+def test_google_result_quoting_merchant_verification():
+    url = 'https://www.google.com/search?q=Density+Desserts&start=10'
+    result = ('    - link "Untitled Yummies Desserts" [e1]:\n'
+              '      - /url: /goto?url=opaque\n'
+              '      - heading "Untitled" [level=3]\n'
+              '    - button "About this result"\n'
+              '  - generic:\n'
+              '    - text: "To continue, we need to verify that you are not a robot."')
+    assert not d.is_bot_check(url, result)
+    assert d.is_bot_check(url, result + '\n  - dialog:\n    - text: Verify you are human.')
+    assert d.is_bot_check(url, '- text: Our systems have detected unusual traffic.')
+
+
 def test_placeholder_order_button_does_not_hide_real_ordering_link():
     snap = '- link "Order" [e7]:\n  - /url: #\n' + HEADER + SIGNUP
     content = d.readable_merchant_content(HOME, snap)

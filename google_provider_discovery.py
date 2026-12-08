@@ -198,7 +198,7 @@ CHOOSER_PROVIDER_NAMES.update({'toastonlineordering': 'Toast', 'toastlocal': 'To
 # so a stored link is the stable store URL, not one run's tracking token.
 TRACKING_PARAMS = ("rwg_token", "srsltid", "utm_", "_branch", "gclid", "fbclid")
 
-# Phrases that only appear on an actual challenge page. A bare "recaptcha" is
+# Verification prompts can also be quoted in search results. A bare "recaptcha" is
 # deliberately absent: "This site is protected by reCAPTCHA" is ordinary footer
 # boilerplate on many ordering pages and would strand the run waiting 15 minutes
 # for a challenge that was never there.
@@ -829,10 +829,32 @@ def clean_provider_name(text: str) -> str:
 # --------------------------------------------------------------------------
 
 def is_bot_check(url: str, snapshot_text: str) -> bool:
-    if "/sorry/" in url or "consent.google.com" in url:
+    parts = urllib.parse.urlsplit(url)
+    if "/sorry/" in parts.path or parts.hostname == "consent.google.com":
         return True
     low = snapshot_text.lower()
-    return any(marker in low for marker in BOT_CHECK_MARKERS)
+    if not any(marker in low for marker in BOT_CHECK_MARKERS):
+        return False
+    if not is_google_url(url) or parts.path != "/search":
+        return True
+
+    # A merchant's indexed title or snippet can quote its own verification page.
+    # Keep any challenge evidence elsewhere, including a dialog over the results.
+    lines = snapshot_text.splitlines()
+    flagged = {i for i, line in enumerate(lines) if any(m in line.lower() for m in BOT_CHECK_MARKERS)}
+    for link in parse_links(lines):
+        card = organic_result_content(lines, link.line_index, link)
+        if card is None:
+            continue
+        flagged.discard(link.line_index)
+        for i, line in enumerate(card[2], link.line_index + 1):
+            if re.match(r'^\s*- (?:dialog|alert|iframe|form|checkbox)\b', line):
+                break
+            if re.match(r'^\s*- (?:text:|generic\b|emphasis\b|heading .*?\[level=3\])', line):
+                flagged.discard(i)
+        if not flagged:
+            return False
+    return bool(flagged)
 
 
 def is_yelp_link(link: Link) -> bool:
