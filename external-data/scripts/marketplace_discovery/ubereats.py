@@ -173,6 +173,54 @@ def _extract_address_tokens(address: str) -> tuple[str, str | None]:
         if m and m.group(1).upper() not in ("USA", "US", "UNITED"):
             state = m.group(1)
     return city, state
+
+
+def _matches_existing_feed_location(
+    address: str,
+    pl_info: dict[str, Any],
+    header_txt: str,
+    saved_location: dict[str, Any] | None = None,
+) -> str | None:
+    """Return a match label if the current /feed `pl` already matches `address`."""
+    first_token, state_token = _extract_address_tokens(address)
+    pl_addr = str(pl_info.get("address") or "").strip()
+
+    # 1. Checkpoint match: Uber Places often snaps a city query to a nearby landmark
+    #    whose short name doesn't contain the city token (e.g. "Shisha Wholesale USA"
+    #    for "Wayne, MI 48184, USA"). Trust the saved checkpoint when target address
+    #    and place reference / coordinates agree.
+    if isinstance(saved_location, dict):
+        saved_addr = str(saved_location.get("address") or "").strip().lower()
+        saved_pl = saved_location.get("pl_decoded") if isinstance(saved_location.get("pl_decoded"), dict) else {}
+        if saved_addr and saved_addr == address.strip().lower() and saved_pl:
+            cur_ref = str(pl_info.get("reference") or "").strip()
+            saved_ref = str(saved_pl.get("reference") or "").strip()
+            if cur_ref and saved_ref and cur_ref == saved_ref:
+                return pl_addr or str(saved_pl.get("address") or first_token)
+            cur_lat = _parse_float(pl_info.get("latitude"))
+            cur_lon = _parse_float(pl_info.get("longitude"))
+            sav_lat = _parse_float(saved_pl.get("latitude"))
+            sav_lon = _parse_float(saved_pl.get("longitude"))
+            if (
+                cur_lat is not None
+                and cur_lon is not None
+                and sav_lat is not None
+                and sav_lon is not None
+                and abs(cur_lat - sav_lat) <= 0.02
+                and abs(cur_lon - sav_lon) <= 0.02
+            ):
+                return pl_addr or str(saved_pl.get("address") or first_token)
+
+    # 2. Text match against decoded `pl` address + page header
+    combined_existing = f"{pl_addr} {header_txt or ''}"
+    has_other_state = bool(
+        state_token
+        and re.search(r",\s*([A-Z]{2})\b", combined_existing)
+        and not re.search(rf"\b{re.escape(state_token)}\b", combined_existing, flags=re.I)
+    )
+    if first_token.lower() in combined_existing.lower() and not has_other_state:
+        return pl_addr or first_token
+    return None
 def _parse_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
@@ -874,22 +922,31 @@ class UberEatsBrowseAdapter(MarketplaceAdapter):
             if pl:
                 self._pl_param = pl
             pl_info = decode_pl_param(self._pl_param)
-            pl_addr = str(pl_info.get("address") or "")
             header_txt = await page.evaluate("() => (document.querySelector('header')?.innerText || '').slice(0, 600)")
-            combined_existing = f"{pl_addr} {header_txt}"
-            has_other_state = bool(
-                state_token
-                and re.search(r",\s*([A-Z]{2})\b", combined_existing)
-                and not re.search(rf"\b{re.escape(state_token)}\b", combined_existing, flags=re.I)
-            )
-            if first_token.lower() in combined_existing.lower() and not has_other_state:
+            saved_loc = engine.storage.state.get("location_result")
+            matched = _matches_existing_feed_location(address, pl_info, header_txt, saved_loc)
+            if matched:
                 return {
                     "address": address,
-                    "matched_existing": pl_addr or first_token,
+                    "matched_existing": matched,
                     "pl_decoded": pl_info,
                     "has_pl": bool(self._pl_param),
                     "url": page.url,
                 }
+            # Open address modal on /feed if switching to a different address
+            for opener_sel in (
+                'header a[href*="address"]',
+                'header button[data-testid*="location" i]',
+                'header button[aria-label*="address" i]',
+            ):
+                opener = page.locator(opener_sel).first
+                try:
+                    if await opener.is_visible():
+                        await engine.human_click_locator(page, opener)
+                        await engine.pacer.sleep_seconds(1.2, context="address_modal_open")
+                        break
+                except Exception:
+                    continue
 
         input_selectors = (
             'input[placeholder*="Enter your address" i]',

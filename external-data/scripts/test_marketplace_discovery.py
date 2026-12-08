@@ -1008,3 +1008,29 @@ def test_toast_place_details_flight_parsing_and_interruption():
     assert adapter.detect_interruption("https://toast.app/pickup/search", "Toast", "", 429).kind == "rate_limited"
     assert adapter.detect_interruption("https://auth.toasttab.com/u/login", "Log in", "", 200).kind == "login_required"
     assert adapter.detect_interruption("https://toast.app/pickup/search", "Toast Local", "100 restaurants", 200) is None
+
+
+def test_ubereats_existing_feed_location_matches_landmark_checkpoint():
+    from marketplace_discovery.ubereats import _matches_existing_feed_location
+
+    saved = {
+        "address": "Wayne, MI 48184, USA",
+        "pl_decoded": {
+            "address": "Shisha Wholesale USA",
+            "latitude": 42.2817045,
+            "longitude": -83.3882021,
+            "reference": "5e1e9d51-eb28-530d-cbce-c74efa7c5f4a",
+        },
+    }
+    cur_pl = {
+        "address": "Shisha Wholesale USA",
+        "latitude": 42.2817045,
+        "longitude": -83.3882021,
+        "reference": "5e1e9d51-eb28-530d-cbce-c74efa7c5f4a",
+    }
+    # Matches via saved checkpoint even when landmark title omits city token "Wayne"
+    assert _matches_existing_feed_location("Wayne, MI 48184, USA", cur_pl, "Delivery • Shisha Wholesale USA", saved) == "Shisha Wholesale USA"
+    # Does not match a different target city
+    assert _matches_existing_feed_location("Southgate, MI, USA", cur_pl, "Delivery • Shisha Wholesale USA", saved) is None
+    # Still rejects wrong-state text when no checkpoint match
+    assert _matches_existing_feed_location("Wayne, MI 48184, USA", {"address": "Wayne, NJ"}, "Wayne, NJ", None) is None
