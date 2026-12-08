@@ -1342,3 +1342,300 @@ def test_grubhub_split_pane_pickup_scroll_targets_side_panel_and_paginates(tmp_p
     first_x, first_y = state["move_calls"][0]
     assert 1152.0 < first_x < 1920.0 - 30.0
     assert 78.0 < first_y < 906.0
+
+
+def test_doordash_seo_city_page_parser():
+    from scrape_doordash_city_pages import extract_store_id_from_url, parse_doordash_seo_city_page
+
+    assert extract_store_id_from_url("https://www.doordash.com/store/malek-al-kabob-taylor-238406/") == "238406"
+    assert extract_store_id_from_url("/store/51965307/") == "51965307"
+
+    ld_itemlist = json.dumps(
+        {
+            "@type": "ItemList",
+            "itemListElement": [
+                {
+                    "@type": "ListItem",
+                    "position": 1,
+                    "@id": "https://www.doordash.com/store/malek-al-kabob-taylor-238406/",
+                    "item": {
+                        "@type": "Restaurant",
+                        "name": "Malek Al Kabob",
+                        "url": "https://www.doordash.com/store/malek-al-kabob-taylor-238406/",
+                        "hasMenu": {
+                            "@type": "Menu",
+                            "hasMenuSection": [
+                                {
+                                    "@type": "MenuSection",
+                                    "name": "Popular Items",
+                                    "hasMenuItem": [
+                                        {"@type": "MenuItem", "name": "Shish Tawook", "offers": {"price": "16.99"}}
+                                    ],
+                                }
+                            ],
+                        },
+                    },
+                }
+            ],
+        }
+    )
+    hints = [
+        {
+            "href": "https://www.doordash.com/store/malek-al-kabob-taylor-238406/",
+            "text": "Malek Al Kabob\n4.6\n(9k+)\n• Pickup • Middle East\n$0 delivery fee • 2.1 mi • 25 min",
+        }
+    ]
+    stores = parse_doordash_seo_city_page(
+        [ld_itemlist], hints, city_slug="wyandotte-mi", mode="pickup", surface_label="seo:wyandotte-mi:pickup"
+    )
+    assert len(stores) == 1
+    st = stores[0]
+    assert st.store_id == "238406"
+    assert st.store_url == "https://www.doordash.com/store/238406/"
+    assert st.rating == pytest.approx(4.6)
+    assert st.rating_count == 9000
+    assert st.cuisines == ["Middle East"]
+    assert st.distance_miles == pytest.approx(2.1)
+    assert st.eta_str == "25 min"
+    assert st.pickup_available is True
+    assert st.delivery_available is None
+    assert st.featured_items == [{"card_id": None, "name": "Shish Tawook", "price": "$16.99"}]
+    assert st.raw_extra["seo_store_url"] == "https://www.doordash.com/store/malek-al-kabob-taylor-238406/"
+
+
+def test_grubhub_city_page_pagination_stop():
+    from scrape_grubhub_city_pages import should_stop_city_pagination
+
+    assert should_stop_city_pagination(
+        page_num=1,
+        stats={"page_size": 36, "result_count": 36, "total_results": 351},
+        pager={"current_page": 1, "total_pages": 10},
+        max_pages=12,
+    ) is False
+    # Partial final page stops immediately
+    assert should_stop_city_pagination(
+        page_num=4,
+        stats={"page_size": 36, "result_count": 19, "total_results": 127},
+        pager={"current_page": 4, "total_pages": 4},
+        max_pages=12,
+    ) is True
+    # Exact multiple last page stops via pager
+    assert should_stop_city_pagination(
+        page_num=2,
+        stats={"page_size": 36, "result_count": 36, "total_results": 72},
+        pager={"current_page": 2, "total_pages": 2},
+        max_pages=12,
+    ) is True
+    # Empty post-dedup page stops immediately
+    assert should_stop_city_pagination(
+        page_num=8,
+        stats={"page_size": 36, "result_count": 0, "total_results": 127},
+        pager={"current_page": 8, "total_pages": 4},
+        max_pages=12,
+    ) is True
+
+
+def test_ubereats_pickup_city_interruption_detection():
+    from scrape_ubereats_pickup_cities import detect_ubereats_pickup_interruption
+
+    ue = UberEatsBrowseAdapter()
+    assert detect_ubereats_pickup_interruption(
+        ue,
+        url="https://www.ubereats.com/pickup/southgate-mi",
+        title="Pickup and Takeout Food in Southgate | Uber Eats",
+        h1="One more step",
+        body_head="One more step",
+        doc_status=200,
+        feed_status=403,
+    ).kind == "challenge"
+    assert detect_ubereats_pickup_interruption(
+        ue,
+        url="https://www.ubereats.com/pickup/southgate-mi",
+        title="Pickup and Takeout Food in Southgate | Uber Eats",
+        h1="Pickup and Takeout Food in Southgate",
+        body_head="Pickup near Southgate",
+        doc_status=200,
+        feed_status=403,
+    ).kind == "blocked"
+    assert detect_ubereats_pickup_interruption(
+        ue,
+        url="https://www.ubereats.com/pickup/southgate-mi",
+        title="Pickup and Takeout Food in Southgate | Uber Eats",
+        h1="Pickup and Takeout Food in Southgate",
+        body_head="Pickup near Southgate",
+        doc_status=200,
+        feed_status=200,
+    ) is None
+
+
+def test_ubereats_pickup_ssr_redux_state_fusion_unescape():
+    from scrape_ubereats_pickup_cities import extract_ubereats_redux_stores
+
+    payload = {
+        "feed": {
+            "cachedResponses": {
+                "/DELIVERY///0/0//HOME////////": {
+                    "data": {
+                        "feedItems": [
+                            {
+                                "type": "REGULAR_CAROUSEL",
+                                "carousel": {
+                                    "header": {"title": {"text": "Grocery"}},
+                                    "stores": [
+                                        _make_ubereats_store(
+                                            uuid="uuid-kroger",
+                                            name="Kroger",
+                                            action_url="/store/kroger/abc999",
+                                            lat=42.25,
+                                            lng=-83.18,
+                                        )
+                                    ],
+                                },
+                            },
+                            {
+                                "type": "REGULAR_STORE",
+                                "store": _make_ubereats_store(
+                                    uuid="uuid-kroger",
+                                    name="Kroger",
+                                    action_url="/store/kroger/abc999",
+                                    lat=42.25,
+                                    lng=-83.18,
+                                ),
+                            },
+                            {
+                                "type": "REGULAR_STORE",
+                                "store": _make_ubereats_store(
+                                    uuid="uuid-allen-park",
+                                    name='Joe\'s "Best" Burger & Fries',
+                                    action_url="/store/joes-best-%26-burger/abc123",
+                                    lat=42.257,
+                                    lng=-83.211,
+                                ),
+                            },
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    raw_json = json.dumps(payload)
+    # Apply real Uber Eats Fusion.js escaping (% -> %25, \ -> %5C, " -> \u0022, & -> \u0026, < -> \u003C, > -> \u003E)
+    fusion_escaped = (
+        raw_json.replace("%", "%25")
+        .replace("\\", "%5C")
+        .replace('"', "\\u0022")
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003C")
+        .replace(">", "\\u003E")
+    )
+    stores = extract_ubereats_redux_stores(fusion_escaped, surface_label="pickup_city:lincoln-park-mi")
+    by_id = {s.store_id: s for s in stores}
+    assert set(by_id) == {"uuid-allen-park", "uuid-kroger"}
+    assert by_id["uuid-allen-park"].name == 'Joe\'s "Best" Burger & Fries'
+    assert by_id["uuid-allen-park"].store_url == "https://www.ubereats.com/store/joes-best-%26-burger/abc123"
+    assert by_id["uuid-allen-park"].is_restaurant is True
+    assert by_id["uuid-allen-park"].pickup_available is None  # came from /DELIVERY/ cache, not /PICKUP/
+    assert by_id["uuid-allen-park"].latitude == pytest.approx(42.257)
+    assert by_id["uuid-kroger"].is_restaurant is False  # sticky non-restaurant from Grocery carousel
+
+
+def test_ubereats_brand_city_ssr_parser_and_uuid_decode():
+    from scrape_ubereats_brand_cities import (
+        decode_ubereats_store_uuid,
+        extract_ubereats_brand_city_stores,
+        parse_brand_city_address_label,
+    )
+
+    # Known live Uber Eats mapping verified against southgate-mi getFeedV1
+    assert (
+        decode_ubereats_store_uuid("/store/mcdonalds-14845-eureka-road/yc78ZYVkRbGrCuEtl1pWJA?diningMode=DELIVERY")
+        == "c9cefc65-8564-45b1-ab0a-e12d975a5624"
+    )
+    assert decode_ubereats_store_uuid("/brand-city/southgate-mi/mcdonalds") is None
+
+    # Full 3-part address + ZIP+4 and 2-part address missing city
+    assert parse_brand_city_address_label("$ • 14845 Eureka Road, SOUTHGATE, MI 48195-2001") == {
+        "price_range": "$",
+        "street_address": "14845 Eureka Road",
+        "city": "SOUTHGATE",
+        "state": "MI",
+        "postal_code": "48195-2001",
+    }
+    assert parse_brand_city_address_label("$ • 10760 Belleville Road, MI 48111") == {
+        "price_range": "$",
+        "street_address": "10760 Belleville Road",
+        "city": None,
+        "state": "MI",
+        "postal_code": "48111",
+    }
+
+    payload = {
+        "seoFeed": {
+            "/brand-city/southgate-mi/mcdonalds": {
+                "data": {
+                    "elements": [
+                        {
+                            "type": "map",
+                            "markers": [
+                                {
+                                    "latitude": 42.2225849,
+                                    "longitude": -83.1817021,
+                                    "label": "McDonald's® (Fort & Goddard)",
+                                    "href": "/store/mcdonalds-fort-%26-goddard/MTdlmKxRTDCCeXvpr5Qcug",
+                                },
+                                {
+                                    "latitude": 42.1987042,
+                                    "longitude": -83.2047832,
+                                    "label": "McDonald's® (14845 EUREKA ROAD)",
+                                    "href": "/store/mcdonalds-14845-eureka-road/yc78ZYVkRbGrCuEtl1pWJA",
+                                },
+                            ],
+                        },
+                        {
+                            "type": "linkBlock",
+                            "links": [
+                                {
+                                    "text": "McDonald's® (Fort & Goddard)",
+                                    "label": "$ • 4180 Fort St, Lincoln Park, MI 48146",
+                                    "href": "/store/mcdonalds-fort-%26-goddard/MTdlmKxRTDCCeXvpr5Qcug",
+                                },
+                                {
+                                    "text": "McDonald's® (14845 EUREKA ROAD)",
+                                    "label": "$ • 14845 Eureka Road, SOUTHGATE, MI 48195-2001",
+                                    "href": "/store/mcdonalds-14845-eureka-road/yc78ZYVkRbGrCuEtl1pWJA",
+                                },
+                            ],
+                        },
+                    ]
+                }
+            }
+        }
+    }
+    raw_json = json.dumps(payload)
+    fusion_escaped = (
+        raw_json.replace("%", "%25")
+        .replace("\\", "%5C")
+        .replace('"', "\\u0022")
+        .replace("&", "\\u0026")
+    )
+    stores = extract_ubereats_brand_city_stores(
+        fusion_escaped,
+        surface_label="brand_city:southgate-mi:mcdonalds",
+        brand_slug="mcdonalds",
+    )
+    by_id = {s.store_id: s for s in stores}
+    assert "c9cefc65-8564-45b1-ab0a-e12d975a5624" in by_id
+    assert len(by_id) == 2
+    eureka = by_id["c9cefc65-8564-45b1-ab0a-e12d975a5624"]
+    assert eureka.name == "McDonald's® (14845 EUREKA ROAD)"
+    assert eureka.latitude == pytest.approx(42.1987042)
+    assert eureka.longitude == pytest.approx(-83.2047832)
+    assert eureka.street_address == "14845 Eureka Road"
+    assert eureka.city == "SOUTHGATE"
+    assert eureka.state == "MI"
+    assert eureka.postal_code == "48195-2001"
+    assert eureka.price_range == "$"
+    assert eureka.delivery_available is True
+    fort = next(s for sid, s in by_id.items() if sid != "c9cefc65-8564-45b1-ab0a-e12d975a5624")
+    assert fort.store_url == "https://www.ubereats.com/store/mcdonalds-fort-%26-goddard/MTdlmKxRTDCCeXvpr5Qcug"
+    assert fort.city == "Lincoln Park"
