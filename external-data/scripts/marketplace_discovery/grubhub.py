@@ -137,6 +137,52 @@ RESTAURANT_CUISINE_CUES: frozenset[str] = frozenset(
     }
 )
 
+# Official Grubhub `facet=cuisine:` tags observed across Metro Detroit restaurants that often
+# omit from the time-of-day top-30 ribbon, giving niche cuisines their own fresh 200-card bucket.
+SUPPLEMENTARY_GRUBHUB_CUISINES: tuple[str, ...] = (
+    "Breakfast",
+    "Chinese",
+    "Indian",
+    "Thai",
+    "Japanese",
+    "Sushi",
+    "Middle Eastern",
+    "Halal",
+    "Greek",
+    "BBQ",
+    "Steak",
+    "Deli",
+    "Diner",
+    "Korean",
+    "Soul Food",
+    "Bubble Tea",
+    "Subs",
+    "Pasta",
+    "Noodles",
+    "Vegan",
+    "Mediterranean",
+    "Southern",
+    "Latin American",
+    "Caribbean",
+)
+
+# Lightweight Pickup pass (`orderMethod=pickup&locationMode=PICKUP`): catches pickup-only
+# (`delivery=False, pickup=True`) restaurants and un-deduped nearby branches.
+PICKUP_PASS_CUISINES: tuple[str, ...] = (
+    "Pizza",
+    "American",
+    "Mexican",
+    "Sandwiches",
+    "Burgers",
+    "Chinese",
+    "Chicken",
+    "Breakfast",
+    "Middle Eastern",
+    "Italian",
+    "Seafood",
+    "Fast Food",
+)
+
 
 def _parse_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
@@ -378,13 +424,22 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
     platform_name = "grubhub"
     home_url = "https://www.grubhub.com/"
 
-    def __init__(self, *, include_closed: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        include_closed: bool = True,
+        include_supplementary_cuisines: bool = True,
+        include_pickup_pass: bool = True,
+    ) -> None:
         self.include_closed = include_closed
+        self.include_supplementary_cuisines = include_supplementary_cuisines
+        self.include_pickup_pass = include_pickup_pass
         self._location_coords: dict[str, Any] = {}
         self._cuisine_facets: list[dict[str, Any]] = []
         self._saw_include_closed_facets: bool = False
         self._ribbon_items: list[dict[str, Any]] = []
         self._last_pager: dict[str, Any] | None = None
+        self._last_has_more: bool | None = None
 
     def should_capture_response(self, url: str, resource_type: str, content_type: str) -> bool:
         low_url = url.lower()
@@ -438,6 +493,16 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
                     "current_page": pag.get("current"),
                     "total_pages": pag.get("total_pages"),
                 }
+
+        # Track search_listing pagination exhaustion (ignore page_size==0 metadata calls)
+        if "/restaurants/search/search_listing" in url.lower():
+            st = parsed.get("stats")
+            if isinstance(st, dict):
+                ps = _parse_int(st.get("page_size")) or 0
+                rc = _parse_int(st.get("result_count"))
+                tr = _parse_int(st.get("total_results"))
+                if ps > 0 and rc is not None:
+                    self._last_has_more = not (rc < ps or (tr is not None and tr <= ps))
 
         # Merge cuisine facets from /restaurants/search metadata responses so
         # open_now:true (/lets-eat) and open_now:false (/search) facets combine.
@@ -598,6 +663,11 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
             nav_txt = await page.evaluate("() => (document.querySelector('nav')?.innerText || '')")
             if first_token.lower() in nav_txt.lower():
                 await engine.drain_responses()
+                if not self._location_coords and hasattr(engine, "storage"):
+                    prev_loc = engine.storage.state.get("location_result") or {}
+                    prev_coords = prev_loc.get("coords") if isinstance(prev_loc, dict) else None
+                    if isinstance(prev_coords, dict) and prev_coords.get("latitude") and prev_coords.get("longitude"):
+                        self._location_coords.update(prev_coords)
                 return {
                     "address": address,
                     "matched_existing": first_token,
@@ -693,10 +763,24 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
             "url": page.url,
         }
 
-    def _build_search_url(self, *, cuisine_facet: str | None = None, query_text: str | None = None) -> str:
+    def should_scroll_surface(self, target: SurfaceTarget) -> bool:
+        if target.kind == "homepage":
+            return True
+        if self._last_has_more is False:
+            return False
+        return True
+
+    def _build_search_url(
+        self,
+        *,
+        cuisine_facet: str | None = None,
+        query_text: str | None = None,
+        order_method: str = "delivery",
+    ) -> str:
+        mode = "pickup" if str(order_method).lower() == "pickup" else "delivery"
         params: list[tuple[str, str]] = [
-            ("orderMethod", "delivery"),
-            ("locationMode", "DELIVERY"),
+            ("orderMethod", mode),
+            ("locationMode", "PICKUP" if mode == "pickup" else "DELIVERY"),
             ("facetSet", "umamiV6"),
             ("pageSize", "36"),
             ("hideHateos", "true"),
@@ -724,15 +808,16 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
     async def discover_surfaces(
         self, page: Any, engine: "MarketplaceBrowseEngine"
     ) -> list[SurfaceTarget]:
-        """Discover unfiltered all-restaurants search (open+closed), /lets-eat, and all cuisine facets."""
+        """Discover delivery all-restaurants, /lets-eat, dynamic + supplementary cuisines, and pickup pass."""
         # /lets-eat only sends open_now:true facets (omitting cuisines that are currently closed
         # like Seafood/Smoothies/Local Gems). Load unfiltered /search?facet=open_now:false once
         # so Grubhub returns the full open+closed facet_list, then keep the browser right on it
         # for the first surface to avoid a wasted reload.
-        all_search_url = self._build_search_url()
+        all_search_url = self._build_search_url(order_method="delivery")
         loaded_all_search = False
         if not self._cuisine_facets or (self.include_closed and not self._saw_include_closed_facets):
             engine._current_surface_label = "search:all_restaurants"
+            self._last_has_more = None
             await page.goto(all_search_url, wait_until="domcontentloaded", timeout=60000)
             await engine.pacer.sleep_seconds(max(3.0, engine.pacer.sample_nav_settle()), context="facet_discovery")
             await engine.drain_responses()
@@ -749,7 +834,7 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
             surface_id="search:all_restaurants",
             kind="search_all",
             label="Search: All Restaurants (open + closed)" if self.include_closed else "Search: All Restaurants (open now)",
-            url=self._build_search_url(),
+            url=self._build_search_url(order_method="delivery"),
         )
         targets: list[SurfaceTarget] = (
             [search_all_target, homepage_target] if loaded_all_search else [homepage_target, search_all_target]
@@ -769,6 +854,12 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
             if title and title.lower() not in seen_names_low:
                 cuisine_candidates.append((title, "ribbon"))
                 seen_names_low.add(title.lower())
+        # Append curated official Grubhub cuisine tags absent from the dynamic ribbon
+        if self.include_supplementary_cuisines:
+            for extra in SUPPLEMENTARY_GRUBHUB_CUISINES:
+                if extra.lower() not in seen_names_low:
+                    cuisine_candidates.append((extra, "facet"))
+                    seen_names_low.add(extra.lower())
 
         for label, source in cuisine_candidates:
             slug = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_") or "cuisine"
@@ -779,9 +870,9 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
 
             skip_reason = "non_restaurant_cuisine" if is_non_restaurant_grubhub_label(label) else None
             url = (
-                self._build_search_url(cuisine_facet=label)
+                self._build_search_url(cuisine_facet=label, order_method="delivery")
                 if source == "facet"
-                else self._build_search_url(query_text=label)
+                else self._build_search_url(query_text=label, order_method="delivery")
             )
             targets.append(
                 SurfaceTarget(
@@ -796,6 +887,40 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
                 )
             )
 
+        # Lightweight Pickup pass: catches pickup-only spots (`delivery=False, pickup=True`)
+        # and un-deduped nearby branches inside pickup radius.
+        if self.include_pickup_pass:
+            pickup_all_id = "search:pickup_all"
+            if pickup_all_id not in seen_ids:
+                seen_ids.add(pickup_all_id)
+                targets.append(
+                    SurfaceTarget(
+                        surface_id=pickup_all_id,
+                        kind="search_all",
+                        label=(
+                            "Pickup: All Restaurants (open + closed)"
+                            if self.include_closed
+                            else "Pickup: All Restaurants (open now)"
+                        ),
+                        url=self._build_search_url(order_method="pickup"),
+                    )
+                )
+            for label in PICKUP_PASS_CUISINES:
+                slug = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_") or "cuisine"
+                sid = f"pickup:{slug}"
+                if sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+                targets.append(
+                    SurfaceTarget(
+                        surface_id=sid,
+                        kind="top_bar",
+                        label=f"Pickup Cuisine: {label}",
+                        url=self._build_search_url(cuisine_facet=label, order_method="pickup"),
+                        aria_label=f"Pickup {label}",
+                    )
+                )
+
         return targets
 
     async def open_surface(
@@ -804,14 +929,16 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
         if target.kind == "homepage":
             if "/lets-eat" not in page.url:
                 self._last_pager = None
+                self._last_has_more = None
                 await self.return_home(page, engine)
             return True
 
-        # If discover_surfaces() already loaded unfiltered search:all_restaurants, stay on it.
+        # If discover_surfaces() already loaded unfiltered delivery search:all_restaurants, stay on it.
         low_cur = (page.url or "").lower()
         already_on_all_search = (
-            target.kind == "search_all"
+            target.surface_id == "search:all_restaurants"
             and "/search" in low_cur
+            and "ordermethod=delivery" in low_cur
             and "cuisine" not in low_cur
             and "querytext=" not in low_cur
             and (not self.include_closed or "open_now%3afalse" in low_cur or "open_now:false" in low_cur)
@@ -821,6 +948,7 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
             return True
 
         self._last_pager = None
+        self._last_has_more = None
         # Navigate cleanly to the target search URL (which carries facet=open_now:false + exact cuisine facet)
         await page.goto(target.url, wait_until="domcontentloaded", timeout=60000)
         await engine.pacer.sleep_seconds(max(3.0, engine.pacer.sample_nav_settle()), context="nav_settle")
@@ -842,6 +970,8 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
         self, page: Any, engine: "MarketplaceBrowseEngine"
     ) -> bool:
         """Scroll Grubhub's bottom 'See more' button clear of the sticky header and click it."""
+        if self._last_has_more is False:
+            return False
         if self._last_pager:
             cur = _parse_int(self._last_pager.get("current_page"))
             tot = _parse_int(self._last_pager.get("total_pages"))

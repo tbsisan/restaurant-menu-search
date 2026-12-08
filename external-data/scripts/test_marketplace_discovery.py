@@ -1065,3 +1065,62 @@ def test_pacing_tuning_defaults_and_ubereats_skip_when_has_more_false():
     ue.parse_response("https://www.ubereats.com/_p/api/getSearchFeedV1", "application/json", has_more_false, surface_label="cuisine:vietnamese")
     assert ue.should_scroll_surface(cuisine_surf) is False
     assert ue.should_scroll_surface(see_all_surf) is False
+
+
+def test_grubhub_supplementary_cuisines_pickup_pass_and_pagination_stop():
+    gh = GrubhubBrowseAdapter(include_closed=True)
+    gh._location_coords = {"latitude": "42.2139", "longitude": "-83.1938", "geohash": "dpsb4uu1gw9f"}
+    gh._saw_include_closed_facets = True
+    gh._cuisine_facets = [
+        {"value": "Pizza", "count": 120},
+        {"value": "Mexican", "count": 90},
+        {"value": "Breakfast", "count": 80},  # overlaps supplementary list -> must dedupe
+        {"value": "Convenience", "count": 20},  # non-restaurant -> skipped
+    ]
+
+    # URL builder supports both delivery and pickup modes with official cuisine facets
+    deliv_url = gh._build_search_url(cuisine_facet="Middle Eastern", order_method="delivery")
+    assert "orderMethod=delivery" in deliv_url and "locationMode=DELIVERY" in deliv_url
+    assert "cuisine%3AMiddle+Eastern" in deliv_url and "open_now%3Afalse" in deliv_url
+    pickup_url = gh._build_search_url(cuisine_facet="Pizza", order_method="pickup")
+    assert "orderMethod=pickup" in pickup_url and "locationMode=PICKUP" in pickup_url
+    assert "cuisine%3APizza" in pickup_url
+
+    # Discover surfaces without touching browser (facets already marked open_now:false)
+    surfaces = asyncio.run(gh.discover_surfaces(page=None, engine=None))
+    by_id = {s.surface_id: s for s in surfaces}
+    assert len(by_id) == len(surfaces)  # no duplicate surface IDs
+    assert "cuisine:pizza" in by_id
+    assert "cuisine:breakfast" in by_id
+    assert "cuisine:middle_eastern" in by_id
+    assert "cuisine%3AMiddle+Eastern" in by_id["cuisine:middle_eastern"].url
+    assert by_id["cuisine:convenience"].status == "skipped"
+    assert "search:pickup_all" in by_id
+    assert "orderMethod=pickup" in by_id["search:pickup_all"].url
+    assert "pickup:pizza" in by_id
+    assert "pickup:middle_eastern" in by_id
+
+    # search_listing stats control should_scroll_surface (ignoring page_size==0 metadata calls)
+    pickup_surf = by_id["pickup:pizza"]
+    home_surf = by_id["homepage"]
+    assert gh.should_scroll_surface(pickup_surf) is True
+
+    meta_zero = json.dumps({"stats": {"total_results": 31, "result_count": 0, "page_size": 0}}).encode("utf-8")
+    gh.parse_response("https://api-gtm.grubhub.com/restaurants/search/search_listing?x=1", "application/json", meta_zero, surface_label="pickup:pizza")
+    assert gh.should_scroll_surface(pickup_surf) is True  # page_size==0 ignored
+
+    full_page = json.dumps({"stats": {"total_results": 101, "result_count": 36, "page_size": 36}, "results": []}).encode("utf-8")
+    gh.parse_response("https://api-gtm.grubhub.com/restaurants/search/search_listing?x=2", "application/json", full_page, surface_label="pickup:pizza")
+    assert gh.should_scroll_surface(pickup_surf) is True
+
+    last_page = json.dumps({"stats": {"total_results": 31, "result_count": 31, "page_size": 36}, "results": []}).encode("utf-8")
+    gh.parse_response("https://api-gtm.grubhub.com/restaurants/search/search_listing?x=3", "application/json", last_page, surface_label="pickup:pizza")
+    assert gh.should_scroll_surface(pickup_surf) is False
+    assert gh.should_scroll_surface(home_surf) is True  # homepage stays scrollable
+
+    # Delivery + Pickup merge preserves pickup_available=True and delivery_available=True
+    a = DiscoveredStore(platform="grubhub", store_id="99", name="Papa's", delivery_available=True, pickup_available=False, discovered_via=["search:all_restaurants"]).to_dict()
+    b = DiscoveredStore(platform="grubhub", store_id="99", name="Papa's", delivery_available=False, pickup_available=True, discovered_via=["pickup:pizza"]).to_dict()
+    merged = merge_store_records(a, b)
+    assert merged["delivery_available"] is True
+    assert merged["pickup_available"] is True

@@ -235,6 +235,12 @@ def merge_store_records(existing: dict[str, Any], incoming: dict[str, Any]) -> d
     if incoming.get("is_retail_flag") is True:
         merged["is_retail_flag"] = True
 
+    # If either observation confirms delivery or pickup availability, preserve True.
+    if incoming.get("delivery_available") is True:
+        merged["delivery_available"] = True
+    if incoming.get("pickup_available") is True:
+        merged["pickup_available"] = True
+
     # If either has a non-"store" uri_prefix (like "convenience/store"), preserve it.
     in_uri_prefix = incoming.get("uri_prefix")
     if in_uri_prefix and in_uri_prefix != "store" and merged.get("uri_prefix") in (None, "", "store"):
