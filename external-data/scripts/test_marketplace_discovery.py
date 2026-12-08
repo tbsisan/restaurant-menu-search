@@ -1639,3 +1639,179 @@ def test_ubereats_brand_city_ssr_parser_and_uuid_decode():
     fort = next(s for sid, s in by_id.items() if sid != "c9cefc65-8564-45b1-ab0a-e12d975a5624")
     assert fort.store_url == "https://www.ubereats.com/store/mcdonalds-fort-%26-goddard/MTdlmKxRTDCCeXvpr5Qcug"
     assert fort.city == "Lincoln Park"
+
+
+def test_slice_adapter_parsing_location_and_interruption():
+    from marketplace_discovery.slice import SliceBrowseAdapter
+
+    adapter = SliceBrowseAdapter()
+    loc_url = "https://consumer.prod.slicelife.com/services/location/location-from-place-id?place_id=ChIJtest"
+    shops_url = "https://consumer.prod.slicelife.com/services/search/v1/discover/shops"
+    assert adapter.should_capture_response(loc_url, "fetch", "application/json") is True
+    assert adapter.should_capture_response(shops_url, "fetch", "application/json") is True
+    assert adapter.should_capture_response("https://slicelife.com/", "document", "text/html") is False
+
+    loc_payload = {
+        "full_address_string": "Southgate, MI, USA",
+        "city": "Southgate",
+        "state": "MI",
+        "zip_code": "48195",
+        "latitude": 42.2139284,
+        "longitude": -83.1938147,
+    }
+    assert adapter.parse_response(loc_url, "application/json", json.dumps(loc_payload).encode(), surface_label="homepage") == []
+    assert adapter._location_info["city"] == "Southgate"
+    assert adapter._location_info["state"] == "MI"
+
+    shops_payload = {
+        "meta": {"pagination": {"total_results": 42}},
+        "data": [
+            {
+                "id": "a9658918-447c-44b3-a529-fac9982ab856",
+                "shop_id": 42848,
+                "name": "Andy's Pizza & Subs",
+                "slug": "andy-s-pizza-subs-southgate",
+                "web_slug": "mi/southgate/48195/andy-s-pizza-subs-southgate",
+                "address": "13280 Northline Rd",
+                "city": "Southgate",
+                "state": "MI",
+                "zip_code": "48195",
+                "phone": "7342811234",
+                "domain_name": "andyspizzasubs.com",
+                "cuisine_style": "Pizzeria",
+                "cuisines": [{"name": "healthy pizza"}, {"name": "veggie pizza"}],
+                "location": {"latitude": 42.2140517, "longitude": -83.1869847},
+                "distance_to_user": 0.35,
+                "rating_info": {"count": 2194, "value": 4.79, "display": 4.79},
+                "delivery_info": {"delivers_to_user": True, "fee_amount": 0.0, "minimum_order": 0.0},
+                "eta": {"min_delivery": 30, "max_delivery": 45, "min_pickup": 15, "max_pickup": 20},
+                "is_open_for_delivery": True,
+                "is_open_for_pickup": True,
+                "is_acquired": True,
+                "has_menu": True,
+            },
+            {
+                "id": "f4504204-64aa-401a-9780-e6d736fa6c8a",
+                "shop_id": 121788,
+                "name": "Rawan's Pizza",
+                "web_slug": "mi/riverview/48193/rawan-s-pizza-riverview",
+                "address": "17000 Fort St",
+                "city": "Riverview",
+                "state": "MI",
+                "zip_code": "48193",
+                "location": {"latitude": 42.1839925, "longitude": -83.1798749},
+                "rating_info": {"count": 0, "value": 0.0},
+                "delivery_info": {"delivers_to_user": False},
+                "is_open_for_delivery": False,
+                "is_open_for_pickup": False,
+                "schedule_pickup": True,
+            },
+        ],
+    }
+    stores = adapter.parse_response(shops_url, "application/json", json.dumps(shops_payload).encode(), surface_label="homepage")
+    assert len(stores) == 2
+    assert adapter._last_total_results == 42
+    assert adapter.should_scroll_surface(SurfaceTarget("homepage", "homepage", "Slice", None)) is False
+    st0 = stores[0]
+    assert st0.platform == "slice"
+    assert st0.store_id == "a9658918-447c-44b3-a529-fac9982ab856"
+    assert st0.store_url == "https://slicelife.com/restaurants/mi/southgate/48195/andy-s-pizza-subs-southgate/menu"
+    assert st0.latitude == pytest.approx(42.2140517)
+    assert st0.rating == pytest.approx(4.79)
+    assert st0.rating_count == 2194
+    assert st0.eta_str == "30-45 min"
+    assert st0.raw_extra["domain_name"] == "andyspizzasubs.com"
+    assert st0.cuisines == ["Pizzeria", "healthy pizza", "veggie pizza"]
+    st1 = stores[1]
+    assert st1.rating is None  # zero-count 0.0 rating normalized to None
+    assert st1.is_currently_available is False
+    assert st1.pickup_available is True
+
+    assert adapter.detect_interruption("https://slicelife.com/", "Just a moment...", "", 403).kind == "challenge"
+    assert adapter.detect_interruption("https://slicelife.com/", "Slice", "ok", 429).kind == "rate_limited"
+    assert adapter.detect_interruption("https://slicelife.com/shop/search", "Slice", "ok", 200) is None
+
+
+def test_beyondmenu_adapter_loadmap_cards_and_pagination():
+    import base64
+    from marketplace_discovery.beyondmenu import BeyondMenuBrowseAdapter, parse_beyondmenu_pager
+
+    adapter = BeyondMenuBrowseAdapter()
+    search_url = "https://www.beyondmenu.com/address/search.aspx"
+    assert adapter.should_capture_response(search_url, "document", "text/html; charset=utf-8") is True
+    assert adapter.should_capture_response(search_url, "xhr", "text/plain; charset=utf-8") is True
+    assert adapter.should_capture_response("https://www.beyondmenu.com/", "document", "text/html") is False
+
+    info_html = (
+        "<div class='sm-infowindow-container'>"
+        "<a href='https://www.beyondmenu.com/47849/southgate/new-hunan-chinese-restaurant-southgate-48195.aspx'>"
+        "<div class='sm-infowindow-restaurantname'>New Hunan Chinese Restaurant</div>"
+        "<div class='sm-infowindow-rating'><span class='rating-value'>4.65</span>"
+        "<span class='rating-count'>(34 ratings)</span></div>"
+        "<div class='sm-infowindow-cuisines'>Chinese, Asian</div>"
+        "<div class='sm-infowindow-ordertypedescription'>Delivery <b>$6.98</b> &bull; <b>No Minimum</b></div>"
+        "<div class='sm-infowindow-label-coupons'>COUPONS</div></a></div>"
+    )
+    b64 = base64.b64encode(info_html.encode("utf-8")).decode("ascii")
+    # Build realistic >500-byte Pickup page-1 HTML with both LoadMap marker and card DOM
+    page1_html = (
+        "<html><body><div>1 - 20 of 135 restaurants near , Southgate, MI</div>"
+        "<div class='sr-restaurant-link-wrapper2'>"
+        "<a href='https://www.beyondmenu.com/47849/southgate/new-hunan-chinese-restaurant-southgate-48195.aspx'>"
+        "<span class='sr-restaurant-link-businessname'>1. New Hunan Chinese Restaurant</span>"
+        "<span>Dist 1.97 mi</span></a></div>"
+        "<script>cph_searchMapCtrl_MapAPI.LoadMap(42.2139, -83.1938, [{"
+        "position: { lat: 42.2265763, lng: -83.2283495 }, "
+        f"infoWindowData: {{ contentBase64: '{b64}' }}"
+        "}]);</script>"
+        + (" " * 200)
+        + "</body></html>"
+    )
+    stores = adapter.parse_response(search_url, "text/html", page1_html.encode("utf-8"), surface_label="homepage")
+    assert len(stores) == 1
+    st = stores[0]
+    assert st.platform == "beyondmenu"
+    assert st.store_id == "47849"
+    assert st.name == "New Hunan Chinese Restaurant"
+    assert st.city == "Southgate"
+    assert st.state == "MI"
+    assert st.postal_code == "48195"
+    assert st.latitude == pytest.approx(42.2265763)
+    assert st.longitude == pytest.approx(-83.2283495)
+    assert st.distance_miles == pytest.approx(1.97)
+    assert st.rating == pytest.approx(4.65)
+    assert st.rating_count == 34
+    assert st.cuisines == ["Chinese", "Asian"]
+    assert st.delivery_fee_amount == pytest.approx(6.98)
+    assert st.pickup_available is True
+    assert st.delivery_available is True
+    assert adapter.should_scroll_surface(SurfaceTarget("homepage", "homepage", "BM", None)) is True
+
+    # Delivery-mode HTML without LoadMap (single-page 11 restaurants -> stops scrolling)
+    deliv_html = (
+        "<html><body><div>11 restaurants near , Southgate, MI</div>"
+        "<div class='sr-restaurant-link-wrapper2'>"
+        "<a href='https://www.beyondmenu.com/62362/melvindale/ming-sun-restaurant-melvindale-48122.aspx'>"
+        "<span class='sr-restaurant-link-businessname'>Ming Sun Restaurant</span>"
+        "<span class='sr-restaurant-link-cuisines'>Chinese</span>"
+        "<span class='sr-restaurant-link-deliveryfee-value'>Free</span>"
+        "<span>4.7 mi</span></a></div>"
+        + (" " * 300)
+        + "</body></html>"
+    )
+    deliv_stores = adapter.parse_response(search_url, "text/html", deliv_html.encode("utf-8"), surface_label="mode:delivery")
+    assert len(deliv_stores) == 1
+    assert deliv_stores[0].store_id == "62362"
+    assert deliv_stores[0].name == "Ming Sun Restaurant"
+    assert deliv_stores[0].city == "Melvindale"
+    assert deliv_stores[0].postal_code == "48122"
+    assert deliv_stores[0].delivery_fee_amount == pytest.approx(0.0)
+    assert deliv_stores[0].delivery_available is True
+    assert adapter.should_scroll_surface(SurfaceTarget("mode:delivery", "mode", "BM Delivery", None)) is False
+
+    # Last page range stops pagination
+    last_pager = parse_beyondmenu_pager("121 - 135 of 135 restaurants near , Southgate, MI")
+    assert last_pager["has_more"] is False
+    assert last_pager["total"] == 135
+    assert adapter.detect_interruption(search_url, "Just a moment...", "cloudflare", 403).kind == "challenge"
+    assert adapter.detect_interruption(search_url, "Search Nearby | Beyond Menu", "ok", 200) is None

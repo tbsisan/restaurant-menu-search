@@ -27,6 +27,7 @@ ROOT = SCRIPTS_DIR.parents[1]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from marketplace_discovery.beyondmenu import BeyondMenuBrowseAdapter  # noqa: E402
 from marketplace_discovery.doordash import DoorDashBrowseAdapter  # noqa: E402
 from marketplace_discovery.engine import (  # noqa: E402
     MarketplaceBrowseEngine,
@@ -34,6 +35,7 @@ from marketplace_discovery.engine import (  # noqa: E402
 )
 from marketplace_discovery.grubhub import GrubhubBrowseAdapter  # noqa: E402
 from marketplace_discovery.pacing import BrowsePacer  # noqa: E402
+from marketplace_discovery.slice import SliceBrowseAdapter  # noqa: E402
 from marketplace_discovery.storage import DiscoveryStorage  # noqa: E402
 from marketplace_discovery.toast import ToastBrowseAdapter  # noqa: E402
 from marketplace_discovery.ubereats import UberEatsBrowseAdapter  # noqa: E402
@@ -41,8 +43,10 @@ from resolve_proxy_env import DEFAULT_POOL, DEFAULT_SECRETS  # noqa: E402
 
 
 ADAPTERS = {
+    "beyondmenu": BeyondMenuBrowseAdapter,
     "doordash": DoorDashBrowseAdapter,
     "grubhub": GrubhubBrowseAdapter,
+    "slice": SliceBrowseAdapter,
     "toast": ToastBrowseAdapter,
     "ubereats": UberEatsBrowseAdapter,
 }
