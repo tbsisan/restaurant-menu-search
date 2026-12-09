@@ -26,10 +26,12 @@ class ProviderComparisonTests(unittest.TestCase):
             receipts = root / 'results'
             receipts.mkdir()
             history = root / 'history.jsonl'
-            history.write_text(json.dumps({'platforms': ['Caviar', 'DoorDash'], 'result': 'pickup_chooser'}))
+            history.write_text(json.dumps({'platforms': ['Caviar', 'DoorDash', 'ActiveMenus', 'TakeoutStar'],
+                                           'result': 'pickup_chooser'}))
             confirmations = []
             for branch, outcome, labels in [
-                ('1', 'pickup_chooser', ['Caviar', 'DoorDash', 'foodtecsolutions.com']),
+                ('1', 'pickup_chooser', ['Caviar', 'DoorDash', 'foodtecsolutions.com',
+                                         'Five Star Food Express', 'takeoutstar.com']),
                 ('2', 'no_chooser', []),
                 ('3', 'permanently_closed', ['DoorDash']),
             ]:
@@ -46,8 +48,8 @@ class ProviderComparisonTests(unittest.TestCase):
             confirmation_file.write_text(json.dumps(confirmations))
             output = root / 'reports'
             old, new, _, _ = compare(history, root, output, confirmation_file)
-            self.assertEqual(old, {'DoorDash': 1})
-            self.assertEqual(new, {'DoorDash': 1, 'FoodTec Solutions': 2})
+            self.assertEqual(old, {'DoorDash': 1, 'ActiveMenus': 1})
+            self.assertEqual(new, {'DoorDash': 1, 'FoodTec Solutions': 2, 'ActiveMenus': 1})
             rows = [json.loads(line) for line in (output / 'maps-cleaned.jsonl').read_text().splitlines()]
             self.assertEqual([r['listing_id'] for r in rows], ['1', '2'])
             self.assertEqual(rows[1]['captured_providers'], [])

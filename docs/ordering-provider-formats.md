@@ -13,7 +13,7 @@ The “Google card” column describes saved organic results in the November dis
 | Grubhub | Hosted | Grubhub and Seamless restaurant listings. Chain directories do not establish a branch. |
 | Toast | Hosted | `order.toasttab.com/online/…`, Toast Local, `toast.app`, `toastweb.com` and merchant `toast.site` sites. Custom checkout evidence includes `payments.toasttab.com`. A table-reservation link is excluded. |
 | Clover | Hosted | `clover.com/online-ordering/<merchant>` and `<merchant>.cloveronline.com[/menu/all]`. Tiliani's saved chooser provides the latter form. |
-| ActiveMenus | Hosted | Five Star Food Express hosts the observed storefront at `fivestar.express/order/restaurant/…` or `/glue/express/<id>`. TakeoutStar remains a separately named storefront. |
+| ActiveMenus | Hosted | Five Star Food Express (`fivestar.express`) and TakeoutStar (`takeoutstar.com`) share the DeliverLogic ordering platform. Discovery records the storefront label and URL. Provider counts group both under ActiveMenus once per restaurant. |
 | Square | Hosted | `<merchant>.square.site` and Square-hosted ordering links. On branded sites, the Square Online store-location products request is stronger evidence than a Weebly theme. |
 | Slice | Hosted | Restaurant listings on `slicelife.com`. |
 | BeyondMenu | Hosted | Restaurant listings on `beyondmenu.com`; generic vendor content does not establish a specific restaurant. |

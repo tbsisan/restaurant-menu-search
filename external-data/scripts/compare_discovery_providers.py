@@ -17,7 +17,8 @@ CONFIRMATIONS = ROOT / 'external-data/derived/maps-ordering-provider-confirmatio
 OUTPUT = ROOT / 'external-data/derived-untracked/ordering-provider-comparison'
 EXCLUDED = {'permanently_closed', 'temporarily_closed', 'resolution_failed'}
 FAMILIES = {'Caviar': 'DoorDash', 'Postmates': 'Uber Eats', 'Seamless': 'Grubhub',
-            'Grubhub Direct': 'Grubhub'}
+            'Grubhub Direct': 'Grubhub', 'Five Star Food Express': 'ActiveMenus',
+            'Five Star Express': 'ActiveMenus', 'TakeoutStar': 'ActiveMenus', 'Takeout Star': 'ActiveMenus'}
 HISTORICAL_ALIASES = {'cash.app': 'Cash App', 'heartland.us': 'Heartland Restaurant'}
 LABEL_ALIASES = {
     **FAMILIES, 'Online Ordering by DoorDash': 'DoorDash', 'Toast Local': 'Toast',
@@ -130,7 +131,7 @@ def compare(history, workspace, output, confirmations_path=CONFIRMATIONS):
         for row in additional_evidence:
             if (row['restaurant'], row['address']) != (place['name'], place['address']):
                 raise ValueError(f"Confirmation disagrees with Maps branch identity in {path.name}")
-        providers = evidence['provider'] | {row['provider'] for row in additional_evidence}
+        providers = evidence['provider'] | {FAMILIES.get(row['provider'], row['provider']) for row in additional_evidence}
         new.update(providers)
         cleaned.append({
             'listing_id': place['id'], 'name': place['name'], 'address': place['address'],
@@ -163,6 +164,7 @@ def compare(history, workspace, output, confirmations_path=CONFIRMATIONS):
         header.append(f'| {name} | {historic} | {new[name]:,} | {new[name]/new_n:.1%} |')
     header += ['', 'Caviar and Order Online by DoorDash count with DoorDash, Postmates with Uber Eats, and Seamless '
                'and Grubhub Direct with Grubhub. Toast Local and Toast Online Ordering count together. '
+               'Five Star Food Express and TakeoutStar count together as ActiveMenus. '
                'Merchant-site domains, merchant-only labels outside the historical table, generic redirects and '
                'unidentified channels appear in the audit. A listed channel establishes observed presence during discovery.',
                '', 'Each row of maps-cleaned.jsonl references a file under the fleet workspace’s results directory. '
