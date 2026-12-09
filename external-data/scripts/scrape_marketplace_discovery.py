@@ -28,12 +28,20 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from marketplace_discovery.beyondmenu import BeyondMenuBrowseAdapter  # noqa: E402
+from marketplace_discovery.chownow import ChowNowBrowseAdapter  # noqa: E402
 from marketplace_discovery.doordash import DoorDashBrowseAdapter  # noqa: E402
+from marketplace_discovery.eatstreet import EatStreetBrowseAdapter  # noqa: E402
 from marketplace_discovery.engine import (  # noqa: E402
     MarketplaceBrowseEngine,
     resolve_datacenter_proxy,
 )
+from marketplace_discovery.fivestar import (  # noqa: E402
+    ActiveMenusBrowseAdapter,
+    TakeoutStarBrowseAdapter,
+)
+from marketplace_discovery.gohalalfood import GoHalalFoodBrowseAdapter  # noqa: E402
 from marketplace_discovery.grubhub import GrubhubBrowseAdapter  # noqa: E402
+from marketplace_discovery.menufy import MenufyBrowseAdapter  # noqa: E402
 from marketplace_discovery.pacing import BrowsePacer  # noqa: E402
 from marketplace_discovery.slice import SliceBrowseAdapter  # noqa: E402
 from marketplace_discovery.storage import DiscoveryStorage  # noqa: E402
@@ -44,9 +52,15 @@ from resolve_proxy_env import DEFAULT_POOL, DEFAULT_SECRETS  # noqa: E402
 
 ADAPTERS = {
     "beyondmenu": BeyondMenuBrowseAdapter,
+    "chownow": ChowNowBrowseAdapter,
     "doordash": DoorDashBrowseAdapter,
+    "eatstreet": EatStreetBrowseAdapter,
+    "fivestar": ActiveMenusBrowseAdapter,
+    "gohalalfood": GoHalalFoodBrowseAdapter,
     "grubhub": GrubhubBrowseAdapter,
+    "menufy": MenufyBrowseAdapter,
     "slice": SliceBrowseAdapter,
+    "takeoutstar": TakeoutStarBrowseAdapter,
     "toast": ToastBrowseAdapter,
     "ubereats": UberEatsBrowseAdapter,
 }
@@ -93,6 +107,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pacing-scale", type=float, default=0.25, help="Multiplier on human pause durations (default 0.25)")
     p.add_argument("--seed", type=int, default=None, help="Optional RNG seed for pacing")
     p.add_argument("--no-raw-responses", action="store_true", help="Skip saving raw response body files")
+    p.add_argument(
+        "--no-enrich-addresses",
+        action="store_true",
+        help="Skip optional per-store address/coordinate enrichment (FiveStar/TakeoutStar Lightning API)",
+    )
     return p
 
 
@@ -110,7 +129,10 @@ def main(argv: list[str] | None = None) -> int:
     profile_dir = raw_dir / "camoufox-profile"
     output_prefix = f"{args.platform}-{run_slug}"
 
-    adapter = ADAPTERS[args.platform]()
+    if args.platform in ("fivestar", "takeoutstar"):
+        adapter = ADAPTERS[args.platform](enrich_addresses=not args.no_enrich_addresses)
+    else:
+        adapter = ADAPTERS[args.platform]()
     storage = DiscoveryStorage(
         raw_dir=raw_dir,
         derived_dir=args.derived_dir,

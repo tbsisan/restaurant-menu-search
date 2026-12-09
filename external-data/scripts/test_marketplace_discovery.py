@@ -1815,3 +1815,349 @@ def test_beyondmenu_adapter_loadmap_cards_and_pagination():
     assert last_pager["total"] == 135
     assert adapter.detect_interruption(search_url, "Just a moment...", "cloudflare", 403).kind == "challenge"
     assert adapter.detect_interruption(search_url, "Search Nearby | Beyond Menu", "ok", 200) is None
+
+
+def test_fivestar_and_takeoutstar_activemenus_adapter():
+    from marketplace_discovery.fivestar import (
+        ActiveMenusBrowseAdapter,
+        TakeoutStarBrowseAdapter,
+        extract_activemenus_markets,
+        match_activemenus_markets,
+    )
+
+    fs = ActiveMenusBrowseAdapter()
+    ts = TakeoutStarBrowseAdapter()
+    assert fs.should_capture_response("https://www.fivestar.express/restaurants", "document", "text/html") is True
+    assert fs.should_capture_response("https://www.takeoutstar.com/restaurants", "document", "text/html") is False
+    assert ts.should_capture_response("https://www.takeoutstar.com/restaurants", "document", "text/html") is True
+
+    dir_html = (
+        '<html><body>'
+        '<a href="https://www.fivestar.express/restaurants/Best-Restaurants-In-Dothan-Food-Delivery">AL | Dothan (45)</a>'
+        '<a href="https://www.fivestar.express/restaurants/Allen-Park-Brownstown-Southgate-Taylor-Wyandotte-Food-Delivery">'
+        'Down River Food Express (73)</a>'
+        '<a class="restaurant-card-wrapper " title="Order food from Camino Real Mexican Grill" '
+        'href="https://www.fivestar.express/order/restaurant/camino-real-mexican-grill-menu/83622">'
+        '<div class="restaurant-card-image" style="background-image: url(https://cdn.example/83622.jpg)"></div>'
+        '<p class="restaurant-card-title">Camino Real Mexican Grill</p>'
+        '<p class="restaurant-card-cuisine">Mexican, Tex-Mex</p>'
+        '<p class="restaurant-card-fee">$3.99</p>'
+        '<p class="restaurant-card-time">30-45 min</p>'
+        '</a></body></html>'
+    )
+    markets = extract_activemenus_markets(dir_html, base_url="https://www.fivestar.express")
+    assert len(markets) == 2
+    matched = match_activemenus_markets(markets, city_token="Southgate", state_token="MI")
+    assert len(matched) == 1
+    assert "Down River" in matched[0]["label"]
+
+    # Before open_surface enables card capture, `/restaurants` extracts markets only (no AL leak)
+    assert fs.parse_response("https://www.fivestar.express/restaurants", "text/html", dir_html.encode(), surface_label="homepage") == []
+    assert len(fs._markets) == 2
+
+    # Market page extracts cards cleanly
+    fs._active_market_label = "Down River Food Express (73)"
+    fs._target_state = "MI"
+    fs._capture_directory_cards = True
+    stores = fs.parse_response(
+        "https://www.fivestar.express/restaurants/Allen-Park-Brownstown-Southgate-Taylor-Wyandotte-Food-Delivery",
+        "text/html",
+        dir_html.encode(),
+        surface_label="market:down_river_food_express",
+    )
+    assert len(stores) == 1
+    st = stores[0]
+    assert st.platform == "fivestar"
+    assert st.store_id == "83622"
+    assert st.name == "Camino Real Mexican Grill"
+    assert st.store_url == "https://www.fivestar.express/order/restaurant/camino-real-mexican-grill-menu/83622"
+    assert st.cuisines == ["Mexican", "Tex-Mex"]
+    assert st.delivery_fee_amount == pytest.approx(3.99)
+    assert st.eta_str == "30-45 min"
+    assert st.raw_extra["market"] == "Down River Food Express (73)"
+
+    # Lightning API response capture & enrichment merge (addresses, coordinates, googlePlacesID)
+    lightning_url = (
+        "https://www.fivestar.express/rest_api/lightning/v1/restaurant/"
+        "83622/11/22/ABCD/12345?language=en&date=12/08/2026&time=ASAP&type=TAKEOUT"
+    )
+    assert fs.should_capture_response(lightning_url, "fetch", "application/json; charset=utf-8") is True
+    assert (
+        fs.should_capture_response(
+            "https://www.fivestar.express/rest_api/lightning/v1/restaurant/83622/menu?dlid=1",
+            "fetch",
+            "application/json",
+        )
+        is False
+    )
+    assert (
+        fs.should_capture_response(
+            "https://www.fivestar.express/rest_api/lightning/v1/restaurant/search",
+            "fetch",
+            "application/json",
+        )
+        is False
+    )
+    lightning_payload = {
+        "status": 200,
+        "entityId": 83622,
+        "sourceId": 83622,
+        "entityName": "Camino Real Mexican Grill",
+        "merchantName": "Camino Real Mexican Grill",
+        "merchantPhone": "734-281-0000",
+        "merchantWebsite": "https://caminoreal.example",
+        "googlePlacesID": "ChIJcamino123",
+        "delivery": "Y",
+        "takeout": "Y",
+        "isOpen": True,
+        "cuisines": [{"name": "Mexican"}],
+        "entityAddress": {
+            "address": "3851 Fort St",
+            "city": "Wyandotte",
+            "state": "MI",
+            "zip": "48192",
+            "geolocation": {"lat": "42.2015", "lng": "-83.1752"},
+        },
+        "entityAdditionalInfo": {"deliveryLocation": {"deliveryLocationId": 42}},
+        "menu": {"menuId": 9901},
+    }
+    enriched = fs.parse_response(
+        lightning_url,
+        "application/json",
+        json.dumps(lightning_payload).encode(),
+        surface_label="market:down_river_food_express",
+    )
+    assert len(enriched) == 1
+    merged = merge_store_records(st.to_dict(), enriched[0].to_dict())
+    assert merged["store_url"] == "https://www.fivestar.express/order/restaurant/camino-real-mexican-grill-menu/83622"
+    assert merged["street_address"] == "3851 Fort St"
+    assert merged["city"] == "Wyandotte"
+    assert merged["state"] == "MI"
+    assert merged["postal_code"] == "48192"
+    assert merged["latitude"] == pytest.approx(42.2015)
+    assert merged["longitude"] == pytest.approx(-83.1752)
+    assert merged["place_id"] == "ChIJcamino123"
+    assert merged["phone"] == "734-281-0000"
+    assert merged["raw_extra"]["market"] == "Down River Food Express (73)"
+    assert merged["raw_extra"]["enriched_via_lightning"] is True
+
+
+def test_menufy_adapter_parsing_and_geoip_guard():
+    from marketplace_discovery.menufy import MenufyBrowseAdapter
+
+    adapter = MenufyBrowseAdapter()
+    url = "https://order.menufy.com/locations"
+    assert adapter.should_capture_response(url, "fetch", "application/json; charset=utf-8") is True
+    assert adapter.should_capture_response("https://order.menufy.com/", "document", "text/html") is False
+
+    payload = {
+        "IsAccurateAddress": True,
+        "Locations": [
+            {
+                "LocationId": 53476,
+                "Name": "Thai Place",
+                "Domain": "Thaiplacemi.com",
+                "DomainUrl": "https://www.Thaiplacemi.com/order",
+                "Address": "15230 Eureka Rd",
+                "Lat": 42.1998735,
+                "Lon": -83.2083635,
+                "Distance": 1.2,
+                "AllCuisines": ["Thai", "Asian"],
+                "Carryout": 1,
+                "Delivery": 1,
+                "DeliveryFee": "$4.99",
+                "DeliveryFeeDecimal": "4.99",
+                "DeliveryMinimum": 15.0,
+                "Open": 1,
+                "GooglePlaceId": "ChIJb_RkDYI3O4gRWgtFNK2QRfE",
+                "GoogleReviewsRating": 4.0,
+                "GoogleReviewsCount": 646,
+            }
+        ],
+    }
+    # Ignored before set_location activates _location_ready
+    assert adapter.parse_response(url, "application/json", json.dumps(payload).encode(), surface_label="homepage") == []
+    adapter._location_ready = True
+    adapter._target_state = "MI"
+    stores = adapter.parse_response(url, "application/json", json.dumps(payload).encode(), surface_label="homepage")
+    assert len(stores) == 1
+    st = stores[0]
+    assert st.platform == "menufy"
+    assert st.store_id == "53476"
+    assert st.name == "Thai Place"
+    assert st.store_url == "https://www.Thaiplacemi.com/order"
+    assert st.street_address == "15230 Eureka Rd"
+    assert st.latitude == pytest.approx(42.1998735)
+    assert st.rating == pytest.approx(4.0)
+    assert st.rating_count == 646
+    assert st.raw_extra["google_place_id"] == "ChIJb_RkDYI3O4gRWgtFNK2QRfE"
+    assert adapter.should_scroll_surface(SurfaceTarget("homepage", "homepage", "Menufy", None)) is False
+
+
+def test_chownow_adapter_parsing_and_pagination():
+    from marketplace_discovery.chownow import ChowNowBrowseAdapter, _pick_best_suggestion_index
+
+    # Street-name lookalike regression: never pick "Southgate DrivePlainwell, MI, USA" over "SouthgateMI, USA"
+    assert (
+        _pick_best_suggestion_index(
+            ["Southgate DrivePlainwell, MI, USA", "SouthgateMI, USA", "Southgate, KY, USA"],
+            city_token="Southgate",
+            state_token="MI",
+        )
+        == 1
+    )
+    assert (
+        _pick_best_suggestion_index(
+            ["Southgate DrivePlainwell, MI, USA"],
+            city_token="Southgate",
+            state_token="MI",
+        )
+        is None
+    )
+
+    adapter = ChowNowBrowseAdapter()
+    url = "https://api.chownow.com/api/restaurant?pf=1&u_lat=42.21&u_lon=-83.19&limit=30"
+    assert adapter.should_capture_response(url, "fetch", "application/json") is True
+    assert adapter.should_capture_response("https://api.chownow.com/api/restaurant/facets", "fetch", "application/json") is False
+
+    payload = {
+        "total": 7,
+        "offset": 0,
+        "limit": 30,
+        "next": None,
+        "restaurants": [
+            {
+                "id": "22907",
+                "restaurant_company_id": "16133",
+                "name": "Mexican Gardens Restaurant - Southgate",
+                "phone": "7342821234",
+                "distance": 1.56,
+                "primary_cuisine": "Mexican",
+                "cuisines": [{"name": "Mexican"}, {"name": "Latin"}],
+                "is_delivery_available": True,
+                "is_pickup_available": True,
+                "address": {
+                    "street_address1": "15950 Eureka Rd",
+                    "city": "Southgate",
+                    "state": "MI",
+                    "zip": "48195",
+                    "latitude": 42.1992722,
+                    "longitude": -83.2171783,
+                },
+            }
+        ],
+    }
+    adapter._location_ready = True
+    stores = adapter.parse_response(url, "application/json", json.dumps(payload).encode(), surface_label="homepage")
+    assert len(stores) == 1
+    st = stores[0]
+    assert st.platform == "chownow"
+    assert st.store_id == "22907"
+    assert st.store_url == "https://www.chownow.com/order/16133/locations/22907"
+    assert st.city == "Southgate"
+    assert st.postal_code == "48195"
+    assert st.cuisines == ["Mexican", "Latin"]
+    assert adapter.should_scroll_surface(SurfaceTarget("homepage", "homepage", "ChowNow", None)) is False
+
+
+def test_eatstreet_adapter_parsing_and_locale_url():
+    from marketplace_discovery.eatstreet import EatStreetBrowseAdapter
+
+    adapter = EatStreetBrowseAdapter()
+    url = "https://eatstreet.com/api/v2/restaurant-cards/locales/detroit-mi"
+    assert adapter.should_capture_response(url, "xhr", "application/json;charset=utf-8") is True
+    payload = {
+        "locale": {"url": "detroit-mi", "state": "MI"},
+        "cards": [
+            {
+                "id": 89188,
+                "name": "Potbelly Sandwich Shop - Campus Martius (331)",
+                "vanityUrl": "/potbelly-sandwich-shop-campus-martius-woodward-ave",
+                "location": {"latitude": 42.331257, "longitude": -83.0474648},
+                "cuisines": ["Subs & Sandwiches", "Soup"],
+                "deliveryFee": "$2.49+",
+                "baseDeliveryFee": 2.49,
+                "minDeliveryEta": 25,
+                "maxDeliveryEta": 40,
+                "orderingAvailability": {"delivery": "OPEN_NOW", "takeout": "OPEN_NOW"},
+                "filters": ["OPEN_NOW", "OFFERS_PICKUP", "OFFERS_DELIVERY"],
+            }
+        ],
+    }
+    stores = adapter.parse_response(url, "application/json", json.dumps(payload).encode(), surface_label="homepage")
+    assert len(stores) == 1
+    st = stores[0]
+    assert st.platform == "eatstreet"
+    assert st.store_id == "89188"
+    assert st.store_url == "https://eatstreet.com/detroit-mi/restaurants/potbelly-sandwich-shop-campus-martius-woodward-ave"
+    assert st.state == "MI"
+    assert st.eta_str == "25-40 min"
+    assert st.delivery_available is True
+    assert st.pickup_available is True
+
+
+def test_gohalalfood_adapter_parsing_retail_filter_and_distance_cap():
+    from marketplace_discovery.gohalalfood import GoHalalFoodBrowseAdapter
+
+    adapter = GoHalalFoodBrowseAdapter(max_distance_miles=20.0)
+    url = "https://api.gohalalfood.com/restaurants?page=1&limit=12&state=MI&latitude=42.32&longitude=-83.17&sortOrder=asc"
+    assert adapter.should_capture_response(url, "fetch", "application/json") is True
+    assert (
+        adapter.should_capture_response(
+            "https://api.gohalalfood.com/restaurants/with-active-offers?limit=10", "fetch", "application/json"
+        )
+        is False
+    )
+
+    payload = {
+        "data": {
+            "total": 339,
+            "data": [
+                {
+                    "id": "961ad522-acb7-4fa6-b2b6-68bed19d3998",
+                    "name": "Fratelli's Eateries",
+                    "slug": "mi/dearborn/fratellis-eateries",
+                    "latitude": 42.3329531,
+                    "longitude": -83.1759328,
+                    "address_json": json.dumps({"street_address": ["5960 Schaefer Road"], "city": "Dearborn", "state": "MI", "zip_code": "48126"}),
+                    "phone": "+13134666600",
+                    "cuisine_type": "Pizza/Pasta",
+                    "order_type": "BOTH",
+                    "is_open": True,
+                    "distance": 1.19,
+                },
+                {
+                    "id": "grocery-1",
+                    "name": "Al-Barakah Halal Grocery Shop",
+                    "slug": "mi/dearborn/al-barakah",
+                    "latitude": 42.31,
+                    "longitude": -83.18,
+                    "category": "Halal Grocery Shops",
+                    "distance": 2.5,
+                },
+            ],
+        }
+    }
+    adapter._location_ready = True
+    stores = adapter.parse_response(url, "application/json", json.dumps(payload).encode(), surface_label="homepage")
+    assert len(stores) == 2
+    by_id = {s.store_id: s for s in stores}
+    frat = by_id["961ad522-acb7-4fa6-b2b6-68bed19d3998"]
+    assert frat.store_url == "https://gohalalfood.com/restaurant/mi/dearborn/fratellis-eateries/961ad522-acb7-4fa6-b2b6-68bed19d3998"
+    assert frat.street_address == "5960 Schaefer Road"
+    assert frat.city == "Dearborn"
+    assert frat.distance_miles == pytest.approx(0.74)
+    assert frat.raw_extra["distance_km"] == pytest.approx(1.19)
+    assert frat.is_restaurant is True
+    assert by_id["grocery-1"].is_restaurant is False
+    assert adapter.should_scroll_surface(SurfaceTarget("homepage", "homepage", "GHF", None)) is True
+
+    # Distance cap stops infinite scroll once all stores on page exceed max_distance_miles
+    far_payload = {
+        "data": {
+            "total": 339,
+            "data": [{"id": "far-1", "name": "Far Spot", "slug": "mi/flint/far", "distance": 35.0}],
+        }
+    }
+    adapter.parse_response(url.replace("page=1", "page=10"), "application/json", json.dumps(far_payload).encode(), surface_label="homepage")
+    assert adapter.should_scroll_surface(SurfaceTarget("homepage", "homepage", "GHF", None)) is False
