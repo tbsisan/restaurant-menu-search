@@ -1,0 +1,20 @@
+[
+  {
+    "listing_id": "0x883b4291bbc290a9:0x5fda743e06e4dd64",
+    "restaurant": "Tiffany's Pizza",
+    "address": "1119 Monroe St, Carleton, MI 48117",
+    "provider": "FoodTec Solutions",
+    "verified_on": "2026-12-07",
+    "source_url": "https://tiffanyspizza.com/order-online/",
+    "ordering_url": "https://tiffanyspizzacarleton.foodtecsolutions.com/"
+  },
+  {
+    "listing_id": "0x883b4736a01e963b:0x58d0d751afb08600",
+    "restaurant": "Tiffany's Pizza",
+    "address": "25066 Telegraph Rd, Brownstown Township, MI 48134",
+    "provider": "FoodTec Solutions",
+    "verified_on": "2026-12-07",
+    "source_url": "https://tiffanyspizza.com/order-online/",
+    "ordering_url": "https://tiffanyspizzaflatrock.foodtecsolutions.com/ordering/home"
+  }
+]
