@@ -39,6 +39,10 @@ ANCHORS = [
     {"id": "taylor", "name": "Taylor, MI", "lat": 42.2409, "lon": -83.2697, "color": "#0891b2"},
     {"id": "garden-city", "name": "Garden City, MI", "lat": 42.3256, "lon": -83.3310, "color": "#9333ea"},
     {"id": "trenton", "name": "Trenton, MI", "lat": 42.1395, "lon": -83.1783, "color": "#ca8a04"},
+    {"id": "woodhaven", "name": "Woodhaven, MI", "lat": 42.1390, "lon": -83.2418, "color": "#0d9488"},
+    {"id": "westland", "name": "Westland, MI", "lat": 42.3242, "lon": -83.4002, "color": "#6366f1"},
+    {"id": "belleville", "name": "Belleville, MI", "lat": 42.2048, "lon": -83.4852, "color": "#be185d"},
+    {"id": "wyandotte", "name": "Wyandotte, MI", "lat": 42.2142, "lon": -83.1499, "color": "#4f46e5"},
 ]
 
 
@@ -204,6 +208,25 @@ def _clean_rows(rows: list[dict[str, Any]], excluded_ids: set[str]) -> list[dict
     return [r for r in rows if str(r["store_id"]) not in excluded_ids]
 
 
+def _load_platform_union(platform: str) -> tuple[list[dict[str, Any]], int]:
+    """Load and deduplicate all non-empty `*-restaurants.jsonl` runs for a platform."""
+    rest_files = sorted(DISC_DIR.glob(f"{platform}-*-restaurants.jsonl"))
+    prefixes = [p.name[: -len("-restaurants.jsonl")] for p in rest_files]
+    excl = _non_restaurant_ids(prefixes)
+    by_id: dict[str, dict[str, Any]] = {}
+    active_runs = 0
+    for p in rest_files:
+        rows = _clean_rows(load_jsonl(p), excl)
+        if not rows:
+            continue
+        active_runs += 1
+        for r in rows:
+            sid = str(r["store_id"])
+            if sid not in by_id or (by_id[sid].get("latitude") is None and r.get("latitude") is not None):
+                by_id[sid] = r
+    return list(by_id.values()), active_runs
+
+
 def build_datasets() -> dict[str, Any]:
     # DoorDash (4 geo-anchored runs; city-pages-under50 SEO records have no lat/lon)
     dd_excl = _non_restaurant_ids(
@@ -286,19 +309,18 @@ def build_datasets() -> dict[str, Any]:
     ue_all = list({r["store_id"]: r for r in ue_sg + ue_wy + ue_fr + ue_p10 + ue_bc}.values())
 
     # Toast Local (all 7 anchors)
-    toast_prefixes = [
-        "toast-southgate-mi",
-        "toast-wayne-mi",
-        "toast-flat-rock-mi",
-        "toast-dearborn-mi",
-        "toast-garden-city-mi",
-        "toast-taylor-mi",
-        "toast-trenton-mi",
-    ]
-    to_rows: list[dict[str, Any]] = []
-    for tp in toast_prefixes:
-        to_rows.extend(load_jsonl(DISC_DIR / f"{tp}-restaurants.jsonl"))
-    to_all = list({r["store_id"]: r for r in to_rows}.values())
+    to_all, to_runs = _load_platform_union("toast")
+
+    # Newly added & saturated ordering platforms (7 platforms; takeoutstar shares identical IDs with fivestar)
+    fs_all, fs_runs = _load_platform_union("fivestar")
+    slice_all, slice_runs = _load_platform_union("slice")
+    menufy_all, menufy_runs = _load_platform_union("menufy")
+    bm_all, bm_runs = _load_platform_union("beyondmenu")
+    cn_all, cn_runs = _load_platform_union("chownow")
+    es_all, es_runs = _load_platform_union("eatstreet")
+    ghf_all, ghf_runs = _load_platform_union("gohalalfood")
+
+    all_11_rows = dd_all + ue_all + gh_all + to_all + fs_all + slice_all + menufy_all + bm_all + cn_all + es_all + ghf_all
 
     # Overture baseline
     ov_feats: list[dict[str, Any]] = []
@@ -328,6 +350,7 @@ def build_datasets() -> dict[str, Any]:
     dd_gaps = compute_uncovered_overture(ov_us_feats, dd_all, source_label="Overture MI gap (no DoorDash <=0.15mi)")
     ue_gaps = compute_uncovered_overture(ov_us_feats, ue_all, source_label="Overture MI gap (no Uber Eats <=0.15mi)")
     gh_gaps = compute_uncovered_overture(ov_us_feats, gh_all, source_label="Overture MI gap (no Grubhub <=0.15mi)")
+    any_gaps = compute_uncovered_overture(ov_us_feats, all_11_rows, source_label="Overture MI gap (none of 11 platforms <=0.15mi)")
 
     layers = {
         "dd_sg": {"label": "DoorDash — Southgate", "color": "#2563eb", "defaultOn": True, "features": to_point_features(dd_sg, source_label="DoorDash (Southgate)")},
@@ -344,8 +367,16 @@ def build_datasets() -> dict[str, Any]:
         "gh_fr_new": {"label": "Grubhub — Flat Rock (new)", "color": "#f59e0b", "defaultOn": False, "features": to_point_features(gh_fr_new, source_label="Grubhub (Flat Rock new)")},
         "gh_db_new": {"label": "Grubhub — Dearborn (new)", "color": "#e879f9", "defaultOn": False, "features": to_point_features(gh_db_new, source_label="Grubhub (Dearborn new)")},
         "gh_extra_new": {"label": "Grubhub — Taylor + GC + SEO (new)", "color": "#a855f7", "defaultOn": False, "features": to_point_features(gh_extra_new, source_label="Grubhub (Taylor/Garden City/SEO new)")},
-        "toast_all": {"label": "Toast Local — 7-anchor union", "color": "#d97706", "defaultOn": False, "features": to_point_features(to_all, source_label="Toast Local (7 anchors)")},
+        "toast_all": {"label": f"Toast Local — {to_runs}-anchor union", "color": "#d97706", "defaultOn": False, "features": to_point_features(to_all, source_label=f"Toast Local ({to_runs} anchors)")},
+        "fs_all": {"label": f"FiveStar / ActiveMenus ({fs_runs} market)", "color": "#ef4444", "defaultOn": False, "features": to_point_features(fs_all, source_label="FiveStar Express (ActiveMenus)")},
+        "slice_all": {"label": f"Slice — {slice_runs}-anchor union", "color": "#e11d48", "defaultOn": False, "features": to_point_features(slice_all, source_label=f"Slice ({slice_runs} anchors)")},
+        "menufy_all": {"label": f"Menufy — {menufy_runs}-anchor union", "color": "#14b8a6", "defaultOn": False, "features": to_point_features(menufy_all, source_label=f"Menufy ({menufy_runs} anchors)")},
+        "bm_all": {"label": f"BeyondMenu — {bm_runs}-anchor union", "color": "#8b5cf6", "defaultOn": False, "features": to_point_features(bm_all, source_label=f"BeyondMenu ({bm_runs} anchors)")},
+        "cn_all": {"label": f"ChowNow — {cn_runs}-anchor union", "color": "#0ea5e9", "defaultOn": False, "features": to_point_features(cn_all, source_label=f"ChowNow ({cn_runs} anchors)")},
+        "es_all": {"label": f"EatStreet — Detroit locale ({es_runs})", "color": "#84cc16", "defaultOn": False, "features": to_point_features(es_all, source_label="EatStreet (Detroit locale)")},
+        "ghf_all": {"label": f"Go Halal Food — nearby ({ghf_runs})", "color": "#059669", "defaultOn": False, "features": to_point_features(ghf_all, source_label="Go Halal Food")},
         "ov_all": {"label": "Overture baseline (bbox)", "color": "#475569", "defaultOn": False, "features": ov_feats},
+        "any_gaps": {"label": "Gap: Overture w/o ANY (11 plat)", "color": "#9f1239", "defaultOn": False, "features": any_gaps},
         "dd_gaps": {"label": "Gap: Overture w/o DoorDash", "color": "#e11d48", "defaultOn": False, "features": dd_gaps},
         "ue_gaps": {"label": "Gap: Overture w/o Uber Eats", "color": "#f43f5e", "defaultOn": False, "features": ue_gaps},
         "gh_gaps": {"label": "Gap: Overture w/o Grubhub", "color": "#be123c", "defaultOn": False, "features": gh_gaps},
@@ -365,7 +396,7 @@ HTML_TEMPLATE = r"""<!doctype html>
     html, body, #map { margin: 0; padding: 0; width: 100%; height: 100%; font-family: Inter, system-ui, -apple-system, sans-serif; }
     #panel {
       position: absolute; top: 12px; left: 12px; z-index: 10;
-      width: 315px; max-height: calc(100vh - 24px); overflow-y: auto;
+      width: 340px; max-height: calc(100vh - 24px); overflow-y: auto;
       background: rgba(255,255,255,0.95); backdrop-filter: blur(8px);
       border: 1px solid #cbd5e1; border-radius: 12px;
       box-shadow: 0 10px 30px rgba(15,23,42,0.14);
@@ -415,7 +446,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       </div>
       <label class="row"><input type="checkbox" id="tog-bbox" checked /> <span>Downriver Bounding Box</span></label>
       <label class="row"><input type="checkbox" id="tog-munis" checked /> <span>Wayne County Cities/Townships</span></label>
-      <label class="row"><input type="checkbox" id="tog-anchors" checked /> <span>Scrape Anchors (SG / Wayne / Flat Rock)</span></label>
+      <label class="row"><input type="checkbox" id="tog-anchors" checked /> <span>Scrape Anchors (11 Downriver cities)</span></label>
     </div>
 
     <div class="sec">
@@ -685,9 +716,12 @@ HTML_TEMPLATE = r"""<!doctype html>
       if (src) src.setData(buildTestPinGeoJSON());
       document.getElementById('btn-clear-pin').style.display = 'inline-block';
 
+      const anyGaps = payload.layers.any_gaps.features;
       const ddGaps = payload.layers.dd_gaps.features;
       const ueGaps = payload.layers.ue_gaps.features;
       const ghGaps = payload.layers.gh_gaps.features;
+      const any8 = anyGaps.filter(f => haversineMi(e.lngLat.lat, e.lngLat.lng, f.geometry.coordinates[1], f.geometry.coordinates[0]) <= 8).length;
+      const any10 = anyGaps.filter(f => haversineMi(e.lngLat.lat, e.lngLat.lng, f.geometry.coordinates[1], f.geometry.coordinates[0]) <= 10).length;
       const dd8 = ddGaps.filter(f => haversineMi(e.lngLat.lat, e.lngLat.lng, f.geometry.coordinates[1], f.geometry.coordinates[0]) <= 8).length;
       const dd10 = ddGaps.filter(f => haversineMi(e.lngLat.lat, e.lngLat.lng, f.geometry.coordinates[1], f.geometry.coordinates[0]) <= 10).length;
       const ue8 = ueGaps.filter(f => haversineMi(e.lngLat.lat, e.lngLat.lng, f.geometry.coordinates[1], f.geometry.coordinates[0]) <= 8).length;
@@ -699,6 +733,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       box.style.display = 'block';
       box.innerHTML =
         `<strong>Test pin:</strong> ${e.lngLat.lat.toFixed(4)}, ${e.lngLat.lng.toFixed(4)} (rings: 6 / 8 / 10 mi)<br/>` +
+        `Uncovered Overture gaps (none of 11 plat): <strong>${any8}</strong> (≤8 mi) · <strong>${any10}</strong> (≤10 mi)<br/>` +
         `Uncovered DoorDash Overture gaps inside: <strong>${dd8}</strong> (≤8 mi) · <strong>${dd10}</strong> (≤10 mi)<br/>` +
         `Uncovered Uber Eats Overture gaps inside: <strong>${ue8}</strong> (≤8 mi) · <strong>${ue10}</strong> (≤10 mi)<br/>` +
         `Uncovered Grubhub Overture gaps inside: <strong>${gh8}</strong> (≤8 mi) · <strong>${gh10}</strong> (≤10 mi)`;
