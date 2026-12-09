@@ -98,6 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=ROOT / "external-data" / "derived-untracked" / "marketplace-discovery",
     )
     p.add_argument("--resume", action="store_true", help="Resume from existing checkpoint in run folder")
+    p.add_argument(
+        "--profile-dir",
+        type=Path,
+        default=None,
+        help="Optional existing warmed Camoufox profile directory (defaults to <raw_dir>/camoufox-profile)",
+    )
     p.add_argument("--locale", default="en-US", help="Browser locale (default en-US so DoorDash stays in English)")
     p.add_argument("--headful", action="store_true", help="Run a visible headed browser (X11)")
     p.add_argument("--max-surfaces", type=int, default=None, help="Optional cap on surfaces processed this run")
@@ -111,6 +117,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-enrich-addresses",
         action="store_true",
         help="Skip optional per-store address/coordinate enrichment (FiveStar/TakeoutStar Lightning API)",
+    )
+    p.add_argument(
+        "--doordash-cuisines",
+        action="append",
+        nargs="+",
+        default=None,
+        help=(
+            'One or more DoorDash cuisine selectors (evaluated in order, deduplicated; repeatable or comma/space-separated): '
+            '"on-page" (default, live /home chips), "all" (live + all 35 observed chips), '
+            '"top:N" (top N cuisines by observed card count), "bottom:N" (bottom N, rarest first), '
+            'or explicit cuisine names. Example: --doordash-cuisines on-page top:10'
+        ),
+    )
+    p.add_argument(
+        "--doordash-cuisines-only",
+        action="store_true",
+        help="On DoorDash, skip homepage scrolling and See All carousels and visit only the selected cuisine surfaces",
     )
     return p
 
@@ -126,11 +149,21 @@ def main(argv: list[str] | None = None) -> int:
 
     run_slug = args.run_slug or slugify(args.address)
     raw_dir = args.raw_root / args.platform / run_slug
-    profile_dir = raw_dir / "camoufox-profile"
+    profile_dir = args.profile_dir.resolve() if args.profile_dir else (raw_dir / "camoufox-profile")
     output_prefix = f"{args.platform}-{run_slug}"
 
     if args.platform in ("fivestar", "takeoutstar"):
         adapter = ADAPTERS[args.platform](enrich_addresses=not args.no_enrich_addresses)
+    elif args.platform == "doordash":
+        dd_cuisines = (
+            [tok for group in args.doordash_cuisines for tok in group]
+            if args.doordash_cuisines
+            else ["on-page"]
+        )
+        adapter = ADAPTERS[args.platform](
+            cuisine_spec=dd_cuisines,
+            cuisines_only=args.doordash_cuisines_only,
+        )
     else:
         adapter = ADAPTERS[args.platform]()
     storage = DiscoveryStorage(

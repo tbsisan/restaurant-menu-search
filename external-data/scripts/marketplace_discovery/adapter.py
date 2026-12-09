@@ -20,6 +20,7 @@ class MarketplaceAdapter(ABC):
 
     platform_name: str = ""
     home_url: str = ""
+    supports_tab_recycle: bool = False
 
     @abstractmethod
     def should_capture_response(self, url: str, resource_type: str, content_type: str) -> bool:

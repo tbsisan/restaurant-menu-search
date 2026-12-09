@@ -9,9 +9,10 @@ import asyncio
 import base64
 import json
 import re
+from collections.abc import Sequence
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 from .adapter import MarketplaceAdapter
 from .models import DiscoveredStore, PageInterruption, SurfaceTarget, utc_now_iso
@@ -623,13 +624,125 @@ def is_non_restaurant_carousel_title(title: str) -> bool:
     return any(kw in low for kw in NON_RESTAURANT_CAROUSEL_KEYWORDS)
 
 
+# Observed DoorDash top-bar cuisine chips ranked from highest to lowest average cards returned
+# across 6 completed Downriver anchors (Southgate, Wayne, Flat Rock, Dearborn, Taylor, Garden City).
+DOORDASH_CUISINES_BY_COUNT: tuple[str, ...] = (
+    "Chicken",
+    "Sandwiches",
+    "Burgers",
+    "Steak",
+    "Coffee",
+    "Salad",
+    "Fast Food",
+    "Italian",
+    "American",
+    "Soup",
+    "Comfort Food",
+    "Desserts",
+    "Middle Eastern",
+    "Breakfast",
+    "Mexican",
+    "Healthy",
+    "Seafood",
+    "Halal",
+    "Greek",
+    "Pizza",
+    "Smoothie",
+    "Pho",
+    "Asian",
+    "Ramen",
+    "Chinese",
+    "Bakery",
+    "European",
+    "Sushi",
+    "Drinks",
+    "Thai",
+    "Spanish",
+    "Japanese",
+    "Indian",
+    "Korean",
+    "Snacks",
+)
+
+
+def parse_doordash_cuisine_spec(
+    spec: str | Sequence[str] | None,
+) -> list[tuple[str, int | str | None]]:
+    """Parse one or more `--doordash-cuisines` selectors into an ordered directive list.
+
+    Accepts a single string (optionally comma-separated) or a sequence of strings so callers
+    can combine multiple selectors (evaluated in order and deduplicated), e.g.:
+      - `"on-page"` (default): visit only the live top-bar chips rendered on `/home`.
+      - `"all"` / `"all-chips"`: live `/home` chips plus any missing chips from DOORDASH_CUISINES_BY_COUNT.
+      - `"top:N"` / `"top-N"`: visit the top N cuisines by observed DoorDash card count.
+      - `"bottom:N"` / `"bottom-N"`: visit the bottom N cuisines by count (rarest/smallest first).
+      - explicit cuisine names (e.g. `"Italian"`, `"Middle Eastern"`).
+      - combinations like `["on-page", "top:10"]`, `"on-page,top:10"`, or `["top:10", "bottom:5"]`.
+    """
+    if spec is None:
+        return [("on-page", None)]
+    raw_items = [spec] if isinstance(spec, str) else list(spec)
+    tokens: list[str] = []
+    for item in raw_items:
+        for part in str(item).split(","):
+            cleaned = part.strip()
+            if cleaned:
+                tokens.append(cleaned)
+    if not tokens:
+        return [("on-page", None)]
+
+    directives: list[tuple[str, int | str | None]] = []
+    for raw in tokens:
+        low = raw.lower()
+        if low in ("on-page", "on_page", "onpage", "default"):
+            directives.append(("on-page", None))
+            continue
+        if low in ("all", "all-chips", "all_chips"):
+            directives.append(("all", None))
+            continue
+        m_top = re.match(r"^top[:\-_ ]?(\d+)$", low)
+        if m_top:
+            n = int(m_top.group(1))
+            if n <= 0:
+                raise ValueError(f"DoorDash top-N cuisine count must be >= 1, got {raw!r}")
+            directives.append(("top", n))
+            continue
+        m_bot = re.match(r"^bottom[:\-_ ]?(\d+)$", low)
+        if m_bot:
+            n = int(m_bot.group(1))
+            if n <= 0:
+                raise ValueError(f"DoorDash bottom-N cuisine count must be >= 1, got {raw!r}")
+            directives.append(("bottom", n))
+            continue
+        if low.startswith(("top:", "top-", "bottom:", "bottom-")) or low in ("top", "bottom"):
+            raise ValueError(
+                f"Invalid DoorDash cuisine spec {raw!r}; expected 'on-page', 'all', 'top:N', 'bottom:N', or cuisine names"
+            )
+        directives.append(("custom", raw))
+    return directives
+
+
 class DoorDashBrowseAdapter(MarketplaceAdapter):
     """DoorDash implementation of MarketplaceAdapter."""
 
     platform_name = "doordash"
     home_url = "https://www.doordash.com/"
+    supports_tab_recycle = True
+
+    def __init__(
+        self,
+        *,
+        cuisine_spec: str | Sequence[str] | None = "on-page",
+        cuisines_only: bool = False,
+    ) -> None:
+        self.cuisine_directives = parse_doordash_cuisine_spec(cuisine_spec)
+        self.cuisine_spec = cuisine_spec
+        self.cuisines_only = bool(cuisines_only)
+        self._accept_responses: bool = True
 
     def should_capture_response(self, url: str, resource_type: str, content_type: str) -> bool:
+        if not self._accept_responses:
+            return False
         low_url = url.lower()
         if "www.doordash.com" not in low_url:
             return False
@@ -680,6 +793,8 @@ class DoorDashBrowseAdapter(MarketplaceAdapter):
         *,
         surface_label: str,
     ) -> list[DiscoveredStore]:
+        if not self._accept_responses:
+            return []
         ct = (content_type or "").lower()
         text = body_bytes.decode("utf-8", errors="replace")
         if "text/x-component" in ct:
@@ -817,30 +932,57 @@ class DoorDashBrowseAdapter(MarketplaceAdapter):
 
         return dismissed
 
+    @staticmethod
+    def _extract_state_token(address: str) -> str | None:
+        parts = [p.strip() for p in (address or "").split(",") if p.strip()]
+        for part in parts[1:]:
+            m = re.match(r"^([A-Za-z]{2})\b", part)
+            if m and m.group(1).upper() not in ("US", "UK", "CA"):
+                return m.group(1).upper()
+            if m and m.group(1).upper() == "CA":
+                # Keep California if followed by zip or USA, not standalone Canada
+                if re.search(r"\b\d{5}\b", part) or any("usa" in p.lower() for p in parts[1:]):
+                    return "CA"
+        return None
+
     async def set_location(
         self, page: Any, address: str, engine: "MarketplaceBrowseEngine"
     ) -> dict[str, Any]:
-        """Enter the delivery address on DoorDash landing or home page."""
+        """Enter the delivery address on DoorDash landing or home page (fail-closed state check)."""
+        first_token = address.split(",")[0].strip()
+        state_token = self._extract_state_token(address)
+        # Do not ingest stale-location homepage cards if reusing a profile saved to another city/state.
+        self._accept_responses = False
+
         await page.goto(self.home_url, wait_until="domcontentloaded", timeout=60000)
         await engine.pacer.sleep_seconds(max(3.5, engine.pacer.sample_nav_settle()), context="nav_settle")
         await engine.check_interruption(page)
         await self.dismiss_known_blockers(page, engine)
 
-        # If redirected straight to /home with an existing address, open the address picker.
-        if "/home" in page.url:
+        # If redirected straight to /home with an existing address, check BOTH address & state before reusing.
+        started_on_home = "/home" in page.url
+        if started_on_home:
             addr_btn = page.locator(
                 'button[data-testid="addressTextButton"], button[aria-label*="address" i], button[data-testid*="Address"]'
             ).first
             if await addr_btn.is_visible():
                 current_txt = (await addr_btn.inner_text()).strip()
-                first_part = address.split(",")[0].strip().lower()
-                if first_part and first_part in current_txt.lower():
-                    return {"address": address, "matched_existing": current_txt, "url": page.url}
+                first_ok = bool(first_token) and first_token.lower() in current_txt.lower()
+                state_ok = (not state_token) or bool(re.search(rf"\b{re.escape(state_token)}\b", current_txt, re.I))
+                prev_verified = str((engine.storage.state.get("location_result") or {}).get("verified_header") or "")
+                already_verified = bool(first_token) and first_token.lower() in prev_verified.lower()
+                if first_ok and (state_ok or already_verified):
+                    self._accept_responses = True
+                    await page.goto(page.url, wait_until="domcontentloaded", timeout=60000)
+                    await engine.pacer.sleep_seconds(engine.pacer.sample_nav_settle(), context="home_hydrate")
+                    await engine.drain_responses()
+                    return {"address": address, "matched_existing": current_txt, "verified_header": current_txt, "url": page.url}
                 await engine.human_click_locator(page, addr_btn)
-                await engine.pacer.sleep_seconds(1.2, context="address_modal_open")
+                await engine.pacer.sleep_seconds(1.4, context="address_modal_open")
 
         # Find the delivery address input
         input_selectors = (
+            'input[data-testid="AddressAutocompleteField"]',
             "#HomeAddressAutocomplete",
             'input[placeholder*="delivery address" i]',
             'input[placeholder*="your address" i]',
@@ -866,59 +1008,102 @@ class DoorDashBrowseAdapter(MarketplaceAdapter):
             await self.dismiss_known_blockers(page, engine)
             await engine.human_type_locator(page, addr_input, address)
             typed_val = (await addr_input.input_value()).strip()
-            if address.split(",")[0].strip().lower() in typed_val.lower():
+            if first_token.lower() in typed_val.lower():
                 break
             await engine.pacer.sleep_seconds(0.8, context="address_retry_focus")
 
-        await engine.pacer.sleep_seconds(2.5, context="autocomplete_wait")
+        await engine.pacer.sleep_seconds(2.8, context="autocomplete_wait")
 
-        # Click the first matching autocomplete suggestion (DoorDash renders submit buttons)
-        first_token = address.split(",")[0].strip()
-        option_selectors = (
-            f'button[type="submit"]:has-text("{first_token}")',
-            f'[data-testid="AddressAutocompleteSuggestion"]:has-text("{first_token}")',
-            f'[role="option"]:has-text("{first_token}")',
-            f'[role="listbox"] button:has-text("{first_token}")',
-            f'[role="listbox"] li:has-text("{first_token}")',
-            '[data-testid="AddressAutocompleteSuggestion"]',
-            '[role="option"]',
+        # Prefer autocomplete suggestions matching BOTH first_token AND state_token (fail-closed against wrong states).
+        option_selectors: list[str] = []
+        if state_token:
+            option_selectors.extend(
+                [
+                    f'[data-testid^="AddressAutocompleteSuggestion-"]:has-text("{first_token}"):has-text("{state_token}")',
+                    f'[data-testid="AddressAutocompleteSuggestion"]:has-text("{first_token}"):has-text("{state_token}")',
+                    f'button[type="submit"]:has-text("{first_token}"):has-text("{state_token}")',
+                    f'[role="option"]:has-text("{first_token}"):has-text("{state_token}")',
+                    f'[role="listbox"] button:has-text("{first_token}"):has-text("{state_token}")',
+                    f'[role="listbox"] li:has-text("{first_token}"):has-text("{state_token}")',
+                    f'[data-testid^="AddressAutocompleteSuggestion-"]:has-text("{state_token}")',
+                    f'[data-testid="AddressAutocompleteSuggestion"]:has-text("{state_token}")',
+                    f'[role="option"]:has-text("{state_token}")',
+                ]
+            )
+        option_selectors.extend(
+            [
+                f'[data-testid^="AddressAutocompleteSuggestion-"]:has-text("{first_token}")',
+                f'[data-testid="AddressAutocompleteSuggestion"]:has-text("{first_token}")',
+                f'button[type="submit"]:has-text("{first_token}")',
+                f'[role="option"]:has-text("{first_token}")',
+                f'[role="listbox"] button:has-text("{first_token}")',
+                f'[role="listbox"] li:has-text("{first_token}")',
+                '[data-testid^="AddressAutocompleteSuggestion-"]',
+                '[data-testid="AddressAutocompleteSuggestion"]',
+                '[role="option"]',
+            ]
         )
         clicked_option = None
+        selected_loc = None
         for sel in option_selectors:
-            opt = page.locator(sel).first
+            loc = page.locator(sel)
             try:
-                await opt.wait_for(state="visible", timeout=3500)
-                clicked_option = (await opt.inner_text()).strip().replace("\n", ", ")
-                await engine.human_click_locator(page, opt)
-                break
+                cnt = await loc.count()
             except Exception:
                 continue
+            for idx in range(min(cnt, 8)):
+                opt = loc.nth(idx)
+                try:
+                    if not await opt.is_visible():
+                        continue
+                    txt = (await opt.inner_text(timeout=1500)).strip().replace("\n", ", ")
+                    if not txt:
+                        continue
+                    if state_token and not re.search(rf"\b{re.escape(state_token)}\b", txt, re.I):
+                        continue
+                    clicked_option = txt
+                    selected_loc = opt
+                    break
+                except Exception:
+                    continue
+            if selected_loc is not None:
+                break
 
-        if clicked_option is None:
-            await page.keyboard.press("ArrowDown")
-            await engine.pacer.sleep_seconds(0.4, context="address_key")
-            await page.keyboard.press("Enter")
-            clicked_option = "(keyboard_enter)"
+        if selected_loc is None:
+            raise RuntimeError(
+                f"DoorDash autocomplete had no suggestion matching {address!r} (state={state_token!r}) on {page.url}"
+            )
 
+        # If starting on landing page, clicking the suggestion may navigate directly to /home.
+        # If starting inside the /home overlay, keep capture gated until Save commits the new address.
+        if not started_on_home:
+            self._accept_responses = True
+        await engine.human_click_locator(page, selected_loc)
         await engine.pacer.sleep_seconds(1.8, context="address_select_settle")
 
-        # If a Find Restaurants / Save button is still needed, click it.
+        # Click Save / Find Restaurants if the /home address overlay or landing submit button is still present.
+        clicked_submit = False
         for submit_sel in (
+            'button[data-testid="AddressSaveButton"]',
+            '[data-testid="overlay-content"] button:has-text("Save")',
             'button[aria-label="Find Restaurants"]',
             'button[data-testid="AddressAutocompleteSubmitButton"]',
             'button[aria-label*="Save" i]',
             'button:has-text("Save")',
             'button:has-text("Find Restaurants")',
         ):
-            if "/home" in page.url and not await page.locator('div[role="dialog"]').first.is_visible():
-                break
             btn = page.locator(submit_sel).first
             try:
                 if await btn.is_visible():
+                    self._accept_responses = True
                     await engine.human_click_locator(page, btn)
+                    clicked_submit = True
+                    await engine.pacer.sleep_seconds(2.5, context="address_save_settle")
                     break
             except Exception:
                 continue
+
+        self._accept_responses = True
 
         # Wait up to 25s for /home to finish loading
         for _ in range(25):
@@ -928,14 +1113,43 @@ class DoorDashBrowseAdapter(MarketplaceAdapter):
         await engine.pacer.sleep_seconds(engine.pacer.sample_nav_settle(), context="home_hydrate")
         await engine.check_interruption(page)
         await self.dismiss_known_blockers(page, engine)
-        await engine.drain_responses()
 
         if "/home" not in page.url:
             raise RuntimeError(f"Failed to reach DoorDash /home after setting address; url={page.url}")
 
+        # Verify the active header address button updated to our target street/city (fail-closed).
+        verified_header = None
+        addr_btn_after = page.locator('button[data-testid="addressTextButton"]').first
+        for _ in range(10):
+            try:
+                if await addr_btn_after.is_visible():
+                    verified_header = (await addr_btn_after.inner_text()).strip()
+                    if first_token and first_token.lower() in verified_header.lower():
+                        break
+            except Exception:
+                pass
+            await asyncio.sleep(0.8)
+
+        if verified_header and first_token and first_token.lower() not in verified_header.lower():
+            raise RuntimeError(
+                f"DoorDash /home address header did not update to {first_token!r} "
+                f"(got {verified_header!r}, clicked_submit={clicked_submit})"
+            )
+
+        # If we updated the address from an already-loaded /home page, reload /home cleanly
+        # so the SSR Flight payload and homepage feed reflect the newly saved Michigan address.
+        if started_on_home:
+            await page.goto(f"{DOORDASH_BASE}/home", wait_until="domcontentloaded", timeout=60000)
+            await engine.pacer.sleep_seconds(engine.pacer.sample_nav_settle(), context="home_reload_hydrate")
+            await engine.check_interruption(page)
+            await self.dismiss_known_blockers(page, engine)
+
+        await engine.drain_responses()
+
         return {
             "address": address,
             "selected_suggestion": clicked_option,
+            "verified_header": verified_header,
             "url": page.url,
         }
 
@@ -974,69 +1188,82 @@ class DoorDashBrowseAdapter(MarketplaceAdapter):
             }"""
         )
 
-        targets: list[SurfaceTarget] = [
-            SurfaceTarget(
-                surface_id="homepage",
-                kind="homepage",
-                label="Homepage feed",
-                url=raw.get("url") or f"{DOORDASH_BASE}/home",
-                href="/home",
-            )
-        ]
-        seen_ids: set[str] = {"homepage"}
+        targets: list[SurfaceTarget] = []
+        seen_ids: set[str] = set()
 
-        # Add "See All" carousel links
-        for item in raw.get("seeAll") or []:
-            href = (item.get("href") or "").strip()
-            aria = (item.get("aria") or "").strip()
-            if not href:
-                continue
-            label = aria[len("See All ") :].strip() if aria.lower().startswith("see all ") else (aria or href[:40])
-            slug = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_") or "carousel"
-            sid = f"see_all:{slug}"
-            if sid in seen_ids:
-                continue
-            seen_ids.add(sid)
-
-            full_url = urljoin(DOORDASH_BASE, href)
-            skip_reason: str | None = None
-            if href.startswith(("/vertical/feed", "/tabs/grocery", "/tabs/retail", "/courier")):
-                skip_reason = "non_restaurant_vertical_link"
-            elif is_non_restaurant_carousel_title(label):
-                skip_reason = "non_restaurant_carousel"
-
+        if not self.cuisines_only:
             targets.append(
                 SurfaceTarget(
-                    surface_id=sid,
-                    kind="see_all",
-                    label=f"See All: {label}",
-                    url=full_url,
-                    aria_label=aria or None,
-                    href=href,
-                    status="skipped" if skip_reason else "pending",
-                    skip_reason=skip_reason,
+                    surface_id="homepage",
+                    kind="homepage",
+                    label="Homepage feed",
+                    url=raw.get("url") or f"{DOORDASH_BASE}/home",
+                    href="/home",
                 )
             )
+            seen_ids.add("homepage")
 
-        # Add top-bar buttons (Meal Box, Fast Food, Deals, Mexican, Pizza, etc.)
+            # Add "See All" carousel links
+            for item in raw.get("seeAll") or []:
+                href = (item.get("href") or "").strip()
+                aria = (item.get("aria") or "").strip()
+                if not href:
+                    continue
+                label = aria[len("See All ") :].strip() if aria.lower().startswith("see all ") else (aria or href[:40])
+                slug = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_") or "carousel"
+                sid = f"see_all:{slug}"
+                if sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+
+                full_url = urljoin(DOORDASH_BASE, href)
+                skip_reason: str | None = None
+                if href.startswith(("/vertical/feed", "/tabs/grocery", "/tabs/retail", "/courier")):
+                    skip_reason = "non_restaurant_vertical_link"
+                elif is_non_restaurant_carousel_title(label):
+                    skip_reason = "non_restaurant_carousel"
+
+                targets.append(
+                    SurfaceTarget(
+                        surface_id=sid,
+                        kind="see_all",
+                        label=f"See All: {label}",
+                        url=full_url,
+                        aria_label=aria or None,
+                        href=href,
+                        status="skipped" if skip_reason else "pending",
+                        skip_reason=skip_reason,
+                    )
+                )
+
+        # Index live on-page top-bar chips so selected modes reuse native /home hrefs when present.
+        live_top_bar: list[tuple[str, str]] = []
+        live_by_slug: dict[str, tuple[str, str]] = {}
         for item in raw.get("topBar") or []:
             text = (item.get("text") or "").strip()
             href = (item.get("href") or "").strip()
             if not text or not href:
                 continue
             slug = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_") or "topbar"
+            if slug not in live_by_slug:
+                live_top_bar.append((text, href))
+                live_by_slug[slug] = (text, href)
+
+        def _append_cuisine_target(text: str, href: str | None) -> None:
+            slug = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_") or "topbar"
             sid = f"top_bar:{slug}"
             if sid in seen_ids:
-                continue
+                return
             seen_ids.add(sid)
-
-            full_url = urljoin(DOORDASH_BASE, href)
+            if href:
+                full_url = urljoin(DOORDASH_BASE, href)
+            else:
+                full_url = f"{DOORDASH_BASE}/search/store/{quote(text, safe='')}?suggestion_type=cuisine"
             skip_reason = None
-            if href.startswith(("/courier", "/tabs/grocery", "/tabs/retail", "/vertical/feed")):
+            if href and href.startswith(("/courier", "/tabs/grocery", "/tabs/retail", "/vertical/feed")):
                 skip_reason = "non_restaurant_top_bar_link"
             elif is_non_restaurant_carousel_title(text):
                 skip_reason = "non_restaurant_top_bar_label"
-
             targets.append(
                 SurfaceTarget(
                     surface_id=sid,
@@ -1049,6 +1276,33 @@ class DoorDashBrowseAdapter(MarketplaceAdapter):
                     skip_reason=skip_reason,
                 )
             )
+
+        def _append_named_cuisine(cuisine: str) -> None:
+            slug = re.sub(r"[^a-z0-9]+", "_", cuisine.lower()).strip("_")
+            if slug in live_by_slug:
+                _append_cuisine_target(*live_by_slug[slug])
+            else:
+                _append_cuisine_target(cuisine, None)
+
+        for mode, arg in self.cuisine_directives:
+            if mode == "on-page":
+                for text, href in live_top_bar:
+                    _append_cuisine_target(text, href)
+            elif mode == "all":
+                for text, href in live_top_bar:
+                    _append_cuisine_target(text, href)
+                for cuisine in DOORDASH_CUISINES_BY_COUNT:
+                    _append_named_cuisine(cuisine)
+            elif mode == "top":
+                n = int(arg) if arg is not None else len(DOORDASH_CUISINES_BY_COUNT)
+                for cuisine in DOORDASH_CUISINES_BY_COUNT[:n]:
+                    _append_named_cuisine(cuisine)
+            elif mode == "bottom":
+                n = int(arg) if arg is not None else len(DOORDASH_CUISINES_BY_COUNT)
+                for cuisine in reversed(DOORDASH_CUISINES_BY_COUNT[-n:]):
+                    _append_named_cuisine(cuisine)
+            elif mode == "custom" and isinstance(arg, str):
+                _append_named_cuisine(arg)
 
         return targets
 
@@ -1086,6 +1340,13 @@ class DoorDashBrowseAdapter(MarketplaceAdapter):
         if target.kind == "homepage":
             if "/home" not in page.url:
                 await self.return_home(page, engine)
+            return True
+
+        # For off-page supplementary cuisines (no live /home chip href), navigate directly cleanly.
+        if target.kind == "top_bar" and not target.href:
+            engine._current_surface_label = target.surface_id
+            await page.goto(target.url, wait_until="domcontentloaded", timeout=60000)
+            await engine.pacer.sleep_seconds(engine.pacer.sample_nav_settle(), context="nav_settle")
             return True
 
         # Ensure we start on /home so clicking feels like real user browsing

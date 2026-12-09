@@ -2161,3 +2161,197 @@ def test_gohalalfood_adapter_parsing_retail_filter_and_distance_cap():
     }
     adapter.parse_response(url.replace("page=1", "page=10"), "application/json", json.dumps(far_payload).encode(), surface_label="homepage")
     assert adapter.should_scroll_surface(SurfaceTarget("homepage", "homepage", "GHF", None)) is False
+
+
+def test_doordash_state_token_extraction_and_response_gate():
+    assert DoorDashBrowseAdapter._extract_state_token("6000 Middlebelt Rd, Garden City, MI 48135") == "MI"
+    assert DoorDashBrowseAdapter._extract_state_token("23555 Goddard Rd, Taylor, MI 48180") == "MI"
+    assert DoorDashBrowseAdapter._extract_state_token("Garden City, MI, USA") == "MI"
+    assert DoorDashBrowseAdapter._extract_state_token("123 Main St, San Jose, CA 95112") == "CA"
+    assert DoorDashBrowseAdapter._extract_state_token("123 Main St, Toronto, CA") is None
+
+    adapter = DoorDashBrowseAdapter()
+    adapter._accept_responses = False
+    assert (
+        adapter.should_capture_response(
+            "https://www.doordash.com/unified-gateway/cx/v3/feed/homepage?cursor=abc",
+            "fetch",
+            "application/json",
+        )
+        is False
+    )
+    adapter._accept_responses = True
+    assert (
+        adapter.should_capture_response(
+            "https://www.doordash.com/unified-gateway/cx/v3/feed/homepage?cursor=abc",
+            "fetch",
+            "application/json",
+        )
+        is True
+    )
+
+
+def test_engine_scroll_performance_defaults_and_non_reflow_interruption_check(tmp_path):
+    from marketplace_discovery.engine import MarketplaceBrowseEngine
+
+    dd = DoorDashBrowseAdapter()
+    ue = UberEatsBrowseAdapter()
+    gh = GrubhubBrowseAdapter()
+    assert dd.supports_tab_recycle is True
+    assert ue.supports_tab_recycle is True
+    assert gh.supports_tab_recycle is False
+
+    storage = DiscoveryStorage(
+        raw_dir=tmp_path / "raw",
+        derived_dir=tmp_path / "derived",
+        output_prefix="test-dd",
+        platform="doordash",
+        address="Taylor, MI",
+        route_id="webshare-static-02",
+    )
+    engine = MarketplaceBrowseEngine(
+        adapter=dd,
+        storage=storage,
+        pacer=BrowsePacer(scale=0.0),
+        playwright_proxy={"server": "http://127.0.0.1:8080"},
+        proxy_meta={"route_id": "webshare-static-02", "proxy_kind": "static"},
+        profile_dir=tmp_path / "profile",
+    )
+    assert engine.recycle_page_every == 12
+    assert engine.blocker_check_interval == 8
+
+    captured_scripts: list[str] = []
+
+    class _FakePage:
+        url = "https://www.doordash.com/home"
+
+        async def title(self):
+            return "DoorDash"
+
+        async def evaluate(self, script: str):
+            captured_scripts.append(script)
+            return "Welcome to DoorDash Taylor MI"
+
+    assert asyncio.run(engine.check_interruption(_FakePage())) is None
+    assert len(captured_scripts) == 1
+    assert "createTreeWalker" in captured_scripts[0]
+    assert "innerText" not in captured_scripts[0]
+
+
+def test_doordash_cuisine_modes_on_page_all_top_bottom_and_custom():
+    from marketplace_discovery.doordash import (
+        DOORDASH_CUISINES_BY_COUNT,
+        parse_doordash_cuisine_spec,
+    )
+    from scrape_marketplace_discovery import build_parser
+
+    assert parse_doordash_cuisine_spec("on-page") == [("on-page", None)]
+    assert parse_doordash_cuisine_spec("all") == [("all", None)]
+    assert parse_doordash_cuisine_spec("all-chips") == [("all", None)]
+    assert parse_doordash_cuisine_spec("top:10") == [("top", 10)]
+    assert parse_doordash_cuisine_spec("top-5") == [("top", 5)]
+    assert parse_doordash_cuisine_spec("bottom:8") == [("bottom", 8)]
+    assert parse_doordash_cuisine_spec("bottom-4") == [("bottom", 4)]
+    assert parse_doordash_cuisine_spec("Italian, Indian, BBQ") == [
+        ("custom", "Italian"),
+        ("custom", "Indian"),
+        ("custom", "BBQ"),
+    ]
+    assert parse_doordash_cuisine_spec(["on-page", "top:10", "bottom:5", "Indian"]) == [
+        ("on-page", None),
+        ("top", 10),
+        ("bottom", 5),
+        ("custom", "Indian"),
+    ]
+    assert parse_doordash_cuisine_spec("on-page,top:10") == [("on-page", None), ("top", 10)]
+    with pytest.raises(ValueError):
+        parse_doordash_cuisine_spec("top:0")
+    with pytest.raises(ValueError):
+        parse_doordash_cuisine_spec("bottom:abc")
+    with pytest.raises(ValueError):
+        parse_doordash_cuisine_spec(["on-page", "top:bad"])
+
+    # CLI accepts space-separated, repeated, or comma-separated multiple selectors
+    parser = build_parser()
+    a1 = parser.parse_args(
+        ["--address", "Taylor, MI", "--route", "webshare-static-02", "--doordash-cuisines", "on-page", "top:5"]
+    )
+    assert [t for g in a1.doordash_cuisines for t in g] == ["on-page", "top:5"]
+    a2 = parser.parse_args(
+        [
+            "--address", "Taylor, MI", "--route", "webshare-static-02",
+            "--doordash-cuisines", "on-page", "--doordash-cuisines", "bottom:3",
+        ]
+    )
+    assert [t for g in a2.doordash_cuisines for t in g] == ["on-page", "bottom:3"]
+
+    class _FakeHomePage:
+        async def evaluate(self, _script: str):
+            return {
+                "url": "https://www.doordash.com/home",
+                "topBar": [
+                    {"text": "Chicken", "href": "/search/store/Chicken?suggestion_type=cuisine"},
+                    {"text": "Pizza", "href": "/search/store/Pizza?suggestion_type=cuisine"},
+                    {"text": "Deals", "href": "/offers"},
+                ],
+                "seeAll": [
+                    {"text": "See All", "aria": "See All Most loved", "href": "/categories/most-loved"},
+                ],
+            }
+
+    # 1. Default on-page mode preserves exact live chips only
+    ad_default = DoorDashBrowseAdapter()
+    t_default = asyncio.run(ad_default.discover_surfaces(_FakeHomePage(), None))
+    ids_default = [t.surface_id for t in t_default]
+    assert ids_default == ["homepage", "see_all:most_loved", "top_bar:chicken", "top_bar:pizza", "top_bar:deals"]
+
+    # 2. All mode keeps live chips first, then appends all missing observed chips
+    ad_all = DoorDashBrowseAdapter(cuisine_spec="all")
+    t_all = asyncio.run(ad_all.discover_surfaces(_FakeHomePage(), None))
+    top_all = [t for t in t_all if t.kind == "top_bar"]
+    assert len(top_all) == len(DOORDASH_CUISINES_BY_COUNT) + 1  # +1 for live "Deals"
+    assert top_all[0].surface_id == "top_bar:chicken" and top_all[0].href is not None
+    italian_t = next(t for t in top_all if t.surface_id == "top_bar:italian")
+    assert italian_t.href is None
+    assert italian_t.url == "https://www.doordash.com/search/store/Italian?suggestion_type=cuisine"
+
+    # 3. Combined on-page + top:5 preserves live chips first and appends missing top-5 without duplicating Chicken
+    ad_combo = DoorDashBrowseAdapter(cuisine_spec=["on-page", "top:5"])
+    t_combo = asyncio.run(ad_combo.discover_surfaces(_FakeHomePage(), None))
+    combo_top = [t for t in t_combo if t.kind == "top_bar"]
+    assert [t.label for t in combo_top] == [
+        "Top bar: Chicken",
+        "Top bar: Pizza",
+        "Top bar: Deals",
+        "Top bar: Sandwiches",
+        "Top bar: Burgers",
+        "Top bar: Steak",
+        "Top bar: Coffee",
+    ]
+    assert combo_top[0].href == "/search/store/Chicken?suggestion_type=cuisine"
+    assert combo_top[3].href is None
+
+    # 4. Combined top:3 + bottom:3 + overlapping top/bottom dedupes cleanly
+    ad_tb = DoorDashBrowseAdapter(cuisine_spec=["top:3", "bottom:3"], cuisines_only=True)
+    t_tb = asyncio.run(ad_tb.discover_surfaces(_FakeHomePage(), None))
+    assert all(t.kind == "top_bar" for t in t_tb)
+    assert [t.label for t in t_tb] == [
+        "Top bar: Chicken",
+        "Top bar: Sandwiches",
+        "Top bar: Burgers",
+        "Top bar: Snacks",
+        "Top bar: Korean",
+        "Top bar: Indian",
+    ]
+    ad_overlap = DoorDashBrowseAdapter(cuisine_spec=["top:25", "bottom:25"], cuisines_only=True)
+    t_overlap = asyncio.run(ad_overlap.discover_surfaces(_FakeHomePage(), None))
+    assert len(t_overlap) == len(DOORDASH_CUISINES_BY_COUNT)
+    assert len({t.surface_id for t in t_overlap}) == len(DOORDASH_CUISINES_BY_COUNT)
+
+    # 5. Custom explicit list combined with on-page
+    ad_custom = DoorDashBrowseAdapter(cuisine_spec="Italian, Middle Eastern", cuisines_only=True)
+    t_custom = asyncio.run(ad_custom.discover_surfaces(_FakeHomePage(), None))
+    assert [t.url for t in t_custom] == [
+        "https://www.doordash.com/search/store/Italian?suggestion_type=cuisine",
+        "https://www.doordash.com/search/store/Middle%20Eastern?suggestion_type=cuisine",
+    ]

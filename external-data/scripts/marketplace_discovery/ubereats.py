@@ -625,6 +625,7 @@ class UberEatsBrowseAdapter(MarketplaceAdapter):
 
     platform_name = "ubereats"
     home_url = "https://www.ubereats.com/"
+    supports_tab_recycle = True
 
     def __init__(
         self,
@@ -911,6 +912,17 @@ class UberEatsBrowseAdapter(MarketplaceAdapter):
         self, page: Any, address: str, engine: "MarketplaceBrowseEngine"
     ) -> dict[str, Any]:
         """Enter the delivery address on Uber Eats landing page and land on /feed."""
+        # When reusing a warmed profile for a fresh run on a new anchor, clear ONLY the
+        # saved location/mode cookies so Uber Eats opens the landing address picker in
+        # delivery mode instead of redirecting to an old anchor's /feed (preserving all
+        # anti-bot and session cookies).
+        if not engine.storage.state.get("location_result"):
+            for cname in ("uev2.loc", "uev2.diningMode"):
+                try:
+                    await page.context.clear_cookies(name=cname)
+                except Exception:
+                    pass
+
         await page.goto(self.home_url, wait_until="domcontentloaded", timeout=60000)
         await engine.pacer.sleep_seconds(max(3.5, engine.pacer.sample_nav_settle()), context="nav_settle")
         await engine.check_interruption(page)
@@ -934,7 +946,8 @@ class UberEatsBrowseAdapter(MarketplaceAdapter):
                     "has_pl": bool(self._pl_param),
                     "url": page.url,
                 }
-            # Open address modal on /feed if switching to a different address
+            # Open address modal on /feed if switching to a different address, or clear location cookies & reload landing
+            modal_opened = False
             for opener_sel in (
                 'header a[href*="address"]',
                 'header button[data-testid*="location" i]',
@@ -945,9 +958,20 @@ class UberEatsBrowseAdapter(MarketplaceAdapter):
                     if await opener.is_visible():
                         await engine.human_click_locator(page, opener)
                         await engine.pacer.sleep_seconds(1.2, context="address_modal_open")
+                        modal_opened = True
                         break
                 except Exception:
                     continue
+            if not modal_opened:
+                for cname in ("uev2.loc", "uev2.diningMode"):
+                    try:
+                        await page.context.clear_cookies(name=cname)
+                    except Exception:
+                        pass
+                await page.goto(self.home_url, wait_until="domcontentloaded", timeout=60000)
+                await engine.pacer.sleep_seconds(max(3.0, engine.pacer.sample_nav_settle()), context="nav_settle")
+                await engine.check_interruption(page)
+                await self.dismiss_known_blockers(page, engine)
 
         input_selectors = (
             'input[placeholder*="Enter your address" i]',

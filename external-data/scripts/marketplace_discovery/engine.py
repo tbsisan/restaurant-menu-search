@@ -131,6 +131,8 @@ class MarketplaceBrowseEngine:
         surface_max_scrolls: int = 90,
         stable_bottom_checks: int = 3,
         max_no_growth_scrolls: int = 5,
+        recycle_page_every: int = 12,
+        blocker_check_interval: int = 8,
     ) -> None:
         self.adapter = adapter
         self.storage = storage
@@ -145,6 +147,8 @@ class MarketplaceBrowseEngine:
         self.surface_max_scrolls = surface_max_scrolls
         self.stable_bottom_checks = stable_bottom_checks
         self.max_no_growth_scrolls = max_no_growth_scrolls
+        self.recycle_page_every = max(0, int(recycle_page_every))
+        self.blocker_check_interval = max(1, int(blocker_check_interval))
 
         self._current_surface_label: str = "startup"
         self._pending_tasks: set[asyncio.Task] = set()
@@ -281,7 +285,24 @@ class MarketplaceBrowseEngine:
         except Exception:
             title = ""
         try:
-            body_text = await page.evaluate("() => (document.body?.innerText || '').slice(0, 3000)")
+            # Avoid document.body.innerText on deep infinite-scroll feeds: innerText triggers a
+            # synchronous full-document CSS layout reflow across hundreds of cards on every scroll.
+            # TreeWalker collects the first 3,000 non-script text chars in O(1) with zero reflow.
+            body_text = await page.evaluate(
+                """() => {
+                    if (!document.body) return '';
+                    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                    let out = '';
+                    let n;
+                    while (out.length < 3000 && (n = w.nextNode())) {
+                        const p = n.parentElement && n.parentElement.tagName;
+                        if (p === 'SCRIPT' || p === 'STYLE' || p === 'NOSCRIPT') continue;
+                        const t = n.nodeValue && n.nodeValue.trim();
+                        if (t) out += (out ? ' ' : '') + t;
+                    }
+                    return out.slice(0, 3000);
+                }"""
+            )
         except Exception:
             body_text = ""
         interruption = self.adapter.detect_interruption(url, title, body_text, self._last_http_status)
@@ -390,7 +411,8 @@ class MarketplaceBrowseEngine:
                 target.error = intr.detail
                 return
 
-            await self.adapter.dismiss_known_blockers(page, self)
+            if step == 1 or (step % self.blocker_check_interval == 0) or no_growth_streak > 0:
+                await self.adapter.dismiss_known_blockers(page, self)
 
             metrics = await self._read_scroll_metrics(page)
             if metrics.get("rect"):
@@ -626,6 +648,24 @@ class MarketplaceBrowseEngine:
                             self.storage.export_derived()
 
                         processed_this_run += 1
+
+                        if (
+                            self.recycle_page_every > 0
+                            and processed_this_run % self.recycle_page_every == 0
+                            and getattr(self.adapter, "supports_tab_recycle", False)
+                        ):
+                            try:
+                                new_page = await context.new_page()
+                                self._attach_page(new_page)
+                                old_page = page
+                                page = new_page
+                                self._last_pointer = None
+                                await old_page.close()
+                                self._log(
+                                    f"[memory] Recycled browser tab after {processed_this_run} surfaces to reclaim SPA heap."
+                                )
+                            except Exception as exc:
+                                self._log(f"[memory] Tab recycle skipped ({type(exc).__name__}: {exc})")
 
                     # Mark run complete if no pending surfaces remain (or bounded stop)
                     remaining = [
