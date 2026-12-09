@@ -15,6 +15,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from .adapter import MarketplaceAdapter
+from .chownow import _pick_best_suggestion_index
 from .models import DiscoveredStore, PageInterruption, SurfaceTarget, utc_now_iso
 
 if TYPE_CHECKING:
@@ -270,34 +271,60 @@ class MenufyBrowseAdapter(MarketplaceAdapter):
         await inp.wait_for(state="visible", timeout=20000)
         self._location_ready = True
         await engine.human_type_locator(page, inp, address)
-        await asyncio.sleep(2.2)
 
+        # Poll up to ~6s for Google Places suggestions over proxy, then submit #FindBtn
         clicked_label: str | None = None
-        candidates = page.locator(".pac-item, [role='option'], ul li")
-        cnt = await candidates.count()
-        for idx in range(min(cnt, 15)):
-            el = candidates.nth(idx)
-            try:
-                if not await el.is_visible():
-                    continue
-                txt = re.sub(r"\s+", " ", (await el.inner_text() or "").strip())
-                if not txt or len(txt) > 120:
-                    continue
-                if city_token.lower() not in txt.lower():
-                    continue
-                if state_token and not re.search(rf"\b{re.escape(state_token)}\b", txt, flags=re.I):
-                    continue
-                await engine.human_click_locator(page, el)
-                clicked_label = txt
-                break
-            except Exception:
+        candidates = page.locator(".pac-container .pac-item, [role='option']")
+        has_street_num = bool(re.match(r"^\d+\s+", address.strip()))
+        for _ in range(12):
+            await asyncio.sleep(0.5)
+            cnt = await candidates.count()
+            if cnt == 0:
                 continue
+            visible_els: list[tuple[Any, str]] = []
+            for idx in range(min(cnt, 15)):
+                el = candidates.nth(idx)
+                try:
+                    if not await el.is_visible():
+                        continue
+                    txt = re.sub(r"\s+", " ", (await el.inner_text(timeout=1500) or "").strip())
+                    if txt and len(txt) <= 120:
+                        visible_els.append((el, txt))
+                except Exception:
+                    continue
+            best_idx = _pick_best_suggestion_index(
+                [t for _, t in visible_els],
+                city_token=city_token,
+                state_token=state_token,
+                has_street_number=has_street_num,
+            )
+            if best_idx is not None:
+                best_el, best_txt = visible_els[best_idx]
+                try:
+                    await best_el.click(timeout=3000)
+                    clicked_label = best_txt
+                except Exception:
+                    pass
+                break
 
         if clicked_label is None:
             await page.keyboard.press("ArrowDown")
             await asyncio.sleep(0.35)
             await page.keyboard.press("Enter")
             clicked_label = f"keyboard_fallback:{address}"
+
+        # Menufy requires submitting #search-form (#FindBtn) to trigger POST /locations
+        await asyncio.sleep(0.8)
+        await engine.drain_responses()
+        if not self._saw_locations:
+            find_btn = page.locator("#FindBtn, #search-form button[type='submit'], button:has-text('Find')").first
+            try:
+                if await find_btn.count() > 0 and await find_btn.is_visible():
+                    await engine.human_click_locator(page, find_btn)
+                else:
+                    await page.keyboard.press("Enter")
+            except Exception:
+                await page.keyboard.press("Enter")
 
         for _ in range(30):
             await engine.drain_responses()
