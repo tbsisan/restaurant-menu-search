@@ -228,21 +228,36 @@ def _load_platform_union(platform: str) -> tuple[list[dict[str, Any]], int]:
 
 
 def build_datasets() -> dict[str, Any]:
-    # DoorDash (4 geo-anchored runs; city-pages-under50 SEO records have no lat/lon)
-    dd_excl = _non_restaurant_ids(
-        ["doordash-southgate-mi", "doordash-wayne-mi", "doordash-flat-rock-mi", "doordash-dearborn-mi"]
-    )
+    # DoorDash (base 4 geo-anchored runs + any extra geo-anchored runs; city-pages-under50 SEO records have no lat/lon)
+    dd_all_files = sorted(DISC_DIR.glob("doordash-*-restaurants.jsonl"))
+    dd_prefixes = [p.name[: -len("-restaurants.jsonl")] for p in dd_all_files]
+    dd_excl = _non_restaurant_ids(dd_prefixes)
     dd_sg = _clean_rows(load_jsonl(DISC_DIR / "doordash-southgate-mi-restaurants.jsonl"), dd_excl)
     dd_wy = _clean_rows(load_jsonl(DISC_DIR / "doordash-wayne-mi-restaurants.jsonl"), dd_excl)
     dd_fr = _clean_rows(load_jsonl(DISC_DIR / "doordash-flat-rock-mi-restaurants.jsonl"), dd_excl)
     dd_db = _clean_rows(load_jsonl(DISC_DIR / "doordash-dearborn-mi-restaurants.jsonl"), dd_excl)
+    dd_base_names = {
+        "doordash-southgate-mi-restaurants.jsonl",
+        "doordash-wayne-mi-restaurants.jsonl",
+        "doordash-flat-rock-mi-restaurants.jsonl",
+        "doordash-dearborn-mi-restaurants.jsonl",
+        "doordash-city-pages-under50-restaurants.jsonl",
+    }
+    dd_extra_raw: list[dict[str, Any]] = []
+    for p in dd_all_files:
+        if p.name in dd_base_names:
+            continue
+        dd_extra_raw.extend(_clean_rows(load_jsonl(p), dd_excl))
+    dd_extra = list({r["store_id"]: r for r in dd_extra_raw}.values())
     dd_sg_ids = {r["store_id"] for r in dd_sg}
     dd_wy_new = [r for r in dd_wy if r["store_id"] not in dd_sg_ids]
     dd_prev_ids = dd_sg_ids | {r["store_id"] for r in dd_wy}
     dd_fr_new = [r for r in dd_fr if r["store_id"] not in dd_prev_ids]
     dd_prev3_ids = dd_prev_ids | {r["store_id"] for r in dd_fr}
     dd_db_new = [r for r in dd_db if r["store_id"] not in dd_prev3_ids]
-    dd_all = list({r["store_id"]: r for r in dd_sg + dd_wy + dd_fr + dd_db}.values())
+    dd_prev4_ids = dd_prev3_ids | {r["store_id"] for r in dd_db}
+    dd_extra_new = [r for r in dd_extra if r["store_id"] not in dd_prev4_ids]
+    dd_all = list({r["store_id"]: r for r in dd_sg + dd_wy + dd_fr + dd_db + dd_extra}.values())
 
     # Grubhub (6 anchors + city-dinner-10)
     gh_excl = _non_restaurant_ids(
@@ -283,30 +298,44 @@ def build_datasets() -> dict[str, Any]:
     gh_extra_new = list({r["store_id"]: r for r in gh_extra if r["store_id"] not in gh_prev4_ids}.values())
     gh_all = list({**gh_sg_map, **{r["store_id"]: r for r in gh_wy + gh_fr + gh_db + gh_extra}}.values())
 
-    # Uber Eats (3 anchors + city-pickup-10 + brand-city-test-5x3, excluding known retail)
-    ue_excl = _non_restaurant_ids(
-        [
-            "ubereats-southgate-mi",
-            "ubereats-wayne-mi",
-            "ubereats-flat-rock-mi",
-            "ubereats-city-pickup-10",
-            "ubereats-brand-city-test-5x3",
-        ]
-    )
+    # Uber Eats (browse anchors + all /pickup city sweeps + all /brand-city sweeps, excluding known retail)
+    ue_all_files = sorted(DISC_DIR.glob("ubereats-*-restaurants.jsonl"))
+    ue_prefixes = [p.name[: -len("-restaurants.jsonl")] for p in ue_all_files]
+    ue_excl = _non_restaurant_ids(ue_prefixes)
     ue_sg = _clean_rows(load_jsonl(DISC_DIR / "ubereats-southgate-mi-restaurants.jsonl"), ue_excl)
     ue_wy = _clean_rows(load_jsonl(DISC_DIR / "ubereats-wayne-mi-restaurants.jsonl"), ue_excl)
     ue_fr = _clean_rows(load_jsonl(DISC_DIR / "ubereats-flat-rock-mi-restaurants.jsonl"), ue_excl)
-    ue_p10 = _clean_rows(load_jsonl(DISC_DIR / "ubereats-city-pickup-10-restaurants.jsonl"), ue_excl)
-    ue_bc = _clean_rows(load_jsonl(DISC_DIR / "ubereats-brand-city-test-5x3-restaurants.jsonl"), ue_excl)
+    ue_pickup_raw: list[dict[str, Any]] = []
+    for p in sorted(DISC_DIR.glob("ubereats-city-pickup-*-restaurants.jsonl")):
+        ue_pickup_raw.extend(_clean_rows(load_jsonl(p), ue_excl))
+    ue_pickup = list({r["store_id"]: r for r in ue_pickup_raw}.values())
+    ue_bc_raw: list[dict[str, Any]] = []
+    for p in sorted(DISC_DIR.glob("ubereats-brand-city-*-restaurants.jsonl")):
+        ue_bc_raw.extend(_clean_rows(load_jsonl(p), ue_excl))
+    ue_bc = list({r["store_id"]: r for r in ue_bc_raw}.values())
+    ue_base_names = {
+        "ubereats-southgate-mi-restaurants.jsonl",
+        "ubereats-wayne-mi-restaurants.jsonl",
+        "ubereats-flat-rock-mi-restaurants.jsonl",
+    }
+    ue_extra_raw: list[dict[str, Any]] = []
+    for p in ue_all_files:
+        if p.name in ue_base_names or p.name.startswith(("ubereats-city-pickup-", "ubereats-brand-city-")):
+            continue
+        ue_extra_raw.extend(_clean_rows(load_jsonl(p), ue_excl))
+    ue_extra = list({r["store_id"]: r for r in ue_extra_raw}.values())
+
     ue_sg_ids = {r["store_id"] for r in ue_sg}
     ue_wy_new = [r for r in ue_wy if r["store_id"] not in ue_sg_ids]
     ue_prev2_ids = ue_sg_ids | {r["store_id"] for r in ue_wy}
     ue_fr_new = [r for r in ue_fr if r["store_id"] not in ue_prev2_ids]
     ue_prev3_ids = ue_prev2_ids | {r["store_id"] for r in ue_fr}
-    ue_p10_new = [r for r in ue_p10 if r["store_id"] not in ue_prev3_ids]
-    ue_prev4_ids = ue_prev3_ids | {r["store_id"] for r in ue_p10}
+    ue_p10_new = [r for r in ue_pickup if r["store_id"] not in ue_prev3_ids]
+    ue_prev4_ids = ue_prev3_ids | {r["store_id"] for r in ue_pickup}
     ue_bc_new = [r for r in ue_bc if r["store_id"] not in ue_prev4_ids]
-    ue_all = list({r["store_id"]: r for r in ue_sg + ue_wy + ue_fr + ue_p10 + ue_bc}.values())
+    ue_prev5_ids = ue_prev4_ids | {r["store_id"] for r in ue_bc}
+    ue_extra_new = [r for r in ue_extra if r["store_id"] not in ue_prev5_ids]
+    ue_all = list({r["store_id"]: r for r in ue_sg + ue_wy + ue_fr + ue_pickup + ue_bc + ue_extra}.values())
 
     # Toast Local (all 7 anchors)
     to_all, to_runs = _load_platform_union("toast")
@@ -357,11 +386,13 @@ def build_datasets() -> dict[str, Any]:
         "dd_wy_new": {"label": "DoorDash — Wayne (new)", "color": "#10b981", "defaultOn": True, "features": to_point_features(dd_wy_new, source_label="DoorDash (Wayne new)")},
         "dd_fr_new": {"label": "DoorDash — Flat Rock (new)", "color": "#f97316", "defaultOn": True, "features": to_point_features(dd_fr_new, source_label="DoorDash (Flat Rock new)")},
         "dd_db_new": {"label": "DoorDash — Dearborn (new)", "color": "#ec4899", "defaultOn": True, "features": to_point_features(dd_db_new, source_label="DoorDash (Dearborn new)")},
+        **({"dd_extra_new": {"label": "DoorDash — Extra Anchors (new)", "color": "#6366f1", "defaultOn": True, "features": to_point_features(dd_extra_new, source_label="DoorDash (extra anchors new)")}} if dd_extra_new else {}),
         "ue_sg": {"label": "Uber Eats — Southgate", "color": "#0284c7", "defaultOn": False, "features": to_point_features(ue_sg, source_label="Uber Eats (Southgate)")},
         "ue_wy_new": {"label": "Uber Eats — Wayne (new)", "color": "#06b6d4", "defaultOn": False, "features": to_point_features(ue_wy_new, source_label="Uber Eats (Wayne new)")},
         "ue_fr_new": {"label": "Uber Eats — Flat Rock (new)", "color": "#0d9488", "defaultOn": False, "features": to_point_features(ue_fr_new, source_label="Uber Eats (Flat Rock new)")},
-        "ue_p10_new": {"label": "Uber Eats — 10 Pickup Cities (new)", "color": "#16a34a", "defaultOn": False, "features": to_point_features(ue_p10_new, source_label="Uber Eats (/pickup cities new)")},
-        "ue_bc_new": {"label": "Uber Eats — Brand-City 5x3 (new)", "color": "#65a30d", "defaultOn": False, "features": to_point_features(ue_bc_new, source_label="Uber Eats (/brand-city new)")},
+        "ue_p10_new": {"label": "Uber Eats — /pickup Cities (new)", "color": "#16a34a", "defaultOn": False, "features": to_point_features(ue_p10_new, source_label="Uber Eats (/pickup cities new)")},
+        "ue_bc_new": {"label": "Uber Eats — /brand-city (new)", "color": "#65a30d", "defaultOn": False, "features": to_point_features(ue_bc_new, source_label="Uber Eats (/brand-city new)")},
+        **({"ue_extra_new": {"label": "Uber Eats — Extra Anchors (new)", "color": "#22c55e", "defaultOn": False, "features": to_point_features(ue_extra_new, source_label="Uber Eats (extra anchors new)")}} if ue_extra_new else {}),
         "gh_sg": {"label": "Grubhub — Southgate union", "color": "#7c3aed", "defaultOn": False, "features": to_point_features(list(gh_sg_map.values()), source_label="Grubhub (Southgate)")},
         "gh_wy_new": {"label": "Grubhub — Wayne (new)", "color": "#c026d3", "defaultOn": False, "features": to_point_features(gh_wy_new, source_label="Grubhub (Wayne new)")},
         "gh_fr_new": {"label": "Grubhub — Flat Rock (new)", "color": "#f59e0b", "defaultOn": False, "features": to_point_features(gh_fr_new, source_label="Grubhub (Flat Rock new)")},
