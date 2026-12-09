@@ -18,6 +18,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from .adapter import MarketplaceAdapter
+from .chownow import _pick_best_suggestion_index
 from .models import DiscoveredStore, PageInterruption, SurfaceTarget, utc_now_iso
 
 if TYPE_CHECKING:
@@ -378,29 +379,40 @@ class SliceBrowseAdapter(MarketplaceAdapter):
         inp = page.locator("input[aria-label='Enter an address'], input[placeholder='Enter an address']").first
         await inp.wait_for(state="visible", timeout=20000)
         await engine.human_type_locator(page, inp, address)
-        await asyncio.sleep(2.0)
 
-        # Find the autocomplete suggestion matching target city + state (fail-closed state check)
+        # Poll up to ~8s for autocomplete suggestions matching target city + state (fail-closed state check)
         clicked_label: str | None = None
-        candidates = page.locator("[role='option'], [role='listbox'] li, [role='listbox'] button, ul li")
-        cnt = await candidates.count()
-        for idx in range(min(cnt, 15)):
-            el = candidates.nth(idx)
-            try:
-                if not await el.is_visible():
-                    continue
-                txt = re.sub(r"\s+", " ", (await el.inner_text() or "").strip())
-                if not txt or len(txt) > 120:
-                    continue
-                if city_token.lower() not in txt.lower():
-                    continue
-                if state_token and not re.search(rf"\b{re.escape(state_token)}\b", txt, flags=re.I):
-                    continue
-                await engine.human_click_locator(page, el)
-                clicked_label = txt
-                break
-            except Exception:
+        candidates = page.locator(
+            ".pac-container .pac-item, .pac-item, [role='option'], [role='listbox'] li, [role='listbox'] button, ul[class*='suggest'] li, ul[class*='auto'] li"
+        )
+        has_street_num = bool(re.match(r"^\d+\s+", address.strip()))
+        for _ in range(16):
+            await asyncio.sleep(0.5)
+            cnt = await candidates.count()
+            if cnt == 0:
                 continue
+            visible_els: list[tuple[Any, str]] = []
+            for idx in range(min(cnt, 20)):
+                el = candidates.nth(idx)
+                try:
+                    if not await el.is_visible():
+                        continue
+                    txt = re.sub(r"\s+", " ", (await el.inner_text(timeout=1500) or "").strip())
+                    if txt and len(txt) <= 120:
+                        visible_els.append((el, txt))
+                except Exception:
+                    continue
+            best_idx = _pick_best_suggestion_index(
+                [t for _, t in visible_els],
+                city_token=city_token,
+                state_token=state_token,
+                has_street_number=has_street_num,
+            )
+            if best_idx is not None:
+                best_el, best_txt = visible_els[best_idx]
+                await engine.human_click_locator(page, best_el)
+                clicked_label = best_txt
+                break
 
         if clicked_label is None:
             # Fallback: keyboard ArrowDown + Enter on autocomplete
@@ -410,10 +422,19 @@ class SliceBrowseAdapter(MarketplaceAdapter):
             clicked_label = f"keyboard_fallback:{address}"
 
         # Wait up to 15s for navigation to /shop/search and discover/shops POST response
-        for _ in range(30):
+        for step in range(30):
             await engine.drain_responses()
             if "/shop/search" in (page.url or "") and self._saw_discover_shops:
                 break
+            if step == 6 and "/shop/search" not in (page.url or ""):
+                for btn_sel in ("button:has-text('Find Pizza')", "button:has-text('Search')", "button[type='submit']"):
+                    btn = page.locator(btn_sel).first
+                    try:
+                        if await btn.count() > 0 and await btn.is_visible():
+                            await engine.human_click_locator(page, btn)
+                            break
+                    except Exception:
+                        pass
             await asyncio.sleep(0.5)
 
         await engine.check_interruption(page)
