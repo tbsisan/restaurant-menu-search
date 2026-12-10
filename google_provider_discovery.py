@@ -2411,6 +2411,22 @@ class GoogleOrderingLinks:
     targets: dict[tuple[str, str], bool] = field(default_factory=dict)
     observations: list[dict] = field(default_factory=list)
     redirect_sources: dict[tuple[str, str], list[dict]] = field(default_factory=dict)
+    pending_homepage: tuple[str, str, str] | None = None
+    search_results_collected: bool = False
+
+    def apply_homepage(self, tab, entry, record, website, method, search_url):
+        takes_orders, platform, order_url = self.merchant_homepage(tab, entry, website, method, search_url)
+        if not takes_orders:
+            return
+        record.note += f" Its website linked to ordering at {domain_of(order_url)}."
+        if self.pending_homepage and record.pos_identified and not platform:
+            return  # Preserve the identified organic POS when the homepage only supplies a domain.
+        provider = platform or provider_key(domain_of(order_url))
+        record.platforms = sorted(set(record.platforms) | {provider})
+        record.providers = sorted(set(record.providers) | {provider})
+        if not record.pos or platform:
+            record.pos, record.pos_url = provider, canonical_url(order_url)
+            record.pos_identified = platform in DIRECT_PROVIDERS
 
     def checkout_provider(self, tab, landed, order_url, *, allow_navigation=True):
         host = domain_of(order_url)
@@ -2544,9 +2560,15 @@ class GoogleOrderingLinks:
                                                link.url, target_url=google_link_destination(link.url))
                     self.observations.append(row)
                     self.remember(vendor, link.url, page_url, observation=row)
+        if not self.search_results_collected:
+            self.organic_results(snap, page_url, entry)
+
+    def organic_results(self, snap, page_url, entry, *, matched_listings=None):
+        """Queue result cards without borrowing panel fields from other branches."""
         args = dict(city=entry.get('city', ''), street=entry.get('street', ''))
-        confirmed = organic_provider_observations(snap, entry['name'], **args)
-        confirmed_urls = {o['result_url'] for o in confirmed}
+        confirmed = (organic_provider_observations(snap, entry['name'], **args)
+                     if matched_listings is None else matched_listings)
+        confirmed_urls = {o['result_url']: o for o in confirmed}
         def observation(row):
             return provider_observation(row['platform'], row['method'], page_url, page_url,
                                         row['title'], row['result_url'], target_url=row['target_url'],
@@ -2556,18 +2578,29 @@ class GoogleOrderingLinks:
                                                  ordering_leads=True, **args):
             if row['platform'] in BRANCH_ORDERING_HOSTS.values():
                 continue  # The branch heading and ordering text already identify this channel.
-            if is_google_order_redirect(row['result_url']) or row['platform'] in STOREFRONT_PATHS or is_storefront_observation(row):
-                self.remember(row['platform'], row['result_url'], page_url,
-                              verify_branch=row['result_url'] not in confirmed_urls, observation=observation(row))
+            if matched_listings is not None and (row['method'] != 'google_organic_result'
+                    or not organic_result_name_matches(entry['name'], row['title'], args['city'])):
+                continue
+            proved = confirmed_urls.get(row['result_url'])
+            if (matched_listings is not None or is_google_order_redirect(row['result_url'])
+                    or row['platform'] in STOREFRONT_PATHS or is_storefront_observation(row)):
+                target = proved.get('target_url') if proved else ''
+                self.remember(row['platform'], target or row['result_url'], page_url,
+                              verify_branch=not proved, observation=observation(proved or row))
 
-    def finish(self, tab, entry, record):
-        visits = []
-        known = KNOWN_PROVIDERS
+    def apply_observations(self, record):
         for row in self.observations:
             if row.get('identity') and row['platform'] not in record.platforms:
                 record.platforms.append(row['platform'])
                 if row['platform'] not in record.providers:
                     record.providers.append(row['platform'])
+        record.doordash = record.doordash or 'DoorDash' in record.platforms
+        record.add_provider_sources(row for row in self.observations if row['platform'] in record.platforms)
+
+    def finish(self, tab, entry, record):
+        visits = []
+        known = KNOWN_PROVIDERS
+        self.apply_observations(record)
         for (vendor, url), verify_branch in sorted(self.targets.items(), key=lambda pair: pair[1]):
             is_pos = vendor in DIRECT_PROVIDERS
             if not verify_branch and vendor in known and vendor not in record.platforms:
@@ -2660,13 +2693,23 @@ def selected_order_mode(snapshot_text: str) -> str:
 
 def _links_match_mode(links: list[Link], mode: str) -> bool:
     for link in links:
+        url = google_link_destination(link.url) or link.url
         query = {key.casefold(): [v.casefold() for v in values]
-                 for key, values in urllib.parse.parse_qs(urllib.parse.urlsplit(link.url).query).items()}
+                 for key, values in urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).items()}
         if mode == 'Delivery' and (query.get('pickup') == ['true'] or query.get('diningmode') == ['pickup']):
             return False
         if mode == 'Pickup' and (query.get('delivery') == ['true'] or query.get('diningmode') == ['delivery']):
             return False
     return True
+
+
+def ordering_picker_scope(url, snap, expected_viewer=''):
+    if expected_viewer:
+        def place_id(value):
+            return urllib.parse.parse_qs(urllib.parse.urlsplit(value).query).get('cvd')
+        if not is_ordering_viewer(url) or not place_id(expected_viewer) or place_id(url) != place_id(expected_viewer):
+            return ''
+    return snap if is_ordering_viewer(url) else dialog_snapshot(snap)
 
 
 def verified_organic_fallback(tab, entry, snapshot, search_url, listings):
@@ -2691,13 +2734,11 @@ def verified_organic_fallback(tab, entry, snapshot, search_url, listings):
 
 
 def wait_for_ordering_providers(tab: Tab, *, expected_viewer: str = '', mode: str = '',
-                                entry: dict | None = None) -> tuple[str, str, list[Link]]:
+                                entry: dict | None = None, allow_pickup_switch=False) -> tuple[str, str, list[Link]]:
     """Shared bounded read polling; input is never retried here."""
-    expected_id = urllib.parse.parse_qs(urllib.parse.urlsplit(expected_viewer).query).get('cvd')
-
     def read():
         url, snap = tab.snapshot()
-        if is_bot_check(url, snap):
+        if is_google_url(url) and is_bot_check(url, snap):
             if entry:
                 save_snapshot(entry['name'], entry['city'], 'google-challenge', url, snap)
             wait_out_bot_check(tab)
@@ -2706,27 +2747,46 @@ def wait_for_ordering_providers(tab: Tab, *, expected_viewer: str = '', mode: st
 
     def ready(value):
         url, snap = value
-        if expected_viewer:
-            observed_id = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get('cvd')
-            if not is_ordering_viewer(url) or not expected_id or observed_id != expected_id:
-                return False
+        scope = ordering_picker_scope(url, snap, expected_viewer)
+        if not scope:
+            return False
         links = ordering_provider_links(url, snap)
-        return bool(links) and (not mode or (selected_order_mode(snap) == mode and _links_match_mode(links, mode)))
+        if allow_pickup_switch and selected_order_mode(scope) != 'Pickup' and find_button(scope, 'Pickup'):
+            return True
+        return bool(links) and (not mode or (selected_order_mode(scope) == mode and _links_match_mode(links, mode)))
 
     result = poll_until(read, ready=ready)
     url, snap = result.value
     return url, snap, ordering_provider_links(url, snap) if result.ready else []
 
 
-def read_chooser(tab: Tab, ref: str) -> tuple[list[Link], str]:
+def read_pickup_providers(tab, *, expected_viewer='', entry=None):
+    url, snap, links = wait_for_ordering_providers(tab, expected_viewer=expected_viewer, entry=entry,
+                                                  allow_pickup_switch=True)
+    scope = ordering_picker_scope(url, snap, expected_viewer)
+    if not scope:
+        return url, snap, []
+    mode = selected_order_mode(scope)
+    if mode != 'Pickup' and (ref := find_button(scope, 'Pickup')):
+        tab.click(ref)
+        pause(ACTION_PAUSE_RANGE, 'switch provider picker to pickup')
+        return wait_for_ordering_providers(tab, expected_viewer=expected_viewer, entry=entry, mode='Pickup')
+    if mode == 'Pickup' and not _links_match_mode(links, 'Pickup'):
+        return wait_for_ordering_providers(tab, expected_viewer=expected_viewer, entry=entry, mode='Pickup')
+    if (mode == 'Delivery' or not _links_match_mode(links, 'Pickup')
+            or re.search(r'^\s*- (?:dialog|heading) "Order delivery"', scope, re.I | re.M)):
+        return url, snap, []
+    return url, snap, links
+
+
+def read_chooser(tab: Tab, ref: str):
     tab.click(ref)
     pause(ACTION_PAUSE_RANGE, "chooser render")
-    _, snap, links = wait_for_ordering_providers(tab)
-    return links, snap
+    return read_pickup_providers(tab)
 
 
 def investigate_location_ordering(tab: Tab, entry: dict, followups=None) -> Record:
-    """Open only the uniquely matched card and retain both exposed modes."""
+    """Open the uniquely matched card and read its pickup or generic ordering list."""
     url, snap = tab.snapshot()  # Refresh native refs after earlier evidence reads.
     save_snapshot(entry['name'], entry['city'], 'locations', url, snap)
     card = matching_location(entry, snap)
@@ -2742,21 +2802,7 @@ def investigate_location_ordering(tab: Tab, entry: dict, followups=None) -> Reco
               'name': card.name, 'address': card.address, 'phone': card.phone,
               'search_url': url, 'order_url': card.order.url if card.order else '',
               'modes': [], 'incomplete': [], 'checked_at': now()}
-    links = []
     receipt = snapshot_path(entry['name'], entry['city'], 'locations-providers').with_suffix('.json')
-
-    def retain(mode, page_url, page_snap, observed):
-        if followups is not None:
-            followups.chooser(observed, page_url, search_url=url, control="Locations Order", mode=mode, method="google_locations_chooser")
-        save_snapshot(entry['name'], entry['city'], 'locations-' + mode.casefold(), page_url, page_snap)
-        source['modes'].append({'mode': mode, 'url': page_url, 'providers': [
-            {'label': link.text, 'url': canonical_url(link.url),
-             'platform': domain_of(link.url) if 'business website' in link.text.casefold() and not is_google_order_redirect(link.url)
-             else canonical_platform(link.url, link.text)} for link in observed]})
-        links.extend(observed)
-        if not observed:
-            source['incomplete'].append(mode + ': provider list did not become ready')
-        atomic_json(receipt, source)
 
     if card.order is None or not card.order.ref:
         source['incomplete'].append('No unambiguous native Order link on the matched card')
@@ -2769,58 +2815,32 @@ def investigate_location_ordering(tab: Tab, entry: dict, followups=None) -> Reco
     atomic_json(receipt, source)
     tab.click(card.order.ref)
     pause(ACTION_PAUSE_RANGE, 'Locations provider picker')
-    page_url, page_snap, observed = wait_for_ordering_providers(
-        tab, expected_viewer=card.order.url, entry=entry)
-    first_mode = selected_order_mode(page_snap) or 'Unknown'
-    retain(first_mode, page_url, page_snap, observed)
-    if observed:
-        for mode in ('Pickup', 'Delivery'):
-            if mode == first_mode:
-                continue
-            # Each dependent action uses a fresh snapshot/ref and checks the
-            # same opaque Google place identifier before touching the page.
-            page_url, page_snap = tab.snapshot()
-            if is_bot_check(page_url, page_snap):
-                save_snapshot(entry['name'], entry['city'], 'google-challenge', page_url, page_snap)
-                wait_out_bot_check(tab)
-                page_url, page_snap = tab.snapshot()
-            expected_id = urllib.parse.parse_qs(urllib.parse.urlsplit(card.order.url).query).get('cvd')
-            observed_id = urllib.parse.parse_qs(urllib.parse.urlsplit(page_url).query).get('cvd')
-            if not is_ordering_viewer(page_url) or observed_id != expected_id:
-                source['incomplete'].append(mode + ': picker identity changed')
-                break
-            ref = find_button(page_snap, mode)
-            if not ref:
-                source['incomplete'].append(mode + ': mode not exposed')
-                continue
-            try:
-                tab.click(ref)
-            except RuntimeError as exc:
-                if '/click' not in str(exc) or not any(code in str(exc) for code in ('HTTP 409', 'HTTP 504')):
-                    raise
-                source['incomplete'].append(mode + ': native action failed; not retried')
-                break
-            pause(ACTION_PAUSE_RANGE, 'provider mode change')
-            page_url, page_snap, observed = wait_for_ordering_providers(
-                tab, expected_viewer=card.order.url, mode=mode, entry=entry)
-            retain(mode, page_url, page_snap, observed)
-            if not observed:
-                break
-    atomic_json(receipt, source)
-    if not links:
+    observed = []
+    try:
+        page_url, page_snap, observed = read_pickup_providers(tab, expected_viewer=card.order.url, entry=entry)
+    except RuntimeError as exc:
+        if '/click' not in str(exc) or not any(code in str(exc) for code in ('HTTP 409', 'HTTP 504')):
+            raise
+        source['incomplete'].append('Pickup: native action failed; not retried')
+    if not observed:
+        if not source['incomplete']:
+            source['incomplete'].append('No verified pickup or generic provider list')
+        atomic_json(receipt, source)
         return Record(name=entry['name'], city=entry['city'], result='chooser_did_not_open',
                       osm_id=entry['id'], checked_at=now(),
                       note='Matched Locations Order link opened no verified provider list; coverage unknown.')
-    # Provider labels can differ by mode; platforms and first-party detection
-    # use the existing parser and are deduplicated per restaurant.
-    unique = list({(link.text, canonical_url(link.url)): link for link in links}.values())
-    modes = [row['mode'] for row in source['modes'] if row['providers']]
-    note = 'Providers from the matched Locations Order link; observed modes: ' + ', '.join(modes) + '.'
-    if source['incomplete']:
-        note += ' Incomplete: ' + '; '.join(source['incomplete']) + '.'
-    note += ' Unobserved providers remain unknown.'
-    return record_from_provider_links(entry, unique, 'Locations Order', note=note,
-                                      result='pickup_chooser' if 'Pickup' in modes else 'order_online_chooser')
+    mode = selected_order_mode(page_snap) or 'Unknown'
+    if followups is not None:
+        followups.chooser(observed, page_url, search_url=url, control='Locations Order',
+                         mode=mode, method='google_locations_chooser')
+    save_snapshot(entry['name'], entry['city'], 'locations-' + mode.casefold(), page_url, page_snap)
+    source['modes'].append({'mode': mode, 'url': page_url, 'providers': [
+        {'label': link.text, 'url': canonical_url(link.url),
+         'platform': canonical_platform(link.url, link.text)} for link in observed]})
+    atomic_json(receipt, source)
+    return record_from_provider_links(entry, observed, 'Locations Order',
+                                      note=f'Providers from the matched Locations Order link; observed modes: {mode}.',
+                                      result='pickup_chooser' if mode == 'Pickup' else 'order_online_chooser')
 
 
 def investigate(tab: Tab, entry: dict, cached: tuple[str, str] | None = None, *, followups=None) -> Record:
@@ -2830,8 +2850,10 @@ def investigate(tab: Tab, entry: dict, cached: tuple[str, str] | None = None, *,
     pending = GoogleOrderingLinks()
     record = _investigate(tab, entry, cached, pending)
     pending.finish(tab, entry, record)
+    if pending.pending_homepage:
+        pending.apply_homepage(tab, entry, record, *pending.pending_homepage)
+        pending.apply_observations(record)
     return record
-
 
 
 def _investigate(tab, entry, cached, followups):
@@ -2895,6 +2917,8 @@ def _investigate(tab, entry, cached, followups):
             followups.panel(snap, page_url, entry)
         button = find_order_button(snap)
     if button is None:
+        if followups.search_results_collected:
+            return Record(name=name, city=city, result='no_chooser', osm_id=entry['id'], checked_at=now())
         dd_url, organic_pos_url, organic_pos = organic_ordering_links(snap, name, city=entry.get('city',''), street=entry.get('street',''))
         if dd_url and organic_pos_url:
             pos_platform, pos_url = organic_pos, organic_pos_url
@@ -2913,34 +2937,20 @@ def _investigate(tab, entry, cached, followups):
         # A POS link in the organic results is already first-party evidence —
         # the Auburn Taverna's Toast page is only ever visible there — so it
         # stands unless the restaurant's own site names a vendor too.
-        pos_platform, pos_url = organic_pos, canonical_url(organic_pos_url) if organic_pos_url else ""
-        pos_identified = bool(organic_pos)
         if website:
-            print(f"  checking own site {domain_of(website)} for direct ordering")
-            takes_orders, platform, order_url = followups.merchant_homepage(tab, entry, website, via, page_url)
-            if takes_orders and (not pos_identified or platform):
-                pos_platform = platform or pos_platform or provider_key(domain_of(order_url))
-                pos_identified = platform in DIRECT_PROVIDERS
-                pos_url = canonical_url(order_url)
-                if pos_platform not in organic:
-                    organic.append(pos_platform)
-                print(f"  own site takes orders via {pos_platform}")
+            followups.pending_homepage = (website, via, page_url)
 
         note = "Google's panel showed no pickup or generic ordering chooser. Provider coverage may be incomplete."
-        if website and takes_orders:
-            note += f" Its website linked to ordering at {domain_of(order_url)}."
-        elif website:
-            note += " The website check yielded no ordering link."
         return Record(name=name, city=city, result="no_chooser", providers=list(organic),
-                      platforms=list(organic), pos=pos_platform or None, pos_identified=pos_identified,
+                      platforms=list(organic), pos=organic_pos or None, pos_identified=bool(organic_pos),
                       doordash=any(p == "DoorDash" for p in organic),
-                      doordash_url=canonical_url(dd_url), pos_url=pos_url, osm_id=entry["id"],
+                      doordash_url=canonical_url(dd_url), pos_url=canonical_url(organic_pos_url) if organic_pos_url else "",
+                      osm_id=entry["id"],
                       note=note, checked_at=now())
 
     label, ref = button
     print(f"  clicking \"{label}\"")
-    links, chooser_snap = read_chooser(tab, ref)
-    chooser_url = tab.current_url()
+    chooser_url, chooser_snap, links = read_chooser(tab, ref)
     if not links:
         print("  chooser did not open")
         return Record(name=name, city=city, result="chooser_did_not_open", osm_id=entry["id"],
@@ -2948,7 +2958,7 @@ def _investigate(tab, entry, cached, followups):
                       checked_at=now())
 
     followups.chooser(links, chooser_url, search_url=page_url, control=label,
-                     mode=selected_order_mode(chooser_snap)
+                     mode=selected_order_mode(ordering_picker_scope(chooser_url, chooser_snap))
                      or ('Pickup' if label == 'Order pickup' else ''))
     return record_from_provider_links({**entry, 'city': city}, links, label)
 

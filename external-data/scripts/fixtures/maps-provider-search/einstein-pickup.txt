@@ -1,0 +1,20 @@
+- generic [f6e5]:
+  - generic [f6e13]:
+    - generic [f6e16]:
+      - heading "Order online" [level=3] [f6e17]
+      - generic [f6e18]: Einstein Bros. Bagels
+    - button "More actions for this result" [f6e22] [cursor=pointer]
+  - generic [f6e31]:
+    - generic [f6e32]:
+      - button "Pickup" [pressed] [f6e33] [cursor=pointer]
+      - button "Delivery" [f6e39] [cursor=pointer]
+    - generic [f6e43]:
+      - heading "Place order with:" [level=4] [f6e44]
+      - button "Information about providers" [f6e47] [cursor=pointer]
+    - link "DoorDash No fee Ready in 10 min" [f6e52] [cursor=pointer]:
+      - /url: https://www.doordash.com/store/einstein-bros.-bagels-dearborn-918381/?pickup=true
+      - generic [f6e54]:
+        - generic [f6e55]: DoorDash
+        - generic [f6e60]:
+          - generic [f6e61]: No fee
+          - generic "Ready in 10 min" [f6e62]

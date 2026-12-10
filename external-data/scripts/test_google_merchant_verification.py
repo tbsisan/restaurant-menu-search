@@ -20,7 +20,7 @@ def test_public_order_link_survives_rewards_widget_in_fleet_receipt(monkeypatch)
     entry = {'name': 'The Jagged Fork', 'city': 'Dearborn Heights', 'street': '27235 Ford Rd'}
     session = object.__new__(DiscoverySession)
     session.tab, session.current = object(), entry
-    session.inspected_sites, session.blocked_sites, session.site_platforms = [], [], set()
+    session.blocked_sites, session.site_platforms = [], set()
     saved = []
 
     def save(stage, *, observed):
@@ -33,9 +33,8 @@ def test_public_order_link_survives_rewards_widget_in_fleet_receipt(monkeypatch)
     monkeypatch.setattr(d, 'inspect_first_party_site', session.inspect_first_party_site)
     record = d.Record(entry['name'], entry['city'], 'no_chooser')
     pending = d.GoogleOrderingLinks()
-    session.inspect_website(entry, f'- link "Website" [e6]:\n  - /url: {HOME}',
-                            'https://www.google.com/search?q=the+jagged+fork+order', record, pending)
-    pending.finish(session.tab, entry, record)
+    session.finish_sources(entry, f'- link "Website" [e6]:\n  - /url: {HOME}',
+                           'https://www.google.com/search?q=the+jagged+fork+order', record, pending)
     assert record.pos_url == LOCATOR and record.platforms == ['curated.menu']
     assert not record.pos_identified and not session.blocked_sites
     assert saved == [('first-party', (HOME, raw))]

@@ -1,0 +1,31 @@
+    - heading "Search Results" [level=1] [f2e122]
+          - 'heading "Locations: Location results for einstein bagels" [level=2] [f2e160]':
+            - generic [f2e161]: Locations
+          - generic [f2e163]:
+            - generic [f2e164]:
+              - generic [f2e165]: Veterans Day might affect these hours
+              - generic [f2e170]:
+                - generic [f2e173]:
+                  - button "Einstein Bros. Bagels 5.4 mi · Dearborn, MI · (313) 730-9888 Closed · Opens 5 AM Thu" [f2e175]:
+                    - generic [f2e178] [cursor=pointer]:
+                      - generic [f2e179]: A
+                      - generic [f2e180]:
+                        - heading "Einstein Bros. Bagels" [level=3] [f2e181]
+                        - generic [f2e183]: 5.4 mi · Dearborn, MI · (313) 730-9888
+                        - generic [f2e184]: Closed · Opens 5 AM Thu
+                  - link "Order" [f2e196] [cursor=pointer]:
+                    - /url: https://www.google.com/searchviewer/42?cvd=telegraph
+                  - link "Directions" [f2e212] [cursor=pointer]:
+                    - /url: /maps/dir//Einstein+Bros.+Bagels,+750+N+Telegraph+Rd,+Dearborn,+MI+48128
+                - generic [f2e222]:
+                  - button "Einstein Bros. Bagels 6.0 mi · Dearborn, MI · (313) 271-9788 Closed · Opens 6 AM Thu" [f2e224]:
+                    - generic [f2e227] [cursor=pointer]:
+                      - generic [f2e228]: B
+                      - generic [f2e229]:
+                        - heading "Einstein Bros. Bagels" [level=3] [f2e230]
+                        - generic [f2e232]: 6.0 mi · Dearborn, MI · (313) 271-9788
+                        - generic [f2e233]: Closed · Opens 6 AM Thu
+                  - link "Order" [f2e245] [cursor=pointer]:
+                    - /url: https://www.google.com/searchviewer/42?cvd=mercury
+                  - link "Directions" [f2e261] [cursor=pointer]:
+                    - /url: /maps/dir//Einstein+Bros.+Bagels,+5700+Mercury+Dr,+Dearborn,+MI+48126

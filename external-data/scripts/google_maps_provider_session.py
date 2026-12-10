@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 import time
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -44,21 +45,6 @@ class StaticClient(CamoufoxRestClient):
         return observed
 
 
-def read_ready_chooser(tab, ref):
-    """Click once, then wait for semantic provider readiness using shared bounds."""
-    tab.click(ref)
-    d.pause(d.ACTION_PAUSE_RANGE, 'chooser render')
-    def links(value):
-        url, snap = value
-        if is_google_challenge(url, snap):
-            d.wait_out_bot_check(tab)
-        return [link for link in d.ordering_provider_links(url, snap)
-                if link.url.startswith(('https://', 'http://')) or d.is_google_order_redirect(link.url)]
-    result = poll_until(tab.snapshot, ready=lambda value: bool(links(value)))
-    return links(result.value), result.value[1]
-
-
-
 def close_current_chooser(tab):
     _, snap = tab.snapshot()
     if not d.dialog_links(snap):
@@ -80,6 +66,27 @@ def is_google_challenge(url, snapshot):
     return d.is_google_url(url) and d.is_bot_check(url, snapshot)
 
 
+def matches_search_page(url, query, page):
+    parts = urlsplit(url)
+    params = parse_qs(parts.query)
+    actual = ' '.join(params.get('q', [''])[0].casefold().split())
+    return (parts.scheme == 'https' and parts.hostname in {'google.com', 'www.google.com'}
+            and parts.path == '/search' and actual == ' '.join(query.casefold().split())
+            and params.get('start', ['0']) == [str(10 * (page - 1))])
+
+
+def pagination_queries(query, snapshot, location_suffix):
+    """Google can expand a name on page two (e.g. Dearborn Hgts. to Dearborn Heights.)."""
+    queries = {query}
+    notice = re.search(r'- text: (?:These are results for|Showing results for)\s*\n\s*- button "([^"\n]+)"'
+                       r'.{0,1500}?- text: Search instead for\s*\n\s*- button "([^"\n]+)"', snapshot, re.S)
+    if notice and location_suffix and notice[2].casefold() == query.casefold():
+        suggested = notice[1]
+        if suggested.casefold().endswith(' ' + location_suffix.casefold()):
+            queries.add(suggested)
+    return queries
+
+
 def read(path, default=None):
     return json.loads(path.read_text()) if path.exists() else default
 
@@ -95,13 +102,11 @@ class DiscoverySession:
             raise RuntimeError('Assigned browser profile already has an open tab')
         d.USER_ID, d.CAMOFOX = profile, server
         d.open_tab = lambda url: self.client.open_tab(url, d.REGION_LAT, d.REGION_LON, 'America/Detroit')
-        d.read_chooser = read_ready_chooser
         d.wait_out_bot_check = self.require_manual_check
         d.inspect_first_party_site = self.inspect_first_party_site
 
     def inspect_first_party_site(self, tab, url, *, observe=None):
         landing = d.visit_external_link(tab, url)
-        self.inspected_sites.append(url)
         # Classify and extract from the same snapshot that we save.
         resolved_url, snap = self.evidence('first-party', observed=landing if landing[0] else None)
         if not d.external_url(resolved_url):
@@ -121,19 +126,27 @@ class DiscoverySession:
             observe(resolved_url, content, result)
         return result
 
-    def inspect_website(self, entry, panel, search_url, record, followups):
-        website, via = d.business_website_candidate(panel, entry['name'], page_url=search_url,
-                                                    catalog_website=entry.get('website', ''))
-        if website and website not in self.inspected_sites:
-            takes_orders, platform, order_url = followups.merchant_homepage(self.tab, entry, website, via, search_url)
-            if takes_orders:
-                provider = platform or d.provider_key(d.domain_of(order_url))
-                record.platforms = sorted(set(record.platforms) | {provider})
-                record.providers = sorted(set(record.providers) | {provider})
-                if not record.pos or platform:
-                    record.pos, record.pos_url = provider, d.canonical_url(order_url)
-                    record.pos_identified = platform in d.DIRECT_PROVIDERS
-        record.platforms = sorted(set(record.platforms) | self.site_platforms)
+    def finish_sources(self, entry, panel, search_url, record, followups, alternate_panels=()):
+        # Verify Google provider links while the browser is still responsive.
+        # The merchant site is the final optional navigation for the listing.
+        followups.finish(self.tab, entry, record)
+        if followups.pending_homepage:
+            website, via, search_url = followups.pending_homepage
+        else:
+            website, via = d.business_website_candidate(panel, entry['name'], page_url=search_url,
+                                                       catalog_website=entry.get('website', ''))
+            if via != 'google_sidebar':
+                for other_url, other_panel in alternate_panels:
+                    link, source = d.business_website_candidate(other_panel, entry['name'], page_url=other_url,
+                                                                catalog_website='')
+                    if link and (source == 'google_sidebar' or not website):
+                        website, via, search_url = link, source, other_url
+                    if via == 'google_sidebar':
+                        break
+        if website:
+            followups.apply_homepage(self.tab, entry, record, website, via, search_url)
+            record.platforms = sorted(set(record.platforms) | self.site_platforms)
+            followups.apply_observations(record)
 
     def require_manual_check(self, tab):
         url, snapshot = d.snapshot(tab.tab_id)
@@ -168,7 +181,8 @@ class DiscoverySession:
             atomic_write(folder/'page.txt', body.encode())
         except Exception as exc:
             errors.append(['page.txt', type(exc).__name__])
-        if stage == 'google-panel' and d.is_google_url(url):
+        if stage.endswith('google-panel') and d.is_google_url(url):
+            self.embedded = []
             try:
                 self.embedded = provider_urls(self.client.evaluate(self.tab.tab_id, 'document.documentElement.outerHTML'))
                 atomic_json(folder/'provider-urls.json', self.embedded)
@@ -186,79 +200,172 @@ class DiscoverySession:
         return url, snap
 
     def investigate(self, entry):
+        record, surfaces = self._investigate(entry)
+        if any(s.get('reason') == 'no_verified_page_two_control' for s in surfaces):
+            record.note += ' Google did not expose a verified second page for the order online search.'
+        return record, surfaces
+
+    def search_pages(self, entry, surfaces):
+        address = ' '.join(part for part in (entry['name'], entry.get('street'), entry.get('city')) if part)
+
+        def verified(query, page, initial):
+            def ready(result):
+                url, snap = result
+                if is_google_challenge(url, snap):
+                    self.require_manual_check(self.tab)
+                if not matches_search_page(url, query, page):
+                    return False
+                if page == 2 and any(link.text in {'Page 2', 'Page 2 of results', 'Next'}
+                                     and matches_search_page(urljoin(url, link.url), query, 2)
+                                     for link in d.parse_links(snap.splitlines())):
+                    return False  # Page two URL with the previous page's pagination still rendered.
+                return re.search(r'Search Results|About this result|Web results|did not match any documents|no results found',
+                                 snap, re.I)
+            if ready(initial):
+                return initial
+            result = poll_until(self.tab.snapshot, ready=ready)
+            if not result.ready:
+                raise d.SearchSubmissionError(f'Could not verify Google page {page} for {query}')
+            return result.value
+
+        for ending in ('order online', 'delivery'):
+            query = f'{address} {ending}'
+            if ending == 'delivery':
+                d.pause(d.SEARCH_PAUSE_RANGE, 'between ordering searches')
+            first = d.search_google(self.tab, query)
+            first = d.settle_local_panel(self.tab, entry['name'], entry.get('city', ''), *first)
+            first = verified(query, 1, first)
+            yield query, 1, first
+            if ending != 'order online':
+                continue
+            # Refresh native refs after saving the first page. Follow only a link
+            # that actually belongs to page two of this query.
+            url, snap = verified(query, 1, self.tab.snapshot())
+            location = ' '.join(part for part in (entry.get('street'), entry.get('city')) if part)
+            allowed = pagination_queries(query, snap, f'{location} {ending}' if location else '')
+            links = [link for link in d.parse_links(snap.splitlines())
+                     if link.ref and link.text in {'Next', 'Page 2', 'Page 2 of results'}
+                     and any(matches_search_page(urljoin(url, link.url), q, 2) for q in allowed)]
+            if not links:
+                surfaces.append({'label': 'Google search', 'query': query, 'page': 2,
+                                 'result': 'unavailable', 'reason': 'no_verified_page_two_control'})
+                continue
+            link = next((link for link in links if link.text == 'Next'), links[0])
+            target = urljoin(url, link.url)
+            next_query = parse_qs(urlsplit(target).query)['q'][0]
+            d.pause(d.ACTION_PAUSE_RANGE, 'before opening Google page two')
+            try:
+                self.tab.click(link.ref)
+            except RuntimeError as exc:
+                if 'stale snapshot reference' not in str(exc).lower():
+                    if is_retained_action_failure(exc):
+                        raise d.SearchSubmissionError('Could not activate the Google page-two control') from exc
+                    raise
+                current = self.tab.snapshot()
+                if is_google_challenge(*current):
+                    self.require_manual_check(self.tab)
+                if matches_search_page(current[0], query, 1):
+                    self.tab.load(target)
+            d.pause(d.ACTION_PAUSE_RANGE, 'Google page two settle')
+            yield query, 2, verified(next_query, 2, self.tab.snapshot())
+
+    def _investigate(self, entry):
         self.current = entry
         self.evidence_paths = []
-        self.inspected_sites = []
         self.blocked_sites = []
         self.site_platforms = set()
         self.sequence = int(time.time() * 1000)
         self.directory = self.job / entry['file_key']
         d.SNAPSHOT_DIR = self.directory / 'parser'
         self.embedded = []
-        unresolved_searches = []
+        surfaces = []
+        pages = []
+        followups = d.GoogleOrderingLinks(search_results_collected=True)
         try:
-            resolved = d.resolve_restaurant(self.tab, entry, unresolved_searches)
+            for query, number, page in self.search_pages(entry, surfaces):
+                stage = 'google-panel' if not pages else f'{query.rsplit(" ", 1)[-1]}-{number}-google-panel'
+                url, snap = self.evidence(stage, observed=page)
+                folder = self.evidence_paths[-1]
+                surfaces.append({'label': 'Google search', 'query': query, 'page': number,
+                                 'result': 'captured', 'evidence': str(Path('jobs')/self.job.name/folder)})
+                listings = d.address_matched_organic_listings(entry, snap, '\n'.join(self.embedded))
+                followups.organic_results(snap, url, entry, matched_listings=listings)
+                pages.append((url, snap, folder))
         except d.SearchSubmissionError:
             self.debug_screenshot('search-submission-failed')
             raise
-        saved_url, saved_snapshot = self.evidence('google-panel')
-        if resolved is None:
-            evidence_dir = self.job / self.evidence_paths[-1]
-            if d.is_google_url(saved_url):
-                unresolved_searches.append((saved_url, saved_snapshot))
-            for search_url, search_snapshot in unresolved_searches:
-                if closure := d.panel_closure_with_omitted_direction(entry, search_snapshot):
-                    result, title = closure
-                    atomic_write(evidence_dir / 'google-closure.txt', f'# url: {search_url}\n{search_snapshot}'.encode())
-                    return d.record_from_directional_closure(entry, *closure), [{
-                        'label': 'Google closure with corroborated street direction',
-                        'result': result, 'corroborating_title': title}]
-                if title := d.address_matched_yelp_closure(entry, search_snapshot):
-                    atomic_write(evidence_dir / 'yelp-closure.txt', f'# url: {search_url}\n{search_snapshot}'.encode())
-                    return d.record_from_yelp_closure(entry, title), [{
-                        'label': 'Address-matched Yelp closure', 'result': 'permanently_closed', 'title': title}]
-                if record := d.google_overview_closure(entry, search_snapshot):
-                    atomic_write(evidence_dir / 'google-overview-closure.txt',
-                                 f'# url: {search_url}\n{search_snapshot}'.encode())
-                    return record, [{'label': 'Address-matched Google AI Overview closure',
-                                     'result': record.result, 'note': record.note}]
-            listings = d.address_matched_organic_listings(
-                entry, saved_snapshot, '\n'.join(self.embedded))
-            if recovered := d.verified_organic_fallback(
-                    self.tab, entry, saved_snapshot, saved_url, listings):
-                return recovered, [{'label':'Verified organic storefront', 'result':recovered.result,
-                                    'platforms':recovered.platforms}]
-            if listings:
-                atomic_json(evidence_dir / 'organic-listing-identity.json', listings)
-                return d.record_from_address_matched_listings(entry, listings, search_url=saved_url), [{
-                    'label': 'Organic provider listing', 'result': 'organic_links_only',
-                    'listings': listings}]
+
+        # Prefer a verified branch with a pickup control. For ties use the most
+        # recent page so the browser does not have to reload a previous search.
+        candidates = []
+        panels = {}
+        for url, snap, _ in reversed(pages):
+            if d.restaurant_matches_target(entry, snap):
+                card = d.matching_location(entry, snap)
+                has_order = bool(card.order if card else d.find_order_button(snap))
+                candidates.append((has_order, url))
+                panels[url] = card.snapshot if card else snap
+        for _, url in sorted(candidates, key=lambda candidate: candidate[0], reverse=True):
+            resolved = self.tab.snapshot() if pages[-1][0] == url else d.load_result(self.tab, url)
+            if is_google_challenge(*resolved):
+                self.require_manual_check(self.tab)
+            expected = parse_qs(urlsplit(url).query)
+            page = 2 if expected.get('start') == ['10'] else 1
+            if (not matches_search_page(resolved[0], expected['q'][0], page)
+                    or not d.restaurant_matches_target(entry, resolved[1])):
+                continue
+            record, panel_surfaces = self.inspect_panel(entry, resolved, followups)
+            surfaces.extend(panel_surfaces)
+            if record.result == 'resolution_failed':
+                continue
+            if record.result in EXCLUDED_RESULTS:
+                return record, surfaces
+            card = d.matching_location(entry, resolved[1])
+            alternates = ((other_url, panel) for other_url, panel in panels.items() if other_url != url)
+            self.finish_sources(entry, card.snapshot if card else resolved[1], resolved[0], record, followups, alternates)
+            if self.blocked_sites:
+                record.note += ' First-party human verification prevented inspection; provider coverage is incomplete.'
+            return record, surfaces
+
+        for url, snap, folder in pages:
+            evidence_dir = self.job/folder
+            if closure := d.panel_closure_with_omitted_direction(entry, snap):
+                result, title = closure
+                atomic_write(evidence_dir/'google-closure.txt', f'# url: {url}\n{snap}'.encode())
+                return d.record_from_directional_closure(entry, *closure), surfaces + [{
+                    'label': 'Google closure with corroborated street direction', 'result': result, 'corroborating_title': title}]
+            if title := d.address_matched_yelp_closure(entry, snap):
+                atomic_write(evidence_dir/'yelp-closure.txt', f'# url: {url}\n{snap}'.encode())
+                return d.record_from_yelp_closure(entry, title), surfaces + [{
+                    'label': 'Address-matched Yelp closure', 'result': 'permanently_closed', 'title': title}]
+            if record := d.google_overview_closure(entry, snap):
+                atomic_write(evidence_dir/'google-overview-closure.txt', f'# url: {url}\n{snap}'.encode())
+                return record, surfaces + [{'label': 'Address-matched Google AI Overview closure',
+                                            'result': record.result, 'note': record.note}]
+        record = d.Record(name=entry['name'], city=entry['city'], result='resolution_failed',
+                          osm_id=entry['id'], checked_at=d.now(), note='Google branch panel unresolved.')
+        if not followups.observations:
             self.debug_screenshot('unresolved-panel')
-            return d.Record(name=entry['name'], city=entry['city'], result='resolution_failed',
-                osm_id=entry['id'], checked_at=d.now(), note='Google identity unresolved; providers unknown.'), []
-        # Evidence snapshots can replace the REST reference map; never click
-        # references from the older resolver snapshot after capturing evidence.
-        resolved = self.tab.snapshot()
-        followups = d.GoogleOrderingLinks()
+        followups.finish(self.tab, entry, record)
+        if record.platforms:
+            record.result = 'organic_links_only'
+            record.note += ' Branch identified independently from organic results.'
+            if entry.get('website'):
+                followups.apply_homepage(self.tab, entry, record, entry['website'], 'catalog', pages[0][0])
+                record.platforms = sorted(set(record.platforms) | self.site_platforms)
+                followups.apply_observations(record)
+        return record, surfaces
+
+    def inspect_panel(self, entry, resolved, followups):
         card = d.matching_location(entry, resolved[1])
         if card:
             # Only inspect the ordering picker and website for the matched branch.
             record = d.investigate(self.tab, entry, cached=resolved, followups=followups)
             self.evidence('locations-result', diagnostic=record.result in DIAGNOSTIC_RESULTS)
             receipt = read(d.snapshot_path(entry['name'], entry['city'], 'locations-providers').with_suffix('.json'), {})
-            if record.result not in EXCLUDED_RESULTS:
-                self.inspect_website(entry, card.snapshot, resolved[0], record, followups)
-                followups.finish(self.tab, entry, record)
             return record, [{'label': 'Locations Order', 'result': record.result,
                              'address': card.address, 'modes': receipt.get('modes', []),
                              'incomplete': receipt.get('incomplete', [])}]
-        if not d.restaurant_matches_target(entry, resolved[1]):
-            resolved = d.settle_local_panel(self.tab, entry['name'], entry['city'], *resolved)
-            if not d.restaurant_matches_target(entry, resolved[1]):
-                self.debug_screenshot('panel-changed')
-                return d.Record(name=entry['name'], city=entry['city'], result='resolution_failed',
-                    osm_id=entry['id'], checked_at=d.now(),
-                    note='Verified panel changed while saving evidence; providers unknown.'), []
         _, panel = resolved
         primary_failure = None
         try:
@@ -273,10 +380,7 @@ class DiscoverySession:
         self.evidence('primary-result', diagnostic=baseline.result in DIAGNOSTIC_RESULTS)
         if baseline.result in EXCLUDED_RESULTS:
             return baseline, []
-        # Always retain ALL organic provider observations, including when the
-        # legacy classifier returns early after finding DoorDash plus one POS.
-        platforms = set(baseline.platforms) | set(d.organic_platforms(panel, entry['name'],
-            city=entry.get('city',''), street=entry.get('street','')))
+        platforms = set(baseline.platforms)
         labels = set(baseline.providers)
         surfaces = []
         original_find = d.find_order_button
@@ -287,7 +391,7 @@ class DiscoverySession:
         # Read every ordering surface exposed on the verified panel. One
         # provider/qualifying pair never terminates a restaurant or the run.
         remaining = list(dict.fromkeys(label for label, _ in d.find_buttons(panel)
-            if label.strip() in {'Order pickup', 'Order online', 'Order', 'Order delivery'}
+            if label.strip() in d.DISCOVERY_ORDER_CONTROLS
             and (not primary or label.strip() != primary[0])))
         try:
             for label in remaining:
@@ -328,8 +432,6 @@ class DiscoverySession:
             d.find_order_button = original_find
         baseline.platforms = sorted(platforms)
         baseline.providers = sorted(labels)
-        self.inspect_website(entry, panel, resolved[0], baseline, followups)
-        followups.finish(self.tab, entry, baseline)
         observed = [surface for surface in surfaces
                     if surface['result'] in {'pickup_chooser', 'order_online_chooser'}]
         if observed and baseline.result not in {'pickup_chooser', 'order_online_chooser'}:
@@ -339,6 +441,4 @@ class DiscoverySession:
         if observed:
             baseline.note += 'Observed chooser surfaces: ' + ', '.join(s['label'] for s in observed) + '. '
         baseline.note += 'Observed presence only; unobserved providers and full coverage remain unknown.'
-        if self.blocked_sites:
-            baseline.note += ' First-party human verification prevented inspection; provider coverage is incomplete.'
         return baseline, surfaces
