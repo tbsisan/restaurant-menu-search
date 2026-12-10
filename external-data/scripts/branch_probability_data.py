@@ -165,6 +165,7 @@ CHAIN_ALIASES = {
     "pf changs": "P.F. Chang’s",
     "bww": "Buffalo Wild Wings",
     "biggby": "BIGGBY Coffee",
+    "bellacinos": "Bellacino's Pizza & Grinders",
     "dunkin": "Dunkin",
     "churchs chicken": "Church’s Texas Chicken",
     "aw restaurants": "A&W Restaurants",
@@ -228,10 +229,15 @@ def chain_aliases(directory):
 def mark_chains(records, directory):
     aliases = chain_aliases(directory)
     for r in records:
+        tokens = r.name_key.split()
+        # The local Denny's Gin Mill also appears as "Denny's Gin Mill Bar".
+        # It can still qualify through its own repeated addresses below.
+        if tokens[:3] == ["dennys", "gin", "mill"] and (not r.brand or normalized(r.brand) == "dennys"):
+            r.chain = ""
+            continue
         if r.brand:
             r.chain = "source brand: " + r.brand
             continue
-        tokens = r.name_key.split()
         for width in range(min(len(tokens), 10), 0, -1):
             found = next(
                 (

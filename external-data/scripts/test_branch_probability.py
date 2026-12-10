@@ -86,6 +86,14 @@ def test_chain_roster_does_not_use_substrings_and_includes_local_repeated_branch
     assert [bool(r.chain) for r in rows] == [True, False, True, False, True, True, True]
 
 
+def test_bellacinos_and_dennys_catalog_names(tmp_path):
+    (tmp_path / "roster.csv").write_text("Chain\nBellacino's Pizza & Grinders\nDenny's\n")
+    names = ["Bellacino's", "Bellacino's Pizza & Grinders", "Denny's", "Denny’s Gin Mill", "Denny's Gin Mill Bar"]
+    rows = [place(f"google:{i}", name=name) for i, name in enumerate(names)]
+    mark_chains(rows, tmp_path)
+    assert [r.chain for r in rows] == ["Bellacino's Pizza & Grinders"] * 2 + ["Denny's", "", ""]
+
+
 def test_candidate_generation_finds_remote_phone_and_keeps_nearby_unrelated_food_controls():
     a = place("osm:1", phones=["3131111111"])
     b = place("google:2", name="Other", street="30 Earth Avenue", lat=42.5, phones=["3131111111"])
