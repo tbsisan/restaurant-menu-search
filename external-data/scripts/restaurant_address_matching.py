@@ -92,7 +92,7 @@ class AddressComparison:
     def supports_branch(self, *, same_phone=False):
         if self.conflicting or 'number' not in self.agreed or 'name' not in self.agreed:
             return False
-        return same_phone or not {'direction', 'street_type'}.intersection(self.missing)
+        return same_phone or 'direction' not in self.missing
 
 
 def compare_streets(left, right, *, city=''):

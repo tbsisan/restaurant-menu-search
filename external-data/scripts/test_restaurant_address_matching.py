@@ -23,7 +23,6 @@ def test_phone_cannot_resolve_an_explicit_conflict(left, right, component):
 @pytest.mark.parametrize('left,right,field', [
     ('1370 S Oakwood', '1370 Oakwood', 'direction'),
     ('12720 Dixie Hwy', '12720 North Dixie Highway', 'direction'),
-    ('3822 Oakwood Blvd', '3822 Oakwood', 'street_type'),
 ])
 def test_omissions_require_corroboration_in_both_directions(left, right, field):
     for a, b in [(left, right), (right, left)]:
@@ -31,6 +30,17 @@ def test_omissions_require_corroboration_in_both_directions(left, right, field):
         assert evidence.missing == (field,)
         assert evidence.supports_branch(same_phone=True)
         assert not evidence.supports_branch()
+
+
+def test_missing_street_type_is_unknown_not_a_conflict():
+    for a, b in [('3741 Oakwood', '3741 Oakwood Boulevard'),
+                 ('3822 Oakwood Blvd', '3822 Oakwood')]:
+        for left, right in ((a, b), (b, a)):
+            evidence = compare_streets(left, right)
+            assert evidence.missing == ('street_type',)
+            assert evidence.supports_branch()
+    assert not compare_streets('3741 Oakwood Street', '3741 Oakwood Boulevard').supports_branch()
+    assert address_in_text('3741 Oakwood', 'Melvindale', '3741 Oakwood Boulevard, Melvindale, MI')
 
 
 def test_street_names_and_units_from_local_records():
