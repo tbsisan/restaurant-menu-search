@@ -1,3 +1,5 @@
+from unittest.mock import Mock
+
 import pytest
 
 from google_maps_provider_session import DiscoverySession, d
@@ -51,6 +53,32 @@ def test_public_order_link_survives_rewards_widget_in_fleet_receipt(monkeypatch)
 ])
 def test_verification_screen_has_no_usable_merchant_content(snapshot):
     assert d.readable_merchant_content(HOME, snapshot) is None
+
+
+def test_cloudflare_merchant_verification_is_recorded_as_blocked():
+    snapshot = ('- heading "Performing security verification" [level=1]\n'
+                '- text: This website uses a security service to protect against malicious bots.\n'
+                '- text: Performance and Security by Cloudflare')
+    assert d.is_bot_check(HOME, snapshot)
+    assert d.readable_merchant_content(HOME, snapshot) is None
+
+
+def test_fleet_saves_cloudflare_verification_as_incomplete_surface(monkeypatch):
+    from pathlib import Path
+    raw = '- text: Performing security verification\n- text: Performance and Security by Cloudflare'
+    session = object.__new__(DiscoverySession)
+    session.current = {'name': 'Local Cafe', 'city': 'Trenton', 'street': '10 Fort St'}
+    session.job = Path('/tmp/job-123')
+    session.evidence_paths = ['listing/first-party']
+    session.blocked_sites = []
+    session.debug_screenshot = Mock()
+    session.evidence = Mock(return_value=(HOME, raw))
+    monkeypatch.setattr(d, 'visit_external_link', lambda *args, **kwargs: (HOME, raw))
+    assert session.inspect_first_party_site(object(), HOME) == (False, '', '')
+    assert session.blocked_sites == [{'label': 'Restaurant website', 'result': 'incomplete',
+                                     'reason': 'cloudflare_verification', 'requested_url': HOME,
+                                     'landed_url': HOME, 'evidence': 'jobs/job-123/listing/first-party'}]
+
 
 
 def test_named_contact_form_does_not_contribute_provider_links():

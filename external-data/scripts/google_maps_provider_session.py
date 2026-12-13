@@ -114,7 +114,11 @@ class DiscoverySession:
         content = d.readable_merchant_content(resolved_url, snap)
         if content is None:
             self.debug_screenshot('merchant-verification')
-            self.blocked_sites.append({'url': resolved_url, 'reason': 'first-party verification'})
+            reason = ('cloudflare_verification' if 'cloudflare' in snap.casefold()
+                      and 'performing security verification' in snap.casefold() else 'verification')
+            self.blocked_sites.append({'label': 'Restaurant website', 'result': 'incomplete',
+                                       'reason': reason, 'requested_url': url, 'landed_url': resolved_url,
+                                       'evidence': str(Path('jobs') / self.job.name / self.evidence_paths[-1])})
             return False, '', ''
         if not landing[0]:
             return False, '', ''
@@ -203,6 +207,7 @@ class DiscoverySession:
         record, surfaces = self._investigate(entry)
         if any(s.get('reason') == 'no_verified_page_two_control' for s in surfaces):
             record.note += ' Google did not expose a verified second page for the order online search.'
+        surfaces.extend(self.blocked_sites)
         return record, surfaces
 
     def search_pages(self, entry, surfaces):

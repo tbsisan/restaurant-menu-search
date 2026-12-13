@@ -836,6 +836,8 @@ def is_bot_check(url: str, snapshot_text: str) -> bool:
     if "/sorry/" in parts.path or parts.hostname == "consent.google.com":
         return True
     low = snapshot_text.lower()
+    if not is_google_url(url) and 'performing security verification' in low and 'cloudflare' in low:
+        return True
     if not any(marker in low for marker in BOT_CHECK_MARKERS):
         return False
     if not is_google_url(url) or parts.path != "/search":
