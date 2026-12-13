@@ -65,6 +65,9 @@ ROUTES = (
 )
 
 MARKETPLACES = {'Allset', 'EatStreet', 'Black & Mobile', 'Go Halal Food', 'SKIP', 'Uber Eats'}
+PROVIDER_FAMILIES = {'Caviar': 'DoorDash', 'Postmates': 'Uber Eats', 'Seamless': 'Grubhub',
+                     'Grubhub Direct': 'Grubhub', 'Five Star Food Express': 'ActiveMenus',
+                     'Five Star Express': 'ActiveMenus', 'TakeoutStar': 'ActiveMenus', 'Takeout Star': 'ActiveMenus'}
 ROUTE_PROVIDERS = {rule.name for rule in ROUTES}
 CUSTOM_PROVIDERS = {'Wix', 'Owner', 'Dinevate US', 'Zay-OS', 'GloriaFood', 'Appfront', 'Square', 'Olo', 'Menufy', 'Toast'}
 

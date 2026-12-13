@@ -39,7 +39,7 @@ from html import unescape
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "external-data/scripts"))
-from discovery_storefronts import CHOOSER_HOSTS, CUSTOM_PROVIDERS, MARKETPLACES, ROUTE_PROVIDERS, provider_key, storefront
+from discovery_storefronts import CHOOSER_HOSTS, CUSTOM_PROVIDERS, MARKETPLACES, PROVIDER_FAMILIES, ROUTE_PROVIDERS, provider_key, storefront
 from scrape_network_policy import block_unverified_capture
 from menu_browser_interactions import poll_until
 from menu_capture_storage import atomic_json, atomic_write
@@ -2601,7 +2601,12 @@ class GoogleOrderingLinks:
         visits = []
         known = KNOWN_PROVIDERS
         self.apply_observations(record)
+        picker_families = {PROVIDER_FAMILIES.get(row['platform'], row['platform']) for row in self.observations
+                           if row.get('method') in {'google_chooser', 'google_locations_chooser'}
+                           and row.get('mode', '') in {'Pickup', ''}}
         for (vendor, url), verify_branch in sorted(self.targets.items(), key=lambda pair: pair[1]):
+            if verify_branch and PROVIDER_FAMILIES.get(vendor, vendor) in picker_families:
+                continue
             is_pos = vendor in DIRECT_PROVIDERS
             if not verify_branch and vendor in known and vendor not in record.platforms:
                 record.platforms.append(vendor)

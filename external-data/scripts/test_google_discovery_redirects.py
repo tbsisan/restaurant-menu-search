@@ -77,6 +77,20 @@ def test_signed_organic_order_needs_branch_evidence(address, expected):
     assert list(rec.provider_sources) == expected
 
 
+@pytest.mark.parametrize('picker,organic', [('Toast', 'Toast'), ('DoorDash', 'Caviar'), ('Grubhub', 'Seamless')])
+def test_confirmed_pickup_picker_skips_organic_followup(picker, organic, monkeypatch):
+    pending = d.GoogleOrderingLinks()
+    pending.chooser([d.Link(picker, 'e1', 'https://example.com/picker')], SEARCH,
+                    control='Order pickup', mode='Pickup')
+    pending.remember(organic, 'https://example.com/organic', SEARCH, verify_branch=True)
+    monkeypatch.setattr(d, 'visit_external_link', lambda *args: pytest.fail('unnecessary organic visit'))
+    record = d.Record(name='Local Cafe', city='Trenton', result='pickup_chooser', platforms=[picker],
+                      pos='already identified', pos_url='https://example.com/picker', pos_identified=True,
+                      doordash_url='https://example.com/picker')
+    pending.finish(object(), ENTRY, record)
+
+
+
 def test_known_destinations_and_challenge():
     url = '/url?q=https%3A%2F%2Ftoast.app%2Fcafe%2Forder'
     link = d.Link('Restaurant website', 'e3', url)
