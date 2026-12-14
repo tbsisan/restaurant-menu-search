@@ -104,6 +104,8 @@ CANDIDATES_MD = NOTES_DIR / "doordash-pos-comparison-candidates.md"
 SEARCH_PAUSE_RANGE = (10.0, 60.0, 22.0)
 # Shorter settle pause between an action and the dependent read after it.
 ACTION_PAUSE_RANGE = (1.2, 3.0)
+EXTERNAL_SITE_PAUSE_RANGE = (2.7, 4.5)
+CLOUDFLARE_WAIT_SECONDS = 15.0
 # Match the REST service's paced typing while appending through /press;
 # /type always replaces the field, even after positioning its caret.
 APPEND_KEY_PAUSE_RANGE = (0.035, 0.11)
@@ -2287,7 +2289,7 @@ def visit_external_link(tab: "Tab", url: str) -> tuple[str, str]:
     """Follow in the existing browser session and return the actual landing page."""
     try:
         tab.load(url)
-        pause(ACTION_PAUSE_RANGE, "site load")
+        pause(EXTERNAL_SITE_PAUSE_RANGE, "site load")
         landed, snap = tab.snapshot()
         if is_google_order_redirect(url) and is_google_url(landed):
             def settled(value):
@@ -2304,6 +2306,14 @@ def visit_external_link(tab: "Tab", url: str) -> tuple[str, str]:
                 if onward:
                     tab.load(onward)
                     landed, snap = tab.snapshot()
+        if (external_url(landed) and 'performing security verification' in snap.casefold()
+                and 'cloudflare' in snap.casefold()):
+            def verification_finished(value):
+                dest, text = value
+                return not (external_url(dest) and 'performing security verification' in text.casefold()
+                            and 'cloudflare' in text.casefold())
+            landed, snap = poll_until(tab.snapshot, ready=verification_finished,
+                                      timeout_s=CLOUDFLARE_WAIT_SECONDS, poll_s=1.0).value
     except (CamofoxDown, TabOpenError, BotCheckError):
         raise
     except RuntimeError:

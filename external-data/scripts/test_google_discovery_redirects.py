@@ -32,6 +32,22 @@ def offline(monkeypatch, tmp_path):
     monkeypatch.setattr(d, 'SNAPSHOT_DIR', tmp_path)
 
 
+def test_external_cloudflare_waits_for_verification(monkeypatch):
+    home = 'https://local-cafe.example/'
+    blocked = '- text: Performing security verification\n- text: Performance and Security by Cloudflare'
+    class SlowTab:
+        def __init__(self):
+            self.responses = iter([(home, blocked), (home, blocked), (home, '- heading "Menu"')])
+        def load(self, url):
+            assert url == home
+        def snapshot(self):
+            return next(self.responses)
+    monkeypatch.setattr(d.time, 'sleep', lambda _: None)
+    url, snapshot = d.visit_external_link(SlowTab(), home)
+    assert url == home and snapshot == '- heading "Menu"'
+
+
+
 def test_signed_website_notice_and_relative_checkout():
     target = 'https://cafe.example/location/main/'
     signed = 'https://www.google.com/goto?url=opaque'
