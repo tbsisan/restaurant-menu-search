@@ -134,6 +134,7 @@ For comparisons, match the location, dish and portion, fulfillment mode, currenc
 The weird edge is not just "restaurant search"; it is search-first ordering at the dish level plus an AI phone agent that bypasses marketplace ordering rails and tries to preserve normal in-store prices. The user does not start with a restaurant brand. They start with a craving: "who nearby has this dish?"
 
 ### Variants, offshoots, and complementary products
+- Cuisine coverage viewer: map cities or neighborhoods with relatively few restaurants serving a selected cuisine, alongside population, restaurant counts per capita, and distance or travel time to nearby options. Start with Downriver and assess the coverage and cuisine classifications in the broader national restaurant data before expanding. Demographic data can provide context. A later model could identify promising areas using additional demand and restaurant-outcome evidence, with uncertainty and data gaps visible in the viewer.
 - Dish finder only: search nearby menus for specific dishes, then hand off to the restaurant's existing ordering method.
 - Pickup concierge: search plus AI/human phone ordering for restaurants without online ordering.
 - Price-aware anti-markup tool: compare delivery-app-style ordering against direct pickup prices, if price data can be obtained accurately.

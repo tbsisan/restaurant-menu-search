@@ -37,9 +37,9 @@ The shared **Camoufox REST compatibility service** now lives at
 and verify `http://localhost:9377/health` reports
 `backend: "official-camoufox"`. It supports the existing DoorDash harvester's
 REST client and orchestrator without starting the deprecated Node service.
-Its isolated `.venv` uses official Camoufox 0.5.9 / Playwright 1.62.0 with the
-paired 158.0.1-beta.41 browser; the older shared Python environment is retained
-for other existing workflows. The service owns the official Camoufox browser profiles; the DoorDash and
+Run `camoufox-check --latest` to check the shared launcher and
+confirm the service's `camoufox` package and `browserVersion` in `/health`.
+The service owns the official Camoufox browser profiles; the DoorDash and
 Toast clients use `CamoufoxRestClient` and verify the backend identity.
 Use fresh service profiles; do not import legacy fork profile directories.
 Clicks use native humanized pointer movement plus a reaction pause; typing and
@@ -68,7 +68,7 @@ For dynamic marketplace/review sources, do not use `curl` results as evidence th
 
 Launch official Camoufox through its installed Python environment (`~/.local/opt/camoufox-venv/bin/python`) with `Camoufox(headless=not args.headful, humanize=True)`. Follow the skill's X11 guidance for headed sessions. For a proxied route, use the official Playwright proxy shape with `geoip=True` and verify browser egress before target navigation. Keep locale, timezone, and geolocation consistent with the intended restaurant market and route; Detroit-area explicit contexts use `locale="en-US"`, `timezone_id="America/Detroit"`, and `permissions=["geolocation"]` when geolocation is supplied.
 
-Use Google's restaurant side panel/order flow as a discovery source for online ordering providers. Search for the restaurant in Google with local geolocation enabled, inspect the side panel, and use the "Order online", "Order pickup", "Order delivery", or similarly labeled button/surface when present. Capture the ordering providers shown there; this can reveal most or all online ordering platforms associated with the restaurant.
+Use Google's restaurant side panel/order flow as a discovery source for online ordering providers. Search for the restaurant in Google with local geolocation enabled, inspect the side panel, and use the "Order pickup", "Order online", or generic "Order" controls when present. Skip delivery-only controls and switch a delivery-default picker to pickup if available. Save each confirmed provider’s discovery method and originating search; this can reveal most or all online ordering platforms associated with the restaurant.
 
 When a spike includes the restaurant's own website, navigate beyond the homepage when useful. Save pages that contain restaurant information, menu data, ordering links, hours, about text, location/contact details, or other useful metadata. Save HTML when it is reasonably sized, and always save extracted plain text for these pages.
 
