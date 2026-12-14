@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 
 from menu_capture_storage import CheckpointError, load_checkpoint, validate_object
+from menu_options_storage import expand_toast_document
 
 SCHEMA_VERSION = 1
 # Distinguish local storage failures from browser/proxy failures in the worker.
@@ -124,6 +125,7 @@ def read_toast_checkpoint(path: Path, *, source_url: str | None = None) -> dict 
     document = load_checkpoint(path, fields={'result': list})
     if document is None:
         return None
+    document = expand_toast_document(document)
     try:
         validate_toast_checkpoint(document)
     except ValueError as exc:

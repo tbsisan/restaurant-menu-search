@@ -65,6 +65,8 @@ import re
 from pathlib import Path
 from typing import Any, Iterator
 
+from menu_options_storage import compact_parsed_menu, expand_doordash_harvest
+
 # Groups DoorDash marks as `item` are upsells pointing at other menu items,
 # not modifiers of this one.
 MODIFIER_GROUP_TYPE = "extra_option"
@@ -327,9 +329,19 @@ def main() -> None:
         type=Path,
         help="Optional captured restaurant-level rating/review metadata JSON.",
     )
+    parser.add_argument(
+        "--inline-options",
+        action="store_true",
+        help="Write legacy expanded inline options per item instead of deduplicated option_groups_table.",
+    )
+    parser.add_argument(
+        "--include-option-index",
+        action="store_true",
+        help="Include per-item flattened option_index in compacted output (always included with --inline-options).",
+    )
     args = parser.parse_args()
 
-    payload = json.loads(args.input.read_text())
+    payload = expand_doordash_harvest(json.loads(args.input.read_text()))
     entries, source_url = load_entries(payload)
     if args.ratings:
         ratings = json.loads(args.ratings.read_text(encoding="utf-8"))
@@ -372,7 +384,6 @@ def main() -> None:
     }
     if args.restaurant_ratings:
         output["restaurant"] = json.loads(args.restaurant_ratings.read_text(encoding="utf-8"))
-    args.output.write_text(json.dumps(output, indent=2, ensure_ascii=False), encoding="utf-8")
 
     placement_count = sum(len(s["items"]) for s in output["menu_sections"])
     unique_item_count = len({
@@ -388,11 +399,22 @@ def main() -> None:
         for o in g["options"]
         if o.get("nested")
     )
+    written_output = (
+        output
+        if args.inline_options
+        else compact_parsed_menu(output, drop_option_index=not args.include_option_index)
+    )
+    args.output.write_text(json.dumps(written_output, indent=2, ensure_ascii=False), encoding="utf-8")
     badge_text = ", ".join(f"{k}={v}" for k, v in sorted(badge_counts.items())) or "none"
+    group_info = (
+        f", {len(written_output.get('option_groups_table') or {})} deduplicated option groups"
+        if not args.inline_options
+        else ""
+    )
     print(
         f"Wrote {args.output} ({len(output['menu_sections'])} sections, {unique_item_count} unique items, "
         f"{placement_count} category placements, "
-        f"{nested} options with nested groups, {skipped} skipped; dietary badges: {badge_text})"
+        f"{nested} options with nested groups{group_info}, {skipped} skipped; dietary badges: {badge_text})"
     )
 
 

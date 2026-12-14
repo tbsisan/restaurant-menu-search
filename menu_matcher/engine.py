@@ -100,8 +100,8 @@ def option_text(options):
         elif isinstance(value,dict):
             if value.get('type')=='item':return  # Cross-sells are not modifiers.
             for key in ('name','group','description'):
-                if isinstance(value.get(key),str):parts.append(value[key])
-            for key in ('options','nested','nestedExtrasList'):
+                if isinstance(value.get(key),str) and value[key]:parts.append(value[key])
+            for key in ('options','nested','nestedExtrasList','option_groups'):
                 walk(value.get(key))
     walk(options)
     return ' '.join(parts)

@@ -27,6 +27,7 @@ import requests
 
 from camoufox_rest_client import CamoufoxRestClient
 from menu_capture_storage import atomic_write
+from menu_options_storage import compact_ubereats_menu
 from menu_browser_interactions import dismiss_blockers, poll_until, InteractionError
 from menu_capture_control import Pacing, run_capture
 from ubereats_capture_control import capture_attempt, describe_attempt, recover_detail_context
@@ -488,13 +489,14 @@ def _scrape_locked(args, client):
         state['selection'] = checkpoints.progress(state, visible, reusable)
         state['last_run'].update(menu_complete=True, new_successful=successful, attempted=attempted,
                                   reused=len(initially_valid), status=notes['status'], finished_at=checkpoints.now())
+        compact_menu = compact_ubereats_menu(menu)
         if options_complete:
-            state['accepted_menu'] = capture.save_json(menu_path, menu)
+            state['accepted_menu'] = capture.save_json(menu_path, compact_menu)
             state['complete'] = True
         elif no_options:
-            capture.save_json(menu_path.with_name(menu_path.stem + '-inventory.json'), menu)
+            capture.save_json(menu_path.with_name(menu_path.stem + '-inventory.json'), compact_menu)
         else:
-            capture.save_json(candidate, menu)
+            capture.save_json(candidate, compact_menu)
         capture.save_json(state_path, state)
         if not options_complete and not no_options and mean is None:
             raise RuntimeError('Modifier capture incomplete; candidate saved and accepted menu retained')

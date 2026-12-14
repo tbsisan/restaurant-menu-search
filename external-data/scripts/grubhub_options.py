@@ -7,6 +7,7 @@ from pathlib import Path
 from grubhub_options_api import ApiCaptureError, capture_api_options
 from grubhub_order_mode import close_owned_item, ITEM_DIALOG_OPEN_JS
 from menu_capture_storage import atomic_json, load_checkpoint, artifact_matches, validate_object, CheckpointError
+from menu_options_storage import compact_grubhub_checkpoint, expand_grubhub_checkpoint
 from menu_browser_interactions import poll_until, owned_dialog
 
 
@@ -19,13 +20,14 @@ def capture_key(url, item):
 
 
 def write_checkpoint(path, url, entries):
-    atomic_json(path, {'schema_version':1,'source_url':url,'entries':entries})
+    atomic_json(path, compact_grubhub_checkpoint({'schema_version':1,'source_url':url,'entries':entries}))
 
 
 def read_checkpoint(path,url):
     data = load_checkpoint(path, schema_version=1, fields={'source_url':str, 'entries':dict})
     if data is None:
         return {}
+    data = expand_grubhub_checkpoint(data)
     if data['source_url'] != url:
         raise CheckpointError(path, 'checkpoint_source_mismatch')
     entries = {}

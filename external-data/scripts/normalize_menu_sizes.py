@@ -327,7 +327,11 @@ def main() -> None:
     parser.add_argument("--verbose", action="store_true", help="print every merge")
     args = parser.parse_args()
 
-    doc = json.loads(args.input.read_text())
+    from menu_options_storage import TABLE_KEY, compact_parsed_menu, expand_parsed_menu
+
+    raw_doc = json.loads(args.input.read_text())
+    was_compacted = isinstance(raw_doc, dict) and TABLE_KEY in raw_doc
+    doc = expand_parsed_menu(raw_doc) if was_compacted else raw_doc
     total_merged = 0
     total_renamed = 0
     total_codes = 0
@@ -354,7 +358,8 @@ def main() -> None:
         "menu_codes_extracted": total_codes,
         "display_titles_unicode_normalized": total_display_titles_normalized,
     }
-    args.output.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
+    out_doc = compact_parsed_menu(doc) if was_compacted else doc
+    args.output.write_text(json.dumps(out_doc, indent=2, ensure_ascii=False), encoding="utf-8")
 
     if args.verbose:
         for note in all_notes:

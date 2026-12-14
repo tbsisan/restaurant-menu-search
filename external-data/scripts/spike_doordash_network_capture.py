@@ -70,6 +70,7 @@ from menu_capture_storage import (
     atomic_json as write_json_checkpoint, capture_lock, load_checkpoint,
     validate_object, CheckpointError, CaptureLockedError,
 )
+from menu_options_storage import compact_doordash_harvest, expand_doordash_harvest
 from menu_observation_history import (
     new_history, make_observation, record_observation, read_history,
 )
@@ -998,7 +999,7 @@ def write_harvest(
         selection=selection,
         finished=finished,
     )
-    write_json_checkpoint(path, {
+    write_json_checkpoint(path, compact_doordash_harvest({
         "source_url": store_url,
         "store_id": store_id,
         # Keep the existing top-level field for the offline parser and older
@@ -1007,7 +1008,7 @@ def write_harvest(
         "complete": harvest["state"] == "complete",
         "harvest": harvest,
         "items": ordered,
-    })
+    }))
     return harvest
 
 
@@ -1177,7 +1178,7 @@ def read_harvest_checkpoint(path: Path) -> dict[str, Any] | None:
                 validate_object(item, fields={'item_page_capture': dict})
     except ValueError as exc:
         raise CheckpointError(path, 'checkpoint_invalid_schema', str(exc)) from exc
-    return document
+    return expand_doordash_harvest(document)
 
 
 def load_previous(

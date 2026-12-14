@@ -81,6 +81,7 @@ from toast_browser_interactions import (
     PREPARE_ITEM_FOR_CLICK_JS, ANY_DIALOG_OPEN_JS, ToastItemDialog,
     prepare_item_for_click, prepare_item_target, wait_for_menu,
 )
+from menu_options_storage import compact_toast_document
 from toast_capture_storage import (
     SCHEMA_VERSION, STORAGE_ERROR_EXIT_CODE, checkpoint_lock_path,
     read_toast_checkpoint, validate_toast_checkpoint,
@@ -479,7 +480,7 @@ def write_checkpoint(
     if harvest is not None:
         document["harvest"] = harvest
     validate_toast_checkpoint(document)
-    return atomic_json(path, document)
+    return atomic_json(path, compact_toast_document(document))
 
 
 def load_checkpoint_document(path: Path, source_url: str) -> tuple[dict[str, Any] | None, str | None]:

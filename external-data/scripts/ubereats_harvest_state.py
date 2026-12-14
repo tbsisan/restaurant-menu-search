@@ -13,6 +13,7 @@ from menu_capture_storage import (
     capture_lock, load_checkpoint, read_artifact as read_artifact_bytes,
     validate_object, CheckpointError,
 )
+from menu_options_storage import expand_ubereats_menu
 from menu_detail_queue import plan_batch, sample_categories, capture_progress, resume_batch
 from ubereats_observation_history import read_discovery
 
@@ -118,6 +119,7 @@ def seed_from_menu(state,path,context,sections):
     try:
         menu=load_checkpoint(path,fields={'restaurant':dict,'request_context':dict,'menu':dict})
         if menu is None:return
+        menu=expand_ubereats_menu(menu)
         if (menu.get('source')!='ubereats' or menu.get('order_mode')!=context['order_mode']
                 or menu.get('restaurant',{}).get('platform_restaurant_id')!=context['store_uuid']):return
         old_context=menu.get('request_context') or {}

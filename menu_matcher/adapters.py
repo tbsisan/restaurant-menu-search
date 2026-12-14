@@ -20,13 +20,41 @@ def clean_options(value):
     return value
 
 
+def _resolve_option_ref(value, table):
+    if isinstance(value, str) and value in table:
+        value = table[value]
+    if isinstance(value, list):
+        return [_resolve_option_ref(x, table) for x in value]
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if k == 'nested_group_ids' and isinstance(v, list):
+                out['nested'] = [_resolve_option_ref(x, table) for x in v]
+            elif k in ('options', 'nested', 'nestedExtrasList', 'defaultOptionListsList', 'optionLists', 'option_groups', 'child_option_groups'):
+                out[k] = _resolve_option_ref(v, table)
+            else:
+                out[k] = v
+        return out
+    return value
+
+
 def load_menu(path, restaurant_id, source, mode='unknown'):
     path=Path(path);raw=path.read_bytes();digest=hashlib.sha256(raw).hexdigest()
     data=json.loads(raw)
     if isinstance(data,dict) and 'modes' in data:
         if mode not in data['modes']:raise ValueError('Page-price input requires --left-mode/--right-mode pickup or delivery')
         data=data['modes'][mode]
-    if isinstance(data,dict): rows=data.get('items',data.get('result'))
+    option_table = data.get('option_groups_table') if isinstance(data, dict) and isinstance(data.get('option_groups_table'), dict) else None
+    if isinstance(data,dict):
+        rows=data.get('items',data.get('result'))
+        if rows is None and isinstance(data.get('menu_sections'), list):
+            rows=[{**item, 'category': item.get('category') or sec.get('section','')}
+                  for sec in data['menu_sections'] if isinstance(sec, dict)
+                  for item in (sec.get('items') or []) if isinstance(item, dict)]
+        elif rows is None and isinstance((data.get('menu') or {}).get('sections'), list):
+            rows=[{**item, 'category': item.get('category') or sec.get('name','')}
+                  for sec in data['menu']['sections'] if isinstance(sec, dict)
+                  for item in (sec.get('items') or []) if isinstance(item, dict)]
     else: rows=data
     if not isinstance(rows,list):raise ValueError('Expected canonical items, DoorDash items, or Toast result array')
     items={}
@@ -35,24 +63,33 @@ def load_menu(path, restaurant_id, source, mode='unknown'):
         header=(row.get('item_page') or {}).get('itemHeader') or {}
         name=row.get('name',row.get('title',header.get('name','')))
         if not name:continue
-        source_id=row.get('id',row.get('item_id',header.get('id')))
+        source_id=row.get('id',row.get('item_id',row.get('source_item_id',row.get('platform_item_id',header.get('id')))))
         ident=str(source_id) if source_id is not None else f'{digest[:16]}:row:{i}'
         category=row.get('category',row.get('section','')) or ''
         is_popularity=norm(category)=='most ordered'
         if ident in items and not is_popularity:
             # Only repeated source IDs can be deduplicated. Different names/prices are ambiguous.
             old=items[ident]
-            candidate_price=row.get('price_cents',header.get('unitAmount'))
+            candidate_price=row.get('price_cents',row.get('price_minor_units',header.get('unitAmount')))
             if candidate_price is None:candidate_price=cents(row.get('price',row.get('card_price')))
             if old.name != name or old.price_cents != candidate_price:raise ValueError(f'Conflicting duplicate ID {ident}')
             continue
-        price=row.get('price_cents',header.get('unitAmount'))
+        price=row.get('price_cents',row.get('price_minor_units',header.get('unitAmount')))
         if price is None:price=cents(row.get('price',row.get('card_price')))
         if price is not None and (not isinstance(price,int) or isinstance(price,bool) or price<0):raise ValueError('price_cents must be a nonnegative integer')
+        raw_options = row.get('options')
+        if raw_options is None:
+            raw_options = row.get('option_group_ids')
+        if raw_options is None:
+            raw_options = row.get('option_groups')
+        if raw_options is None:
+            raw_options = (row.get('item_page') or {}).get('optionLists', [])
+        if option_table is not None and raw_options:
+            raw_options = _resolve_option_ref(raw_options, option_table)
         item=Item(id=ident,restaurant_id=restaurant_id,source=source,name=name,
                          category=category,
-                         description=row.get('description',header.get('description','')) or '',
-                         options=clean_options(row.get('options', (row.get('item_page') or {}).get('optionLists',[])) or []),
+                         description=row.get('description',row.get('ingredients_or_description',header.get('description',''))) or '',
+                         options=clean_options(raw_options or []),
                          price_cents=price,currency=row.get('currency',header.get('currency','USD')),
                          price_basis=row.get('price_basis','base'),fulfillment=row.get('fulfillment',mode),
                          promotion=bool(row.get('promotion',row.get('on_promotion',False))),
