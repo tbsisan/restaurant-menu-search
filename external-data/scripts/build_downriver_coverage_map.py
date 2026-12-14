@@ -259,19 +259,17 @@ def build_datasets() -> dict[str, Any]:
     dd_extra_new = [r for r in dd_extra if r["store_id"] not in dd_prev4_ids]
     dd_all = list({r["store_id"]: r for r in dd_sg + dd_wy + dd_fr + dd_db + dd_extra}.values())
 
-    # Grubhub (6 anchors + city-dinner-10)
-    gh_excl = _non_restaurant_ids(
-        [
-            "grubhub-southgate-mi",
-            "grubhub-southgate-mi-midday",
-            "grubhub-wayne-mi",
-            "grubhub-flat-rock-mi",
-            "grubhub-dearborn-mi",
-            "grubhub-taylor-mi",
-            "grubhub-garden-city-mi",
-            "grubhub-city-dinner-10",
-        ]
-    )
+    # Grubhub (4 core anchors + any extra anchors + city-dinner-10, auto-discovered)
+    gh_core_prefixes = {
+        "grubhub-southgate-mi",
+        "grubhub-southgate-mi-midday",
+        "grubhub-wayne-mi",
+        "grubhub-flat-rock-mi",
+        "grubhub-dearborn-mi",
+    }
+    gh_all_files = sorted(DISC_DIR.glob("grubhub-*-restaurants.jsonl"))
+    gh_prefixes = [p.name[: -len("-restaurants.jsonl")] for p in gh_all_files]
+    gh_excl = _non_restaurant_ids(gh_prefixes)
     gh_sg_map = {
         r["store_id"]: r
         for r in _clean_rows(
@@ -283,12 +281,12 @@ def build_datasets() -> dict[str, Any]:
     gh_wy = _clean_rows(load_jsonl(DISC_DIR / "grubhub-wayne-mi-restaurants.jsonl"), gh_excl)
     gh_fr = _clean_rows(load_jsonl(DISC_DIR / "grubhub-flat-rock-mi-restaurants.jsonl"), gh_excl)
     gh_db = _clean_rows(load_jsonl(DISC_DIR / "grubhub-dearborn-mi-restaurants.jsonl"), gh_excl)
-    gh_extra = _clean_rows(
-        load_jsonl(DISC_DIR / "grubhub-taylor-mi-restaurants.jsonl")
-        + load_jsonl(DISC_DIR / "grubhub-garden-city-mi-restaurants.jsonl")
-        + load_jsonl(DISC_DIR / "grubhub-city-dinner-10-restaurants.jsonl"),
-        gh_excl,
-    )
+    gh_extra_raw: list[dict[str, Any]] = []
+    for p in gh_all_files:
+        prefix = p.name[: -len("-restaurants.jsonl")]
+        if prefix not in gh_core_prefixes:
+            gh_extra_raw.extend(_clean_rows(load_jsonl(p), gh_excl))
+    gh_extra = list({r["store_id"]: r for r in gh_extra_raw}.values())
     gh_wy_new = [r for r in gh_wy if r["store_id"] not in gh_sg_map]
     gh_sgwy_ids = set(gh_sg_map) | {r["store_id"] for r in gh_wy}
     gh_fr_new = [r for r in gh_fr if r["store_id"] not in gh_sgwy_ids]
@@ -397,7 +395,7 @@ def build_datasets() -> dict[str, Any]:
         "gh_wy_new": {"label": "Grubhub — Wayne (new)", "color": "#c026d3", "defaultOn": False, "features": to_point_features(gh_wy_new, source_label="Grubhub (Wayne new)")},
         "gh_fr_new": {"label": "Grubhub — Flat Rock (new)", "color": "#f59e0b", "defaultOn": False, "features": to_point_features(gh_fr_new, source_label="Grubhub (Flat Rock new)")},
         "gh_db_new": {"label": "Grubhub — Dearborn (new)", "color": "#e879f9", "defaultOn": False, "features": to_point_features(gh_db_new, source_label="Grubhub (Dearborn new)")},
-        "gh_extra_new": {"label": "Grubhub — Taylor + GC + SEO (new)", "color": "#a855f7", "defaultOn": False, "features": to_point_features(gh_extra_new, source_label="Grubhub (Taylor/Garden City/SEO new)")},
+        "gh_extra_new": {"label": "Grubhub — Extra Anchors + SEO (new)", "color": "#a855f7", "defaultOn": False, "features": to_point_features(gh_extra_new, source_label="Grubhub (Extra Anchors/SEO new)")},
         "toast_all": {"label": f"Toast Local — {to_runs}-anchor union", "color": "#d97706", "defaultOn": False, "features": to_point_features(to_all, source_label=f"Toast Local ({to_runs} anchors)")},
         "fs_all": {"label": f"FiveStar / ActiveMenus ({fs_runs} market)", "color": "#ef4444", "defaultOn": False, "features": to_point_features(fs_all, source_label="FiveStar Express (ActiveMenus)")},
         "slice_all": {"label": f"Slice — {slice_runs}-anchor union", "color": "#e11d48", "defaultOn": False, "features": to_point_features(slice_all, source_label=f"Slice ({slice_runs} anchors)")},

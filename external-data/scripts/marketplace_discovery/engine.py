@@ -133,6 +133,7 @@ class MarketplaceBrowseEngine:
         max_no_growth_scrolls: int = 5,
         recycle_page_every: int = 12,
         blocker_check_interval: int = 8,
+        ipc_timeout_s: float = 30.0,
     ) -> None:
         self.adapter = adapter
         self.storage = storage
@@ -149,6 +150,7 @@ class MarketplaceBrowseEngine:
         self.max_no_growth_scrolls = max_no_growth_scrolls
         self.recycle_page_every = max(0, int(recycle_page_every))
         self.blocker_check_interval = max(1, int(blocker_check_interval))
+        self.ipc_timeout_s = max(0.05, float(ipc_timeout_s))
 
         self._current_surface_label: str = "startup"
         self._pending_tasks: set[asyncio.Task] = set()
@@ -281,27 +283,30 @@ class MarketplaceBrowseEngine:
             raise InterruptionError(self._last_rate_limit)
         url = page.url
         try:
-            title = await page.title()
+            title = await asyncio.wait_for(page.title(), timeout=self.ipc_timeout_s)
         except Exception:
             title = ""
         try:
             # Avoid document.body.innerText on deep infinite-scroll feeds: innerText triggers a
             # synchronous full-document CSS layout reflow across hundreds of cards on every scroll.
             # TreeWalker collects the first 3,000 non-script text chars in O(1) with zero reflow.
-            body_text = await page.evaluate(
-                """() => {
-                    if (!document.body) return '';
-                    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-                    let out = '';
-                    let n;
-                    while (out.length < 3000 && (n = w.nextNode())) {
-                        const p = n.parentElement && n.parentElement.tagName;
-                        if (p === 'SCRIPT' || p === 'STYLE' || p === 'NOSCRIPT') continue;
-                        const t = n.nodeValue && n.nodeValue.trim();
-                        if (t) out += (out ? ' ' : '') + t;
-                    }
-                    return out.slice(0, 3000);
-                }"""
+            body_text = await asyncio.wait_for(
+                page.evaluate(
+                    """() => {
+                        if (!document.body) return '';
+                        const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                        let out = '';
+                        let n;
+                        while (out.length < 3000 && (n = w.nextNode())) {
+                            const p = n.parentElement && n.parentElement.tagName;
+                            if (p === 'SCRIPT' || p === 'STYLE' || p === 'NOSCRIPT') continue;
+                            const t = n.nodeValue && n.nodeValue.trim();
+                            if (t) out += (out ? ' ' : '') + t;
+                        }
+                        return out.slice(0, 3000);
+                    }"""
+                ),
+                timeout=self.ipc_timeout_s,
             )
         except Exception:
             body_text = ""
@@ -319,12 +324,12 @@ class MarketplaceBrowseEngine:
             raise RuntimeError("Target locator has no clickable bounding box")
         tx = box["x"] + box["width"] * random.uniform(0.28, 0.72)
         ty = box["y"] + box["height"] * random.uniform(0.28, 0.72)
-        await page.mouse.move(tx, ty)
+        await asyncio.wait_for(page.mouse.move(tx, ty), timeout=self.ipc_timeout_s)
         self._last_pointer = (tx, ty)
         await self.pacer.sleep_seconds(self.pacer.sample_click_reaction(), context="click_reaction")
-        await page.mouse.down()
+        await asyncio.wait_for(page.mouse.down(), timeout=self.ipc_timeout_s)
         await self.pacer.sleep_seconds(self.pacer.sample_mouse_hold(), context="mouse_hold")
-        await page.mouse.up()
+        await asyncio.wait_for(page.mouse.up(), timeout=self.ipc_timeout_s)
 
     async def human_type_locator(self, page: Any, locator: Any, text: str) -> None:
         await self.human_click_locator(page, locator)
@@ -336,12 +341,15 @@ class MarketplaceBrowseEngine:
             await self.pacer.sleep_seconds(self.pacer.sample_keystroke_gap(), context="keystroke")
 
     async def _read_scroll_metrics(self, page: Any) -> dict[str, Any]:
-        custom = await self.adapter.get_scroll_metrics(page)
+        custom = await asyncio.wait_for(self.adapter.get_scroll_metrics(page), timeout=self.ipc_timeout_s)
         if isinstance(custom, dict) and {"y", "h", "sh"}.issubset(custom):
             return custom
-        return await page.evaluate(
-            "() => ({is_container: false, y: Math.round(window.scrollY), h: window.innerHeight, "
-            "sh: document.documentElement.scrollHeight, rect: null, vp_w: window.innerWidth, vp_h: window.innerHeight})"
+        return await asyncio.wait_for(
+            page.evaluate(
+                "() => ({is_container: false, y: Math.round(window.scrollY), h: window.innerHeight, "
+                "sh: document.documentElement.scrollHeight, rect: null, vp_w: window.innerWidth, vp_h: window.innerHeight})"
+            ),
+            timeout=self.ipc_timeout_s,
         )
 
     async def ensure_pointer_in_rect(
@@ -378,7 +386,7 @@ class MarketplaceBrowseEngine:
 
         tx = random.uniform(safe_left, safe_right)
         ty = random.uniform(safe_top, safe_bottom)
-        await page.mouse.move(tx, ty)
+        await asyncio.wait_for(page.mouse.move(tx, ty), timeout=self.ipc_timeout_s)
         self._last_pointer = (tx, ty)
         await self.pacer.sleep_seconds(self.pacer.sample_wheel_chunk_gap(), context="pointer_retarget")
         return (tx, ty)
@@ -389,7 +397,7 @@ class MarketplaceBrowseEngine:
         per = dy / max(ticks, 1)
         for _ in range(max(ticks, 1)):
             step = per * random.uniform(0.82, 1.18)
-            await page.mouse.wheel(0, step)
+            await asyncio.wait_for(page.mouse.wheel(0, step), timeout=self.ipc_timeout_s)
             await self.pacer.sleep_seconds(self.pacer.sample_wheel_chunk_gap(), context="wheel_tick")
 
     async def scroll_surface_to_exhaustion(
@@ -602,6 +610,7 @@ class MarketplaceBrowseEngine:
                         target.started_at = utc_now_iso()
                         self._log(f"Opening surface [{processed_this_run + 1}]: {target.label} ({target.surface_id})")
 
+                        surface_timed_out = False
                         try:
                             await self.adapter.open_surface(page, target, self)
                             await self.drain_responses()
@@ -633,6 +642,7 @@ class MarketplaceBrowseEngine:
                         except InterruptionError:
                             raise
                         except Exception as exc:
+                            surface_timed_out = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
                             target.status = "failed"
                             target.error = f"{type(exc).__name__}: {exc}"
                             self._log(f"  [{target.surface_id}] surface error: {target.error}")
@@ -649,21 +659,28 @@ class MarketplaceBrowseEngine:
 
                         processed_this_run += 1
 
-                        if (
-                            self.recycle_page_every > 0
-                            and processed_this_run % self.recycle_page_every == 0
-                            and getattr(self.adapter, "supports_tab_recycle", False)
+                        should_recycle_periodic = (
+                            self.recycle_page_every > 0 and processed_this_run % self.recycle_page_every == 0
+                        )
+                        if (should_recycle_periodic or surface_timed_out) and getattr(
+                            self.adapter, "supports_tab_recycle", False
                         ):
                             try:
-                                new_page = await context.new_page()
+                                new_page = await asyncio.wait_for(context.new_page(), timeout=self.ipc_timeout_s)
                                 self._attach_page(new_page)
                                 old_page = page
                                 page = new_page
                                 self._last_pointer = None
-                                await old_page.close()
-                                self._log(
-                                    f"[memory] Recycled browser tab after {processed_this_run} surfaces to reclaim SPA heap."
+                                try:
+                                    await asyncio.wait_for(old_page.close(), timeout=10.0)
+                                except Exception:
+                                    pass
+                                reason = (
+                                    "after surface timeout (frozen renderer)"
+                                    if surface_timed_out
+                                    else f"after {processed_this_run} surfaces to reclaim SPA heap"
                                 )
+                                self._log(f"[memory] Recycled browser tab {reason}.")
                             except Exception as exc:
                                 self._log(f"[memory] Tab recycle skipped ({type(exc).__name__}: {exc})")
 

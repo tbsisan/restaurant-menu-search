@@ -1102,7 +1102,8 @@ def test_grubhub_supplementary_cuisines_pickup_pass_and_pagination_stop():
 
     # search_listing stats control should_scroll_surface (ignoring page_size==0 metadata calls)
     pickup_surf = by_id["pickup:pizza"]
-    home_surf = by_id["homepage"]
+    assert "homepage" not in by_id  # skipped by default (0/1,838 exclusive restaurants across 11 runs)
+    home_surf = SurfaceTarget(surface_id="homepage", kind="homepage", label="Grubhub /lets-eat feed", url="https://www.grubhub.com/lets-eat")
     assert gh.should_scroll_surface(pickup_surf) is True
 
     meta_zero = json.dumps({"stats": {"total_results": 31, "result_count": 0, "page_size": 0}}).encode("utf-8")
@@ -2193,13 +2194,16 @@ def test_doordash_state_token_extraction_and_response_gate():
 
 def test_engine_scroll_performance_defaults_and_non_reflow_interruption_check(tmp_path):
     from marketplace_discovery.engine import MarketplaceBrowseEngine
+    from marketplace_discovery.slice import SliceBrowseAdapter
 
     dd = DoorDashBrowseAdapter()
     ue = UberEatsBrowseAdapter()
     gh = GrubhubBrowseAdapter()
+    sl = SliceBrowseAdapter()
     assert dd.supports_tab_recycle is True
     assert ue.supports_tab_recycle is True
-    assert gh.supports_tab_recycle is False
+    assert gh.supports_tab_recycle is True
+    assert sl.supports_tab_recycle is False
 
     storage = DiscoveryStorage(
         raw_dir=tmp_path / "raw",
@@ -2430,3 +2434,114 @@ def test_hybrid_food_counter_candidate_flag_and_export(tmp_path):
     assert by_id["1001"]["hybrid_food_counter_candidate"] is False
     summary = json.loads(Path(out["summary_json"]).read_text())
     assert summary["counts"]["hybrid_food_counter_candidates"] == 1
+
+
+def test_grubhub_fast_surface_ordering_and_cuisine_cap():
+    import asyncio
+    import scrape_marketplace_discovery as cli
+
+    adapter = GrubhubBrowseAdapter(
+        include_closed=True,
+        include_supplementary_cuisines=False,
+        include_pickup_pass=True,
+        include_pickup_cuisines=False,
+        max_cuisines=2,
+    )
+    adapter._location_coords = {"latitude": "42.2575", "longitude": "-83.2110", "geohash": "dpsb4uu"}
+    adapter._saw_include_closed_facets = True
+    adapter._cuisine_facets = [
+        {"value": "Steak", "count": 12, "link_fragment": ""},
+        {"value": "Grocery", "count": 300, "link_fragment": ""},
+        {"value": "American", "count": 210, "link_fragment": ""},
+        {"value": "Pizza", "count": 155, "link_fragment": ""},
+        {"value": "Mexican", "count": 90, "link_fragment": ""},
+    ]
+
+    class DummyEngine:
+        _current_surface_label = ""
+
+        async def drain_responses(self):
+            return None
+
+    targets = asyncio.run(adapter.discover_surfaces(page=None, engine=DummyEngine()))
+    ids = [t.surface_id for t in targets]
+    # homepage is omitted by default; search:pickup_all runs right after search:all_restaurants
+    assert ids[:2] == ["search:all_restaurants", "search:pickup_all"]
+    assert "homepage" not in ids
+    # Opting back into homepage restores it
+    adapter_hp = GrubhubBrowseAdapter(
+        include_closed=True,
+        include_homepage=True,
+        include_supplementary_cuisines=False,
+        include_pickup_pass=True,
+        include_pickup_cuisines=False,
+        max_cuisines=2,
+    )
+    adapter_hp._location_coords = dict(adapter._location_coords)
+    adapter_hp._saw_include_closed_facets = True
+    adapter_hp._cuisine_facets = list(adapter._cuisine_facets)
+    assert [t.surface_id for t in asyncio.run(adapter_hp.discover_surfaces(page=None, engine=DummyEngine()))[:3]] == [
+        "homepage",
+        "search:all_restaurants",
+        "search:pickup_all",
+    ]
+    # Grocery is skipped without eating into max_cuisines=2; top 2 food cuisines by count are American & Pizza
+    pending_cuisines = [t.surface_id for t in targets if t.surface_id.startswith("cuisine:") and t.status == "pending"]
+    assert pending_cuisines == ["cuisine:american", "cuisine:pizza"]
+    skipped = [t.surface_id for t in targets if t.status == "skipped"]
+    assert skipped == ["cuisine:grocery"]
+    # No per-cuisine pickup tabs when include_pickup_cuisines=False
+    assert not any(t.surface_id.startswith("pickup:") for t in targets)
+
+    parsed = cli.build_parser().parse_args(
+        [
+            "--platform",
+            "grubhub",
+            "--address",
+            "6790 Allen Rd, Allen Park, MI 48101",
+            "--route",
+            "webshare-static-05",
+            "--grubhub-no-supplementary",
+            "--grubhub-no-pickup-cuisines",
+            "--grubhub-max-cuisines",
+            "18",
+        ]
+    )
+    assert parsed.grubhub_include_homepage is False
+    assert parsed.grubhub_no_supplementary is True
+    assert parsed.grubhub_no_pickup_cuisines is True
+    assert parsed.grubhub_max_cuisines == 18
+
+
+def test_engine_ipc_timeout_bounds_hung_evaluate(tmp_path):
+    import asyncio
+    import pytest
+    from marketplace_discovery.engine import MarketplaceBrowseEngine
+
+    storage = DiscoveryStorage(
+        raw_dir=tmp_path / "raw",
+        derived_dir=tmp_path / "derived",
+        output_prefix="test-timeout",
+        platform="grubhub",
+        address="Dearborn, MI",
+        route_id="webshare-static-09",
+    )
+    engine = MarketplaceBrowseEngine(
+        adapter=GrubhubBrowseAdapter(),
+        storage=storage,
+        pacer=BrowsePacer(scale=0.0),
+        playwright_proxy={"server": "http://127.0.0.1:8080"},
+        proxy_meta={"route_id": "webshare-static-09", "proxy_kind": "static"},
+        profile_dir=tmp_path / "profile",
+        ipc_timeout_s=0.1,
+    )
+
+    class HungPage:
+        url = "https://www.grubhub.com/search?orderMethod=pickup"
+
+        async def evaluate(self, *args, **kwargs):
+            await asyncio.sleep(5.0)
+            return {}
+
+    with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+        asyncio.run(engine._read_scroll_metrics(HungPage()))

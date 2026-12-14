@@ -6,8 +6,7 @@ verification, browser-level network interception (no DOM card scraping),
 multi-regime human pacing, and atomic checkpoint/resume.
 
 Recommended runtime:
-    XDG_CACHE_HOME="$HOME/.cache/camoufox-rest" \
-      ~/Projects/camoufox-rest/.venv/bin/python \
+    ~/.local/opt/camoufox-venv/bin/python \
       external-data/scripts/scrape_marketplace_discovery.py \
       --platform doordash \
       --address "Southgate, MI, USA" \
@@ -135,6 +134,27 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="On DoorDash, skip homepage scrolling and See All carousels and visit only the selected cuisine surfaces",
     )
+    p.add_argument(
+        "--grubhub-include-homepage",
+        action="store_true",
+        help="On Grubhub, also scroll the /lets-eat homepage feed (skipped by default; 0/1,838 exclusive finds across 11 runs)",
+    )
+    p.add_argument(
+        "--grubhub-no-supplementary",
+        action="store_true",
+        help="On Grubhub, skip the 24 curated supplementary cuisines and rely on live on-page facets",
+    )
+    p.add_argument(
+        "--grubhub-no-pickup-cuisines",
+        action="store_true",
+        help="On Grubhub, keep search:pickup_all but skip the 12 individual pickup:<cuisine> passes",
+    )
+    p.add_argument(
+        "--grubhub-max-cuisines",
+        type=int,
+        default=None,
+        help="On Grubhub, cap delivery cuisines to the top N food cuisines by restaurant count",
+    )
     return p
 
 
@@ -163,6 +183,13 @@ def main(argv: list[str] | None = None) -> int:
         adapter = ADAPTERS[args.platform](
             cuisine_spec=dd_cuisines,
             cuisines_only=args.doordash_cuisines_only,
+        )
+    elif args.platform == "grubhub":
+        adapter = ADAPTERS[args.platform](
+            include_homepage=args.grubhub_include_homepage,
+            include_supplementary_cuisines=not args.grubhub_no_supplementary,
+            include_pickup_cuisines=not args.grubhub_no_pickup_cuisines,
+            max_cuisines=args.grubhub_max_cuisines,
         )
     else:
         adapter = ADAPTERS[args.platform]()

@@ -423,17 +423,24 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
 
     platform_name = "grubhub"
     home_url = "https://www.grubhub.com/"
+    supports_tab_recycle = True
 
     def __init__(
         self,
         *,
         include_closed: bool = True,
+        include_homepage: bool = False,
         include_supplementary_cuisines: bool = True,
         include_pickup_pass: bool = True,
+        include_pickup_cuisines: bool = True,
+        max_cuisines: int | None = None,
     ) -> None:
         self.include_closed = include_closed
+        self.include_homepage = include_homepage
         self.include_supplementary_cuisines = include_supplementary_cuisines
         self.include_pickup_pass = include_pickup_pass
+        self.include_pickup_cuisines = include_pickup_cuisines
+        self.max_cuisines = max(0, int(max_cuisines)) if max_cuisines is not None else None
         self._location_coords: dict[str, Any] = {}
         self._cuisine_facets: list[dict[str, Any]] = []
         self._saw_include_closed_facets: bool = False
@@ -997,27 +1004,54 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
             await engine.drain_responses()
             loaded_all_search = True
 
-        homepage_target = SurfaceTarget(
-            surface_id="homepage",
-            kind="homepage",
-            label="Grubhub /lets-eat feed",
-            url=f"{GRUBHUB_BASE}/lets-eat",
-            href="/lets-eat",
-        )
         search_all_target = SurfaceTarget(
             surface_id="search:all_restaurants",
             kind="search_all",
             label="Search: All Restaurants (open + closed)" if self.include_closed else "Search: All Restaurants (open now)",
             url=self._build_search_url(order_method="delivery"),
         )
-        targets: list[SurfaceTarget] = (
-            [search_all_target, homepage_target] if loaded_all_search else [homepage_target, search_all_target]
-        )
-        seen_ids: set[str] = {"homepage", "search:all_restaurants"}
+        targets: list[SurfaceTarget] = [search_all_target]
+        seen_ids: set[str] = {"search:all_restaurants"}
+        if self.include_homepage:
+            homepage_target = SurfaceTarget(
+                surface_id="homepage",
+                kind="homepage",
+                label="Grubhub /lets-eat feed",
+                url=f"{GRUBHUB_BASE}/lets-eat",
+                href="/lets-eat",
+            )
+            if loaded_all_search:
+                targets.append(homepage_target)
+            else:
+                targets.insert(0, homepage_target)
+            seen_ids.add("homepage")
 
-        # Prefer the rich cuisine facets from /restaurants/search (typically ~27 food cuisines)
+        # Run unfiltered Pickup pass right after all-restaurants & homepage so it is never
+        # buried behind 60+ delivery cuisines (catches pickup-only spots and un-deduped nearby branches).
+        if self.include_pickup_pass:
+            pickup_all_id = "search:pickup_all"
+            seen_ids.add(pickup_all_id)
+            targets.append(
+                SurfaceTarget(
+                    surface_id=pickup_all_id,
+                    kind="search_all",
+                    label=(
+                        "Pickup: All Restaurants (open + closed)"
+                        if self.include_closed
+                        else "Pickup: All Restaurants (open now)"
+                    ),
+                    url=self._build_search_url(order_method="pickup"),
+                )
+            )
+
+        # Prefer the rich cuisine facets from /restaurants/search sorted highest-count first
+        # so the largest restaurant buckets always run earliest (critical when max_cuisines is set).
+        sorted_facets = sorted(
+            enumerate(self._cuisine_facets),
+            key=lambda pair: (-int(pair[1].get("count") or 0), pair[0]),
+        )
         cuisine_candidates: list[tuple[str, str]] = []
-        for f in self._cuisine_facets:
+        for _, f in sorted_facets:
             val = f.get("value", "")
             if val:
                 cuisine_candidates.append((val, "facet"))
@@ -1035,6 +1069,7 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
                     cuisine_candidates.append((extra, "facet"))
                     seen_names_low.add(extra.lower())
 
+        food_cuisines_added = 0
         for label, source in cuisine_candidates:
             slug = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_") or "cuisine"
             sid = f"cuisine:{slug}"
@@ -1043,6 +1078,10 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
             seen_ids.add(sid)
 
             skip_reason = "non_restaurant_cuisine" if is_non_restaurant_grubhub_label(label) else None
+            if skip_reason is None and self.max_cuisines is not None and food_cuisines_added >= self.max_cuisines:
+                continue
+            if skip_reason is None:
+                food_cuisines_added += 1
             url = (
                 self._build_search_url(cuisine_facet=label, order_method="delivery")
                 if source == "facet"
@@ -1061,24 +1100,8 @@ class GrubhubBrowseAdapter(MarketplaceAdapter):
                 )
             )
 
-        # Lightweight Pickup pass: catches pickup-only spots (`delivery=False, pickup=True`)
-        # and un-deduped nearby branches inside pickup radius.
-        if self.include_pickup_pass:
-            pickup_all_id = "search:pickup_all"
-            if pickup_all_id not in seen_ids:
-                seen_ids.add(pickup_all_id)
-                targets.append(
-                    SurfaceTarget(
-                        surface_id=pickup_all_id,
-                        kind="search_all",
-                        label=(
-                            "Pickup: All Restaurants (open + closed)"
-                            if self.include_closed
-                            else "Pickup: All Restaurants (open now)"
-                        ),
-                        url=self._build_search_url(order_method="pickup"),
-                    )
-                )
+        # Optional per-cuisine Pickup pass (disabled when include_pickup_cuisines=False for fast runs).
+        if self.include_pickup_pass and self.include_pickup_cuisines:
             for label in PICKUP_PASS_CUISINES:
                 slug = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_") or "cuisine"
                 sid = f"pickup:{slug}"
