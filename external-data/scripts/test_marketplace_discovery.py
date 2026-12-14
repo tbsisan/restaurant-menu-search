@@ -2355,3 +2355,78 @@ def test_doordash_cuisine_modes_on_page_all_top_bottom_and_custom():
         "https://www.doordash.com/search/store/Italian?suggestion_type=cuisine",
         "https://www.doordash.com/search/store/Middle%20Eastern?suggestion_type=cuisine",
     ]
+
+
+def test_hybrid_food_counter_candidate_flag_and_export(tmp_path):
+    from marketplace_discovery.models import is_hybrid_food_counter_candidate
+
+    assert is_hybrid_food_counter_candidate(
+        {"platform": "doordash", "is_restaurant": False, "business_vertical_id": "67", "classification_reason": "non_restaurant_bvid:67"}
+    ) is True
+    assert is_hybrid_food_counter_candidate(
+        {"platform": "doordash", "is_restaurant": False, "business_vertical_id": "168", "classification_reason": "non_restaurant_bvid:168"}
+    ) is True
+    assert is_hybrid_food_counter_candidate(
+        {"platform": "doordash", "is_restaurant": False, "business_vertical_id": "10606905", "classification_reason": "non_restaurant_bvid:10606905"}
+    ) is False  # Home Depot / Lowe's
+    assert is_hybrid_food_counter_candidate(
+        {"platform": "doordash", "is_restaurant": False, "business_vertical_id": "265", "classification_reason": "non_restaurant_bvid:265"}
+    ) is False  # Five Below
+    assert is_hybrid_food_counter_candidate(
+        {"platform": "doordash", "is_restaurant": True, "business_vertical_id": "0", "classification_reason": "business_vertical_id=0"}
+    ) is False
+    assert is_hybrid_food_counter_candidate(
+        {"platform": "grubhub", "is_restaurant": False, "classification_reason": "non_restaurant_merchant_type:CONVENIENCE"}
+    ) is True
+    assert is_hybrid_food_counter_candidate(
+        {"platform": "ubereats", "is_restaurant": False, "classification_reason": "non_restaurant_vertical:convenience_feed"}
+    ) is True
+    assert is_hybrid_food_counter_candidate(
+        {"platform": "ubereats", "is_restaurant": False, "classification_reason": "non_restaurant_vertical:pharmacy_feed"}
+    ) is False
+
+    storage = DiscoveryStorage(
+        raw_dir=tmp_path / "raw",
+        derived_dir=tmp_path / "derived",
+        output_prefix="doordash-test",
+        platform="doordash",
+        address="Lincoln Park, MI",
+        route_id="webshare-static-02",
+    )
+    storage.load_or_init(resume=False)
+    storage.upsert_stores(
+        [
+            DiscoveredStore(
+                platform="doordash",
+                store_id="24938507",
+                name="La Bodega",
+                business_vertical_id="67",
+                is_restaurant=False,
+                classification_reason="non_restaurant_bvid:67",
+            ),
+            DiscoveredStore(
+                platform="doordash",
+                store_id="32732337",
+                name="The Home Depot",
+                business_vertical_id="10606905",
+                is_restaurant=False,
+                classification_reason="non_restaurant_bvid:10606905",
+            ),
+            DiscoveredStore(
+                platform="doordash",
+                store_id="1001",
+                name="Local Taco",
+                business_vertical_id="0",
+                is_restaurant=True,
+                classification_reason="business_vertical_id=0",
+            ),
+        ]
+    )
+    out = storage.export_derived()
+    all_rows = [json.loads(l) for l in Path(out["all_stores_jsonl"]).read_text().splitlines() if l.strip()]
+    by_id = {r["store_id"]: r for r in all_rows}
+    assert by_id["24938507"]["hybrid_food_counter_candidate"] is True
+    assert by_id["32732337"]["hybrid_food_counter_candidate"] is False
+    assert by_id["1001"]["hybrid_food_counter_candidate"] is False
+    summary = json.loads(Path(out["summary_json"]).read_text())
+    assert summary["counts"]["hybrid_food_counter_candidates"] == 1

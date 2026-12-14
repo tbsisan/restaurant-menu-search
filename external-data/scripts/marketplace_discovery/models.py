@@ -273,3 +273,34 @@ def merge_store_records(existing: dict[str, Any], incoming: dict[str, Any]) -> d
             ex_extra[k] = v
     merged["raw_extra"] = ex_extra
     return merged
+
+
+# Provisional food-adjacent non-restaurant verticals that may still house a prepared-food counter
+# (e.g. La Bodega bvid=67, Meijer Deli bvid=68, Kroger Sushi bvid=69, Sheetz bvid=100, Smokey's bvid=168).
+# Intended only as a cross-source review shortlist; still includes plain grocery/c-store chains and needs
+# refinement with cross-source agreement (Google Maps/Overture/UE) and menu/featured-item evidence.
+DOORDASH_HYBRID_FOOD_COUNTER_BVIDS: frozenset[str] = frozenset({"67", "68", "69", "100", "168"})
+
+
+def is_hybrid_food_counter_candidate(record: dict[str, Any]) -> bool:
+    """Return True if an excluded non-restaurant store sits in a food-adjacent vertical worth cross-source review."""
+    if record.get("is_restaurant") is not False:
+        return False
+    platform = str(record.get("platform") or "").lower()
+    reason = str(record.get("classification_reason") or "").lower()
+    bvid = str(record.get("business_vertical_id") or "").strip()
+
+    if platform == "doordash":
+        if bvid in DOORDASH_HYBRID_FOOD_COUNTER_BVIDS:
+            return True
+        if bvid and bvid not in ("0", "None"):
+            return False
+        return any(tok in reason for tok in ("convenience", "grocery", "alcohol"))
+
+    if platform == "grubhub":
+        return any(tok in reason for tok in ("convenience", "grocery", "alcohol"))
+
+    if platform == "ubereats":
+        return any(tok in reason for tok in ("convenience_feed", "alcohol_feed", "grocery"))
+
+    return False

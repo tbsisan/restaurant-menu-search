@@ -21,7 +21,13 @@ from menu_capture_storage import (  # noqa: E402
     load_checkpoint,
 )
 
-from .models import DiscoveredStore, SurfaceTarget, merge_store_records, utc_now_iso
+from .models import (
+    DiscoveredStore,
+    SurfaceTarget,
+    is_hybrid_food_counter_candidate,
+    merge_store_records,
+    utc_now_iso,
+)
 
 SCHEMA_VERSION = 1
 
@@ -220,11 +226,13 @@ class DiscoveryStorage:
             for s in stores
             if s.get("is_restaurant") and s.get("latitude") is not None and s.get("longitude") is not None
         )
+        hybrid_candidates = sum(1 for s in stores if is_hybrid_food_counter_candidate(s))
         return {
             "total_stores": total,
             "restaurants": restaurants,
             "non_restaurants": total - restaurants,
             "restaurants_with_coords": with_coords,
+            "hybrid_food_counter_candidates": hybrid_candidates,
         }
 
     def save_checkpoint(self, *, pacing_summary: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -237,7 +245,10 @@ class DiscoveryStorage:
         """Write deduplicated restaurants JSONL/CSV, all-stores JSONL, and summary JSON."""
         self.derived_dir.mkdir(parents=True, exist_ok=True)
         all_stores = sorted(
-            self.state["stores"].values(),
+            (
+                {**s, "hybrid_food_counter_candidate": is_hybrid_food_counter_candidate(s)}
+                for s in self.state["stores"].values()
+            ),
             key=lambda s: (not bool(s.get("is_restaurant")), str(s.get("name") or "").lower(), str(s.get("store_id"))),
         )
         restaurants = [s for s in all_stores if s.get("is_restaurant")]
