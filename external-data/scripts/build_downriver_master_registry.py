@@ -24,6 +24,18 @@ ROOT = SCRIPTS_DIR.parents[1]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from master_registry.decision_panel import (  # noqa: E402
+    DEFAULT_GUARD_MIN_PROB,
+    DEFAULT_GUARD_REJECT_MAX_PROB,
+    DEFAULT_MERGE_MIN_PROB,
+    DEFAULT_REJECT_MAX_PROB,
+    GUARD_MODEL,
+    PRIMARY_MODELS,
+    adjudicate_pairs_with_panel,
+    build_verdicts_from_cache,
+    compute_phone_distinct_name_counts,
+    load_decision_cache,
+)
 from master_registry.loaders import DEFAULT_PATHS, load_all_sources  # noqa: E402
 from master_registry.matcher import AUTO_MERGE_PROB, REVIEW_MIN_PROB, build_master_registry  # noqa: E402
 
@@ -142,7 +154,7 @@ def _render_report(result: dict[str, Any]) -> str:
         f"- **Historical / turnover address groups (addresses also sharing Tier 3–4 closed/unverified records):** `{s.get('historical_turnover_address_groups', 0):,}` groups.",
         f"- **Cross-source hybrid food-counter promotions:** `{s['hybrid_promotions_count']:,}` excluded `*-all-stores.jsonl` listings rescued onto restaurant-confirmed venues.",
         f"- **Marketplace net-new vs Google Maps:** `{s['marketplace_net_new_vs_google_count']:,}` live online-ordering venues with no Google Maps match.",
-        f"- **Tier 1 venues with a direct/zero-markup POS channel:** `{s['tier1_direct_pos_count']:,}` of `{s['evidence_tier_counts'].get('tier1_online_ordering', 0):,}`.",
+        f"- **Tier 1 venues with a direct-ordering channel:** `{s['tier1_direct_pos_count']:,}` of `{s['evidence_tier_counts'].get('tier1_online_ordering', 0):,}`.",
         "",
         "## Best Harvest Channel (Tier 1 Online Ordering — Direct POS First)",
         "",
@@ -173,6 +185,30 @@ def _render_report(result: dict[str, Any]) -> str:
     ]
     for band in ("90-99%", "chain_ambiguous", "50-90%", "conflict_veto", "10-50%"):
         lines.append(f"| `{band}` | {s['ambiguous_links_by_band'].get(band, 0):,} |")
+
+    dp = s.get("decision_panel") or {}
+    if dp.get("enabled"):
+        lines += [
+            "",
+            "## 3-Model Cached Decision Panel Adjudication",
+            "",
+            f"Primary consensus: `{'` + `'.join(PRIMARY_MODELS)}` (`p >= {DEFAULT_MERGE_MIN_PROB:.2f}` & `same_branch` to merge; `<= {DEFAULT_REJECT_MAX_PROB:.2f}` to dismiss); guard voice: `{GUARD_MODEL}` (`>= {DEFAULT_GUARD_MIN_PROB:.2f}` for merge; `<= {DEFAULT_GUARD_REJECT_MAX_PROB:.2f}` for dismiss).",
+            "",
+            "| Panel action | Pairs |",
+            "|---|---:|",
+        ]
+        for act, cnt in sorted((dp.get("action_counts") or {}).items(), key=lambda x: -x[1]):
+            lines.append(f"| `{act}` | {cnt:,} |")
+        lines.append(f"| **Remaining human review queue** | **{dp.get('remaining_human_review_count', 0):,}** |")
+        merged_samples = [a for a in (result.get("decision_panel_audit") or []) if a.get("action") == "merged"][:15]
+        if merged_samples:
+            lines += ["", "### Sample Panel Consensus Merges (first 15)", ""]
+            for a in merged_samples:
+                v = a["verdict"]
+                lines.append(
+                    f"- `[{a['band']}]` `min_p={v['min_primary_p']:.3f}` `guard={v['guard_p']:.3f}` ({a['distance_m']} m): "
+                    f"**{a['left_name']}** (`{a['left_source']}`) ↔ **{a['right_name']}** (`{a['right_source']}`)"
+                )
 
     # Sample top hybrid promotions
     if result["hybrid_promotions"]:
@@ -205,6 +241,7 @@ def write_outputs(result: dict[str, Any], out_dir: Path) -> dict[str, Path]:
         "dark_menu_jsonl": out_dir / "dark-menu-candidates.jsonl",
         "net_new_jsonl": out_dir / "marketplace-net-new-vs-google.jsonl",
         "hybrid_promotions_jsonl": out_dir / "hybrid-promotions.jsonl",
+        "decision_panel_audit_jsonl": out_dir / "decision-panel-audit.jsonl",
         "summary_json": out_dir / "summary.json",
         "report_md": out_dir / "report.md",
     }
@@ -221,6 +258,7 @@ def write_outputs(result: dict[str, Any], out_dir: Path) -> dict[str, Path]:
     _write_jsonl(paths["dark_menu_jsonl"], result["dark_menu_candidates"])
     _write_jsonl(paths["net_new_jsonl"], result["marketplace_net_new_vs_google"])
     _write_jsonl(paths["hybrid_promotions_jsonl"], result["hybrid_promotions"])
+    _write_jsonl(paths["decision_panel_audit_jsonl"], result.get("decision_panel_audit") or [])
     paths["summary_json"].write_text(json.dumps(result["summary"], indent=2) + "\n", encoding="utf-8")
     paths["report_md"].write_text(_render_report(result), encoding="utf-8")
     return paths
@@ -231,21 +269,111 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     p.add_argument("--auto-merge-prob", type=float, default=AUTO_MERGE_PROB)
     p.add_argument("--review-min-prob", type=float, default=REVIEW_MIN_PROB)
+    p.add_argument(
+        "--decision-cache",
+        type=Path,
+        default=None,
+        help="Path to decision-panel-cache.jsonl (defaults to <out-dir>/decision-panel-cache.jsonl)",
+    )
+    p.add_argument(
+        "--no-decision-cache",
+        action="store_true",
+        help="Ignore any cached decision-panel verdicts and build with classical model.json only",
+    )
+    p.add_argument(
+        "--adjudicate-panel",
+        action="store_true",
+        help="Call OpenRouter 3-model decision panel on uncached ambiguous pairs, update cache, and apply consensus verdicts",
+    )
+    p.add_argument(
+        "--adjudicate-dry-run",
+        action="store_true",
+        help="Report cache hits/misses for panel adjudication without making network calls",
+    )
+    p.add_argument("--merge-min-prob", type=float, default=DEFAULT_MERGE_MIN_PROB)
+    p.add_argument("--guard-min-prob", type=float, default=DEFAULT_GUARD_MIN_PROB)
+    p.add_argument("--reject-max-prob", type=float, default=DEFAULT_REJECT_MAX_PROB)
+    p.add_argument("--guard-reject-max-prob", type=float, default=DEFAULT_GUARD_REJECT_MAX_PROB)
+    p.add_argument("--workers", type=int, default=8)
     args = p.parse_args(argv)
 
+    cache_path = args.decision_cache or (args.out_dir / "decision-panel-cache.jsonl")
     loaded = load_all_sources(DEFAULT_PATHS)
+
+    all_records = [
+        r
+        for k in ("google", "marketplaces", "overture", "osm", "foursquare", "hybrids")
+        for r in (loaded.get(k) or [])
+    ]
+    records_by_key = {r.key: r for r in all_records}
+
+    decision_verdicts: dict[tuple[str, str], dict[str, Any]] | None = None
+    panel_exec_stats: dict[str, Any] | None = None
+
+    use_panel = (not args.no_decision_cache) and (
+        args.adjudicate_panel or args.adjudicate_dry_run or cache_path.exists()
+    )
+    if use_panel:
+        # Run classical Pass 1 offline to collect exact borderline candidate pairs
+        baseline = build_master_registry(
+            loaded,
+            model_path=DEFAULT_PATHS["branch_model"],
+            auto_merge_prob=args.auto_merge_prob,
+            review_min_prob=args.review_min_prob,
+            decision_panel_verdicts=None,
+        )
+        phone_distinct_counts = compute_phone_distinct_name_counts(all_records)
+        if args.adjudicate_panel or args.adjudicate_dry_run:
+            decision_verdicts, panel_exec_stats = adjudicate_pairs_with_panel(
+                baseline["ambiguous_links"],
+                records_by_key,
+                phone_distinct_counts,
+                cache_path,
+                merge_min_prob=args.merge_min_prob,
+                guard_min_prob=args.guard_min_prob,
+                reject_max_prob=args.reject_max_prob,
+                guard_reject_max_prob=args.guard_reject_max_prob,
+                workers=args.workers,
+                dry_run=args.adjudicate_dry_run,
+            )
+            print("Decision panel adjudication stats:")
+            print(json.dumps(panel_exec_stats, indent=2))
+            if args.adjudicate_dry_run:
+                return 0
+        else:
+            cache = load_decision_cache(cache_path)
+            decision_verdicts, missing = build_verdicts_from_cache(
+                baseline["ambiguous_links"],
+                records_by_key,
+                phone_distinct_counts,
+                cache,
+                merge_min_prob=args.merge_min_prob,
+                guard_min_prob=args.guard_min_prob,
+                reject_max_prob=args.reject_max_prob,
+                guard_reject_max_prob=args.guard_reject_max_prob,
+            )
+            panel_exec_stats = {
+                "offline_cache_only": True,
+                "cache_path": str(cache_path),
+                "cache_hits_pairs": len(decision_verdicts),
+                "uncached_model_calls": len(missing),
+            }
+
     result = build_master_registry(
         loaded,
         model_path=DEFAULT_PATHS["branch_model"],
         auto_merge_prob=args.auto_merge_prob,
         review_min_prob=args.review_min_prob,
+        decision_panel_verdicts=decision_verdicts,
     )
+    if panel_exec_stats is not None:
+        result["summary"]["decision_panel"]["execution"] = panel_exec_stats
     out_paths = write_outputs(result, args.out_dir)
     print(f"Built 15-source Downriver Master Registry in {args.out_dir}")
     print(json.dumps(result["summary"], indent=2))
     print("\nWritten files:")
     for k, v in out_paths.items():
-        print(f"  {k:24s}: {v}")
+        print(f"  {k:26s}: {v}")
     return 0
 
 

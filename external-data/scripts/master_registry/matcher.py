@@ -28,6 +28,7 @@ from branch_probability_data import metres
 from branch_probability_model import bin_values, measures, probability
 from restaurant_address_matching import compare_streets
 
+from .decision_panel import canonical_pair_key
 from .loaders import DEFAULT_PATHS
 from .models import (
     DIRECT_POS_CHANNELS,
@@ -400,19 +401,28 @@ class _VenueCluster:
                     return m.lon
         return self.anchor.lon or 0.0
 
-    def add(self, rec: SourceRecord, *, method: str, probability_score: float | None, distance_m: float | None) -> None:
+    def add(
+        self,
+        rec: SourceRecord,
+        *,
+        method: str,
+        probability_score: float | None,
+        distance_m: float | None,
+        extra_provenance: dict[str, Any] | None = None,
+    ) -> None:
         self.members.append(rec)
         self.sources.add(rec.source)
         self.branch_listings.append(rec.to_branch_listing())
-        self.merge_provenance.append(
-            {
-                "key": rec.key,
-                "role": "hybrid_promoted" if rec.source_kind == "hybrid_candidate" else "linked",
-                "method": method,
-                "probability": round(probability_score, 4) if probability_score is not None else None,
-                "distance_m": round(distance_m, 1) if distance_m is not None else None,
-            }
-        )
+        prov: dict[str, Any] = {
+            "key": rec.key,
+            "role": "hybrid_promoted" if rec.source_kind == "hybrid_candidate" else "linked",
+            "method": method,
+            "probability": round(probability_score, 4) if probability_score is not None else None,
+            "distance_m": round(distance_m, 1) if distance_m is not None else None,
+        }
+        if extra_provenance:
+            prov.update(extra_provenance)
+        self.merge_provenance.append(prov)
 
 
 def _record_priority_key(rec: SourceRecord) -> tuple[int, int, int, str]:
@@ -453,6 +463,7 @@ def build_master_registry(
     model_path: Path = DEFAULT_PATHS["branch_model"],
     auto_merge_prob: float = AUTO_MERGE_PROB,
     review_min_prob: float = REVIEW_MIN_PROB,
+    decision_panel_verdicts: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Resolve all 15 sources into canonical Downriver venues + diagnostic outputs."""
     model = json.loads(model_path.read_text(encoding="utf-8"))
@@ -719,17 +730,147 @@ def build_master_registry(
                 _record_ambiguous(link)
 
     # ------------------------------------------------------------------
+    # Pass 1.5: Optional cached 3-model decision-panel adjudication on
+    #           borderline / conflict_veto pairs (under all hard vetoes!)
+    # ------------------------------------------------------------------
+    alive_cluster_ids: set[int] = set(range(len(clusters)))
+    panel_audit_log: list[dict[str, Any]] = []
+    panel_action_counts: Counter[str] = Counter()
+
+    if decision_panel_verdicts:
+        cluster_of_key: dict[str, _VenueCluster] = {}
+        for cl in clusters:
+            for m in cl.members:
+                cluster_of_key[m.key] = cl
+
+        # Evaluate consensus merges highest-confidence first so transitive merges settle cleanly.
+        ordered_ambig = sorted(
+            ambiguous_links,
+            key=lambda x: (
+                0 if (decision_panel_verdicts.get(canonical_pair_key(x.left_key, x.right_key)) or {}).get("decision") == "merge" else 1,
+                -((decision_panel_verdicts.get(canonical_pair_key(x.left_key, x.right_key)) or {}).get("min_primary_p") or -1.0),
+                x.distance_m or 9999.0,
+                x.left_key,
+                x.right_key,
+            ),
+        )
+
+        kept_links: list[AmbiguousLink] = []
+        for link in ordered_ambig:
+            pkey = canonical_pair_key(link.left_key, link.right_key)
+            verdict = decision_panel_verdicts.get(pkey)
+            if not verdict:
+                kept_links.append(link)
+                continue
+
+            cl_a = cluster_of_key.get(link.left_key)
+            cl_b = cluster_of_key.get(link.right_key)
+            if cl_a is None or cl_b is None:
+                kept_links.append(link)
+                continue
+            if cl_a is cl_b:
+                panel_action_counts["skipped_already_merged"] += 1
+                continue
+
+            decision = verdict.get("decision")
+            audit_base = {
+                "left_key": link.left_key,
+                "right_key": link.right_key,
+                "left_source": link.left_source,
+                "right_source": link.right_source,
+                "left_name": link.left_name,
+                "right_name": link.right_name,
+                "left_address": link.left_address,
+                "right_address": link.right_address,
+                "band": link.band,
+                "classical_prob": round(link.probability, 4) if link.probability is not None else None,
+                "distance_m": round(link.distance_m, 1) if link.distance_m is not None else None,
+                "verdict": verdict,
+            }
+
+            if decision == "merge":
+                # Keep higher-priority anchor cluster as target, donor merges into it.
+                if _record_priority_key(cl_a.anchor) <= _record_priority_key(cl_b.anchor):
+                    target, donor = cl_a, cl_b
+                else:
+                    target, donor = cl_b, cl_a
+
+                # Hard structural vetoes still override panel consensus!
+                veto_reason: str | None = None
+                if target.sources & donor.sources:
+                    veto_reason = "panel_merge_vetoed_same_source"
+                elif target.chain_canonical and donor.chain_canonical and target.chain_canonical != donor.chain_canonical:
+                    veto_reason = "panel_merge_vetoed_different_chain"
+                elif any(
+                    _house_numbers_conflict(ma, mb, metres(bla, blb))
+                    for ma, bla in zip(target.members, target.branch_listings)
+                    for mb, blb in zip(donor.members, donor.branch_listings)
+                ):
+                    veto_reason = "panel_merge_vetoed_house_number_conflict"
+
+                if veto_reason is not None:
+                    panel_action_counts[veto_reason] += 1
+                    panel_audit_log.append({**audit_base, "action": veto_reason})
+                    link.measurements["panel_verdict"] = verdict
+                    link.measurements["panel_veto"] = veto_reason
+                    kept_links.append(link)
+                    continue
+
+                # Execute safe consensus merge
+                for dm in donor.members:
+                    target.add(
+                        dm,
+                        method="decision_panel_consensus",
+                        probability_score=verdict.get("min_primary_p"),
+                        distance_m=link.distance_m,
+                        extra_provenance={
+                            "panel_trigger_pair": list(pkey),
+                            "panel_models": verdict.get("models"),
+                        },
+                    )
+                    cluster_of_key[dm.key] = target
+                    _index_cluster(target, dm)
+                alive_cluster_ids.discard(donor.idx)
+                panel_action_counts["merged"] += 1
+                panel_audit_log.append(
+                    {
+                        **audit_base,
+                        "action": "merged",
+                        "target_anchor_key": target.anchor.key,
+                        "donor_anchor_key": donor.anchor.key,
+                    }
+                )
+            elif decision == "reject":
+                panel_action_counts["dismissed_reject"] += 1
+                panel_audit_log.append({**audit_base, "action": "dismissed_reject"})
+            else:
+                act = f"kept_review:{verdict.get('reason', 'review')}"
+                panel_action_counts[act] += 1
+                panel_audit_log.append({**audit_base, "action": act})
+                link.measurements["panel_verdict"] = verdict
+                kept_links.append(link)
+
+        # Drop any remaining links whose endpoints ended up in the same cluster transitively
+        ambiguous_links = [
+            x
+            for x in kept_links
+            if cluster_of_key.get(x.left_key) is not cluster_of_key.get(x.right_key)
+        ]
+
+    # ------------------------------------------------------------------
     # Pass 2: Cross-source promotion of hybrid_food_counter_candidate stores
     # (only onto canonical venues already confirmed as restaurants by another source!)
     # ------------------------------------------------------------------
     promoted_hybrids_log: list[dict[str, Any]] = []
     for hyb in sorted(hybrids, key=lambda r: (r.source, r.key)):
-        # Skip plain national retail/c-store chains (7-Eleven, Walgreens, Dollar General, plain Meijer/Kroger)
+        # Skip plain national retail/c-store chains (Walgreens, Dollar General, plain Meijer/Kroger; 7-Eleven allowed)
         if _is_plain_retail_hybrid(hyb):
             continue
         hyb_bl = hyb.to_branch_listing()
         best_hyb_target: tuple[tuple[int, float, float], _VenueCluster, float, dict[str, Any]] | None = None
         for cid in _candidate_cluster_ids(hyb):
+            if cid not in alive_cluster_ids:
+                continue
             cl = clusters[cid]
             if hyb.source in cl.sources:
                 continue
@@ -803,6 +944,8 @@ def build_master_registry(
     all_addr_groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)
 
     for cl in clusters:
+        if cl.idx not in alive_cluster_ids:
+            continue
         row = _finalize_cluster(cl)
         canonical_rows.append(row)
         idx = len(canonical_rows) - 1
@@ -890,6 +1033,12 @@ def build_master_registry(
         "historical_turnover_address_groups": historical_turnover_groups,
         "closure_conflict_count": len(closure_conflicts),
         "ambiguous_links_by_band": dict(ambig_counts),
+        "decision_panel": {
+            "enabled": bool(decision_panel_verdicts),
+            "cached_verdicts_supplied": len(decision_panel_verdicts or {}),
+            "action_counts": dict(panel_action_counts),
+            "remaining_human_review_count": len(ambiguous_links),
+        },
         "thresholds": {
             "auto_merge_prob": auto_merge_prob,
             "review_min_prob": review_min_prob,
@@ -903,6 +1052,7 @@ def build_master_registry(
         "dark_menu_candidates": dark_menu_candidates,
         "marketplace_net_new_vs_google": marketplace_net_new_vs_google,
         "hybrid_promotions": promoted_hybrids_log,
+        "decision_panel_audit": panel_audit_log,
         "summary": summary,
     }
 

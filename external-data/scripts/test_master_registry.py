@@ -573,3 +573,222 @@ def test_decision_benchmark_phone_uniqueness_signal():
     bl_g2 = Listing("foursquare:gus1", "foursquare", "Gus & Us Grill", "100 Main St", "Taylor", 42.24, -83.27, frozenset({"3133592700"}), frozenset())
     st_gus = _build_pair_state(by_key["google:gus"], by_key["foursquare:gus1"], bl_g1, bl_g2, phone_distinct_counts=counts)
     assert st_gus["computed_signals"]["shared_phone_uniqueness"] == "unique"
+
+
+def test_decision_panel_consensus_guard_vetoes_and_cache(tmp_path):
+    from master_registry.decision_panel import (
+        GUARD_MODEL,
+        PRIMARY_MODELS,
+        append_decision_cache,
+        build_pair_panel_state,
+        build_verdicts_from_cache,
+        canonical_pair_key,
+        compute_phone_distinct_name_counts,
+        evaluate_panel_consensus,
+        load_decision_cache,
+    )
+
+    m1, m2 = PRIMARY_MODELS
+
+    # 1. Pure consensus logic (merge, guard-block, reject, guard-block-reject, error)
+    v_merge = evaluate_panel_consensus(
+        {
+            m1: {"status": "ok", "p": 0.96, "choice": "same_branch"},
+            m2: {"status": "ok", "p": 0.98, "choice": "same_branch"},
+            GUARD_MODEL: {"status": "ok", "p": 0.85, "choice": "same_branch"},
+        }
+    )
+    assert v_merge["decision"] == "merge"
+
+    v_guard_block = evaluate_panel_consensus(
+        {
+            m1: {"status": "ok", "p": 0.93, "choice": "same_branch"},
+            m2: {"status": "ok", "p": 0.92, "choice": "same_branch"},
+            GUARD_MODEL: {"status": "ok", "p": 0.18, "choice": "colocated_distinct"},
+        }
+    )
+    assert v_guard_block["decision"] == "review"
+    assert v_guard_block["reason"] == "guard_model_blocked_merge"
+
+    v_reject = evaluate_panel_consensus(
+        {
+            m1: {"status": "ok", "p": 0.05, "choice": "colocated_distinct"},
+            m2: {"status": "ok", "p": 0.04, "choice": "colocated_distinct"},
+            GUARD_MODEL: {"status": "ok", "p": 0.12, "choice": "colocated_distinct"},
+        }
+    )
+    assert v_reject["decision"] == "reject"
+    assert v_reject["dominant_choice"] == "colocated_distinct"
+
+    v_guard_block_rej = evaluate_panel_consensus(
+        {
+            m1: {"status": "ok", "p": 0.10, "choice": "unrelated"},
+            m2: {"status": "ok", "p": 0.12, "choice": "unrelated"},
+            GUARD_MODEL: {"status": "ok", "p": 0.65, "choice": "same_branch"},
+        }
+    )
+    assert v_guard_block_rej["decision"] == "review"
+    assert v_guard_block_rej["reason"] == "guard_model_blocked_reject"
+
+    v_err = evaluate_panel_consensus(
+        {
+            m1: {"status": "http_503", "p": None, "choice": None},
+            m2: {"status": "ok", "p": 0.98, "choice": "same_branch"},
+            GUARD_MODEL: {"status": "ok", "p": 0.90, "choice": "same_branch"},
+        }
+    )
+    assert v_err["decision"] == "review"
+
+    # 2. End-to-end Pass 1.5 in build_master_registry:
+    #    - GCC Bar and Grill (DoorDash) + Garden City Cafe (Google) -> conflict_veto in Pass 1,
+    #      merged cleanly in Pass 1.5!
+    #    - Distinct co-located bar with unanimous reject -> stays separate & dismissed from queue!
+    #    - Same-source veto: if two clusters already both contain Google, panel merge is VETOED!
+    gcc_gm = SourceRecord(
+        key="google:gcc1",
+        source="google",
+        source_kind="spatial",
+        source_id="gcc1",
+        name="Garden City Cafe",
+        street="29475 Ford Rd",
+        city="Garden City",
+        lat=42.3250,
+        lon=-83.3340,
+        phones=frozenset({"7345550101"}),
+        closure_status="open",
+    )
+    gcc_dd = SourceRecord(
+        key="doordash:gcc_dd",
+        source="doordash",
+        source_kind="marketplace",
+        source_id="gcc_dd",
+        name="GCC Bar and Grill",
+        street="29475 Ford Rd",
+        city="Garden City",
+        lat=42.32502,
+        lon=-83.33401,
+        phones=frozenset({"7345550101"}),
+        store_url="https://www.doordash.com/store/gcc_dd/",
+        closure_status="open",
+    )
+    other_dd = SourceRecord(
+        key="doordash:ghost_other",
+        source="doordash",
+        source_kind="marketplace",
+        source_id="ghost_other",
+        name="Garden City Tacos",
+        street="",
+        city="Garden City",
+        lat=42.32501,
+        lon=-83.33402,
+        store_url="https://www.doordash.com/store/ghost_other/",
+        closure_status="open",
+    )
+    # Second Google record nearby (60 m, no street number) with partial name overlap to gcc_dd -> Pass 1 emits
+    # (google:other_gm, doordash:gcc_dd) as ambiguous, and after gcc_gm+gcc_dd merge first,
+    # Pass 1.5 same-source veto must stop google:other_gm from merging into google:gcc1!
+    other_gm = SourceRecord(
+        key="google:other_gm",
+        source="google",
+        source_kind="spatial",
+        source_id="other_gm",
+        name="GCC Bar",
+        street="",
+        city="Garden City",
+        lat=42.32545,  # ~48 m (> 40 m marketplace tight-pin rule so Pass 1 keeps it in 50-90%!)
+        lon=-83.33402,
+        closure_status="open",
+    )
+
+    loaded = {
+        "google": [gcc_gm, other_gm],
+        "marketplaces": [gcc_dd, other_dd],
+        "overture": [],
+        "osm": [],
+        "foursquare": [],
+        "hybrids": [],
+    }
+    base = build_master_registry(loaded, model_path=DEFAULT_PATHS["branch_model"])
+    # Without panel, all 3 pairs sit in ambiguous_links
+    base_pairs = {canonical_pair_key(a["left_key"], a["right_key"]) for a in base["ambiguous_links"]}
+    assert canonical_pair_key("google:gcc1", "doordash:gcc_dd") in base_pairs
+    assert canonical_pair_key("google:gcc1", "doordash:ghost_other") in base_pairs
+    assert canonical_pair_key("google:other_gm", "doordash:gcc_dd") in base_pairs
+
+    v_merge_lower = evaluate_panel_consensus(
+        {
+            m1: {"status": "ok", "p": 0.91, "choice": "same_branch"},
+            m2: {"status": "ok", "p": 0.91, "choice": "same_branch"},
+            GUARD_MODEL: {"status": "ok", "p": 0.70, "choice": "same_branch"},
+        }
+    )
+    verdicts = {
+        canonical_pair_key("google:gcc1", "doordash:gcc_dd"): v_merge,
+        canonical_pair_key("google:gcc1", "doordash:ghost_other"): v_reject,
+        # Lower min_primary_p so google:gcc1 + doordash:gcc_dd merges first, then same-source veto triggers!
+        canonical_pair_key("google:other_gm", "doordash:gcc_dd"): v_merge_lower,
+    }
+    resolved = build_master_registry(
+        loaded,
+        model_path=DEFAULT_PATHS["branch_model"],
+        decision_panel_verdicts=verdicts,
+    )
+    by_anchor = {v["source_records"][0]["key"]: v for v in resolved["canonical_venues"]}
+    # GCC merged cleanly with full panel provenance!
+    assert "doordash" in by_anchor["google:gcc1"]["sources_present"]
+    assert any(p.get("method") == "decision_panel_consensus" for p in by_anchor["google:gcc1"]["merge_provenance"])
+    # Same-source veto blocked google:other_gm from merging into google:gcc1!
+    assert "google:other_gm" in by_anchor
+    assert resolved["summary"]["decision_panel"]["action_counts"].get("merged", 0) == 1
+    assert resolved["summary"]["decision_panel"]["action_counts"].get("panel_merge_vetoed_same_source", 0) == 1
+    assert resolved["summary"]["decision_panel"]["action_counts"].get("dismissed_reject", 0) == 1
+    # Dismissed reject is gone from ambiguous_links
+    rem_pairs = {canonical_pair_key(a["left_key"], a["right_key"]) for a in resolved["ambiguous_links"]}
+    assert canonical_pair_key("google:gcc1", "doordash:ghost_other") not in rem_pairs
+    assert canonical_pair_key("google:gcc1", "doordash:gcc_dd") not in rem_pairs
+
+    # 3. Cache round-trip and state_sha256 invalidation
+    cache_file = tmp_path / "decision-panel-cache.jsonl"
+    recs = [gcc_gm, gcc_dd]
+    ph_counts = compute_phone_distinct_name_counts(recs)
+    pkey, _, sha = build_pair_panel_state(gcc_gm, gcc_dd, phone_distinct_counts=ph_counts)
+    append_decision_cache(
+        cache_file,
+        [
+            {"left_key": pkey[0], "right_key": pkey[1], "state_sha256": sha, "model": m1, "status": "ok", "p": 0.96, "choice": "same_branch"},
+            {"left_key": pkey[0], "right_key": pkey[1], "state_sha256": sha, "model": m2, "status": "ok", "p": 0.98, "choice": "same_branch"},
+            {"left_key": pkey[0], "right_key": pkey[1], "state_sha256": sha, "model": GUARD_MODEL, "status": "ok", "p": 0.85, "choice": "same_branch"},
+        ],
+    )
+    loaded_cache = load_decision_cache(cache_file)
+    v_map, missing = build_verdicts_from_cache(
+        [{"left_key": gcc_dd.key, "right_key": gcc_gm.key}],  # reversed order must still hit cache!
+        {r.key: r for r in recs},
+        ph_counts,
+        loaded_cache,
+    )
+    assert missing == []
+    assert v_map[pkey]["decision"] == "merge"
+
+    # Mutating a field changes state_sha256 -> cache miss triggers re-adjudication!
+    gcc_dd_changed = SourceRecord(
+        key="doordash:gcc_dd",
+        source="doordash",
+        source_kind="marketplace",
+        source_id="gcc_dd",
+        name="GCC Bar & Grill NEW",
+        street="29475 Ford Rd",
+        city="Garden City",
+        lat=42.32502,
+        lon=-83.33401,
+        phones=frozenset({"7345550101"}),
+        closure_status="open",
+    )
+    v_map2, missing2 = build_verdicts_from_cache(
+        [{"left_key": gcc_gm.key, "right_key": gcc_dd_changed.key}],
+        {gcc_gm.key: gcc_gm, gcc_dd_changed.key: gcc_dd_changed},
+        ph_counts,
+        loaded_cache,
+    )
+    assert v_map2 == {}
+    assert len(missing2) == 3
