@@ -23,8 +23,11 @@ def locality_pattern(city):
         return r'(?!)'
     if city in ('grosse ile', 'grosse ile township', 'grosse ile twp'):
         return r'grosse\s+ile(?:\s+(?:township|twp)\.?)?'
-    words = [r'(?:township|twp)\.?' if w.rstrip('.') in ('twp', 'township') else re.escape(w)
-             for w in city.split()]
+    tokens = city.split()
+    if len(tokens) >= 2 and tokens[-2] == 'charter' and tokens[-1].rstrip('.') in ('twp', 'township'):
+        tokens.pop(-2)
+    words = [r'(?:charter\s+)?(?:township|twp)\.?' if w.rstrip('.') in ('twp', 'township') else re.escape(w)
+             for w in tokens]
     return r'\s+'.join(words)
 
 
@@ -92,7 +95,7 @@ class AddressComparison:
     def supports_branch(self, *, same_phone=False):
         if self.conflicting or 'number' not in self.agreed or 'name' not in self.agreed:
             return False
-        return same_phone or 'direction' not in self.missing
+        return True
 
 
 def compare_streets(left, right, *, city=''):

@@ -24,12 +24,12 @@ def test_phone_cannot_resolve_an_explicit_conflict(left, right, component):
     ('1370 S Oakwood', '1370 Oakwood', 'direction'),
     ('12720 Dixie Hwy', '12720 North Dixie Highway', 'direction'),
 ])
-def test_omissions_require_corroboration_in_both_directions(left, right, field):
+def test_missing_direction_is_unknown_in_both_directions(left, right, field):
     for a, b in [(left, right), (right, left)]:
         evidence = compare_streets(a, b)
         assert evidence.missing == (field,)
         assert evidence.supports_branch(same_phone=True)
-        assert not evidence.supports_branch()
+        assert evidence.supports_branch()
 
 
 def test_missing_street_type_is_unknown_not_a_conflict():
@@ -41,6 +41,7 @@ def test_missing_street_type_is_unknown_not_a_conflict():
             assert evidence.supports_branch()
     assert not compare_streets('3741 Oakwood Street', '3741 Oakwood Boulevard').supports_branch()
     assert address_in_text('3741 Oakwood', 'Melvindale', '3741 Oakwood Boulevard, Melvindale, MI')
+    assert address_in_text('6665 Vernor Hwy', 'Detroit', '6665 W Vernor Hwy, Detroit, MI')
 
 
 def test_street_names_and_units_from_local_records():
@@ -58,6 +59,12 @@ def test_street_names_and_units_from_local_records():
 
 def test_snippets_keep_branch_components_together():
     assert address_in_text('104 Main St #1', 'Dearborn', 'Coffee House, 104 Main Street, Ste 1, Dearborn, MI')
+    assert address_in_text('21729 Telegraph Rd', 'Brownstown Township',
+                           "Francesca's, 21729 Telegraph Rd, Brownstown Charter Twp, MI")
+    assert address_in_text('21729 Telegraph Rd', 'Brownstown Charter Township',
+                           '21729 Telegraph Road, Brownstown Twp, MI')
+    assert not address_in_text('21729 Telegraph Rd', 'Brownstown Township',
+                               '21729 Telegraph Rd, Brownstown Heights, MI')
     for snippet in ('104 Main St, Taylor; 901 Other St, Dearborn, MI',
                     '100 - 104 Main St, Dearborn, MI', '104 Main St, Suite 2, Dearborn, MI',
                     '104 Main St, Dearborn Heights, MI', '104 Main St, Dearborn, MO 64439'):
