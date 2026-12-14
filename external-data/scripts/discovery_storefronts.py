@@ -29,6 +29,7 @@ class Storefront:
 # Full matches, including the host. Path expressions omit a final slash.
 # Preserve branded channel identity on white labels (e.g. OrderingHere's GloriaFood-shaped URL).
 ROUTES = (
+    Storefront('RSM Online', TENANT+r'\.online-orders\.com', rf'/{SLUG}'),
     Storefront('Ressto', r'order\.ressto\.co', r'/[a-z0-9][a-z0-9-]*'),
     Storefront('Disoo', r'order\.disoo\.com', rf'/store/{UUID}'),
     Storefront('Clover', TENANT+r'\.cloveronline\.com', r'(?:/menu/all)?'),
@@ -75,6 +76,7 @@ CUSTOM_PROVIDERS = {'Wix', 'Owner', 'Dinevate US', 'Zay-OS', 'GloriaFood', 'Appf
 # The matched pickup chooser explicitly identifies the provider via its label.
 # A bare provider host elsewhere (e.g. a payment or support link) carries less evidence.
 CHOOSER_HOSTS = {
+    'online-orders.com': 'RSM Online',
     'disoo.com': 'Disoo',
     'ordering.app': 'Ordering.app',
     'alohaorderonline.com': 'Aloha Online Ordering', 'cake.net': 'CAKE',

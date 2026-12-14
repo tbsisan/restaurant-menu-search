@@ -9,6 +9,7 @@ from discovery_storefronts import ROUTE_PROVIDERS, storefront
 # Customer-facing forms from the discovery receipts, provider probes and linked
 # examples in docs/ordering-provider-formats.md. Opaque IDs are shortened where allowed.
 EXAMPLES = {
+    'RSM Online': 'https://toarminas.online-orders.com/detroitsandwichcompany',
     'Disoo': 'https://order.disoo.com/store/88f5fb24-2d40-4ade-8fc2-08e9c8b77578',
     'Ressto': 'https://order.ressto.co/rockys-chinese-restaurant',
     'Clover': 'https://tiliani-dearborn.cloveronline.com/menu/all',

@@ -37,6 +37,7 @@ DOMAINS = {
     'takeout7.com': 'TakeOut7', 'tapmango.com': 'TapMango', 'thanx.com': 'Thanx',
     'touchpoint.io': 'Touchpoint', 'tryperdiem.com': 'Per Diem',
     'order.deltaco.com': 'Del Taco Ordering Channel',
+    'online-orders.com': 'RSM Online',
 }
 NEW_NAMED_CHANNELS = {'Wix', 'SpotHopper', 'RestaurantDirect'}
 GENERIC = {'smart.link', 'bit.ly', 'Direct Ordering Online', 'Business website', 'singleplatform.com'}
