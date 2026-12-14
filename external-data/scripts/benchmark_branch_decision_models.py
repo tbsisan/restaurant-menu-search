@@ -89,7 +89,10 @@ QUESTIONS_SINGLE_NOUL: dict[str, Any] = {
             "Do NOT count distinct businesses or host/tenant operations sharing an address or building (for example a cafe inside "
             "an office center, a food counter inside a gas station vs the gas station/store itself, or a virtual brand vs its host kitchen), "
             "a successor restaurant that replaced a closed earlier business at the same address, or two different branches of the same brand "
-            "at different street addresses."
+            "at different street addresses. "
+            "Note: if `computed_signals.shared_phone_uniqueness` starts with `shared_across_`, the shared phone number is a campus, museum, "
+            "airport, hotel, or multi-tenant switchboard shared by multiple differently named venues and is NOT evidence that two differently "
+            "named venues are the same restaurant."
         ),
         "criteria": {
             "true": "Same public-facing food operation at the same physical branch.",
@@ -231,7 +234,36 @@ def _format_side(rec: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in out.items() if v not in (None, [], "")}
 
 
-def _build_pair_state(left: dict[str, Any], right: dict[str, Any], left_bl: Any, right_bl: Any) -> dict[str, Any]:
+def _compute_phone_distinct_name_counts(by_key: dict[str, dict[str, Any]]) -> dict[str, int]:
+    """Return max count of distinct normalized venue names sharing each phone within any single catalog.
+
+    Counting distinct normalized names per source avoids mistaking a duplicate entry for the *same*
+    restaurant (e.g. two Foursquare rows both named 'Gus & Us Grill') for a campus/airport/museum
+    or multi-tenant switchboard (e.g. Greenfield Village 313-982-6001 shared by 6-7 distinct venues,
+    DTW airport 734-229-0616 shared by 10 distinct venues, or strip-mall 313-908-2100 shared by 2).
+    """
+    per_phone_src_names: dict[str, dict[str, set[str]]] = {}
+    for rec in by_key.values():
+        src = str(rec.get("source") or "")
+        nk = normalized(str(rec.get("name") or ""))
+        if not nk:
+            continue
+        for ph in rec.get("phones") or ():
+            by_src = per_phone_src_names.setdefault(str(ph), {})
+            by_src.setdefault(src, set()).add(nk)
+    return {
+        ph: max((len(names) for names in by_src.values()), default=0)
+        for ph, by_src in per_phone_src_names.items()
+    }
+
+
+def _build_pair_state(
+    left: dict[str, Any],
+    right: dict[str, Any],
+    left_bl: Any,
+    right_bl: Any,
+    phone_distinct_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
     dist_m = round(metres(left_bl, right_bl), 1)
     same_num = None
     same_street = None
@@ -239,27 +271,40 @@ def _build_pair_state(left: dict[str, Any], right: dict[str, Any], left_bl: Any,
         same_num = (left_bl.addr.number == right_bl.addr.number) or compare_streets(left_bl.street, right_bl.street).letter_as_unit
     if left_bl.addr.name and right_bl.addr.name:
         same_street = left_bl.addr.name == right_bl.addr.name
-    shared_phone = bool(left_bl.phones & right_bl.phones) if (left_bl.phones and right_bl.phones) else None
+    left_phones = set(left_bl.phones) | set(left.get("phones") or ())
+    right_phones = set(right_bl.phones) | set(right.get("phones") or ())
+    shared_phones = left_phones & right_phones
+    shared_phone = bool(shared_phones) if (left_phones and right_phones) else None
+    shared_phone_uniqueness: str | None = None
+    if shared_phones and phone_distinct_counts is not None:
+        max_venues = max((phone_distinct_counts.get(ph, 1) for ph in shared_phones), default=1)
+        shared_phone_uniqueness = "unique" if max_venues <= 1 else f"shared_across_{max_venues}_distinct_names"
+
     left_doms = {u.split("/")[0] for u in left_bl.pages}
     right_doms = {u.split("/")[0] for u in right_bl.pages}
     shared_web = bool(left_doms & right_doms) if (left_doms and right_doms) else None
 
+    signals: dict[str, Any] = {
+        "pin_distance_meters": dist_m,
+        "exact_normalized_name_match": bool(normalized(left["name"]) == normalized(right["name"])),
+        "same_house_number": same_num,
+        "same_street_name": same_street,
+        "shared_phone": shared_phone,
+        "shared_website_domain": shared_web,
+    }
+    if shared_phone_uniqueness is not None:
+        signals["shared_phone_uniqueness"] = shared_phone_uniqueness
+
     return {
         "left": _format_side(left),
         "right": _format_side(right),
-        "computed_signals": {
-            "pin_distance_meters": dist_m,
-            "exact_normalized_name_match": bool(normalized(left["name"]) == normalized(right["name"])),
-            "same_house_number": same_num,
-            "same_street_name": same_street,
-            "shared_phone": shared_phone,
-            "shared_website_domain": shared_web,
-        },
+        "computed_signals": signals,
     }
 
 
 def _load_offline_review_items() -> list[dict[str, Any]]:
     by_key, base_listings = _load_enriched_base_catalogs()
+    phone_distinct_counts = _compute_phone_distinct_name_counts(by_key)
     preds_by_id: dict[str, dict[str, Any]] = {}
     with OFFLINE_PREDICTIONS_CSV.open(encoding="utf-8") as f:
         for row in csv.DictReader(f):
@@ -290,14 +335,20 @@ def _load_offline_review_items() -> list[dict[str, Any]]:
                     "review_basis": row["review_basis"],
                     "classical_prob": held_p,
                     "weight": weight,
-                    "state": _build_pair_state(by_key[l_id], by_key[r_id], base_listings[l_id], base_listings[r_id]),
+                    "state": _build_pair_state(
+                        by_key[l_id],
+                        by_key[r_id],
+                        base_listings[l_id],
+                        base_listings[r_id],
+                        phone_distinct_counts=phone_distinct_counts,
+                    ),
                 }
             )
     return items
 
 
 def _load_registry_ambiguous_items(bands: list[str], limit: int | None = None) -> list[dict[str, Any]]:
-    """Build decision-model states for live ambiguous pairs from v1 Master Registry."""
+    """Build decision-model states for live ambiguous pairs from Master Registry."""
     # Load all source records from downriver-master-registry.jsonl + enriched base catalogs
     by_key, base_listings = _load_enriched_base_catalogs()
     for venue in _load_jsonl(REGISTRY_MAIN_JSONL):
@@ -332,10 +383,11 @@ def _load_registry_ambiguous_items(bands: list[str], limit: int | None = None) -
                     city=sr.get("city") or "",
                     lat=float(sr.get("lat") or 0.0),
                     lon=float(sr.get("lon") or 0.0),
-                    phones=frozenset(),
+                    phones=frozenset(venue.get("phones") or ()),
                     pages=frozenset(),
                 )
 
+    phone_distinct_counts = _compute_phone_distinct_name_counts(by_key)
     band_set = set(bands)
     items: list[dict[str, Any]] = []
     for idx, row in enumerate(_load_jsonl(REGISTRY_AMBIGUOUS_JSONL)):
@@ -357,7 +409,13 @@ def _load_registry_ambiguous_items(bands: list[str], limit: int | None = None) -
                 "review_basis": row.get("reason"),
                 "classical_prob": row.get("probability"),
                 "weight": 1.0,
-                "state": _build_pair_state(by_key[l_id], by_key[r_id], base_listings[l_id], base_listings[r_id]),
+                "state": _build_pair_state(
+                    by_key[l_id],
+                    by_key[r_id],
+                    base_listings[l_id],
+                    base_listings[r_id],
+                    phone_distinct_counts=phone_distinct_counts,
+                ),
             }
         )
         if limit is not None and len(items) >= limit:

@@ -48,10 +48,9 @@ REVIEW_MIN_PROB = 0.10
 
 # Plain national retail/c-store/pharmacy chains that must NOT be auto-promoted as hybrid food counters
 # unless the listing name itself explicitly indicates a prepared-food counter (e.g. Sushi, Deli, Bakery, Cafe, Chicken, Pizza).
+# NOTE: 7-Eleven is intentionally allowed (hot pizza, wings, roller grill, prepared sandwiches).
 PLAIN_RETAIL_HYBRID_BLOCKLIST: frozenset[str] = frozenset(
     {
-        "7 eleven",
-        "7eleven",
         "walgreens",
         "cvs",
         "cvs pharmacy",
@@ -60,13 +59,16 @@ PLAIN_RETAIL_HYBRID_BLOCKLIST: frozenset[str] = frozenset(
         "family dollar",
         "aldi",
         "walmart",
+        "walmart supercenter",
         "target",
         "rite aid",
         "meijer",
         "kroger",
+        "kroger seafood",
         "sams club",
         "costco",
         "speedway",
+        "circle k",
         "bp",
         "shell",
         "marathon",
@@ -75,9 +77,20 @@ PLAIN_RETAIL_HYBRID_BLOCKLIST: frozenset[str] = frozenset(
         "citgo",
         "exxon",
         "five below",
+        "barnes noble",
+        "barnes and noble",
+        "home depot",
+        "lowes",
         "chillbox",
         "chillbox convenience stores",
     }
+)
+ALLOWED_HYBRID_CHAINS: frozenset[str] = frozenset({"7 eleven", "7eleven"})
+ALCOHOL_ONLY_STOREFRONT_KEYWORDS: tuple[str, ...] = (
+    "beer wine spirits",
+    "beer wine and spirits",
+    "wine and spirits",
+    "liquor store",
 )
 HYBRID_PREPARED_FOOD_KEYWORDS: tuple[str, ...] = (
     "deli",
@@ -88,9 +101,11 @@ HYBRID_PREPARED_FOOD_KEYWORDS: tuple[str, ...] = (
     "snowfox",
     "pizza",
     "chicken",
+    "krispy krunchy",
     "grill",
     "kitchen",
     "taqueria",
+    "pupuseria",
     "taco",
     "burger",
     "sandwich",
@@ -105,35 +120,145 @@ HYBRID_PREPARED_FOOD_KEYWORDS: tuple[str, ...] = (
     "wing",
     "wings",
     "donut",
+    "doughnut",
+    "pastry",
     "ice cream",
+    "dairy",
+    "sweet shop",
+    "chocolat",
+    "restaurant",
+    "diner",
+    "bar & grill",
+    "bar and grill",
+    "tortilla",
+    "roastery",
 )
+# Hard non-food / non-restaurant primary Google Maps categories (big-box retail, smoke shops,
+# entertainment/event venues, mall food-court containers) that should NOT enter tier1_dark_menu_google
+# unless the business name itself explicitly names a restaurant/eatery.
+GOOGLE_HARD_NON_RESTAURANT_PRIMARY_KEYWORDS: tuple[str, ...] = (
+    "discount store",
+    "variety store",
+    "department store",
+    "dollar store",
+    "book store",
+    "pharmacy",
+    "drug store",
+    "warehouse club",
+    "hardware store",
+    "tobacco shop",
+    "cigar shop",
+    "vaporizer store",
+    "hookah store",
+    "smoke shop",
+    "nut store",
+    "glass blower",
+    "roller skating rink",
+    "playground",
+    "amusement center",
+    "wedding venue",
+    "event venue",
+    "veterans organization",
+    "food court",
+)
+# Food-adjacent retail Google Maps primary categories that need either prepared-food name wording
+# or an explicit prepared-food dining/takeout secondary category to qualify as a restaurant/dark-menu target.
 GOOGLE_NON_RESTAURANT_PRIMARY_KEYWORDS: tuple[str, ...] = (
     "convenience store",
     "gas station",
     "grocery store",
     "supermarket",
-    "dollar store",
-    "pharmacy",
-    "drug store",
+    "gourmet grocery store",
     "liquor store",
     "wine store",
     "beer store",
-    "department store",
-    "discount store",
-    "warehouse club",
-    "hardware store",
     "party store",
-    "smoke shop",
-    "tobacco shop",
+    "produce market",
+    "butcher shop",
+    "seafood market",
+    "health food store",
+    "candy store",
+    "manufacturer",
+    "non-profit organization",
+    "food producer",
+    "pool hall",
+    "pool billard club",
 )
+GOOGLE_PREPARED_FOOD_SECONDARY_KEYWORDS: tuple[str, ...] = (
+    "restaurant",
+    "pizza",
+    "deli",
+    "sandwich shop",
+    "cafe",
+    "diner",
+    "taqueria",
+    "chicken shop",
+    "bar & grill",
+    "bakery",
+)
+# Downriver municipalities, major corridors, and generic store words that must NOT be the sole
+# shared name token linking a hybrid convenience/liquor store to a nearby restaurant (e.g.
+# "Van Born Gas And Liquor" vs "Van Born Tavern", "Westland Food Store" vs "Westland fish seafood inc").
+LOCAL_GEO_AND_GENERIC_TOKENS: frozenset[str] = frozenset(
+    {
+        # Downriver & Metro Detroit cities/townships
+        "allen", "park", "belleville", "brownstown", "canton", "carleton", "dearborn", "heights",
+        "detroit", "downriver", "ecorse", "flat", "rock", "garden", "city", "gibraltar", "grosse",
+        "ile", "huron", "inkster", "lincoln", "melvindale", "michigan", "new", "boston", "river",
+        "rouge", "riverview", "rockwood", "romulus", "southgate", "taylor", "trenton", "van",
+        "buren", "wayne", "westland", "woodhaven", "wyandotte", "metro",
+        # Major Downriver corridors & directional/street words
+        "born", "telegraph", "fort", "ford", "eureka", "dix", "goddard", "middlebelt", "schaefer",
+        "warren", "biddle", "sibley", "king", "west", "north", "south", "east", "rd", "road",
+        "st", "street", "ave", "avenue", "blvd", "hwy", "highway", "dr", "drive", "mile", "mi",
+        # Generic business / retail words
+        "the", "and", "of", "on", "at", "in", "by", "for", "food", "foods", "store", "stores",
+        "market", "mart", "mini", "supermarket", "grocery", "liquor", "beer", "wine", "spirits",
+        "gas", "party", "shop", "shoppe", "center", "plaza", "corner", "express", "stop", "go",
+        "inc", "llc", "co", "corp", "company", "no", "1", "2", "3",
+    }
+)
+
+
+def _is_allowed_hybrid_chain(name_key: str) -> bool:
+    if name_key in ALLOWED_HYBRID_CHAINS:
+        return True
+    return any(name_key.startswith(a + " ") for a in ALLOWED_HYBRID_CHAINS)
+
+
+def _is_alcohol_only_substorefront(name_key: str) -> bool:
+    return any(kw in name_key for kw in ALCOHOL_ONLY_STOREFRONT_KEYWORDS)
+
+
+def _has_distinctive_shared_token(name_a: str, name_b: str) -> bool:
+    """Return True if two names share at least one distinctive non-geographic token (or >=4-char stem)."""
+    from compare_overture_osm import normalized as _norm
+
+    toks_a = [t for t in _norm(name_a).split() if len(t) >= 3 and t not in LOCAL_GEO_AND_GENERIC_TOKENS]
+    toks_b = [t for t in _norm(name_b).split() if len(t) >= 3 and t not in LOCAL_GEO_AND_GENERIC_TOKENS]
+    if not toks_a or not toks_b:
+        return False
+    set_b = set(toks_b)
+    for ta in toks_a:
+        if ta in set_b:
+            return True
+        # Handle possessive/plural differences like "cosmo" vs "cosmos", "pronto" vs "prontos"
+        if len(ta) >= 4:
+            for tb in toks_b:
+                if len(tb) >= 4 and (ta.startswith(tb) or tb.startswith(ta)) and abs(len(ta) - len(tb)) <= 2:
+                    return True
+    return False
 
 
 def _is_plain_retail_hybrid(rec: SourceRecord) -> bool:
     """Return True if a hybrid candidate is a plain retail/c-store chain without explicit food-counter wording."""
+    nk = rec.name_key
+    # Keep 7-Eleven food storefronts eligible, but skip alcohol-only sub-storefronts like "7-Eleven Beer, Wine & Spirits".
+    if _is_allowed_hybrid_chain(nk):
+        return _is_alcohol_only_substorefront(nk)
     low = (rec.name or "").lower()
     if any(kw in low for kw in HYBRID_PREPARED_FOOD_KEYWORDS):
         return False
-    nk = rec.name_key
     if nk in PLAIN_RETAIL_HYBRID_BLOCKLIST:
         return True
     for blocked in PLAIN_RETAIL_HYBRID_BLOCKLIST:
@@ -143,15 +268,40 @@ def _is_plain_retail_hybrid(rec: SourceRecord) -> bool:
 
 
 def _google_member_is_restaurant(m: SourceRecord) -> bool:
-    """Return True if a Google Maps record looks like an actual restaurant/eatery (not a c-store/pharmacy)."""
+    """Return True if a Google Maps record looks like an actual restaurant/eatery/hot-food counter."""
+    nk = m.name_key
+    low_name = (m.name or "").lower()
+
+    # Explicitly keep 7-Eleven (hot pizza, wings, roller grill, prepared sandwiches).
+    if _is_allowed_hybrid_chain(nk):
+        return True
+
+    has_food_name_kw = any(kw in low_name for kw in HYBRID_PREPARED_FOOD_KEYWORDS)
+
+    # Hard-exclude big-box retail/pharmacy/gas chains (Dollar Tree, Five Below, Walmart, Barnes & Noble,
+    # Circle K, Shell, Kroger seafood, etc.) unless the venue name explicitly names a prepared-food counter.
+    if (nk in PLAIN_RETAIL_HYBRID_BLOCKLIST or any(nk.startswith(b + " ") for b in PLAIN_RETAIL_HYBRID_BLOCKLIST)) and not has_food_name_kw:
+        return False
+
     prim = str(m.extra.get("primary_category") or "").strip().lower()
     cats_low = [c.lower() for c in m.categories]
+
+    # Pure non-restaurant retail/entertainment/venue primary categories require explicit food-venue naming.
+    if prim and any(kw in prim for kw in GOOGLE_HARD_NON_RESTAURANT_PRIMARY_KEYWORDS):
+        return has_food_name_kw
+
+    # Food-adjacent primary categories (grocery, liquor, convenience, butcher, candy, etc.):
+    # allow if primary itself says deli (e.g. "Butcher shop deli"), name has prepared-food wording,
+    # or a secondary category explicitly says restaurant/pizza/deli/cafe/bakery/etc.
     if prim and any(kw in prim for kw in GOOGLE_NON_RESTAURANT_PRIMARY_KEYWORDS):
-        # Allow if a secondary category explicitly says restaurant/deli/bakery/pizza/cafe/chicken
+        if "deli" in prim or has_food_name_kw:
+            return True
         return any(
-            any(fk in c for fk in ("restaurant", "pizza", "deli", "bakery", "cafe", "coffee", "chicken", "grill", "diner", "taqueria"))
+            any(fk in c for fk in GOOGLE_PREPARED_FOOD_SECONDARY_KEYWORDS)
             for c in cats_low
+            if c != prim
         )
+
     return True
 
 
@@ -288,9 +438,10 @@ def _record_priority_key(rec: SourceRecord) -> tuple[int, int, int, str]:
         "open": 0,
         "unknown": 1,
         "temporarily_closed": 2,
-        "resolution_failed": 3,
-        "disused_or_historical": 4,
-        "permanently_closed": 5,
+        "inactive_on_platform": 3,
+        "resolution_failed": 4,
+        "disused_or_historical": 5,
+        "permanently_closed": 6,
     }.get(rec.closure_status, 3)
     fsq_rank = 1 if rec.upstream_fsq else 0
     return (src_rank, closure_rank, fsq_rank, rec.key)
@@ -600,18 +751,24 @@ def build_master_registry(
                 continue
 
             best_ms = None
+            best_member = cl.anchor
             for m, m_bl in zip(cl.members, cl.branch_listings):
                 ms = measures(hyb_bl, m_bl, phone_counts, page_counts)
                 if best_ms is None or (ms["name"], -ms["pin"]) > (best_ms["name"], -best_ms["pin"]):
                     best_ms = ms
+                    best_member = m
             assert best_ms is not None
             dist_m = best_ms["pin"]
             name_ok = best_ms["name_exact"] or best_ms["name_agreement"] >= 0.60 or (best_ms["spelling"] or 0.0) >= 0.80
             same_addr = any(_same_house_and_street(hyb, m) for m in cl.members)
             if not name_ok:
                 continue
+            # Guard against partial hybrid matches whose ONLY shared words are local city/street names
+            # (e.g. "Van Born Gas And Liquor" -> "Van Born Tavern", "Westland Food Store" -> "Westland fish seafood inc").
+            if not best_ms["name_exact"] and not same_addr and not _has_distinctive_shared_token(hyb.name, best_member.name):
+                continue
             if (same_addr and dist_m <= 300.0) or dist_m <= 120.0:
-                rank = (2 if same_addr else 1, best_ms["name"], -dist_m)
+                rank = (2 if same_addr else 1, 1 if best_ms["name_exact"] else 0, best_ms["name"], -dist_m)
                 if best_hyb_target is None or rank > best_hyb_target[0]:
                     best_hyb_target = (rank, cl, dist_m, best_ms)
 
@@ -635,28 +792,50 @@ def build_master_registry(
             promoted_hybrids_log.append(promo_entry)
 
     # ------------------------------------------------------------------
-    # Pass 3: Canonicalize attributes, co-located groups, closure conflicts,
-    #         evidence tiers, and harvest channel priorities
+    # Pass 3: Canonicalize attributes, co-located groups (active vs historical),
+    #         closure conflicts, evidence tiers, and harvest channel priorities
     # ------------------------------------------------------------------
+    ACTIVE_CO_LOCATED_TIERS = frozenset(
+        {"tier1_online_ordering", "tier1_dark_menu_google", "tier2_multi_catalog_probable"}
+    )
     canonical_rows: list[dict[str, Any]] = []
-    addr_groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    active_addr_groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    all_addr_groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)
 
     for cl in clusters:
         row = _finalize_cluster(cl)
         canonical_rows.append(row)
+        idx = len(canonical_rows) - 1
         ak = row.pop("_address_group_key", None)
         if ak is not None:
-            addr_groups[ak].append(len(canonical_rows) - 1)
+            all_addr_groups[ak].append(idx)
+            if row["evidence_tier"] in ACTIVE_CO_LOCATED_TIERS:
+                active_addr_groups[ak].append(idx)
 
-    # Stamp co_located_group_id for distinct canonical venues at the same physical street address
+    # Stamp active co_located_group_id ONLY for active/probable Tier 1-2 venues sharing a physical street address
+    # (virtual kitchens, mall food courts, strip malls, host gas stations) — NOT closed/historical tenant turnover!
     co_located_groups = 0
-    for ak, idxs in sorted(addr_groups.items()):
+    for ak, idxs in sorted(active_addr_groups.items()):
         if len(idxs) >= 2:
             co_located_groups += 1
             gid = f"coloc-{hashlib.sha1('|'.join(ak).encode()).hexdigest()[:10]}"
             for i in idxs:
                 canonical_rows[i]["co_located_group_id"] = gid
                 canonical_rows[i]["co_located_peer_count"] = len(idxs) - 1
+
+    # Separately track historical/turnover address groups where Tier 3/4 records share an address with other venues
+    historical_turnover_groups = 0
+    for ak, idxs in sorted(all_addr_groups.items()):
+        if len(idxs) < 2:
+            continue
+        hist_idxs = [i for i in idxs if canonical_rows[i]["evidence_tier"] not in ACTIVE_CO_LOCATED_TIERS]
+        if not hist_idxs:
+            continue
+        historical_turnover_groups += 1
+        hgid = f"histaddr-{hashlib.sha1('|'.join(ak).encode()).hexdigest()[:10]}"
+        for i in idxs:
+            canonical_rows[i]["historical_address_group_id"] = hgid
+            canonical_rows[i]["historical_turnover_peer_count"] = len(hist_idxs) - (1 if i in hist_idxs else 0)
 
     # Sort canonical rows cleanly: Tier 1 online -> Tier 1 dark menu -> Tier 2 -> Tier 3 -> Tier 4
     tier_order = {
@@ -665,6 +844,7 @@ def build_master_registry(
         "tier2_multi_catalog_probable": 2,
         "tier3_single_catalog_unverified": 3,
         "tier4_closed_or_inactive": 4,
+        "tier4_non_restaurant_retail": 5,
     }
     canonical_rows.sort(key=lambda r: (tier_order.get(r["evidence_tier"], 9), r["city"].lower(), r["canonical_name"].lower(), r["canonical_id"]))
 
@@ -706,6 +886,8 @@ def build_master_registry(
         "marketplace_net_new_vs_google_count": len(marketplace_net_new_vs_google),
         "hybrid_promotions_count": len(promoted_hybrids_log),
         "co_located_address_groups": co_located_groups,
+        "active_co_located_address_groups": co_located_groups,
+        "historical_turnover_address_groups": historical_turnover_groups,
         "closure_conflict_count": len(closure_conflicts),
         "ambiguous_links_by_band": dict(ambig_counts),
         "thresholds": {
@@ -765,11 +947,15 @@ def _finalize_cluster(cl: _VenueCluster) -> dict[str, Any]:
     # Stable deterministic canonical ID derived from anchor key
     cid = f"dr-{hashlib.sha1(cl.anchor.key.encode()).hexdigest()[:12]}"
 
-    # Ordering channels: combine 11 marketplace discovery captures + Google Maps provider-fleet channels
+    # Ordering channels: combine active marketplace discovery captures + Google Maps provider-fleet channels.
+    # Strictly inactive marketplace storefronts (e.g. Uber Eats NOT_ACCEPTING_ORDERS with no ETA/opening-soon)
+    # are stored separately in ``inactive_ordering_channels`` so they neither promote closed venues to Tier 1
+    # nor pollute harvest_priority_order.
     ordering_channels: dict[str, dict[str, Any]] = {}
+    inactive_ordering_channels: dict[str, dict[str, Any]] = {}
     for m in members:
         if m.source in MARKETPLACE_SOURCES:
-            ordering_channels[m.source] = {
+            ch_entry = {
                 "channel": m.source,
                 "store_id": m.source_id,
                 "store_url": m.store_url or None,
@@ -777,6 +963,11 @@ def _finalize_cluster(cl: _VenueCluster) -> dict[str, Any]:
                 "is_direct_pos": m.source in DIRECT_POS_CHANNELS,
                 "promoted_hybrid": m.source_kind == "hybrid_candidate",
             }
+            if m.closure_status == "inactive_on_platform":
+                ch_entry["inactive_signals"] = list(m.closure_signals)
+                inactive_ordering_channels[m.source] = ch_entry
+            else:
+                ordering_channels[m.source] = ch_entry
     for m in members:
         if m.source == "google" and m.maps_fleet_providers:
             for slug, info in m.maps_fleet_providers.items():
@@ -801,7 +992,8 @@ def _finalize_cluster(cl: _VenueCluster) -> dict[str, Any]:
     has_direct_pos = any(ch in DIRECT_POS_CHANNELS for ch in harvest_priority)
 
     # Operating status & closure disagreements across all sources
-    has_live_marketplace = any(m.source in MARKETPLACE_SOURCES for m in members)
+    has_live_marketplace = any(m.source in MARKETPLACE_SOURCES and m.closure_status == "open" for m in members)
+    has_inactive_marketplace = any(m.source in MARKETPLACE_SOURCES and m.closure_status == "inactive_on_platform" for m in members)
     google_members = [m for m in members if m.source == "google"]
     google_status = google_members[0].closure_status if google_members else None
 
@@ -814,6 +1006,7 @@ def _finalize_cluster(cl: _VenueCluster) -> dict[str, Any]:
         for m in members
         if m.closure_status in ("permanently_closed", "disused_or_historical")
     ]
+    inactive_sources = [m.source for m in members if m.closure_status == "inactive_on_platform"]
     temp_closed_sources = [m.source for m in members if m.closure_status == "temporarily_closed"]
     open_sources = [m.source for m in members if m.closure_status == "open"]
 
@@ -836,12 +1029,14 @@ def _finalize_cluster(cl: _VenueCluster) -> dict[str, Any]:
         operating_status = google_status
     elif closed_sources and not open_sources:
         operating_status = "permanently_closed" if any(m.closure_status == "permanently_closed" for m in members) else "disused_or_historical"
-    elif closed_sources and open_sources:
-        # e.g. Overture says open while Foursquare says date_closed
+    elif has_inactive_marketplace and not open_sources:
+        operating_status = "inactive_on_platform"
+    elif (closed_sources or inactive_sources) and open_sources:
+        # e.g. Overture says open while Foursquare says date_closed or Uber Eats says NOT_ACCEPTING_ORDERS
         operating_status = "unverified_with_closure_conflict"
         closure_disagreements = [
             f"{src}:{per_source_closure[src]['status']} vs open({','.join(sorted(set(open_sources)))})"
-            for src in sorted(set(closed_sources))
+            for src in sorted(set(closed_sources) | set(inactive_sources))
         ]
     elif open_sources:
         operating_status = "unverified_open"
@@ -861,12 +1056,15 @@ def _finalize_cluster(cl: _VenueCluster) -> dict[str, Any]:
         non_closed_spatial.add(m.source)
 
     # Assign crystal-clear evidence tier
-    if operating_status in ("permanently_closed", "temporarily_closed", "disused_or_historical", "resolution_failed"):
+    if operating_status in ("permanently_closed", "temporarily_closed", "disused_or_historical", "resolution_failed", "inactive_on_platform"):
         evidence_tier = "tier4_closed_or_inactive"
     elif ordering_channels:
         evidence_tier = "tier1_online_ordering"
     elif google_members:
-        evidence_tier = "tier1_dark_menu_google"
+        if any(_google_member_is_restaurant(m) for m in google_members):
+            evidence_tier = "tier1_dark_menu_google"
+        else:
+            evidence_tier = "tier4_non_restaurant_retail"
     elif len(non_closed_spatial) >= 2:
         evidence_tier = "tier2_multi_catalog_probable"
     else:
@@ -912,9 +1110,12 @@ def _finalize_cluster(cl: _VenueCluster) -> dict[str, Any]:
         "per_source_closure": per_source_closure,
         "co_located_group_id": None,
         "co_located_peer_count": 0,
+        "historical_address_group_id": None,
+        "historical_turnover_peer_count": 0,
         "independent_spatial_catalog_count": len(non_closed_spatial),
         "sources_present": sorted(cl.sources),
         "ordering_channels": ordering_channels,
+        "inactive_ordering_channels": inactive_ordering_channels,
         "best_harvest_channel": best_harvest,
         "has_direct_pos_channel": has_direct_pos,
         "harvest_priority_order": harvest_priority,

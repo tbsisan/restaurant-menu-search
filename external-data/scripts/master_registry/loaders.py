@@ -21,10 +21,11 @@ from restaurant_discovery_eligibility import canadian_address
 from .closures import (
     classify_foursquare_closure,
     classify_google_closure,
+    classify_marketplace_closure,
     classify_osm_closure,
     classify_overture_closure,
 )
-from .models import SourceRecord, in_downriver_bbox
+from .models import SourceRecord, in_downriver_bbox, is_ontario_border_city
 
 
 DEFAULT_PATHS: dict[str, Path] = {
@@ -245,7 +246,7 @@ def load_google_records(paths: dict[str, Path] = DEFAULT_PATHS) -> list[SourceRe
         if "canada" in addr.casefold() or not in_downriver_bbox(lat, lon):
             continue
         street, city, postal = _extract_city_and_zip_from_us_address(addr)
-        if canadian_address(city=city):
+        if canadian_address(city=city) or is_ontario_border_city(city):
             continue
 
         fleet = fleet_by_id.get(lid) or {}
@@ -328,7 +329,7 @@ def load_overture_records(paths: dict[str, Path] = DEFAULT_PATHS) -> list[Source
         if not in_downriver_bbox(lat, lon):
             continue
         city = str(addr.get("locality") or "").strip()
-        if canadian_address(city=city):
+        if canadian_address(city=city) or is_ontario_border_city(city):
             continue
 
         closure_status, closure_signals = classify_overture_closure(props)
@@ -394,7 +395,7 @@ def load_osm_records(paths: dict[str, Path] = DEFAULT_PATHS) -> list[SourceRecor
             continue
         lat, lon = float(row["lat"]), float(row["lon"])
         city = str(row.get("city") or "").strip()
-        if canadian_address(city=city) or not in_downriver_bbox(lat, lon):
+        if canadian_address(city=city) or is_ontario_border_city(city) or not in_downriver_bbox(lat, lon):
             continue
         name = str(row.get("name") or "").strip()
         if not name:
@@ -448,7 +449,7 @@ def load_osm_records(paths: dict[str, Path] = DEFAULT_PATHS) -> list[SourceRecor
             continue
         lat, lon = float(row["lat"]), float(row["lon"])
         city = str(tags.get("addr:city") or "").strip()
-        if canadian_address(city=city) or not in_downriver_bbox(lat, lon):
+        if canadian_address(city=city) or is_ontario_border_city(city) or not in_downriver_bbox(lat, lon):
             continue
         hnum = str(tags.get("addr:housenumber") or "").strip()
         st = str(tags.get("addr:street") or "").strip()
@@ -495,7 +496,7 @@ def load_foursquare_records(paths: dict[str, Path] = DEFAULT_PATHS) -> list[Sour
                 continue
             lat, lon = float(row["latitude"]), float(row["longitude"])
             city = str(row.get("locality") or "").strip()
-            if canadian_address(city=city) or not in_downriver_bbox(lat, lon):
+            if canadian_address(city=city) or is_ontario_border_city(city) or not in_downriver_bbox(lat, lon):
                 continue
             fid = str(row.get("fsq_place_id") or "").strip()
             name = str(row.get("name") or "").strip()
@@ -557,9 +558,29 @@ def _marketplace_platform_from_filename(filename: str) -> str | None:
 
 
 def _pick_richer_row(existing: dict[str, Any] | None, candidate: dict[str, Any]) -> dict[str, Any]:
-    """Merge duplicate store_id observations across anchors, keeping coordinates & richest fields."""
+    """Merge duplicate store_id observations across anchors, keeping coordinates & richest fields.
+
+    Also aggregates availability flags across every anchor observation so platforms like Uber Eats
+    can distinguish strictly inactive storefronts (only ever ``NOT_ACCEPTING_ORDERS`` with no ETA,
+    never currently available, never opening soon, and no next open time) from normally operating
+    stores that merely appeared closed during one off-hours sweep.
+    """
+    ex_cand = candidate.get("raw_extra") or {}
+    cand_state = str(ex_cand.get("availability_state") or "").strip().upper()
+    cand_eta = bool(str(candidate.get("eta_str") or "").strip())
+    cand_avail = candidate.get("is_currently_available") is True
+    cand_soon = ex_cand.get("is_store_opening_soon") is True
+    cand_nop = bool(str(candidate.get("next_open_time") or "").strip())
+
     if existing is None:
-        return dict(candidate)
+        merged = dict(candidate)
+        merged["_avail_states"] = {cand_state} if cand_state else set()
+        merged["_any_eta"] = cand_eta
+        merged["_any_currently_available"] = cand_avail
+        merged["_any_opening_soon"] = cand_soon
+        merged["_any_next_open"] = cand_nop
+        return merged
+
     merged = dict(existing)
     for k in ("latitude", "longitude", "street_address", "city", "postal_code", "phone", "store_url", "rating", "review_count"):
         if merged.get(k) in (None, "", 0) and candidate.get(k) not in (None, "", 0):
@@ -568,6 +589,15 @@ def _pick_richer_row(existing: dict[str, Any] | None, candidate: dict[str, Any])
     merged["cuisines"] = cuis
     if candidate.get("hybrid_food_counter_candidate"):
         merged["hybrid_food_counter_candidate"] = True
+
+    states = set(merged.get("_avail_states") or ())
+    if cand_state:
+        states.add(cand_state)
+    merged["_avail_states"] = states
+    merged["_any_eta"] = bool(merged.get("_any_eta")) or cand_eta
+    merged["_any_currently_available"] = bool(merged.get("_any_currently_available")) or cand_avail
+    merged["_any_opening_soon"] = bool(merged.get("_any_opening_soon")) or cand_soon
+    merged["_any_next_open"] = bool(merged.get("_any_next_open")) or cand_nop
     return merged
 
 
@@ -625,7 +655,7 @@ def load_marketplace_records(
         if not in_downriver_bbox(lat_f, lon_f):
             return None
         city = str(row.get("city") or "").strip()
-        if canadian_address(city=city):
+        if canadian_address(city=city) or is_ontario_border_city(city):
             return None
         sid = str(row["store_id"]).strip()
         raw_name = str(row.get("name") or "").strip()
@@ -639,6 +669,17 @@ def load_marketplace_records(
             postal = str(row.get("postal_code") or parsed_zip or "").strip()
         else:
             postal = str(row.get("postal_code") or "").strip()
+        if canadian_address(city=city) or is_ontario_border_city(city):
+            return None
+
+        closure_status, closure_signals = classify_marketplace_closure(
+            plat,
+            availability_states=row.get("_avail_states"),
+            any_eta=bool(row.get("_any_eta")),
+            any_currently_available=bool(row.get("_any_currently_available")),
+            any_opening_soon=bool(row.get("_any_opening_soon")),
+            any_next_open=bool(row.get("_any_next_open")),
+        )
 
         return SourceRecord(
             key=f"{plat}:{sid}",
@@ -658,8 +699,8 @@ def load_marketplace_records(
             cuisines=tuple(str(c) for c in (row.get("cuisines") or []) if c),
             brand=str(row.get("brand_name") or row.get("chain_name") or "").strip(),
             is_food=not is_hybrid,
-            closure_status="open",
-            closure_signals=(f"{plat}:listed_active",),
+            closure_status=closure_status,
+            closure_signals=tuple(closure_signals),
             rating=float(row["rating"]) if row.get("rating") is not None else None,
             review_count=int(row["review_count"]) if row.get("review_count") is not None else None,
             hybrid_food_counter_candidate=is_hybrid,

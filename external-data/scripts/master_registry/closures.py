@@ -206,3 +206,31 @@ def classify_google_closure(
         return "open", signals
 
     return "unknown", signals
+
+
+def classify_marketplace_closure(
+    platform: str,
+    *,
+    availability_states: set[str] | frozenset[str] | None = None,
+    any_eta: bool = False,
+    any_currently_available: bool = False,
+    any_opening_soon: bool = False,
+    any_next_open: bool = False,
+) -> tuple[str, list[str]]:
+    """Classify whether a marketplace storefront is active vs strictly inactive on the platform.
+
+    On Uber Eats, a storefront that ONLY ever appears with
+    ``availability_state == "NOT_ACCEPTING_ORDERS"`` and zero active-availability evidence
+    (no ``eta_str``, never ``is_currently_available=True``, never ``is_store_opening_soon=True``,
+    and no ``next_open_time`` — e.g. confirmed-closed *Luke & Lulu's Cafe* or *Bobcat Bonnie's*)
+    is NOT proof of an open venue and is marked ``inactive_on_platform``.
+    """
+    plat = (platform or "").strip().lower()
+    states = {str(s).strip().upper() for s in (availability_states or ()) if s}
+    if (
+        plat == "ubereats"
+        and states == {"NOT_ACCEPTING_ORDERS"}
+        and not (any_eta or any_currently_available or any_opening_soon or any_next_open)
+    ):
+        return "inactive_on_platform", ["ubereats:NOT_ACCEPTING_ORDERS_no_eta"]
+    return "open", [f"{plat}:listed_active"]

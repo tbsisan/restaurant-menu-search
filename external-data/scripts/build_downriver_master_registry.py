@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the 15-source Downriver Master Restaurant Registry (v1, offline).
+"""Build the 15-source Downriver Master Restaurant Registry (v2, offline).
 
 Combines all 4 base spatial catalogs (Google Maps sweep + provider-discovery fleet
 receipts, Overture Places, OpenStreetMap POIs with raw lifecycle tags, and Foursquare
@@ -95,7 +95,7 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
 def _render_report(result: dict[str, Any]) -> str:
     s = result["summary"]
     lines: list[str] = [
-        "# Downriver 15-Source Master Restaurant Registry (v1)",
+        "# Downriver 15-Source Master Restaurant Registry (v2)",
         "",
         "Offline entity resolution combining all 4 spatial catalogs (Google Maps + provider-discovery fleet receipts, Overture, OpenStreetMap, Foursquare) with all 11 live marketplace discovery platforms plus cross-source hybrid food-counter promotion.",
         "",
@@ -115,11 +115,12 @@ def _render_report(result: dict[str, Any]) -> str:
         "|---|---:|---|",
     ]
     tier_desc = {
-        "tier1_online_ordering": "Active with ≥1 confirmed online ordering channel (11 marketplaces or Maps fleet)",
-        "tier1_dark_menu_google": "Open in Google Maps sweep with zero online ordering found yet (prime dark-menu targets)",
+        "tier1_online_ordering": "Active with ≥1 confirmed active online ordering channel (11 marketplaces or Maps fleet)",
+        "tier1_dark_menu_google": "Open restaurant/eatery in Google Maps sweep with zero online ordering found yet (prime dark-menu targets)",
         "tier2_multi_catalog_probable": "No Google/marketplace match yet, corroborated by ≥2 independent non-closed spatial catalogs",
         "tier3_single_catalog_unverified": "Single spatial catalog only (mostly historical Foursquare, Overture-only, or OSM-only)",
-        "tier4_closed_or_inactive": "Permanently/temporarily closed, disused OSM, or failed resolution with no live ordering",
+        "tier4_closed_or_inactive": "Permanently/temporarily closed, disused OSM, strictly inactive marketplace (`NOT_ACCEPTING_ORDERS`), or failed resolution",
+        "tier4_non_restaurant_retail": "Open in Google Maps sweep without online ordering, but pure retail/non-restaurant venue (e.g. Dollar Tree, Five Below, Walmart, Barnes & Noble)",
     }
     for tier, desc in tier_desc.items():
         lines.append(f"| `{tier}` | {s['evidence_tier_counts'].get(tier, 0):,} | {desc} |")
@@ -137,7 +138,8 @@ def _render_report(result: dict[str, Any]) -> str:
     lines += [
         "",
         f"- **Closure conflicts flagged:** `{s['closure_conflict_count']:,}` venues (e.g., live marketplace or Google Maps open while Foursquare/Overture/OSM marks closed).",
-        f"- **Co-located address groups (2+ distinct venues at same street address):** `{s['co_located_address_groups']:,}` groups (virtual brands, host gas stations, strip malls).",
+        f"- **Active co-located address groups (2+ active Tier 1–2 venues at same street address):** `{s.get('active_co_located_address_groups', s['co_located_address_groups']):,}` groups (virtual brands, host gas stations, strip malls, food courts).",
+        f"- **Historical / turnover address groups (addresses also sharing Tier 3–4 closed/unverified records):** `{s.get('historical_turnover_address_groups', 0):,}` groups.",
         f"- **Cross-source hybrid food-counter promotions:** `{s['hybrid_promotions_count']:,}` excluded `*-all-stores.jsonl` listings rescued onto restaurant-confirmed venues.",
         f"- **Marketplace net-new vs Google Maps:** `{s['marketplace_net_new_vs_google_count']:,}` live online-ordering venues with no Google Maps match.",
         f"- **Tier 1 venues with a direct/zero-markup POS channel:** `{s['tier1_direct_pos_count']:,}` of `{s['evidence_tier_counts'].get('tier1_online_ordering', 0):,}`.",

@@ -12,12 +12,56 @@ from restaurant_address_matching import StreetAddress, parse_street
 # Downriver bounding box matching build_downriver_coverage_map.py
 DOWNRIVER_BBOX: tuple[float, float, float, float] = (-83.4453, 42.0529, -83.1088, 42.3332)
 
+# US/Canada international maritime boundary along the Detroit River (lat, max_us_lon).
+# Any point strictly east of this piecewise-linear boundary is on the Ontario (Amherstburg /
+# LaSalle / Windsor) side of the river and is excluded even when its city field is blank.
+DETROIT_RIVER_US_EAST_LIMIT: tuple[tuple[float, float], ...] = (
+    (42.050, -83.130),  # Mouth of Detroit River (Sugar Island US vs Boblo/Amherstburg ON)
+    (42.100, -83.128),  # Grosse Ile east shore (-83.141) vs Amherstburg ON (-83.112)
+    (42.150, -83.126),  # NE Grosse Ile (-83.140) vs Amherstburg/LaSalle ON (-83.105)
+    (42.185, -83.132),  # South Wyandotte (-83.148) vs Fighting Island ON (-83.118)
+    (42.215, -83.127),  # Wyandotte shore (-83.133) vs Fighting Island ON (-83.120)
+    (42.240, -83.122),  # Ecorse (-83.137) vs LaSalle/Windsor ON (-83.108)
+    (42.265, -83.115),  # River Rouge / Zug Island (-83.125) vs Ojibway/Windsor ON (-83.095)
+    (42.285, -83.102),  # Delray / SW Detroit (-83.110) vs West Windsor ON (-83.085)
+    (42.340, -83.050),  # Ambassador Bridge / Downtown Detroit (east of bbox)
+)
+
+ONTARIO_BORDER_CITIES: frozenset[str] = frozenset(
+    {
+        "windsor",
+        "amherstburg",
+        "lasalle",
+        "la salle",
+        "tecumseh",
+        "lakeshore",
+        "essex",
+    }
+)
+
+
+def detroit_river_us_east_limit(lat: float) -> float:
+    """Interpolate the easternmost US longitude along the Detroit River for a given latitude."""
+    if lat <= DETROIT_RIVER_US_EAST_LIMIT[0][0]:
+        return DETROIT_RIVER_US_EAST_LIMIT[0][1]
+    for (la1, lo1), (la2, lo2) in zip(DETROIT_RIVER_US_EAST_LIMIT, DETROIT_RIVER_US_EAST_LIMIT[1:]):
+        if la1 <= lat <= la2:
+            t = (lat - la1) / (la2 - la1)
+            return lo1 + t * (lo2 - lo1)
+    return DETROIT_RIVER_US_EAST_LIMIT[-1][1]
+
+
+def is_ontario_border_city(city: str | None) -> bool:
+    return (city or "").strip().lower() in ONTARIO_BORDER_CITIES
+
 
 def in_downriver_bbox(lat: float | None, lon: float | None) -> bool:
     if lat is None or lon is None:
         return False
     west, south, east, north = DOWNRIVER_BBOX
-    return south <= lat <= north and west <= lon <= east
+    if not (south <= lat <= north and west <= lon <= east):
+        return False
+    return lon <= detroit_river_us_east_limit(lat)
 
 
 # Harvest channel preference: direct / lower-markup POS channels before Big-3 marketplaces.

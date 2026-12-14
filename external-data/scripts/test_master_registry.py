@@ -11,12 +11,13 @@ if str(SCRIPTS_DIR) not in sys.path:
 from master_registry.closures import (  # noqa: E402
     classify_foursquare_closure,
     classify_google_closure,
+    classify_marketplace_closure,
     classify_osm_closure,
     classify_overture_closure,
 )
 from master_registry.loaders import DEFAULT_PATHS, tag_chains_on_records  # noqa: E402
 from master_registry.matcher import build_master_registry  # noqa: E402
-from master_registry.models import SourceRecord  # noqa: E402
+from master_registry.models import SourceRecord, in_downriver_bbox, is_ontario_border_city  # noqa: E402
 
 
 def test_osm_closure_classifiers_distinguish_disused_vs_rename():
@@ -294,8 +295,9 @@ def test_marketplace_name_cleaning_and_hybrid_retail_guardrails():
     assert clean_marketplace_name_and_street("The Great Commoner [Parent]") == ("The Great Commoner", "")
     assert clean_marketplace_name_and_street("Alamria Restaurant مطعم العامريه") == ("Alamria Restaurant", "")
 
-    # 7-Eleven (Google Maps Convenience store) must NOT promote DoorDash 7-Eleven hybrid,
-    # and Dollar General must NOT promote onto Dollar Tree!
+    # 7-Eleven IS now eligible (hot pizza, wings, roller grill, prepared sandwiches),
+    # while alcohol-only sub-storefronts ("7-Eleven Beer, Wine & Spirits") and Dollar General
+    # stay blocked, AND Dollar Tree / Barnes & Noble drop to tier4_non_restaurant_retail!
     sev_gm = SourceRecord(
         key="google:sev1",
         source="google",
@@ -307,7 +309,7 @@ def test_marketplace_name_cleaning_and_hybrid_retail_guardrails():
         lat=42.21,
         lon=-83.18,
         closure_status="open",
-        categories=("Convenience store",),
+        categories=("Convenience store", "Pizza restaurant"),
         extra={"primary_category": "Convenience store"},
     )
     sev_dd = SourceRecord(
@@ -316,6 +318,19 @@ def test_marketplace_name_cleaning_and_hybrid_retail_guardrails():
         source_kind="hybrid_candidate",
         source_id="sev_dd",
         name="7-Eleven",
+        street="1000 Fort St",
+        city="Wyandotte",
+        lat=42.21,
+        lon=-83.18,
+        is_food=False,
+        hybrid_food_counter_candidate=True,
+    )
+    sev_alc = SourceRecord(
+        key="grubhub:sev_alc",
+        source="grubhub",
+        source_kind="hybrid_candidate",
+        source_id="sev_alc",
+        name="7-Eleven Beer, Wine & Spirits",
         street="1000 Fort St",
         city="Wyandotte",
         lat=42.21,
@@ -334,8 +349,22 @@ def test_marketplace_name_cleaning_and_hybrid_retail_guardrails():
         lat=42.22,
         lon=-83.18,
         closure_status="open",
-        categories=("Dollar store",),
-        extra={"primary_category": "Dollar store"},
+        categories=("Discount store", "Candy store", "Grocery store"),
+        extra={"primary_category": "Discount store"},
+    )
+    bn_gm = SourceRecord(
+        key="google:bn1",
+        source="google",
+        source_kind="spatial",
+        source_id="bn1",
+        name="Barnes & Noble",
+        street="2100 Fort St",
+        city="Wyandotte",
+        lat=42.222,
+        lon=-83.18,
+        closure_status="open",
+        categories=("Book store", "Cafe"),
+        extra={"primary_category": "Book store"},
     )
     dg_dd = SourceRecord(
         key="doordash:dg_dd",
@@ -347,6 +376,33 @@ def test_marketplace_name_cleaning_and_hybrid_retail_guardrails():
         city="Wyandotte",
         lat=42.2202,
         lon=-83.18,
+        is_food=False,
+        hybrid_food_counter_candidate=True,
+    )
+    # Geographic-word-only hybrid mismatch: "Van Born Gas And Liquor" (83 m away, different/no addr)
+    # must NOT promote onto "Van Born Tavern"!
+    vb_tavern = SourceRecord(
+        key="osm:node/901",
+        source="osm",
+        source_kind="spatial",
+        source_id="node/901",
+        name="Van Born Tavern",
+        street="25000 Van Born Rd",
+        city="Dearborn Heights",
+        lat=42.2710,
+        lon=-83.2800,
+        closure_status="open",
+    )
+    vb_gas = SourceRecord(
+        key="doordash:vb_gas",
+        source="doordash",
+        source_kind="hybrid_candidate",
+        source_id="vb_gas",
+        name="Van Born Gas And Liquor",
+        street="",
+        city="Dearborn Heights",
+        lat=42.2717,
+        lon=-83.2800,  # ~78 m away, no matching street number
         is_food=False,
         hybrid_food_counter_candidate=True,
     )
@@ -375,23 +431,145 @@ def test_marketplace_name_cleaning_and_hybrid_retail_guardrails():
         lon=-83.1120,
         closure_status="unknown",
     )
-    all_main = [sev_gm, dt_gm, palenque, parian]
-    hybrids = [sev_dd, dg_dd]
+    all_main = [sev_gm, dt_gm, bn_gm, vb_tavern, palenque, parian]
+    hybrids = [sev_dd, sev_alc, dg_dd, vb_gas]
     tag_chains_on_records(all_main)
     tag_chains_on_records(hybrids)
 
     res = build_master_registry(
         {
-            "google": [sev_gm, dt_gm],
+            "google": [sev_gm, dt_gm, bn_gm],
             "marketplaces": [],
             "overture": [palenque],
-            "osm": [],
+            "osm": [vb_tavern],
             "foursquare": [parian],
             "hybrids": hybrids,
         },
         model_path=DEFAULT_PATHS["branch_model"],
     )
-    assert res["hybrid_promotions"] == []
+    by_anchor = {v["source_records"][0]["key"]: v for v in res["canonical_venues"]}
+    # Only regular 7-Eleven promoted; alcohol sub-storefront, Dollar General, and Van Born Gas stayed out!
+    assert [p["hybrid_key"] for p in res["hybrid_promotions"]] == ["doordash:sev_dd"]
+    assert by_anchor["google:sev1"]["evidence_tier"] == "tier1_online_ordering"
+    # Dollar Tree & Barnes & Noble cleanly moved out of tier1_dark_menu_google into tier4_non_restaurant_retail
+    assert by_anchor["google:dt1"]["evidence_tier"] == "tier4_non_restaurant_retail"
+    assert by_anchor["google:bn1"]["evidence_tier"] == "tier4_non_restaurant_retail"
+    assert all(d["canonical_name"] not in ("Dollar Tree", "Barnes & Noble") for d in res["dark_menu_candidates"])
     # Palenque & Parian stay separate (different streets)
-    keys = [v["source_records"][0]["key"] for v in res["canonical_venues"]]
-    assert "overture:pal" in keys and "foursquare:par" in keys
+    assert "overture:pal" in by_anchor and "foursquare:par" in by_anchor
+
+
+def test_v2_ubereats_inactive_colocated_split_and_detroit_river_border():
+    # 1. Detroit River US-side border filter excludes Amherstburg ON (even with blank city)
+    #    while keeping Grosse Ile, Wyandotte, River Rouge, and SW Detroit!
+    assert in_downriver_bbox(42.1020, -83.1118) is False  # Amherstburg, ON (Tellers Cafe)
+    assert in_downriver_bbox(42.1081, -83.1091) is False  # 83 Sandwich St, Amherstburg ON
+    assert in_downriver_bbox(42.1350, -83.1414) is True   # East End Cafe, Grosse Ile MI
+    assert in_downriver_bbox(42.2091, -83.1329) is True   # Wyandotte MI shore
+    assert in_downriver_bbox(42.2628, -83.1254) is True   # River Rouge MI
+    assert in_downriver_bbox(42.3160, -83.1090) is True   # SW Detroit MI
+    assert is_ontario_border_city("Windsor") is True
+    assert is_ontario_border_city("Wyandotte") is False
+
+    # 2. Uber Eats strictly NOT_ACCEPTING_ORDERS (no eta/avail/soon/nop) -> inactive_on_platform
+    assert classify_marketplace_closure("ubereats", availability_states={"NOT_ACCEPTING_ORDERS"})[0] == "inactive_on_platform"
+    assert classify_marketplace_closure("ubereats", availability_states={"NOT_ACCEPTING_ORDERS"}, any_eta=True)[0] == "open"
+    assert classify_marketplace_closure("ubereats", availability_states={"STORE_CLOSED"})[0] == "open"
+
+    # 3. Closed restaurant (Luke & Lulu's Cafe) with inactive UE + Foursquare drops to tier4_closed_or_inactive,
+    #    AND a historical closed tenant at an active venue's address does NOT inflate active co_located_group_id!
+    luke_ue = SourceRecord(
+        key="ubereats:luke",
+        source="ubereats",
+        source_kind="marketplace",
+        source_id="luke",
+        name="Luke & Lulu's Cafe",
+        street="6600 Allen Rd",
+        city="Allen Park",
+        lat=42.2560,
+        lon=-83.2100,
+        closure_status="inactive_on_platform",
+        closure_signals=("ubereats:NOT_ACCEPTING_ORDERS_no_eta",),
+    )
+    luke_fsq = SourceRecord(
+        key="foursquare:luke_fsq",
+        source="foursquare",
+        source_kind="spatial",
+        source_id="luke_fsq",
+        name="Luke & Lulu's Cafe",
+        street="6600 Allen Rd",
+        city="Allen Park",
+        lat=42.2560,
+        lon=-83.2100,
+        closure_status="unknown",
+    )
+    # Current active tenant at the same address (6600 Allen Rd) -> ONLY 1 active venue at this address,
+    # so co_located_group_id MUST be None while historical_address_group_id links the turnover!
+    new_tenant = SourceRecord(
+        key="google:new_allen",
+        source="google",
+        source_kind="spatial",
+        source_id="new_allen",
+        name="Allen Park Bistro",
+        street="6600 Allen Rd",
+        city="Allen Park",
+        lat=42.2560,
+        lon=-83.2100,
+        closure_status="open",
+    )
+    res = build_master_registry(
+        {
+            "google": [new_tenant],
+            "marketplaces": [luke_ue],
+            "overture": [],
+            "osm": [],
+            "foursquare": [luke_fsq],
+            "hybrids": [],
+        },
+        model_path=DEFAULT_PATHS["branch_model"],
+    )
+    by_anchor = {v["source_records"][0]["key"]: v for v in res["canonical_venues"]}
+    luke_v = by_anchor["ubereats:luke"]
+    new_v = by_anchor["google:new_allen"]
+
+    assert luke_v["operating_status"] == "inactive_on_platform"
+    assert luke_v["evidence_tier"] == "tier4_closed_or_inactive"
+    assert luke_v["ordering_channels"] == {}
+    assert "ubereats" in luke_v["inactive_ordering_channels"]
+
+    # Active co-located group count is 0 (only 1 active venue at 6600 Allen Rd), historical turnover group count is 1!
+    assert res["summary"]["active_co_located_address_groups"] == 0
+    assert res["summary"]["historical_turnover_address_groups"] == 1
+    assert new_v["co_located_group_id"] is None
+    assert new_v["historical_address_group_id"] is not None
+    assert new_v["historical_turnover_peer_count"] == 1
+
+
+def test_decision_benchmark_phone_uniqueness_signal():
+    from benchmark_branch_decision_models import _build_pair_state, _compute_phone_distinct_name_counts
+    from branch_probability_data import Listing
+
+    by_key = {
+        "google:g1": {"source": "google", "name": "Eagle Tavern", "phones": ["3139826001"]},
+        "google:g2": {"source": "google", "name": "A Taste of History", "phones": ["3139826001"]},
+        "google:g3": {"source": "google", "name": "Michigan Cafe", "phones": ["3139826001"]},
+        "foursquare:f1": {"source": "foursquare", "name": "Eagle Tavern", "phones": ["3139826001"]},
+        # Duplicate Foursquare record for the SAME restaurant -> still 1 distinct name!
+        "foursquare:gus1": {"source": "foursquare", "name": "Gus & Us Grill", "phones": ["3133592700"]},
+        "foursquare:gus2": {"source": "foursquare", "name": "Gus & Us Grill", "phones": ["3133592700"]},
+        "google:gus": {"source": "google", "name": "Gus & Us Grill", "phones": ["3133592700"]},
+    }
+    counts = _compute_phone_distinct_name_counts(by_key)
+    assert counts["3139826001"] == 3
+    assert counts["3133592700"] == 1
+
+    bl_e = Listing("foursquare:f1", "foursquare", "Eagle Tavern", "20900 Oakwood Blvd", "Dearborn", 42.303, -83.234, frozenset({"3139826001"}), frozenset())
+    bl_t = Listing("google:g2", "google", "A Taste of History", "20900 Oakwood Blvd", "Dearborn", 42.304, -83.234, frozenset({"3139826001"}), frozenset())
+    st_gv = _build_pair_state(by_key["foursquare:f1"], by_key["google:g2"], bl_e, bl_t, phone_distinct_counts=counts)
+    assert st_gv["computed_signals"]["shared_phone"] is True
+    assert st_gv["computed_signals"]["shared_phone_uniqueness"] == "shared_across_3_distinct_names"
+
+    bl_g1 = Listing("google:gus", "google", "Gus & Us Grill", "100 Main St", "Taylor", 42.24, -83.27, frozenset({"3133592700"}), frozenset())
+    bl_g2 = Listing("foursquare:gus1", "foursquare", "Gus & Us Grill", "100 Main St", "Taylor", 42.24, -83.27, frozenset({"3133592700"}), frozenset())
+    st_gus = _build_pair_state(by_key["google:gus"], by_key["foursquare:gus1"], bl_g1, bl_g2, phone_distinct_counts=counts)
+    assert st_gus["computed_signals"]["shared_phone_uniqueness"] == "unique"
