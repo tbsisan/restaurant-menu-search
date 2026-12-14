@@ -13,6 +13,14 @@ def card(title, host, snippet, href='/goto?url=signed'):
             f'  - text: {snippet}')
 
 
+def test_powered_by_toast_with_explicit_order_link():
+    snap = ('- link "Order online" [e1]:\n  - /url: https://313sliderco.com/order\n'
+            '- link "Powered by Toast" [e2]:\n  - /url: https://www.toasttab.com/')
+    assert d.first_party_ordering('https://313-sliderco.com/', snap) == (
+        True, 'Toast', 'https://313sliderco.com/order')
+
+
+
 def test_branch_heading_identifies_chain_and_survives_chooser_merge():
     snap = card('Locations / MI / Trenton / 1816 West Road', 'locations.timhortons.com',
                 'Order Pickup Order Delivery')

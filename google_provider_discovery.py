@@ -2384,6 +2384,12 @@ def first_party_ordering(landed: str, snap: str) -> tuple[bool, str, str]:
                 re.match(r'/restaurants/[a-z0-9_-]+/online-order(?:/|$)', urllib.parse.urlsplit(ordering_url).path, re.I)):
             return True, 'Dinevate US', ordering_url
 
+    if ordering_url:
+        for link in links:
+            if (link.text.strip().casefold() == 'powered by toast'
+                    and domain_of(link.url) in {'toasttab.com', 'www.toasttab.com', 'toast.com', 'www.toast.com'}):
+                return True, 'Toast', ordering_url
+
     return bool(ordering_url), '', ordering_url
 
 
