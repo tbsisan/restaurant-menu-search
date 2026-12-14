@@ -1,0 +1,397 @@
+"""Unit tests for the 15-source Downriver Master Restaurant Registry."""
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from master_registry.closures import (  # noqa: E402
+    classify_foursquare_closure,
+    classify_google_closure,
+    classify_osm_closure,
+    classify_overture_closure,
+)
+from master_registry.loaders import DEFAULT_PATHS, tag_chains_on_records  # noqa: E402
+from master_registry.matcher import build_master_registry  # noqa: E402
+from master_registry.models import SourceRecord  # noqa: E402
+
+
+def test_osm_closure_classifiers_distinguish_disused_vs_rename():
+    # Explicit disused/abandoned/demolished/end_date lifecycle flags
+    st, sigs = classify_osm_closure({"disused:amenity": "restaurant", "name": "Old Diner"})
+    assert st == "disused_or_historical"
+    assert "osm:disused:amenity=restaurant" in sigs
+
+    st, sigs = classify_osm_closure({"abandoned:shop": "bakery", "name": "Old Bakery"})
+    assert st == "disused_or_historical"
+
+    st, sigs = classify_osm_closure({"demolished:amenity": "fast_food"})
+    assert st == "permanently_closed"
+
+    st, sigs = classify_osm_closure({"amenity": "restaurant", "end_date": "2024-06"})
+    assert st == "permanently_closed"
+    assert "osm:end_date=2024-06" in sigs
+
+    st, sigs = classify_osm_closure({"amenity": "cafe", "opening_hours": "off"})
+    assert st == "temporarily_closed"
+
+    # Active restaurant with was:name (renamed, still open!) must stay open
+    st, sigs = classify_osm_closure({"amenity": "restaurant", "name": "New Bistro", "was:name": "Old Bistro"})
+    assert st == "open"
+    assert any("osm_rename_note:was:name=Old Bistro" == x for x in sigs)
+
+    # Pure active food amenity
+    st, _ = classify_osm_closure({"amenity": "fast_food", "name": "Taco Spot"})
+    assert st == "open"
+
+
+def test_overture_foursquare_and_google_closure_classifiers():
+    assert classify_overture_closure({"operating_status": "permanently_closed"})[0] == "permanently_closed"
+    assert classify_overture_closure({"operating_status": "open"})[0] == "open"
+    assert classify_overture_closure({})[0] == "unknown"
+
+    assert classify_foursquare_closure({"date_closed": "2021-04-01"})[0] == "permanently_closed"
+    assert classify_foursquare_closure({"date_closed": ""})[0] == "unknown"
+
+    assert classify_google_closure(fleet_result="permanently_closed")[0] == "permanently_closed"
+    assert classify_google_closure(fleet_result="temporarily_closed")[0] == "temporarily_closed"
+    assert classify_google_closure(fleet_result="pickup_chooser")[0] == "open"
+    assert classify_google_closure(fleet_result="resolution_failed")[0] == "resolution_failed"
+
+
+def test_master_registry_chain_safety_colocation_hybrids_and_tiers():
+    # 1. Two McDonald's branches on Fort St (different house numbers) must NOT merge,
+    #    while DoorDash + Grubhub for the SAME branch (even 360 m offset w/ matching house number) DO merge.
+    mc1_gm = SourceRecord(
+        key="google:mc1",
+        source="google",
+        source_kind="spatial",
+        source_id="mc1",
+        name="McDonald's",
+        street="25341 Michigan Ave",
+        city="Dearborn",
+        lat=42.2965,
+        lon=-83.2895,
+        closure_status="open",
+    )
+    mc1_gh = SourceRecord(
+        key="grubhub:mc1gh",
+        source="grubhub",
+        source_kind="marketplace",
+        source_id="mc1gh",
+        name="McDonald's",
+        street="25341 Michigan Ave At Gulley",
+        city="Dearborn",
+        lat=42.2971,
+        lon=-83.2852,  # ~360 m offset, same house number 25341!
+        store_url="https://www.grubhub.com/restaurant/mcdonalds/mc1gh",
+        closure_status="open",
+    )
+    mc2_gm = SourceRecord(
+        key="google:mc2",
+        source="google",
+        source_kind="spatial",
+        source_id="mc2",
+        name="McDonald's",
+        street="25900 Michigan Ave",
+        city="Dearborn",
+        lat=42.2968,
+        lon=-83.2915,  # Only ~170 m away, but DIFFERENT house number -> MUST NOT MERGE!
+        closure_status="open",
+    )
+
+    # 2. Co-located distinct businesses at 2821 Fort St (Zak's Grill vs Future Fuels) MUST stay separate
+    #    and share a co_located_group_id.
+    zaks_gm = SourceRecord(
+        key="google:zaks",
+        source="google",
+        source_kind="spatial",
+        source_id="zaks",
+        name="Zak's Grill",
+        street="2821 Fort St",
+        city="Wyandotte",
+        lat=42.20406,
+        lon=-83.17993,
+        closure_status="open",
+        maps_fleet_providers={"clover": {"provider_label": "Clover", "url": "https://www.clover.com/online-ordering/zaks"}},
+    )
+    zaks_dd = SourceRecord(
+        key="doordash:35491165",
+        source="doordash",
+        source_kind="marketplace",
+        source_id="35491165",
+        name="ZAK'S GRILL",
+        street="",
+        city="Wyandotte",
+        lat=42.20407,
+        lon=-83.17992,
+        store_url="https://www.doordash.com/store/35491165/",
+        closure_status="open",
+    )
+    # Distinct restaurant co-located at the exact same address
+    peer_gm = SourceRecord(
+        key="google:peer_tacos",
+        source="google",
+        source_kind="spatial",
+        source_id="peer_tacos",
+        name="Fort Street Tacos",
+        street="2821 Fort St",
+        city="Wyandotte",
+        lat=42.20406,
+        lon=-83.17993,
+        closure_status="open",
+    )
+
+    # 3. Hybrid food counter promotion: La Bodega (confirmed by Google Maps + UE) rescues DoorDash bvid=67,
+    #    while Home Depot / CVS (no restaurant anchor) stays excluded.
+    bodega_gm = SourceRecord(
+        key="google:bodega",
+        source="google",
+        source_kind="spatial",
+        source_id="bodega",
+        name="La Bodega",
+        street="1755 Dix Hwy",
+        city="Lincoln Park",
+        lat=42.2480,
+        lon=-83.1860,
+        closure_status="open",
+    )
+    bodega_dd_hyb = SourceRecord(
+        key="doordash:24938507",
+        source="doordash",
+        source_kind="hybrid_candidate",
+        source_id="24938507",
+        name="La Bodega",
+        street="1755 Dix Hwy",
+        city="Lincoln Park",
+        lat=42.2481,
+        lon=-83.1861,
+        store_url="https://www.doordash.com/store/24938507/",
+        is_food=False,
+        hybrid_food_counter_candidate=True,
+        extra={"classification_reason": "non_restaurant_bvid:67", "business_vertical_id": "67"},
+    )
+    cvs_dd_hyb = SourceRecord(
+        key="doordash:999999",
+        source="doordash",
+        source_kind="hybrid_candidate",
+        source_id="999999",
+        name="CVS Pharmacy",
+        street="1800 Dix Hwy",
+        city="Lincoln Park",
+        lat=42.2500,
+        lon=-83.1860,
+        is_food=False,
+        hybrid_food_counter_candidate=True,
+        extra={"classification_reason": "non_restaurant_bvid:67", "business_vertical_id": "67"},
+    )
+
+    # 4. Overture upstream_fsq + Foursquare must NOT double-count as 2 independent spatial catalogs!
+    ov_fsq = SourceRecord(
+        key="overture:ov_copy",
+        source="overture",
+        source_kind="spatial",
+        source_id="ov_copy",
+        name="Ghost Diner",
+        street="500 Biddle Ave",
+        city="Wyandotte",
+        lat=42.2100,
+        lon=-83.1500,
+        upstream_fsq=True,
+        closure_status="open",
+    )
+    fsq_orig = SourceRecord(
+        key="foursquare:fsq_orig",
+        source="foursquare",
+        source_kind="spatial",
+        source_id="fsq_orig",
+        name="Ghost Diner",
+        street="500 Biddle Ave",
+        city="Wyandotte",
+        lat=42.2100,
+        lon=-83.1500,
+        closure_status="unknown",
+    )
+
+    # 5. Closure conflict: live DoorDash + Google Maps open vs Foursquare date_closed
+    bodega_fsq_closed = SourceRecord(
+        key="foursquare:bodega_old",
+        source="foursquare",
+        source_kind="spatial",
+        source_id="bodega_old",
+        name="La Bodega",
+        street="1755 Dix Hwy",
+        city="Lincoln Park",
+        lat=42.2480,
+        lon=-83.1860,
+        closure_status="permanently_closed",
+        closure_signals=("foursquare:date_closed=2020-01-01",),
+        date_closed="2020-01-01",
+    )
+
+    all_main = [mc1_gm, mc2_gm, zaks_gm, peer_gm, bodega_gm, mc1_gh, zaks_dd, ov_fsq, fsq_orig, bodega_fsq_closed]
+    hybrids = [bodega_dd_hyb, cvs_dd_hyb]
+    tag_chains_on_records(all_main)
+    tag_chains_on_records(hybrids)
+
+    res = build_master_registry(
+        {
+            "google": [mc1_gm, mc2_gm, zaks_gm, peer_gm, bodega_gm],
+            "marketplaces": [mc1_gh, zaks_dd],
+            "overture": [ov_fsq],
+            "osm": [],
+            "foursquare": [fsq_orig, bodega_fsq_closed],
+            "hybrids": hybrids,
+        },
+        model_path=DEFAULT_PATHS["branch_model"],
+    )
+
+    by_anchor = {v["source_records"][0]["key"]: v for v in res["canonical_venues"]}
+
+    # McDonald's 25341 merged with its 360 m-offset Grubhub match; 25900 stayed separate!
+    assert "google:mc1" in by_anchor and "google:mc2" in by_anchor
+    assert "grubhub" in by_anchor["google:mc1"]["sources_present"]
+    assert "grubhub" not in by_anchor["google:mc2"]["sources_present"]
+
+    # Zak's Grill merged with DoorDash, prefers Clover (direct POS) over DoorDash, and is co-located (NOT merged) with Fort Street Tacos!
+    zaks_v = by_anchor["google:zaks"]
+    peer_v = by_anchor["google:peer_tacos"]
+    assert "doordash" in zaks_v["sources_present"]
+    assert zaks_v["best_harvest_channel"] == "clover"
+    assert zaks_v["has_direct_pos_channel"] is True
+    assert zaks_v["co_located_group_id"] is not None
+    assert zaks_v["co_located_group_id"] == peer_v["co_located_group_id"]
+    assert peer_v["evidence_tier"] == "tier1_dark_menu_google"
+
+    # La Bodega rescued DoorDash bvid=67 hybrid AND flagged Foursquare date_closed conflict!
+    bodega_v = by_anchor["google:bodega"]
+    assert "doordash" in bodega_v["ordering_channels"]
+    assert bodega_v["ordering_channels"]["doordash"]["promoted_hybrid"] is True
+    assert bodega_v["operating_status"] == "active_with_closure_conflict"
+    assert bodega_v["evidence_tier"] == "tier1_online_ordering"
+    # CVS stayed completely out
+    assert not any("CVS" in v["canonical_name"] for v in res["canonical_venues"])
+    assert len(res["hybrid_promotions"]) == 1
+
+    # Ghost Diner (Overture upstream_fsq + Foursquare) counts as 1 independent spatial catalog -> Tier 3, NOT Tier 2!
+    ghost_v = by_anchor["overture:ov_copy"]
+    assert ghost_v["independent_spatial_catalog_count"] == 1
+    assert ghost_v["evidence_tier"] == "tier3_single_catalog_unverified"
+
+
+def test_marketplace_name_cleaning_and_hybrid_retail_guardrails():
+    from master_registry.loaders import clean_marketplace_name_and_street
+
+    assert clean_marketplace_name_and_street("Al Rayes Meats & Eats - 251 Inkster Rd") == (
+        "Al Rayes Meats & Eats",
+        "251 Inkster Rd",
+    )
+    assert clean_marketplace_name_and_street("ZAK'S GRILL (2821 Fort St)") == ("ZAK'S GRILL", "2821 Fort St")
+    assert clean_marketplace_name_and_street("Al-Ameer Restaurant (Dearborn Heights)") == ("Al-Ameer Restaurant", "")
+    assert clean_marketplace_name_and_street("The Great Commoner [Parent]") == ("The Great Commoner", "")
+    assert clean_marketplace_name_and_street("Alamria Restaurant مطعم العامريه") == ("Alamria Restaurant", "")
+
+    # 7-Eleven (Google Maps Convenience store) must NOT promote DoorDash 7-Eleven hybrid,
+    # and Dollar General must NOT promote onto Dollar Tree!
+    sev_gm = SourceRecord(
+        key="google:sev1",
+        source="google",
+        source_kind="spatial",
+        source_id="sev1",
+        name="7-Eleven",
+        street="1000 Fort St",
+        city="Wyandotte",
+        lat=42.21,
+        lon=-83.18,
+        closure_status="open",
+        categories=("Convenience store",),
+        extra={"primary_category": "Convenience store"},
+    )
+    sev_dd = SourceRecord(
+        key="doordash:sev_dd",
+        source="doordash",
+        source_kind="hybrid_candidate",
+        source_id="sev_dd",
+        name="7-Eleven",
+        street="1000 Fort St",
+        city="Wyandotte",
+        lat=42.21,
+        lon=-83.18,
+        is_food=False,
+        hybrid_food_counter_candidate=True,
+    )
+    dt_gm = SourceRecord(
+        key="google:dt1",
+        source="google",
+        source_kind="spatial",
+        source_id="dt1",
+        name="Dollar Tree",
+        street="2000 Fort St",
+        city="Wyandotte",
+        lat=42.22,
+        lon=-83.18,
+        closure_status="open",
+        categories=("Dollar store",),
+        extra={"primary_category": "Dollar store"},
+    )
+    dg_dd = SourceRecord(
+        key="doordash:dg_dd",
+        source="doordash",
+        source_kind="hybrid_candidate",
+        source_id="dg_dd",
+        name="Dollar General",
+        street="2010 Fort St",
+        city="Wyandotte",
+        lat=42.2202,
+        lon=-83.18,
+        is_food=False,
+        hybrid_food_counter_candidate=True,
+    )
+    # Different street names at same intersection (El Palenque vs El Parian) must NOT merge
+    palenque = SourceRecord(
+        key="overture:pal",
+        source="overture",
+        source_kind="spatial",
+        source_id="pal",
+        name="Lonchería El Palenque",
+        street="Vernor And Waterman St",
+        city="Detroit",
+        lat=42.3160,
+        lon=-83.1120,
+        closure_status="open",
+    )
+    parian = SourceRecord(
+        key="foursquare:par",
+        source="foursquare",
+        source_kind="spatial",
+        source_id="par",
+        name="Loncheria El Parian",
+        street="Springwells St # 75",
+        city="Detroit",
+        lat=42.3160,
+        lon=-83.1120,
+        closure_status="unknown",
+    )
+    all_main = [sev_gm, dt_gm, palenque, parian]
+    hybrids = [sev_dd, dg_dd]
+    tag_chains_on_records(all_main)
+    tag_chains_on_records(hybrids)
+
+    res = build_master_registry(
+        {
+            "google": [sev_gm, dt_gm],
+            "marketplaces": [],
+            "overture": [palenque],
+            "osm": [],
+            "foursquare": [parian],
+            "hybrids": hybrids,
+        },
+        model_path=DEFAULT_PATHS["branch_model"],
+    )
+    assert res["hybrid_promotions"] == []
+    # Palenque & Parian stay separate (different streets)
+    keys = [v["source_records"][0]["key"] for v in res["canonical_venues"]]
+    assert "overture:pal" in keys and "foursquare:par" in keys
