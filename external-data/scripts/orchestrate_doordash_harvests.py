@@ -118,7 +118,7 @@ def slugify(value: str) -> str:
 
 
 def store_id_from_url(url: str) -> str:
-    match = re.search(r"/store/[^/?#]*-(\d+)(?:/|[?#]|$)", url)
+    match = re.search(r"/store/(?:[^/?#]*-)?(\d+)(?:/|[?#]|$)", url)
     if not match:
         raise ValueError(f"could not extract DoorDash store id from {url!r}")
     return match.group(1)
