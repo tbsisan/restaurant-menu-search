@@ -694,38 +694,35 @@ def load_supplement_enrichment(menu_scraping_dir: Path) -> dict[tuple[str, str],
 
 
 def load_maps_fleet_url_enrichment(raw_untracked_dir: Path) -> dict[str, dict[str, list[str]]]:
-    """Join ``google-maps-provider-discovery*/results/*.json`` -> ``provider-urls.json`` by exact Google ID."""
+    """Use resolved picker and organic destinations for the exact Google listing.
+
+    Historical provider-urls.json files contain arbitrary page source URLs,
+    including image credits. Never use those or URLs inferred from them.
+    """
     by_gid: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
-    if not raw_untracked_dir.is_dir():
-        return by_gid
-    for root in sorted(raw_untracked_dir.glob("google-maps-provider-discovery*")):
-        res_dir = root / "results"
-        if not res_dir.is_dir():
+    for fp in sorted(raw_untracked_dir.glob("google-maps-provider-discovery*/results/*.json")):
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
             continue
-        for fp in res_dir.glob("*.json"):
-            try:
-                doc = json.loads(fp.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            gid = (doc.get("listing") or {}).get("source_id") or (doc.get("record") or {}).get("source_id") or ""
-            if not gid:
-                continue
-            for ev_rel in doc.get("evidence") or []:
-                pu = root / ev_rel / "provider-urls.json"
-                if not pu.is_file():
+        record = doc.get("record") or {}
+        gid = (doc.get("listing") or {}).get("source_id") or record.get("source_id")
+        if not gid or record.get("result") in CLOSED_RESULTS:
+            continue
+        if record.get("source_id") and record["source_id"] != gid:
+            continue
+        for sources in (record.get("provider_sources") or {}).values():
+            for row in sources or []:
+                if not isinstance(row, dict) or row.get("method") not in {
+                    "google_chooser", "google_locations_chooser", "google_organic_result"
+                }:
                     continue
-                try:
-                    urls = json.loads(pu.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    continue
-                if not isinstance(urls, list):
-                    continue
-                for u in urls:
-                    if not isinstance(u, str) or not u.startswith("http"):
-                        continue
-                    prov = classify_url(u)
-                    if prov and u not in by_gid[gid][prov]:
-                        by_gid[gid][prov].append(u)
+                if row.get("identity") == "provider_url_address":
+                    continue  # Old parser borrowed an embedded URL from elsewhere in the page.
+                url = row.get("target_url")
+                provider = classify_url(url)
+                if provider and url not in by_gid[gid][provider]:
+                    by_gid[gid][provider].append(url)
     return by_gid
 
 
@@ -767,6 +764,10 @@ def load_artifacts_evidence_enrichment(artifacts_dir: Path) -> dict[tuple[str, s
         try:
             doc = json.loads(fp.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
+            continue
+        # Old Google snapshots enumerate every link, including unrelated cards.
+        # Direct merchant evidence is independent of the Google search page.
+        if doc.get("stage") != "first-party":
             continue
         ent = doc.get("entry") or {}
         key = (norm_text(ent.get("name")), norm_text(ent.get("city")))
@@ -1073,7 +1074,7 @@ def _pick_best_url_for_channel(
         for u in maps_idx.get(gid, {}).get(provider, []):
             # Prefer order.toasttab.com over www.toasttab.com or toast.app
             prio = 20 if (provider != "toast" or "order.toasttab.com" in u) else 25
-            candidates.append((prio, u, "maps_fleet_provider_urls"))
+            candidates.append((prio, u, "maps_fleet_ordering_sources"))
     for u in pds_idx.get(nc, {}).get(provider, []):
         prio = 30 if (provider != "toast" or "order.toasttab.com" in u) else 35
         candidates.append((prio, u, "provider_discovery_state"))
@@ -1093,6 +1094,11 @@ def _pick_best_url_for_channel(
     last_rejection: str | None = None
 
     for _, raw_u, prov_src in candidates:
+        if provider == "doordash" and venue_dd_sid and raw_u:
+            candidate_id = extract_doordash_store_id(raw_u)
+            if candidate_id and candidate_id != venue_dd_sid:
+                last_rejection = "conflicting_doordash_store_id"
+                continue
         canon_u, deriv_tag, rej = normalize_provider_url(
             provider,
             raw_u,

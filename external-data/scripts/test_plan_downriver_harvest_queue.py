@@ -98,7 +98,7 @@ def test_url_normalization_and_doordash_bare_store_id():
 def test_plan_queue_enrichment_ranking_and_orchestrator_interop(tmp_path: Path):
     # Synthetic mini-registry exercising every bucket, enrichment source, and orchestrator input format
     venues = [
-        # 1. Quick-win: DoorDash already complete on disk, Toast URL recovered from maps_fleet provider-urls!
+        # 1. Quick-win: DoorDash already complete on disk, Toast URL recovered from a Maps picker receipt.
         _make_venue(
             "dr-001",
             "Bistro One",
@@ -184,18 +184,20 @@ def test_plan_queue_enrichment_ranking_and_orchestrator_interop(tmp_path: Path):
     reg_path = tmp_path / "registry.jsonl"
     reg_path.write_text("".join(json.dumps(v) + "\n" for v in venues), encoding="utf-8")
 
-    # Mock maps_provider_fleet provider-urls.json upgrading Bistro One's Toast URL
+    # Only the structured picker source may upgrade Bistro One's Toast URL.
     raw_dir = tmp_path / "raw-untracked"
     ev_dir = raw_dir / "google-maps-provider-discovery/jobs/j1/k1/panel"
     ev_dir.mkdir(parents=True)
     (ev_dir / "provider-urls.json").write_text(
-        json.dumps(["https://order.toasttab.com/online/bistro-one-southgate"]),
+        json.dumps(["https://order.toasttab.com/online/unrelated-image-source"]),
         encoding="utf-8",
     )
     res_dir = raw_dir / "google-maps-provider-discovery/results"
     res_dir.mkdir(parents=True)
     (res_dir / "k1.json").write_text(
-        json.dumps({"listing": {"source_id": "0x1:0x1"}, "evidence": ["jobs/j1/k1/panel"]}),
+        json.dumps({"listing": {"source_id": "0x1:0x1"}, "evidence": ["jobs/j1/k1/panel"],
+                    "record": {"provider_sources": {"Toast": [{"method": "google_chooser",
+                        "target_url": "https://order.toasttab.com/online/bistro-one-southgate"}]}}}),
         encoding="utf-8",
     )
 
@@ -245,7 +247,7 @@ def test_plan_queue_enrichment_ranking_and_orchestrator_interop(tmp_path: Path):
     assert top["canonical_id"] == "dr-001"
     assert top["readiness_bucket"] == "paired_ready_one_side_captured"
     assert top["primary_direct_url"] == "https://order.toasttab.com/online/bistro-one-southgate?diningOption=takeout"
-    assert top["primary_direct_provenance"] == "maps_fleet_provider_urls"
+    assert top["primary_direct_provenance"] == "maps_fleet_ordering_sources"
     assert top["primary_big3_capture_status"] == "complete"
 
     # Write full bundle and verify EVERY real provider orchestrator parses our emitted inputs cleanly!
@@ -415,3 +417,45 @@ def test_capture_scanner_separates_pickup_delivery_and_ignores_legacy_zero_optio
     assert plan["venues"][0]["primary_direct_channel"] == "spoton"
     assert plan["venues"][0]["primary_direct_url"] == "https://order.spoton.com/659dbb4466be7ca1c108c21e/pickup"
     assert plan["venues"][0]["primary_direct_provenance"] == "cohort_md_by_dd_id"
+
+
+def test_only_resolved_picker_and_organic_urls_can_enrich_google_listing(tmp_path):
+    root = tmp_path / "google-maps-provider-discovery"
+    results = root / "results"
+    results.mkdir(parents=True)
+    wrong = "https://www.doordash.com/store/new-peking-vancouver-32153457/"
+    local = "https://www.doordash.com/store/new-peking-garden-city-238480/"
+    (root / "panel").mkdir()
+    (root / "panel/provider-urls.json").write_text(json.dumps([wrong]))
+    record = {"result": "pickup_chooser", "source_id": "garden-city", "provider_sources": {
+        "DoorDash": [
+            {"method": "google_results_page", "target_url": wrong},
+            {"method": "google_organic_result", "identity": "provider_url_address", "target_url": wrong},
+            {"method": "google_chooser", "link_url": "/goto?url=opaque"},
+            {"method": "google_sidebar", "target_url": wrong},
+            {"method": "google_organic_result", "target_url": local},
+        ],
+        "Toast": [{"method": "google_locations_chooser", "target_url": "https://order.toasttab.com/online/local"}],
+    }}
+    path = results / "listing.json"
+    doc = {"listing": {"source_id": "garden-city"}, "record": record, "evidence": ["panel"]}
+    path.write_text(json.dumps(doc))
+    assert planner.load_maps_fleet_url_enrichment(tmp_path) == {
+        "garden-city": {"doordash": [local], "toast": ["https://order.toasttab.com/online/local"]}}
+    record["source_id"] = "another-branch"
+    path.write_text(json.dumps(doc))
+    assert not planner.load_maps_fleet_url_enrichment(tmp_path)
+    doc.pop("record")
+    path.write_text(json.dumps(doc))
+    assert not planner.load_maps_fleet_url_enrichment(tmp_path)
+
+
+def test_conflicting_doordash_id_cannot_replace_known_branch():
+    local = "https://www.doordash.com/store/238480/"
+    other = "https://www.doordash.com/store/new-peking-vancouver-32153457/"
+    for info in ({"store_id": "238480", "store_url": local}, {"store_url": local}):
+        venue = _make_venue("v", "New Peking", "Garden City", {"doordash": info}, google_id="g")
+        candidate = planner._pick_best_url_for_channel(
+            "doordash", venue=venue, channel_info=info, cohort_idx={}, cohort_dd_idx={},
+            supp_idx={}, maps_idx={"g": {"doordash": [other]}}, pds_idx={}, ev_idx={}, allow_derived=True)
+        assert planner.extract_doordash_store_id(candidate["url"]) == "238480"
