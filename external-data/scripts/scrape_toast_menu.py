@@ -15,18 +15,13 @@ loaded from the restaurant's own domain or the toasttab.com mirror):
 - Menu-wide JSON-LD supplies item and category UUIDs; rendered cards supply
   names/descriptions/prices. Embedded Apollo location state and the visitor
   session script bind GraphQL requests to the active ordering page.
-- Every item card is an `a[data-testid="add-to-cart-<uuid>"]`. That same
-  uuid is reused on the duplicate card inside "Featured Items", which is
-  how parse_toast_menu.py folds the rollup without name-matching.
-  - Name: `.headerText` (inside an `h3`).
-  - Description: `[data-testid="item-content-description"]`.
-  - Price: `.price`.
-- Category headers are also plain `h3` elements with no distinguishing
-  class - identical tag to an item's own name `h3`. The only way to tell
-  them apart is that an item name's `h3` is nested inside its
-  `a[data-testid^="add-to-cart-"]` card and a real category header's is
-  not, so headers are collected by filtering that out, then interleaved
-  with item cards in DOM order (same pattern used for AppFront/Clover).
+- Both standalone links and buttons inside a menu-item-card carry the
+  add-to-cart-<uuid> test ID. The Featured Items copy shares that ID with
+  the regular item. Read the text from the card, not the overlay button.
+  - Name: .headerText inside an h3.
+  - Description: [data-testid="item-content-description"].
+  - Price: .price.
+- Only h3 elements outside item cards can introduce a category.
 - No item lazy loading or virtualization was observed, including subsequent
   live checks of 230- and 269-item menus through the entire page.
 - A closed/"scheduled orders only" restaurant shows a non-blocking inline
@@ -51,6 +46,7 @@ from scrape_network_policy import require_capture_proxy
 
 import argparse
 import copy
+import json
 import math
 import sys
 import time
@@ -78,7 +74,7 @@ from toast_discovery import snapshot_expression, discover_menu, same_discovery
 import toast_observation_history as observations
 from menu_browser_interactions import poll_until, owned_dialog, InteractionError
 from toast_browser_interactions import (
-    PREPARE_ITEM_FOR_CLICK_JS, ANY_DIALOG_OPEN_JS, ToastItemDialog,
+    ITEM_CONTROL_SELECTOR, MENU_DOM_JS, PREPARE_ITEM_FOR_CLICK_JS, ANY_DIALOG_OPEN_JS, ToastItemDialog,
     prepare_item_for_click, prepare_item_target, wait_for_menu,
 )
 from menu_options_storage import compact_toast_document
@@ -98,43 +94,20 @@ from toast_harvest_state import (
 )
 
 
-EXTRACT_MENU_JS = r"""
-(function() {
-  const headers = Array.from(document.querySelectorAll('h3'))
-    .filter(function(h) { return !h.closest('a[data-testid^="add-to-cart-"]'); });
-  const cards = Array.from(document.querySelectorAll('a[data-testid^="add-to-cart-"]'));
-  const all = [
-    ...headers.map(function(h) { return { type: 'header', el: h, text: h.textContent.trim() }; }),
-    ...cards.map(function(c) { return { type: 'item', el: c }; }),
-  ];
-  all.sort(function(a, b) { return (a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1; });
-  let current = null;
-  let currentId = null;
-  const results = [];
-  for (const entry of all) {
-    if (entry.type === 'header') {
-      current = entry.text;
-      const match = entry.el.id.match(/^menuGroup-([a-f0-9-]+)-heading$/i);
-      currentId = match ? match[1] : null;
-      continue;
-    }
-    const card = entry.el;
-    const itemId = card.getAttribute('data-testid').replace('add-to-cart-', '');
-    const nameEl = card.querySelector('.headerText');
-    const descEl = card.querySelector('[data-testid="item-content-description"]');
-    const priceEl = card.querySelector('.price');
-    results.push({
-      item_id: itemId,
-      section: current,
-      section_id: currentId,
-      name: nameEl ? nameEl.textContent.trim() : null,
-      description: descEl ? descEl.textContent.trim() : '',
-      price: priceEl ? priceEl.textContent.trim() : null,
-    });
-  }
-  return JSON.stringify(results);
+MENU_INVENTORY_JS = r"""
+(() => {
+  const {items, headings} = __MENU_DOM__;
+  const cards = items.map(({card, item_id, section, section_id}) => ({
+    item_id, section, section_id,
+    name: card.querySelector('.headerText')?.textContent.trim() ?? null,
+    description: card.querySelector('[data-testid="item-content-description"]')?.textContent.trim() ?? '',
+    price: card.querySelector('.price')?.textContent.trim() ?? null
+  }));
+  return {cards, headings};
 })()
-""".strip()
+""".strip().replace('__MENU_DOM__', MENU_DOM_JS)
+
+EXTRACT_MENU_JS = f"JSON.stringify({MENU_INVENTORY_JS}.cards)"
 
 
 EXTRACT_MODAL_JS = r"""
@@ -194,16 +167,17 @@ Boolean(document.querySelector(
 # item-card selector that the scraper itself relies on.
 TOAST_ORDER_PAGE_SIGNATURE_JS = r"""
 JSON.stringify({
+  readyState: document.readyState,
   hasFulfillmentPanel: Boolean(document.querySelector('[data-testid="fulfillment-panel"]')),
-  hasItemCard: Boolean(document.querySelector('a[data-testid^="add-to-cart-"]')),
+  hasItemCard: Boolean(document.querySelector(__CONTROLS__)),
   hasToastAsset: Array.from(document.scripts).some(function(script) {
     return /(?:^|\.)toast(?:tab)?\.com(?:\/|$)/i.test(script.src || '');
   })
 })
-""".strip()
+""".strip().replace('__CONTROLS__', json.dumps(ITEM_CONTROL_SELECTOR))
 
 
-DISCOVERY_SNAPSHOT_JS = snapshot_expression(EXTRACT_MENU_JS, TOAST_ORDER_PAGE_SIGNATURE_JS)
+DISCOVERY_SNAPSHOT_JS = snapshot_expression(MENU_INVENTORY_JS, TOAST_ORDER_PAGE_SIGNATURE_JS)
 
 
 class CamoufoxRestClient(SharedCamoufoxRestClient):
@@ -290,6 +264,32 @@ def verify_tab_target(client: CamoufoxRestClient, tab_id: str, source_url: str) 
     }
 
 
+def verify_or_wait_branded_target(
+    client: CamoufoxRestClient,
+    tab_id: str,
+    source_url: str,
+    *,
+    timeout_s: float = 15.0,
+    poll_s: float = 0.5,
+) -> dict[str, Any]:
+    """Allow a same-slug branded page to load before checking its full Toast signature."""
+    def hydrating(identity):
+        signature = identity.get("signature", {})
+        return (
+            identity.get("reason") == "same_slug_redirect_lacks_toast_order_page_signature"
+            and (signature.get("readyState") == "loading" or signature.get("hasToastAsset") is True)
+        )
+
+    def read():
+        return verify_tab_target(client, tab_id, source_url)
+
+    identity = read()
+    if hydrating(identity):
+        identity = poll_until(read, ready=lambda value: not hydrating(value),
+                              timeout_s=timeout_s, poll_s=poll_s).value
+    return identity
+
+
 def recover_tab(
     client: CamoufoxRestClient,
     source_url: str,
@@ -311,7 +311,7 @@ def recover_tab(
         print('  cannot inspect existing Toast tabs; leaving the profile untouched', file=sys.stderr)
         return None
     if existing:
-        identity = verify_tab_target(client, existing, source_url)
+        identity = verify_or_wait_branded_target(client, existing, source_url)
         if identity.get("status") == "match":
             return existing
         print(f"  refusing existing tab during recovery: {identity}", file=sys.stderr)
@@ -327,7 +327,7 @@ def recover_tab(
         if tab_id:
             client.close_tab(tab_id)
         return None
-    identity = verify_tab_target(client, tab_id, source_url)
+    identity = verify_or_wait_branded_target(client, tab_id, source_url)
     if identity.get("status") != "match":
         print(f"  recovered tab did not match requested Toast page: {identity}", file=sys.stderr)
         client.close_tab(tab_id)
@@ -345,7 +345,7 @@ def recover_capture_context(client, tab_id, args, expected_entries=None):
         if existing:
             if existing != tab_id or client.route_verified is not True:
                 return None
-            if verify_tab_target(client, existing, args.url).get('status') != 'match':
+            if verify_or_wait_branded_target(client, existing, args.url).get('status') != 'match':
                 return None
             restored = existing
             client.refresh(restored)
@@ -354,14 +354,14 @@ def recover_capture_context(client, tab_id, args, expected_entries=None):
         if client.route_verified is not True:
             raise RuntimeError('Recovered Toast proxy route was not verified')
         client.wait(restored, timeout_ms=15000)
-        identity = verify_tab_target(client, restored, args.url)
+        identity = verify_or_wait_branded_target(client, restored, args.url)
         if identity.get('status') != 'match':
             raise RuntimeError('Recovered Toast restaurant changed')
         fresh, _ = discover_menu(client, restored, DISCOVERY_SNAPSHOT_JS, args.output, args.url, identity['url'],
                                  policy=getattr(args, 'discovery_policy', None),
                                  on_observation=observations.observer(args.output,args.url,args.timezone,phase='recovery',
                                      run_id=getattr(args,'_toast_observation_run_id',None)))
-        if verify_tab_target(client, restored, args.url).get('status') != 'match':
+        if verify_or_wait_branded_target(client, restored, args.url).get('status') != 'match':
             raise RuntimeError('Recovered Toast restaurant changed')
         observed = client.evaluate(restored, 'location.href')
         requested_mode = parse_qs(urlsplit(args.url).query).get('diningOption')
@@ -662,7 +662,7 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
         stage('initial_wait', lambda: client.wait(tab_id, timeout_ms=15000))
 
         def check_target():
-            identity = verify_tab_target(client, tab_id, args.url)
+            identity = verify_or_wait_branded_target(client, tab_id, args.url)
             if identity.get('status') == 'unreachable':
                 raise requests.ConnectionError('Toast target could not be inspected')
             if identity.get('status') != 'match':

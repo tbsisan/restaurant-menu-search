@@ -10,32 +10,58 @@ ANY_DIALOG_OPEN_JS = "Boolean(document.querySelector('[role=dialog]'))"
 ITEM_DIALOG_SELECTOR = '[role="dialog"].itemModalWrapper, [role="dialog"][aria-labelledby="menu-item-modal-header"]'
 OWNED_DIALOG_ATTRIBUTE = 'data-toast-scraper-dialog'
 
-# Select the ordinary-category duplicate without changing the DOM or scrolling.
+# Legacy links contain their own text. Newer cards put the item ID on a
+# dialog button beside the text and a separate, unrelated quick-add control.
+ITEM_CONTROL_SELECTOR = (
+    'a[data-testid^="add-to-cart-"], '
+    '[data-testid="menu-item-card"] button[data-testid^="add-to-cart-"]'
+)
+
+# Walk in document order so the inventory and native dialog picker always
+# agree on section ownership, even when Featured Items repeats a regular item.
+MENU_DOM_JS = r"""
+(() => {
+  const items = [], headings = [];
+  let heading = null;
+  for (const node of document.querySelectorAll('h3, ' + __CONTROLS__)) {
+    if (node.matches('h3')) {
+      if (node.closest('a[data-testid^="add-to-cart-"], [data-testid="menu-item-card"]')) continue;
+      heading = {
+        name: node.textContent.trim(),
+        section_id: node.id.match(/^menuGroup-([a-f0-9-]+)-heading$/i)?.[1] || null
+      };
+      headings.push(heading);
+      continue;
+    }
+    const card = node.matches('a') ? node : node.closest('[data-testid="menu-item-card"]');
+    items.push({
+      control: node, card,
+      item_id: node.getAttribute('data-testid').slice('add-to-cart-'.length),
+      section: heading?.name ?? null,
+      section_id: heading?.section_id ?? null
+    });
+  }
+  return {items, headings};
+})()
+""".strip().replace('__CONTROLS__', json.dumps(ITEM_CONTROL_SELECTOR))
+
 PREPARE_ITEM_FOR_CLICK_JS = r"""
 ((itemId, section) => { /* toast-item-target */
-  const cards = Array.from(document.querySelectorAll('a[data-testid^="add-to-cart-"]'));
-  const headers = Array.from(document.querySelectorAll('h3'))
-    .filter(h => !h.closest('a[data-testid^="add-to-cart-"]'));
-  const all = [...headers.map(el => ({type:'header', el})), ...cards.map(el => ({type:'card', el}))];
-  all.sort((a,b) => (a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
-  const testId = 'add-to-cart-' + itemId;
-  let current = null, fallback = null, card = null;
-  for (const entry of all) {
-    if (entry.type === 'header') { current = entry.el.textContent.trim(); continue; }
-    if (entry.el.getAttribute('data-testid') !== testId) continue;
-    fallback = fallback || entry.el;
-    if (current === section) { card = entry.el; break; }
-  }
-  card = card || fallback;
-  if (!card) return {found:false};
-  const matches = cards.filter(el => el.getAttribute('data-testid') === testId);
-  const rect = card.getBoundingClientRect(), h = innerHeight;
+  const matches = __MENU_DOM__.items.filter(item => item.item_id === itemId);
+  const item = matches.find(item => item.section === section) || matches[0];
+  if (!item) return {found:false};
+  const {control, card} = item;
+  const rect = control.getBoundingClientRect(), h = innerHeight;
+  const opener = control.matches('a') ? 'a' : '[data-testid="menu-item-card"] button[aria-haspopup="dialog"]';
+  const selector = opener + '[data-testid="' + CSS.escape('add-to-cart-' + itemId) + '"]';
+  const index = Array.from(document.querySelectorAll(selector)).indexOf(control);
+  if (index < 0) return {found:false};
   return {found:rect.width>0 && rect.height>0, visible:rect.top>=60 && rect.bottom<=h-20,
     direction:rect.top<60?'up':'down', amount:Math.max(120, Math.abs(rect.top-h*.3)),
-    selector:'a[data-testid="'+CSS.escape(testId)+'"] >> nth='+matches.indexOf(card),
+    selector:selector+' >> nth='+index,
     name:card.querySelector('.headerText')?.textContent.trim() || ''};
 })(%s, %s)
-""".strip()
+""".strip().replace('__MENU_DOM__', MENU_DOM_JS)
 
 _OWNED_DIALOG_STATE_JS = r"""
 ((token, claim) => { /* toast-owned-dialog */

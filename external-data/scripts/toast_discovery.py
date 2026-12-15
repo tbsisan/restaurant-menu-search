@@ -19,11 +19,9 @@ CARD_FIELDS = ('item_id', 'section', 'section_id', 'name', 'description', 'price
 
 def snapshot_expression(menu_expression, signature_expression):
     return r'''(() => { /* toast-inventory-snapshot */
-      const cards=__MENU__, signature=__SIGNATURE__;
-      return {source_url:location.href, cards:typeof cards==='string'?JSON.parse(cards):cards,
+      const {cards, headings}=__MENU__, signature=__SIGNATURE__;
+      return {source_url:location.href, cards, headings,
         signature:typeof signature==='string'?JSON.parse(signature):signature,
-        headings:[...document.querySelectorAll('h3')].filter(h=>!h.closest('a[data-testid^="add-to-cart-"]')).map(h=>({
-          name:h.textContent.trim(), section_id:h.id.match(/^menuGroup-([a-f0-9-]+)-heading$/i)?.[1] || null})),
         jsonld:[...document.querySelectorAll('script[type="application/ld+json"]')].map(s=>s.textContent)};
     })()'''.replace('__MENU__', menu_expression).replace('__SIGNATURE__', signature_expression)
 

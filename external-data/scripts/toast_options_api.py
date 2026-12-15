@@ -171,6 +171,46 @@ class OptionsContext:
     restaurant_guid: str
     item_groups: dict
     session_id: str = field(repr=False)
+    request_groups: dict = field(default_factory=dict)
+
+
+def _ordering_menus(ordering, restaurant_guid):
+    """Only follow menu references from a query for this restaurant."""
+    for key, page in ordering.get('ROOT_QUERY', {}).items():
+        if not key.startswith('paginatedMenuItems:') or not isinstance(page, dict):
+            continue
+        try:
+            query = json.loads(key.split(':', 1)[1])
+            if _guid(query['input']['restaurantGuid']) != restaurant_guid:
+                continue
+        except (ValueError, KeyError, TypeError):
+            continue
+        for ref in page.get('menus') or []:
+            menu = ordering.get(ref.get('__ref'), {}) if isinstance(ref, dict) else {}
+            if isinstance(menu, dict) and menu.get('__typename') == 'Menu':
+                yield menu
+
+
+def _request_groups(ordering, restaurant_guid):
+    """Toast can display a dish in a different group from its modifier lookup."""
+    result = {}
+    for menu in _ordering_menus(ordering, restaurant_guid):
+        for group in menu.get('groups') or []:
+            if not isinstance(group, dict) or group.get('__typename') != 'MenuGroup':
+                continue
+            for item in group.get('items') or []:
+                if not isinstance(item, dict) or item.get('__typename') != 'MenuItem':
+                    continue
+                if not item.get('itemGroupGuid'):
+                    continue
+                try:
+                    pair = (_guid(group.get('guid')), _guid(item.get('guid')))
+                except ValueError:
+                    continue
+                # Keep conflicting mappings ambiguous. Validate the request ID
+                # at selection so a malformed dish cannot interrupt other items.
+                result.setdefault(pair, set()).add(str(item['itemGroupGuid']))
+    return result
 
 
 def parse_context(snapshot):
@@ -184,6 +224,7 @@ def parse_context(snapshot):
         if not isinstance(session, str) or not session or len(session) > 512:
             raise ValueError('session_missing')
         locations = snapshot.get('locations')
+        ordering = {}
         if snapshot.get('ordering_state') is not None:
             ordering = json.JSONDecoder().raw_decode(snapshot['ordering_state'])[0]
             roots = ordering.get('ROOT_QUERY', {}).values()
@@ -201,7 +242,9 @@ def parse_context(snapshot):
         item_groups = menu_structure(source_url, snapshot['jsonld'])['item_groups']
         if not item_groups:
             raise ValueError('menu_item_inventory_missing')
-        return OptionsContext(source_url, next(iter(restaurants)), item_groups, session)
+        restaurant_guid = next(iter(restaurants))
+        return OptionsContext(source_url, restaurant_guid, item_groups, session,
+                              _request_groups(ordering, restaurant_guid))
     except (KeyError, TypeError, ValueError, AttributeError) as error:
         raise OptionsCaptureError('toast_api_context_unavailable', fatal=True) from error
 
@@ -210,13 +253,19 @@ def item_target(context, item):
     try:
         item_id = _guid(str(item.get('item_id', '')))
         groups = context.item_groups.get(item_id, [])
-        preferred = [g for g in groups if g['name'] == item.get('section')]
-        candidates = preferred or groups
+        if item.get('section_id'):
+            candidates = [g for g in groups if g['group_id'] == _guid(item['section_id'])]
+        else:
+            candidates = [g for g in groups if g['name'] == item.get('section')] or groups
         ids = {g['group_id'] for g in candidates}
         if len(ids) != 1:
             raise ValueError('item_group_missing_or_ambiguous')
+        section_id = next(iter(ids))
+        request_ids = context.request_groups.get((section_id, item_id), ids)
+        if len(request_ids) != 1:
+            raise ValueError('ambiguous_request_group')
         return {'restaurant_guid': context.restaurant_guid, 'item_id': item_id,
-                'group_id': next(iter(ids)), 'source_url': context.source_url}
+                'group_id': _guid(next(iter(request_ids))), 'source_url': context.source_url}
     except (TypeError, ValueError) as error:
         raise OptionsCaptureError('toast_api_item_group_missing_or_ambiguous') from error
 
