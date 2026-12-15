@@ -8,7 +8,7 @@ import pytest
 
 import google_maps_provider_fleet as fleet
 from google_maps_provider_fleet import Batch, datacenter_profiles, listing, make_plan, statuses
-from google_maps_provider_session import DiscoverySession, d, provider_urls
+from google_maps_provider_session import DiscoverySession, d
 
 
 def test_frozen_plan_keeps_same_name_branches_and_partially_finished_batches(tmp_path):
@@ -47,9 +47,22 @@ def test_google_maps_catalog_requires_branch_evidence(monkeypatch):
     assert not d.restaurant_matches_target({**e,'street':''},'- heading "Coffee" [level=2]')
 
 
-def test_embedded_provider_url_inventory_preserves_evidence():
-    assert provider_urls('<a href="https://www.grubhub.com/store/test?a=1&amp;b=2">test</a>') == [
-        'https://www.grubhub.com/store/test?a=1&b=2']
+def test_google_panel_never_collects_image_sources_as_order_links(tmp_path):
+    session = object.__new__(DiscoverySession)
+    session.sequence, session.evidence_paths = 0, []
+    session.current = {'id': 'garden-city'}
+    session.job = tmp_path / 'job'
+    session.directory = session.job / 'listing'
+    session.tab = SimpleNamespace(tab_id='tab')
+    session.client = Mock()
+    session.client.evaluate.return_value = 'New Peking Restaurant, Garden City'
+    snap = ('- heading "Images" [level=2]\n'
+            '- link "New Peking Chinese Restaurant DoorDash" [e1]:\n'
+            '  - /url: https://www.doordash.com/store/new-peking-vancouver-32153457/')
+    session.evidence('google-panel', observed=('https://www.google.com/search?q=New+Peking', snap))
+    session.client.evaluate.assert_called_once_with('tab', 'document.body.innerText')
+    assert not (session.job / session.evidence_paths[0] / 'provider-urls.json').exists()
+    assert not d.organic_platforms(snap, 'New Peking Chinese Restaurant')
 
 
 @pytest.mark.parametrize('outcome', ['success', 'chooser-failure', 'challenge', 'text-read-failure'])
@@ -134,3 +147,27 @@ def test_worker_preserves_progress_and_only_holds_challenged_listings(tmp_path, 
     else:
         assert code != 0 and done['unproductive'] is True and 'retry_at' not in done
         assert list(statuses(tmp_path, batch)) == ['checked', 'hold']
+
+
+def test_fleet_picker_destination_not_replaced_by_other_panel_fields():
+    links = d.GoogleOrderingLinks(search_results_collected=True)
+    url = 'https://www.google.com/search?q=New+Peking'
+    links.panel('- generic:\n  - text: "Menu:"\n  - link "doordash.com" [e1]:\n'
+                '    - /url: /goto?url=unrelated', url, {'name': 'New Peking'})
+    assert not links.targets and not links.observations
+    local = 'https://www.doordash.com/store/new-peking-garden-city-238480/'
+    links.chooser([d.Link('DoorDash', 'e2', local)], url, control='Order pickup', mode='Pickup')
+    assert [(o['method'], o['target_url']) for o in links.observations] == [('google_chooser', local)]
+
+
+def test_only_the_organic_cards_own_url_can_establish_its_branch():
+    entry = {'name': 'Queso Mexican Grill', 'city': 'Wayne', 'street': '33970 Van Born Rd'}
+    card = ('- link "Queso Mexican Grill Delivery Menu - Wayne Grubhub https://www.grubhub.com › Restaurants" [e1]:\n'
+            '  - /url: /goto?url=opaque\n- button "About this result" [e2]')
+    branch = 'https://www.grubhub.com/restaurant/queso-mexican-grill-33970-van-born-rd-wayne/325715'
+    image = f'\n- heading "Images" [level=2]\n- link "Photo" [e3]:\n  - /url: {branch}'
+    assert not d.address_matched_organic_listings(entry, card + image)
+    direct = card.replace('/goto?url=opaque', branch)
+    result, = d.address_matched_organic_listings(entry, direct)
+    assert result['target_url'] == branch
+    assert not d.address_matched_organic_listings(entry, direct.replace('33970', '33971'))

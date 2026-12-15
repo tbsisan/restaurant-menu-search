@@ -83,7 +83,8 @@ def test_resolved_panel_link_stores_actual_branch_url(field, href, vendor, dest)
 @pytest.mark.parametrize('address,expected', [('10 Fort St, Trenton, MI', ['Toast']), ('20 Fort St, Trenton, MI', [])])
 def test_signed_organic_order_needs_branch_evidence(address, expected):
     snap = """- 'link "Order Online | Local Cafe: Toast https://toast.app › order" [e3]':
-  - /url: /goto?url=opaque"""
+  - /url: /goto?url=opaque
+- button "About this result" [e4]"""
     links = d.GoogleOrderingLinks()
     links.panel(snap, SEARCH, ENTRY)
     tab = Tab({'https://www.google.com/goto?url=opaque': ('https://toast.app/cafe/order', address)})

@@ -35,7 +35,6 @@ import urllib.request
 from dataclasses import InitVar, dataclass, field
 from functools import lru_cache
 from datetime import datetime, timezone
-from html import unescape
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "external-data/scripts"))
@@ -1940,7 +1939,7 @@ def branch_ordering_result(channel, title, snippet, name, street, city):
 
 
 def organic_provider_observations(snap: str, name: str = '', *, city: str = '', street: str = '',
-                                  require_opaque_location: bool = True, ordering_leads=False) -> list[dict]:
+                                  require_opaque_location: bool = True, ordering_leads=False, merchant_page=False) -> list[dict]:
     """Read provider domains, retaining opaque Google URLs as evidence only.
 
     A visible provider breadcrumb can establish presence when Google hides the
@@ -2052,12 +2051,15 @@ def organic_provider_observations(snap: str, name: str = '', *, city: str = '', 
             else:
                 platform = None
         if platform:
-            if (link.ref, link.url) in panel_links or link.text.casefold() == 'website':
+            if merchant_page:
+                method = 'merchant_website'
+            elif (link.ref, link.url) in panel_links:
                 method = 'google_sidebar'
             elif organic_result_content(lines, link.line_index, link):
                 method = 'google_organic_result'
             else:
-                method = 'google_results_page'
+                # Ignore unrelated links, including image attribution URLs.
+                continue
             observations.append({'platform':platform, 'target_url':target, 'method':method,
                                  'result_url':link.url, 'title':link.text,
                                  'visible_domain':visible_domain, 'evidence_kind':kind})
@@ -2082,7 +2084,7 @@ def organic_ordering_links(snap: str, name: str = '', *, city: str = '', street:
     return dd_url, pos_url, pos_platform
 
 
-def organic_platforms(snap: str, name: str = '', *, city: str = '', street: str = '') -> list[str]:
+def organic_platforms(snap: str, name: str = '', *, city: str = '', street: str = '', merchant_page=False) -> list[str]:
     """Ordering platforms named anywhere in the organic results.
 
     Restaurants without a Google ordering chooser can still be on marketplaces
@@ -2090,10 +2092,11 @@ def organic_platforms(snap: str, name: str = '', *, city: str = '', street: str 
     ordering site. Recording an empty provider list for them would undercount
     every platform's share, so the organic results are harvested instead.
     """
-    return list(dict.fromkeys(row['platform'] for row in organic_provider_observations(snap, name, city=city, street=street)))
+    return list(dict.fromkeys(row['platform'] for row in organic_provider_observations(
+        snap, name, city=city, street=street, merchant_page=merchant_page)))
 
 
-def address_matched_organic_listings(entry: dict, snapshot: str, page_html: str = '') -> list[dict]:
+def address_matched_organic_listings(entry: dict, snapshot: str) -> list[dict]:
     """Verify listing identity independently of a Google business panel."""
     name = _street_tokens(entry['name'])
     street, city = entry.get('street', ''), entry.get('city', '')
@@ -2103,12 +2106,12 @@ def address_matched_organic_listings(entry: dict, snapshot: str, page_html: str 
     def contains(tokens, phrase):
         return any(tokens[i:i + len(phrase)] == phrase for i in range(len(tokens)))
 
-    observations = organic_provider_observations(
-        snapshot, entry['name'], city=entry['city'], street=entry['street'], require_opaque_location=False)
+    observations = [row for row in organic_provider_observations(
+        snapshot, entry['name'], city=entry['city'], street=entry['street'],
+        require_opaque_location=False) if row['method'] == 'google_organic_result']
     listings = {(row['platform'], row['result_url']): row for row in observations if row.get('identity')}
     by_url = {row['result_url']: row for row in observations
               if not row.get('identity') and organic_result_name_matches(entry['name'], row['title'], entry['city'])}
-    qualified = []
     lines = snapshot.splitlines()
     for index, line in enumerate(lines):
         if not line.lstrip().startswith('- /url: '):
@@ -2128,36 +2131,19 @@ def address_matched_organic_listings(entry: dict, snapshot: str, page_html: str 
         snippets = (re.match(r'^\s*- (?:text|emphasis(?: \[[^\]]+\])?):\s*(.*)$', line) for line in block)
         snippet = ' '.join(match[1].strip('"') for match in snippets if match)
         title = observation['title'].split('https://', 1)[0]
-        qualified.append((observation, any(address_in_text(street, city, text)
-                                           for text in (title, snippet))))
-
-    embedded = {}
-    if qualified:
-        for url in set(re.findall(r'https?://[^\s<>"\x27\\]+', unescape(page_html))):
-            try:
-                parsed = urllib.parse.urlsplit(url)
-            except ValueError:
-                continue
-            tokens = _street_tokens(urllib.parse.unquote(parsed.path))
-            if tokens[:1] in (['products'], ['chains']):
-                continue
-            # A dash between numbers can denote a house range in a provider slug.
-            slug = re.sub(r'(?<!\d)-|-(?!\d)', ' ', urllib.parse.unquote(parsed.path))
-            if contains(tokens, name) and address_in_text(street, city, slug):
-                platform = ordering_platform(url)
-                if platform:
-                    embedded.setdefault(platform, set()).add(canonical_url(url))
-
-    for observation, snippet_matches in qualified:
-        platform = observation['platform']
-        direct = embedded.get(platform, set())
-        if len(direct) == 1:
-            evidence = {**observation, 'target_url': next(iter(direct)), 'identity': 'provider_url_address'}
-        elif snippet_matches:
-            evidence = {**observation, 'identity': 'organic_result_address'}
-        else:
-            continue
-        listings.setdefault((platform, evidence['result_url']), evidence)
+        identity = ''
+        if any(address_in_text(street, city, text) for text in (title, snippet)):
+            identity = 'organic_result_address'
+        # Only the card's own destination may supply an address. A bare
+        # Google redirect cannot borrow a URL from another part of the page.
+        if not identity and observation.get('target_url'):
+            path = urllib.parse.unquote(urllib.parse.urlsplit(observation['target_url']).path)
+            slug = re.sub(r'(?<!\d)-|-(?!\d)', ' ', path)
+            if contains(_street_tokens(path), name) and address_in_text(street, city, slug):
+                identity = 'organic_result_url_address'
+        if identity:
+            listings.setdefault((observation['platform'], observation['result_url']),
+                                {**observation, 'identity': identity})
     return [listings[key] for key in sorted(listings)]
 
 
@@ -2496,7 +2482,7 @@ class GoogleOrderingLinks:
                         vendor, 'merchant_website', search_url, landed, link.text, link.url,
                         target_url=target, website_found_via=via, identity='hosted_ordering_route'))
             for row in organic_provider_observations(content, entry['name'], city=entry.get('city', ''),
-                                                     street=entry.get('street', '')):
+                                                     street=entry.get('street', ''), merchant_page=True):
                 if row['platform'] == 'Owner' and result[1] != 'Owner':
                     continue
                 self.observations.append(provider_observation(
@@ -2569,6 +2555,10 @@ class GoogleOrderingLinks:
                 self.remember(vendor, link.url, page_url, observation=row)
 
     def panel(self, snap, page_url, entry):
+        if self.search_results_collected:
+            # The fleet already read the organic cards. Only the branch picker
+            # should supply additional Google destinations for this listing.
+            return
         for link in panel_field_links(snap.splitlines(), {'menu', 'order'}):
             if re.fullmatch(r'[\w.-]+\.[a-z]{2,}', link.text, re.I):
                 host_url = 'https://' + link.text
@@ -2578,8 +2568,7 @@ class GoogleOrderingLinks:
                                                link.url, target_url=google_link_destination(link.url))
                     self.observations.append(row)
                     self.remember(vendor, link.url, page_url, observation=row)
-        if not self.search_results_collected:
-            self.organic_results(snap, page_url, entry)
+        self.organic_results(snap, page_url, entry)
 
     def organic_results(self, snap, page_url, entry, *, matched_listings=None):
         """Queue result cards without borrowing panel fields from other branches."""

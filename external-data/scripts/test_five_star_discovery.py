@@ -14,7 +14,7 @@ def test_store_listing(host, brand, provider, signed):
     branch = f'https://www.{host}/order/restaurant/burrito-express-menu/83621'
     href = '/goto?url=signed' if signed else branch
     snap = (f'- link "{TITLE} {brand} https://www.{host} › order › restaurant" [e1]:\n'
-            f'  - /url: {href}')
+            f'  - /url: {href}\n- button "About this result" [e2]')
     rows = d.organic_provider_observations(snap, 'Burrito Express', city='Southgate')
     assert [r['platform'] for r in rows] == [provider]
     assert rows[0]['target_url'] == ('' if signed else branch)

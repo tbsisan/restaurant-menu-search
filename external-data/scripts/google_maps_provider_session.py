@@ -1,5 +1,4 @@
 """One listing investigation in a verified, worker-owned Google Search tab."""
-from html import unescape
 import ipaddress
 import json
 import os
@@ -22,17 +21,6 @@ DIAGNOSTIC_RESULTS = {'resolution_failed', 'chooser_did_not_open'}
 
 def event(kind, **values):
     print(json.dumps({'event': kind, **values}), flush=True)
-
-
-def provider_urls(markup):
-    urls = set()
-    for url in re.findall(r'https?://[^\s<>"\x27\\]+', unescape(markup)):
-        try:
-            if d.ordering_platform(url):
-                urls.add(url)
-        except ValueError:
-            continue
-    return sorted(urls)
 
 
 class StaticClient(CamoufoxRestClient):
@@ -124,7 +112,7 @@ class DiscoverySession:
             return False, '', ''
         scoped = d.merchant_branch_content(content, self.current)
         result = d.first_party_ordering(resolved_url, scoped)
-        mentioned = d.organic_platforms(scoped, self.current['name'], city=self.current['city'], street=self.current['street'])
+        mentioned = d.organic_platforms(scoped, self.current['name'], city=self.current['city'], street=self.current['street'], merchant_page=True)
         self.site_platforms.update(p for p in mentioned if p != 'Owner' or result[1] == 'Owner')
         if observe:
             observe(resolved_url, content, result)
@@ -185,13 +173,6 @@ class DiscoverySession:
             atomic_write(folder/'page.txt', body.encode())
         except Exception as exc:
             errors.append(['page.txt', type(exc).__name__])
-        if stage.endswith('google-panel') and d.is_google_url(url):
-            self.embedded = []
-            try:
-                self.embedded = provider_urls(self.client.evaluate(self.tab.tab_id, 'document.documentElement.outerHTML'))
-                atomic_json(folder/'provider-urls.json', self.embedded)
-            except Exception as exc:
-                errors.append(['provider-urls.json', type(exc).__name__])
         challenge = is_google_challenge(url, snap)
         metadata = {'stage': stage, 'url': url, 'checked_at': d.now(),
                     'listing_id': self.current['id'], 'links': links, 'errors': errors}
@@ -282,7 +263,6 @@ class DiscoverySession:
         self.sequence = int(time.time() * 1000)
         self.directory = self.job / entry['file_key']
         d.SNAPSHOT_DIR = self.directory / 'parser'
-        self.embedded = []
         surfaces = []
         pages = []
         followups = d.GoogleOrderingLinks(search_results_collected=True)
@@ -293,7 +273,7 @@ class DiscoverySession:
                 folder = self.evidence_paths[-1]
                 surfaces.append({'label': 'Google search', 'query': query, 'page': number,
                                  'result': 'captured', 'evidence': str(Path('jobs')/self.job.name/folder)})
-                listings = d.address_matched_organic_listings(entry, snap, '\n'.join(self.embedded))
+                listings = d.address_matched_organic_listings(entry, snap)
                 followups.organic_results(snap, url, entry, matched_listings=listings)
                 pages.append((url, snap, folder))
         except d.SearchSubmissionError:
