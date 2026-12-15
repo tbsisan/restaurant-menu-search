@@ -299,6 +299,19 @@ def test_plan_queue_enrichment_ranking_and_orchestrator_interop(tmp_path: Path):
     )
     assert [v["canonical_id"] for v in filtered["venues"]] == ["dr-001"]
 
+    # Verify --buckets and --min-big3-count wave filters
+    wave_filtered = planner.plan_harvest_queue(
+        reg_path,
+        cohort_path=tmp_path / "no-cohort.md",
+        pds_path=pds_path,
+        menu_scraping_dir=menu_dir,
+        raw_untracked_dir=raw_dir,
+        artifacts_dir=tmp_path / "no-artifacts",
+        buckets=["paired_ready_one_side_captured"],
+        min_big3_count=3,
+    )
+    assert [v["canonical_id"] for v in wave_filtered["venues"]] == ["dr-001"]
+
 
 def test_capture_scanner_separates_pickup_delivery_and_ignores_legacy_zero_option_toast(tmp_path: Path):
     menu_dir = tmp_path / "menu-scraping"

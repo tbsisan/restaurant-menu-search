@@ -1167,6 +1167,9 @@ def plan_harvest_queue(
     exclude_chains: bool = False,
     only_chains: bool = False,
     only_ready: bool = False,
+    exclude_closure_conflicts: bool = False,
+    buckets: list[str] | None = None,
+    min_big3_count: int | None = None,
     allow_derived_urls: bool = True,
     limit: int | None = None,
 ) -> dict[str, Any]:
@@ -1183,6 +1186,7 @@ def plan_harvest_queue(
     city_filter = {norm_text(c) for c in cities} if cities else None
     direct_filter = {c.strip().casefold().replace("-", "_") for c in direct_providers} if direct_providers else None
     big3_filter = {c.strip().casefold() for c in big3_providers} if big3_providers else None
+    bucket_filter = {b.strip() for b in buckets} if buckets else None
 
     planned: list[dict[str, Any]] = []
     for venue in rows:
@@ -1207,6 +1211,8 @@ def plan_harvest_queue(
         if exclude_chains and venue.get("is_chain"):
             continue
         if only_chains and not venue.get("is_chain"):
+            continue
+        if exclude_closure_conflicts and venue.get("operating_status") == "active_with_closure_conflict":
             continue
 
         direct_resolved: list[dict[str, Any]] = []
@@ -1273,6 +1279,10 @@ def plan_harvest_queue(
             bucket = "unsupported_direct_platform"
 
         if only_ready and bucket not in ("paired_ready_one_side_captured", "paired_ready_both_new", "paired_complete"):
+            continue
+        if bucket_filter and bucket not in bucket_filter:
+            continue
+        if min_big3_count is not None and len(ready_big3) < min_big3_count:
             continue
 
         primary_direct = direct_resolved[0]
@@ -1906,6 +1916,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--exclude-chains", action="store_true", help="Exclude chain venues (local/independent venues only)")
     p.add_argument("--only-chains", action="store_true", help="Include chain venues only")
     p.add_argument("--only-ready", action="store_true", help="Keep only paired venues with both direct + Big-3 URLs ready")
+    p.add_argument("--exclude-closure-conflicts", action="store_true", help="Exclude venues flagged active_with_closure_conflict")
+    p.add_argument("--buckets", nargs="+", help="Restrict output to specific readiness buckets (e.g. paired_ready_one_side_captured)")
+    p.add_argument("--min-big3-count", type=int, default=None, help="Require at least N ready Big-3 marketplace URLs (e.g. 3 for all of DD+UE+GH)")
     p.add_argument(
         "--observed-urls-only",
         action="store_true",
@@ -1932,6 +1945,9 @@ def main(argv: list[str] | None = None) -> int:
         exclude_chains=args.exclude_chains,
         only_chains=args.only_chains,
         only_ready=args.only_ready,
+        exclude_closure_conflicts=args.exclude_closure_conflicts,
+        buckets=args.buckets,
+        min_big3_count=args.min_big3_count,
         allow_derived_urls=not args.observed_urls_only,
         limit=args.limit,
     )
