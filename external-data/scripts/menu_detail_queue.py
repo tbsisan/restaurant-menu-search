@@ -84,19 +84,40 @@ def poisson_count(rng, mean, cap=None):
     return count - 1
 
 
-def sample_categories(categories, successful_keys=(), *, mean=None, count=None, jitter=0, rng=None):
+def sample_categories(
+    categories,
+    successful_keys=(),
+    *,
+    mean=None,
+    count=None,
+    fraction=None,
+    max_per_section=None,
+    jitter=0,
+    rng=None,
+):
     """Sample eligible keys per category, then deduplicate overlapping memberships.
 
-    Category order is supplied by the adapter. Select either a capped Poisson
-    mean (zero draws allowed) or a positive count +/- jitter (minimum one).
-    Adapters retain responsibility for final fetch/menu ordering.
+    Category order is supplied by the adapter. Select exactly one of:
+    - ``mean``: capped Poisson mean per section (zero draws allowed)
+    - ``count``: positive count +/- ``jitter`` (minimum one)
+    - ``fraction``: proportional Poisson mean ``len(section_items) * fraction``
+      (in ``(0, 1]``) so small and large sections finish in ~``1 / fraction`` runs
+
+    Optional ``max_per_section`` caps drawn items per section (useful with
+    ``fraction`` on very large sections). Adapters retain responsibility for
+    final fetch/menu ordering.
     """
-    if (mean is None) == (count is None):
-        raise ValueError('Choose exactly one sampling mean or count')
+    modes = sum(v is not None for v in (mean, count, fraction))
+    if modes != 1:
+        raise ValueError('Choose exactly one of sampling mean, count, or fraction')
     if mean is not None and (isinstance(mean, bool) or not math.isfinite(mean) or mean <= 0):
         raise ValueError('mean must be positive and finite')
     if count is not None and (type(count) is not int or count <= 0):
         raise ValueError('count must be a positive integer')
+    if fraction is not None and (isinstance(fraction, bool) or not math.isfinite(fraction) or not (0 < fraction <= 1.0)):
+        raise ValueError('fraction must be in (0, 1]')
+    if max_per_section is not None and (type(max_per_section) is not int or max_per_section <= 0):
+        raise ValueError('max_per_section must be a positive integer')
     if type(jitter) is not int or jitter < 0:
         raise ValueError('jitter must be a non-negative integer')
     rng = rng if rng is not None else random.Random()
@@ -104,11 +125,84 @@ def sample_categories(categories, successful_keys=(), *, mean=None, count=None, 
     selected = []
     section_count = 0
     for keys in categories.values():
-        candidates = [key for key in dict.fromkeys(keys) if key not in successful]
+        unique_keys = list(dict.fromkeys(keys))
+        candidates = [key for key in unique_keys if key not in successful]
         if not candidates:
             continue
         section_count += 1
-        amount = poisson_count(rng, mean, len(candidates)) if mean is not None else min(
-            rng.randint(max(1, count - jitter), count + jitter), len(candidates))
+        cap = len(candidates) if max_per_section is None else min(len(candidates), max_per_section)
+        if mean is not None:
+            amount = poisson_count(rng, mean, cap)
+        elif fraction is not None:
+            amount = poisson_count(rng, len(unique_keys) * fraction, cap)
+        else:
+            amount = min(rng.randint(max(1, count - jitter), count + jitter), cap)
         selected.extend(rng.sample(candidates, amount))
     return list(dict.fromkeys(selected)), section_count
+
+
+DEFAULT_OVERLAP_PRIORITY_SECTIONS = (
+    'most ordered',
+    'popular',
+    'featured',
+    'best seller',
+    'bestseller',
+)
+
+
+def sample_overlap_keys(
+    categories,
+    successful_keys,
+    batch_size,
+    *,
+    overlap_rate=0.0,
+    priority_sections=DEFAULT_OVERLAP_PRIORITY_SECTIONS,
+    priority_weight=2.5,
+    rng=None,
+):
+    """Sample a small set of already-captured keys to revisit alongside a new batch.
+
+    Eliminates sharp disjoint batch boundaries between independent browser sessions
+    by revisiting a Poisson-drawn fraction (``batch_size * overlap_rate``) of
+    already-captured items, biased slightly toward popular/featured sections.
+    Never modifies ``successful_keys`` or completion proofs; returns ``[]`` when
+    ``batch_size <= 0``, ``overlap_rate == 0``, or nothing was previously captured.
+    """
+    if isinstance(overlap_rate, bool) or not math.isfinite(overlap_rate) or not (0.0 <= overlap_rate <= 1.0):
+        raise ValueError('overlap_rate must be in [0, 1]')
+    if isinstance(batch_size, bool) or type(batch_size) is not int or batch_size < 0:
+        raise ValueError('batch_size must be a non-negative integer')
+    if overlap_rate == 0.0 or batch_size == 0 or not successful_keys:
+        return []
+    rng = rng if rng is not None else random.Random()
+    successful = set(successful_keys)
+    weights = {}
+    for section, keys in categories.items():
+        sec_low = str(section or '').casefold()
+        is_priority = any(token in sec_low for token in priority_sections)
+        w = float(priority_weight) if is_priority else 1.0
+        for key in keys:
+            if key in successful:
+                if key not in weights or w > weights[key]:
+                    weights[key] = w
+    if not weights:
+        return []
+    target = poisson_count(rng, batch_size * overlap_rate, cap=len(weights))
+    if target <= 0:
+        return []
+    # Weighted sampling without replacement (deterministic given rng)
+    pool = list(weights.items())
+    chosen = []
+    for _ in range(target):
+        total = sum(w for _, w in pool)
+        pick = rng.uniform(0.0, total)
+        acc = 0.0
+        chosen_idx = len(pool) - 1
+        for idx, (_, w) in enumerate(pool):
+            acc += w
+            if pick <= acc:
+                chosen_idx = idx
+                break
+        key, _ = pool.pop(chosen_idx)
+        chosen.append(key)
+    return chosen

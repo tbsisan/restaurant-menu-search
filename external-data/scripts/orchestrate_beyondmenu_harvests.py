@@ -23,7 +23,7 @@ from beyondmenu_fulfillment import MODES
 from beyondmenu_observation_history import read_capture,current_observation
 from beyondmenu_capture_control import OPTIONS_REQUEST_DELAY
 from menu_capture_storage import CheckpointError,atomic_json,load_checkpoint
-from menu_harvest_orchestrator_core import HarvestProvider,iso,run_dispatch,worker_profile_id,worker_is_unproductive
+from menu_harvest_orchestrator_core import HarvestProvider,iso,run_dispatch,sampling_cli_flags,worker_profile_id,worker_is_unproductive
 from resolve_proxy_env import load_export_file,resolve_profile
 from scrape_network_policy import require_resolved_route
 
@@ -177,8 +177,16 @@ def worker(args):
         env={k:v for k,v in os.environ.items() if not k.startswith(('CAMOUFOX_PROXY_','CAMOFOX_PROXY_'))}
         env.update(resolved);env.update({k.replace('CAMOFOX_','CAMOUFOX_',1):v for k,v in resolved.items() if k.startswith('CAMOFOX_')})
         command=[sys.executable,str(SCRAPER),before['source_url'],str(output),'--user',profile,'--run-id',run_id,
-            '--order-mode',mode,'--mean-per-category',str(args.mean_per_section),'--sample-seed',str(args.random_seed if args.random_seed is not None else int(run_id[:12],16)),
+            '--order-mode',mode,'--sample-seed',str(args.random_seed if args.random_seed is not None else int(run_id[:12],16)),
             '--detail-limit',str(args.beyondmenu_max_option_items),'--detail-max-age-hours',str(args.beyondmenu_max_age_hours)]
+        if getattr(args,'target_fraction',None) is not None:
+            command+=['--target-fraction',str(args.target_fraction)]
+        else:
+            command+=['--mean-per-category',str(args.mean_per_section)]
+        if getattr(args,'max_per_section',None) is not None:
+            command+=['--max-per-category',str(args.max_per_section)]
+        if (getattr(args,'overlap_rate',0.0) or 0.0)>0:
+            command+=['--overlap-rate',str(args.overlap_rate)]
         command+=['--options-delay',*map(str,args.beyondmenu_options_delay)]
         if args.beyondmenu_delivery_address:command+=['--delivery-address',args.beyondmenu_delivery_address]
         exit_code=subprocess.run(command,env=env,check=False).returncode
@@ -215,7 +223,7 @@ def launch_worker(*,profile_id,target,mean_per_section,args,state,mode='pickup')
     command=[sys.executable,str(Path(__file__).resolve()),'--_worker','--profile-id',profile_id,
         '--target-json',json.dumps(target.__dict__),'--output',str(output),'--done-file',str(done),'--mode',mode,
         '--pool',str(args.pool),'--profile-map',str(args.profile_map),'--secrets',str(args.secrets),
-        '--mean-per-section',str(mean_per_section),'--beyondmenu-max-age-hours',str(args.beyondmenu_max_age_hours),
+        *sampling_cli_flags(state,args,mean_per_section),'--beyondmenu-max-age-hours',str(args.beyondmenu_max_age_hours),
         '--beyondmenu-max-option-items',str(args.beyondmenu_max_option_items)]
     command+=['--beyondmenu-options-delay',*map(str,args.beyondmenu_options_delay)]
     command+=['--random-seed',str(sample_seed)]

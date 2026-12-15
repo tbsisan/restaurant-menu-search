@@ -41,6 +41,7 @@ from toast_harvest_state import checkpoint_progress
 from menu_harvest_orchestrator_core import (
     HarvestProvider,
     run_dispatch,
+    sampling_cli_flags,
     validate_dispatch_args,
     jittered_mean_per_section,
     active_profile_ids,
@@ -222,16 +223,20 @@ def worker(args: argparse.Namespace) -> int:
         for key, value in resolved.items():
             if key.startswith("CAMOFOX_"):
                 env[key.replace("CAMOFOX_", "CAMOUFOX_", 1)] = value
-        process = subprocess.run(
-            [
-                sys.executable, str(SCRAPER), target.ordering_url, str(output),
-                "--user", profile_id,
-                "--incremental-mean-per-section", str(args.mean_per_section),
-                "--pacing", args.pacing,
-            ],
-            env=env,
-            check=False,
-        )
+        cmd = [
+            sys.executable, str(SCRAPER), target.ordering_url, str(output),
+            "--user", profile_id,
+            "--pacing", args.pacing,
+        ]
+        if getattr(args, "target_fraction", None) is not None:
+            cmd += ["--incremental-target-fraction", str(args.target_fraction)]
+        else:
+            cmd += ["--incremental-mean-per-section", str(args.mean_per_section)]
+        if getattr(args, "max_per_section", None) is not None:
+            cmd += ["--incremental-max-per-section", str(args.max_per_section)]
+        if (getattr(args, "overlap_rate", 0.0) or 0.0) > 0:
+            cmd += ["--incremental-overlap-rate", str(args.overlap_rate)]
+        process = subprocess.run(cmd, env=env, check=False)
         exit_code = process.returncode
         return exit_code
     finally:
@@ -282,7 +287,7 @@ def launch_worker(
         sys.executable, str(Path(__file__).resolve()), "--_worker",
         "--profile-id", profile_id,
         "--target-json", json.dumps(target.__dict__),
-        "--mean-per-section", str(mean_per_section),
+        *sampling_cli_flags(state, args, mean_per_section),
         "--pacing", args.pacing,
         "--output", str(output), "--done-file", str(done_path),
         "--pool", str(args.pool), "--profile-map", str(args.profile_map),
@@ -372,8 +377,10 @@ def parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = parser().parse_args()
     if args._worker:
-        required = ("profile_id", "target_json", "output", "done_file", "mean_per_section")
+        required = ("profile_id", "target_json", "output", "done_file")
         missing = [name for name in required if not getattr(args, name)]
+        if getattr(args, "mean_per_section", None) is None and getattr(args, "target_fraction", None) is None:
+            missing.append("mean_per_section|target_fraction")
         if missing:
             raise SystemExit(f"internal worker missing: {', '.join(missing)}")
         return worker(args)

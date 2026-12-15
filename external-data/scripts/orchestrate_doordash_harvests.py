@@ -57,6 +57,7 @@ from menu_detail_queue import capture_progress
 from menu_harvest_orchestrator_core import (
     HarvestProvider,
     rotating_profile_candidates,
+    sampling_cli_flags,
     dispatch_due_at,
     run_dispatch,
     validate_dispatch_args,
@@ -290,16 +291,20 @@ def worker(args: argparse.Namespace) -> int:
         opened = subprocess.run(common + ["open", url], env=env, check=False)
         if opened.returncode:
             return opened.returncode
-        harvest = subprocess.run(
-            common + [
-                "harvest", restaurant.store_id, args.output,
-                "--incremental-mean-per-section", str(args.mean_per_section),
-                "--pacing", args.pacing,
-                "--order-mode", mode,
-            ],
-            env=env,
-            check=False,
-        )
+        harvest_cmd = common + [
+            "harvest", restaurant.store_id, args.output,
+            "--pacing", args.pacing,
+            "--order-mode", mode,
+        ]
+        if getattr(args, "target_fraction", None) is not None:
+            harvest_cmd += ["--incremental-target-fraction", str(args.target_fraction)]
+        else:
+            harvest_cmd += ["--incremental-mean-per-section", str(args.mean_per_section)]
+        if getattr(args, "max_per_section", None) is not None:
+            harvest_cmd += ["--incremental-max-per-section", str(args.max_per_section)]
+        if (getattr(args, "overlap_rate", 0.0) or 0.0) > 0:
+            harvest_cmd += ["--incremental-overlap-rate", str(args.overlap_rate)]
+        harvest = subprocess.run(harvest_cmd, env=env, check=False)
         exit_code = harvest.returncode
         return exit_code
     finally:
@@ -347,7 +352,7 @@ def launch_worker(
         "--profile-id", profile_id,
         "--restaurant-json", json.dumps(restaurant.__dict__),
         "--mode", mode,
-        "--mean-per-section", str(mean_per_section),
+        *sampling_cli_flags(state, args, mean_per_section),
         "--pacing", args.pacing,
         "--output", str(output),
         "--done-file", str(done_path),
@@ -411,13 +416,31 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR)
     p.add_argument("--mean-per-section", type=float,
                    help="Population mean for a worker's Poisson per-section selector; each job is jittered by --mean-per-section-jitter")
+    p.add_argument("--target-fraction", type=float, default=None,
+                   help="Proportional menu fraction per run in (0, 1] (e.g. 0.25 for ~4 spaced visits); jittered by --mean-per-section-jitter")
+    p.add_argument("--max-per-section", type=int, default=None,
+                   help="Optional per-section item cap per browser run (useful with --target-fraction on large sections)")
+    p.add_argument("--overlap-rate", type=float, default=0.0,
+                   help="Fraction in [0, 1] of batch size to revisit from already-captured items on run 2+ for realistic session overlap")
     p.add_argument("--mean-per-section-jitter", type=float, default=DEFAULT_MEAN_PER_SECTION_JITTER,
-                   help="Bounded relative job-level mean jitter (default: 0.20 gives +/-20%%; 0 disables)")
+                   help="Bounded relative job-level mean/fraction jitter (default: 0.20 gives +/-20%%; 0 disables)")
     p.add_argument("--average-concurrency", type=float,
                    help="target long-run number of simultaneous harvest workers; fractional values are valid")
+    p.add_argument("--min-concurrency", type=int, default=None,
+                   help="immediately refill worker slots while active workers are below this floor")
+    p.add_argument("--max-concurrency", type=int, default=None,
+                   help="hard cap on simultaneous harvest workers (default: ceil(average-concurrency))")
+    p.add_argument("--max-per-provider-concurrency", type=int, default=None,
+                   help="hard cap on simultaneous workers hitting the same provider (e.g. 1 or 2)")
+    p.add_argument("--provider-cooldown-seconds", type=float, default=0.0,
+                   help="minimum seconds between consecutive launches to the same provider (default: 0)")
+    p.add_argument("--balance-providers", action="store_true",
+                   help="balance launches across eligible providers with the fewest active workers instead of weighting by target count")
     p.add_argument("--order-mode", choices=("delivery", "pickup", "both"), default="delivery")
     p.add_argument("--same-restaurant-cooldown-hours", type=float, default=24.0,
-                   help="minimum time before any other mode/batch for the same restaurant (default: 24)")
+                   help="minimum time before any other mode/batch for the same restaurant across all profiles (default: 24; e.g. 0.25 = 15 min)")
+    p.add_argument("--same-restaurant-profile-cooldown-hours", type=float, default=None,
+                   help="optional minimum time before the same browser profile or proxy route revisits the same restaurant")
     p.add_argument("--poll-seconds", type=float, default=30.0)
     p.add_argument("--duration-ema-alpha", type=float, default=0.25)
     p.add_argument("--max-unproductive-attempts", type=int, default=2,
@@ -443,8 +466,10 @@ def parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = parser().parse_args()
     if args._worker:
-        required = ("profile_id", "restaurant_json", "mode", "output", "done_file", "mean_per_section")
+        required = ("profile_id", "restaurant_json", "mode", "output", "done_file")
         missing = [name for name in required if not getattr(args, name)]
+        if getattr(args, "mean_per_section", None) is None and getattr(args, "target_fraction", None) is None:
+            missing.append("mean_per_section|target_fraction")
         if missing:
             raise SystemExit(f"internal worker missing: {', '.join(missing)}")
         return worker(args)

@@ -174,7 +174,10 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         if expected_mode and complete_capture(entry) and (entry.get('request_context') or {}).get('locationMode','').casefold()!=expected_mode:
             entry.update(status='failed',option_tree_complete=False,error='Cached request mode does not match '+expected_mode)
     mean=getattr(args,'incremental_mean_per_section',None)
-    batch_mode=mean is not None
+    target_fraction=getattr(args,'incremental_target_fraction',None)
+    max_per_section=getattr(args,'incremental_max_per_section',None)
+    overlap_rate=getattr(args,'incremental_overlap_rate',0.0) or 0.0
+    batch_mode=mean is not None or target_fraction is not None
     batch_path=raw_dir/'grubhub-harvest-state.json'
     batch_state=read_batch(batch_path,url,expected_mode or 'unspecified') if batch_mode else None
     run_id=getattr(args,'run_id',None) or uuid.uuid4().hex
@@ -328,17 +331,27 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 'new_successful':0,'option_items_attempted':0}
             atomic_json(batch_path,batch_state)
             if discovery_complete:
-                active=select_batch(batch_state,url,discovered,option_entries,mean,random.Random(getattr(args,'random_seed',None)))
+                batch_rng=random.Random(getattr(args,'random_seed',None))
+                active=select_batch(batch_state,url,discovered,option_entries,mean,batch_rng,
+                    target_fraction=target_fraction,max_per_section=max_per_section,overlap_rate=overlap_rate)
+                revisits=active.pop('revisit_selected',[])
                 batch_state['harvest']={'selection':batch_progress(batch_state,url,discovered,option_entries)}
                 atomic_json(batch_path,batch_state)  # immutable queue exists before the first request
-                for selected in active['selected']:
+                work_queue=[(selected, False) for selected in active['selected']] + [(selected, True) for selected in revisits]
+                if revisits:
+                    batch_rng.shuffle(work_queue)
+                for selected, is_revisit in work_queue:
                     key,item=selected['key'],selected['item']
-                    if key in active['deferred_keys'] or complete_capture(option_entries.get(key,{})):
+                    if key in active['deferred_keys'] or (not is_revisit and complete_capture(option_entries.get(key,{}))):
                         continue
                     if option_limit and option_attempts>=option_limit:break
                     option_attempts+=1
+                    prior_entry=dict(option_entries[key]) if (is_revisit and key in option_entries) else None
                     outcome=capture_item(key,item)
-                    print(f"    batch {active['batch_id']} options {item['id']}: {outcome['status']}")
+                    if is_revisit and prior_entry is not None and not complete_capture(outcome):
+                        option_entries[key]=prior_entry
+                        write_checkpoint(checkpoint_path,url,option_entries)
+                    print(f"    batch {active['batch_id']} options {item['id']}{' [revisit]' if is_revisit else ''}: {outcome['status']}")
             summary=batch_progress(batch_state,url,discovered,option_entries)
             batch_state['harvest']={'selection':summary}
             batch_state['complete']=discovery_complete and summary['options_complete']
@@ -453,6 +466,9 @@ def main() -> None:
     parser.add_argument('--output-dir',type=Path,help='Restaurant base directory; pickup captures use its pickup/ subdirectory')
     parser.add_argument('--order-mode',choices=('delivery','pickup'),default='delivery',help='Select and verify the actual page and API order mode')
     parser.add_argument('--incremental-mean-per-section',type=float,help='Persist a Poisson-sampled detail queue after full discovery')
+    parser.add_argument('--incremental-target-fraction',type=float,default=None,help='Persist a proportional fractional detail queue in (0, 1] after full discovery')
+    parser.add_argument('--incremental-max-per-section',type=int,default=None,help='Optional per-section cap on sampled items in incremental batches')
+    parser.add_argument('--incremental-overlap-rate',type=float,default=0.0,help='Optional fraction in [0, 1] of batch size to revisit from already-captured items on run 2+')
     parser.add_argument('--random-seed',type=int)
     parser.add_argument('--pacing',choices=('human','fast'),default='human')
     parser.add_argument('--run-id',help=argparse.SUPPRESS)
@@ -469,8 +485,16 @@ def main() -> None:
     parser.add_argument('--max-option-items',type=int,default=0,help='Capture options for at most this many items this run (0 = unlimited)')
     parser.add_argument('--no-resume',action='store_true',help='Ignore prior successful option checkpoints')
     args = parser.parse_args()
+    if args.incremental_mean_per_section is not None and args.incremental_target_fraction is not None:
+        parser.error('Choose either --incremental-mean-per-section or --incremental-target-fraction')
     if args.incremental_mean_per_section is not None and (not math.isfinite(args.incremental_mean_per_section) or args.incremental_mean_per_section<=0 or args.no_options or args.no_resume):
         parser.error('Incremental batches require a positive finite mean, options enabled, and resumption enabled')
+    if args.incremental_target_fraction is not None and (not math.isfinite(args.incremental_target_fraction) or not (0<args.incremental_target_fraction<=1.0) or args.no_options or args.no_resume):
+        parser.error('Incremental target fraction must be in (0, 1] with options and resumption enabled')
+    if args.incremental_max_per_section is not None and args.incremental_max_per_section<1:
+        parser.error('--incremental-max-per-section must be a positive integer')
+    if not math.isfinite(args.incremental_overlap_rate) or not (0.0<=args.incremental_overlap_rate<=1.0):
+        parser.error('--incremental-overlap-rate must be in [0, 1]')
     if args.max_option_items<0:
         parser.error("--max-option-items cannot be negative")
     if args.max_stalls<1 or args.max_scrolls<1:

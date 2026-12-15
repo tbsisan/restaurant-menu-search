@@ -17,7 +17,7 @@ from beyondmenu_catalog import clean, restaurant_id
 from beyondmenu_fulfillment import FulfillmentError, guarded_expression, verify_context
 from beyondmenu_options import OptionsError, PANEL, PREFIX, controls, decode_delta, parse_details, stable_id
 from menu_capture_control import Pacing
-from menu_detail_queue import capture_progress, plan_batch, resume_batch, sample_categories
+from menu_detail_queue import capture_progress, plan_batch, resume_batch, sample_categories, sample_overlap_keys
 from menu_capture_storage import capture_lock
 from beyondmenu_capture_control import BrowserRequestError, MAX_DETAIL_ATTEMPTS, OPTIONS_REQUEST_DELAY, execute
 from beyondmenu_capture_storage import (archive, context_key, dated_context, item_identity, lock_path,
@@ -257,7 +257,8 @@ def normalize_item(item,states,receipts,fulfillment,*,captured_at=None):
 
 def capture_options(client,tab,capture,source_url,output,*,item_ids=None,limit=0,pacing=None,fulfillment=None,
                     work=None,max_attempts=MAX_DETAIL_ATTEMPTS,retry_delay=(1.,2.),per_category=None,sample_seed=0,
-                    restore_context=None,mean_per_category=None,max_age_hours=None,observation_factory=None):
+                    restore_context=None,mean_per_category=None,target_fraction=None,max_per_category=None,
+                    overlap_rate=0.0,max_age_hours=None,observation_factory=None):
     """Persist selection and each validated receipt; never resume private tokens."""
     if item_ids is not None and not set(item_ids)<={i.get('item_id') for i in capture['result']}:
         raise OptionsError('requested_item_id_not_in_inventory')
@@ -269,15 +270,19 @@ def capture_options(client,tab,capture,source_url,output,*,item_ids=None,limit=0
             return capture_options(client,tab,capture,source_url,output,item_ids=item_ids,limit=limit,pacing=pacing,
                 fulfillment=fulfillment,work=work,max_attempts=max_attempts,retry_delay=retry_delay,
                 per_category=per_category,sample_seed=sample_seed,restore_context=restore_context,
-                mean_per_category=mean_per_category,max_age_hours=max_age_hours,observation_factory=observation_factory)
+                mean_per_category=mean_per_category,target_fraction=target_fraction,max_per_category=max_per_category,
+                overlap_rate=overlap_rate,max_age_hours=max_age_hours,observation_factory=observation_factory)
     require_capture_proxy(client.proxy,'BeyondMenu options capture')
     if client.route_verified is not True:raise OptionsError('browser_proxy_egress_unverified')
     if type(limit) is not int or limit<0:raise ValueError('BeyondMenu detail limit must be nonnegative')
     if type(max_attempts) is not int or not 1<=max_attempts<=5:raise ValueError('Detail attempts must be 1–5')
     if per_category is not None and (type(per_category) is not int or per_category<1):raise ValueError('Invalid per-category sample count')
-    if mean_per_category is not None and per_category is not None:raise ValueError('Choose a category count or mean')
+    if sum(v is not None for v in (per_category, mean_per_category, target_fraction))>1:raise ValueError('Choose a category count, mean, or fraction')
     from math import isfinite
     if mean_per_category is not None and (not isfinite(mean_per_category) or mean_per_category<=0):raise ValueError('Invalid category mean')
+    if target_fraction is not None and (not isfinite(target_fraction) or not (0<target_fraction<=1.0)):raise ValueError('Invalid target fraction')
+    if max_per_category is not None and (type(max_per_category) is not int or max_per_category<1):raise ValueError('Invalid max per category')
+    if not isfinite(overlap_rate) or not (0.0<=overlap_rate<=1.0):raise ValueError('Invalid overlap rate')
     if max_age_hours is not None and (not isfinite(max_age_hours) or max_age_hours<=0):raise ValueError('Invalid detail freshness')
     fulfillment=dated_context(fulfillment)
     inventory={}
@@ -302,13 +307,14 @@ def capture_options(client,tab,capture,source_url,output,*,item_ids=None,limit=0
                 entry['status']='invalidated';entry['reuse_rejected']='receipt_missing_changed_or_invalid'
     def sample():
         eligible={key:item for key,item in tasks.items() if item['item_id'] in wanted}
-        if per_category is None and mean_per_category is None:keys=list(eligible)
+        if per_category is None and mean_per_category is None and target_fraction is None:keys=list(eligible)
         else:
             categories={}
             for item in capture['result']:
                 key=task_key(item,fulfillment)
                 if key in eligible:categories.setdefault(item.get('section_id') or item.get('section',''),[]).append(key)
-            keys,_=sample_categories(categories,results,count=per_category,mean=mean_per_category,rng=random.Random(sample_seed))
+            keys,_=sample_categories(categories,results,count=per_category,mean=mean_per_category,
+                fraction=target_fraction,max_per_section=max_per_category,rng=random.Random(sample_seed))
         keys=[key for key in keys if key not in results]
         return keys[:limit] if limit else keys
     previous=work['selection']
@@ -318,9 +324,22 @@ def capture_options(client,tab,capture,source_url,output,*,item_ids=None,limit=0
         work['selection']={'batch_id':uuid.uuid4().hex,'selected_keys':plan['selected_keys'],
             'deferred_keys':plan['deferred_keys'],'context_key':context_key(fulfillment),
             'created_at':time.time(),'sample_seed':sample_seed,'per_category':per_category,'mean_per_category':mean_per_category}
+        if target_fraction is not None:work['selection']['target_fraction']=target_fraction
+        if max_per_category is not None:work['selection']['max_per_category']=max_per_category
         if previous:work['batch_history'][-1]['deferred_keys']=plan['previous_deferred_keys']
     else:work['selection']['deferred_keys']=plan['deferred_keys']
     pending=plan['pending_keys'][:limit] if limit else plan['pending_keys']
+    revisit_keys=[]
+    if not plan['resumed'] and overlap_rate and overlap_rate>0 and pending and results:
+        named_cats={}
+        for item in capture['result']:
+            key=task_key(item,fulfillment)
+            if key in tasks:named_cats.setdefault(item.get('section') or item.get('section_id') or '',[]).append(key)
+        revisit_keys=sample_overlap_keys(named_cats,results,len(pending),overlap_rate=overlap_rate,
+            rng=random.Random((sample_seed or 0)^0x5A5A5A))
+    revisit_set=set(revisit_keys)
+    visit_order=list(pending)+[k for k in revisit_keys if k not in set(pending)]
+    if revisit_keys:random.Random((sample_seed or 0)^0x3C3C3C).shuffle(visit_order)
     selected=[tasks[k]['item_id'] for k in plan['selected_keys'] if k in tasks]
     current=None
     run_id=uuid.uuid4().hex
@@ -360,10 +379,13 @@ def capture_options(client,tab,capture,source_url,output,*,item_ids=None,limit=0
         holder[0]=new_session()
         return True
     try:
-        for current in pending:
+        for current in visit_order:
             item=tasks[current]
+            is_revisit=current in revisit_set
             entry=work['entries'].setdefault(current,{'item':item_identity(item),'fulfillment':fulfillment,'status':'capturing','attempts':[]})
-            entry['status']='capturing'
+            prior_status=entry.get('status')
+            if not is_revisit:
+                entry['status']='capturing'
             history=copy.deepcopy(entry['attempts'])
             publish('capturing')
             def operation():
@@ -377,6 +399,8 @@ def capture_options(client,tab,capture,source_url,output,*,item_ids=None,limit=0
                         entry.setdefault('prior_receipts',[]).append(entry['receipt'])
                     entry.update(status='success',receipt=receipt)
                     results[current]={**packet['value'],'option_receipt':receipt}
+                elif is_revisit:
+                    entry['status']=prior_status or 'success'
                 else:entry['status']='failed'
                 publish('capturing')
             execute(operation,checkpoint,phase='detail',max_attempts=max_attempts,

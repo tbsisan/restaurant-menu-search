@@ -176,8 +176,14 @@ def scrape(args: argparse.Namespace) -> None:
     for field in ('mean_per_category','detail_max_age_hours'):
         value=getattr(args,field,None)
         if value is not None and (not math.isfinite(value) or value<=0):raise ValueError(field+' must be finite and positive')
-    if getattr(args,'per_category',None) is not None and getattr(args,'mean_per_category',None) is not None:
-        raise ValueError('Choose a category count or mean')
+    tf=getattr(args,'target_fraction',None)
+    if tf is not None and (not math.isfinite(tf) or not (0<tf<=1.0)):raise ValueError('target_fraction must be in (0, 1]')
+    mpc=getattr(args,'max_per_category',None)
+    if mpc is not None and mpc<1:raise ValueError('max_per_category must be positive')
+    ovr=getattr(args,'overlap_rate',0.0) or 0.0
+    if not math.isfinite(ovr) or not (0.0<=ovr<=1.0):raise ValueError('overlap_rate must be in [0, 1]')
+    if sum(v is not None for v in (getattr(args,'per_category',None),getattr(args,'mean_per_category',None),tf))>1:
+        raise ValueError('Choose a category count, mean, or target fraction')
     configured=Pacing({'options':getattr(args,'options_delay',OPTIONS_REQUEST_DELAY), 'retry':getattr(args,'retry_delay',DELAYS['retry'])})
     configured.draw('options');configured.draw('retry')
     args.run_id=getattr(args,'run_id',None) or uuid.uuid4().hex
@@ -275,7 +281,11 @@ def _scrape(args,client,work):
                 pacing=Pacing({'options_request':getattr(args,'options_delay',OPTIONS_REQUEST_DELAY)}),fulfillment=fulfillment,work=work,
                 max_attempts=getattr(args,'max_detail_attempts',2),retry_delay=getattr(args,'retry_delay',DELAYS['retry']),
                 per_category=getattr(args,'per_category',None),sample_seed=getattr(args,'sample_seed',0),restore_context=restore_context,
-                mean_per_category=getattr(args,'mean_per_category',None),max_age_hours=getattr(args,'detail_max_age_hours',None),
+                mean_per_category=getattr(args,'mean_per_category',None),
+                target_fraction=getattr(args,'target_fraction',None),
+                max_per_category=getattr(args,'max_per_category',None),
+                overlap_rate=getattr(args,'overlap_rate',0.0) or 0.0,
+                max_age_hours=getattr(args,'detail_max_age_hours',None),
                 observation_factory=observer)
         final_context=stage('final_context',lambda:verify_server_context(client,tab_id,fulfillment,args.output,
             catalog_capture=capture,on_observation=observer('final_changed')))
@@ -354,6 +364,9 @@ def main() -> None:
     parser.add_argument('--retry-delay',nargs=2,type=float,default=DELAYS['retry'],metavar=('MIN','MAX'))
     parser.add_argument('--per-category',type=int,help='sample this many uncaptured items per category for a new batch')
     parser.add_argument('--mean-per-category',type=float,help='Poisson mean of uncaptured items per category for a new batch')
+    parser.add_argument('--target-fraction',type=float,default=None,help='Proportional fraction in (0, 1] of items per category for a new batch')
+    parser.add_argument('--max-per-category',type=int,default=None,help='Optional per-category cap on sampled items for a new batch')
+    parser.add_argument('--overlap-rate',type=float,default=0.0,help='Optional fraction in [0, 1] of batch size to revisit from already-captured items on run 2+')
     parser.add_argument('--detail-max-age-hours',type=float,help='refresh older detail receipts rather than reusing them')
     parser.add_argument('--run-id',help=argparse.SUPPRESS)
     parser.add_argument('--sample-seed',type=int,default=0,help='seed for new per-category batches; persisted selections resume unchanged')

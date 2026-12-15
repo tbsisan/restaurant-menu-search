@@ -263,9 +263,20 @@ def scrape(args: argparse.Namespace) -> None:
     if args.max_scrolls < 1 or getattr(args, 'max_option_items', 0) < 0:
         raise ValueError('Invalid scroll or option-item limit')
     mean = getattr(args, 'incremental_mean_per_section', None)
+    target_fraction = getattr(args, 'incremental_target_fraction', None)
+    max_per_section = getattr(args, 'incremental_max_per_section', None)
+    overlap_rate = getattr(args, 'incremental_overlap_rate', 0.0) or 0.0
+    if mean is not None and target_fraction is not None:
+        raise ValueError('Choose either --incremental-mean-per-section or --incremental-target-fraction')
     if mean is not None and (not math.isfinite(mean) or mean <= 0):
         raise ValueError('--incremental-mean-per-section must be positive and finite')
-    if mean is not None and (getattr(args, 'no_options', False) or getattr(args, 'no_resume', False)):
+    if target_fraction is not None and (not math.isfinite(target_fraction) or not (0 < target_fraction <= 1.0)):
+        raise ValueError('--incremental-target-fraction must be in (0, 1]')
+    if max_per_section is not None and max_per_section < 1:
+        raise ValueError('--incremental-max-per-section must be a positive integer')
+    if not math.isfinite(overlap_rate) or not (0.0 <= overlap_rate <= 1.0):
+        raise ValueError('--incremental-overlap-rate must be in [0, 1]')
+    if (mean is not None or target_fraction is not None) and (getattr(args, 'no_options', False) or getattr(args, 'no_resume', False)):
         raise ValueError('Incremental capture requires options and checkpoint resumption')
     client = CamoufoxRestClient(args.server, args.user)
     require_capture_proxy(client.proxy, "Uber Eats full capture")
@@ -377,14 +388,22 @@ def _scrape_locked(args, client):
         no_options = getattr(args, 'no_options', False)
         budget = getattr(args, 'max_option_items', 0)
         mean = getattr(args, 'incremental_mean_per_section', None)
+        target_fraction = getattr(args, 'incremental_target_fraction', None)
+        max_per_section = getattr(args, 'incremental_max_per_section', None)
+        overlap_rate = getattr(args, 'incremental_overlap_rate', 0.0) or 0.0
         visible = checkpoints.canonical_items(context, sections)
         if not getattr(args, 'no_resume', False) and not no_options:
             checkpoints.seed_from_menu(state, menu_path, context, sections)
         reusable = {} if getattr(args, 'no_resume', False) or no_options else checkpoints.valid_entries(state, context, sections)
         initially_valid = set(reusable)
         state['complete'] = False
-        if mean is not None:
-            active = checkpoints.select_batch(state, visible, initially_valid, mean)
+        revisit_keys = set()
+        if mean is not None or target_fraction is not None:
+            active = checkpoints.select_batch(
+                state, visible, initially_valid, mean,
+                target_fraction=target_fraction, max_per_section=max_per_section, overlap_rate=overlap_rate,
+            )
+            revisit_keys = set(active.pop('revisit_keys', []))
             selected = set(active['selected_keys']) - set(active.get('deferred_keys', []))
         else:
             selected = set(visible)
@@ -406,10 +425,14 @@ def _scrape_locked(args, client):
             for item in section['items']:
                 item['order_mode_verified'] = True
                 key = checkpoints.item_key(context, item)
-                if key in reusable:
+                is_revisit = key in revisit_keys and key in reusable
+                if key in reusable and not is_revisit:
                     item.update(reusable[key]);continue
-                if no_options or key not in selected or (budget and attempted >= budget) or consecutive_failures >= 3:
-                    item['options_capture_status'] = 'not_requested' if no_options else 'pending'
+                if no_options or (key not in selected and not is_revisit) or (budget and attempted >= budget) or consecutive_failures >= 3:
+                    if is_revisit:
+                        item.update(reusable[key])
+                    else:
+                        item['options_capture_status'] = 'not_requested' if no_options else 'pending'
                     continue
                 attempted += 1
                 def perform_capture():
@@ -427,7 +450,11 @@ def _scrape_locked(args, client):
                         state['entries'][key]={'key':key,'status':'captured','captured_at':checkpoints.now(),
                             'raw_artifact':artifact,'item_id':item['platform_item_id'],**diagnostic_fields}
                         item.update(metadata);item.pop('options_error',None);reusable[key]=metadata
-                        new_successes.add(key);successful=len(new_successes)
+                        if not is_revisit:
+                            new_successes.add(key);successful=len(new_successes)
+                    elif is_revisit:
+                        # Preserve previously validated receipt when an overlap revisit fails.
+                        item.update(reusable[key])
                     else:
                         item.update(options_capture_status='failed',option_tree_complete=False,options_error=outcome['error'])
                         state['entries'][key]={'key':key,'status':'failed','attempted_at':checkpoints.now(),
@@ -543,6 +570,9 @@ def main() -> None:
     parser.add_argument("--max-option-items", type=int, default=0, help="Bound distinct new item captures (up to two attempts each); retain accepted menus on partial runs")
     parser.add_argument('--no-resume', action='store_true', help='Force item-detail recapture; incompatible with incremental mode')
     parser.add_argument('--incremental-mean-per-section', type=float, help='Save/resume a Poisson-sampled detail batch')
+    parser.add_argument('--incremental-target-fraction', type=float, default=None, help='Save/resume a proportional fractional detail batch in (0, 1]')
+    parser.add_argument('--incremental-max-per-section', type=int, default=None, help='Optional per-section cap on sampled items in incremental mode')
+    parser.add_argument('--incremental-overlap-rate', type=float, default=0.0, help='Optional fraction in [0, 1] of batch size to revisit from already-captured items on run 2+')
     parser.add_argument('--run-id', help=argparse.SUPPRESS)
     parser.add_argument('--pacing', choices=('human','fast'), default='human')
     args = parser.parse_args()

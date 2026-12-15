@@ -26,7 +26,7 @@ from menu_capture_storage import atomic_json, load_checkpoint, validate_object
 from grubhub_order_mode import output_directory
 from menu_harvest_orchestrator_core import (
     HarvestProvider,close_current_tab_only,default_state,iso,run_dispatch,
-    validate_dispatch_args,worker_is_unproductive,worker_profile_id,
+    sampling_cli_flags,validate_dispatch_args,worker_is_unproductive,worker_profile_id,
 )
 from resolve_proxy_env import load_export_file,resolve_profile
 
@@ -135,8 +135,16 @@ def worker(args):
             '--restaurant-slug',target.slug,'--restaurant-name',target.name,
             '--address',target.address,'--latitude',str(target.latitude),'--longitude',str(target.longitude),
             '--timezone',target.timezone,'--user',profile,'--order-mode',mode,
-            '--output-dir',str(output/target.slug),'--incremental-mean-per-section',str(args.mean_per_section),
+            '--output-dir',str(output/target.slug),
             '--pacing',args.pacing,'--run-id',run_id,'--max-option-items',str(args.grubhub_max_option_items)]
+        if getattr(args,'target_fraction',None) is not None:
+            command+=['--incremental-target-fraction',str(args.target_fraction)]
+        else:
+            command+=['--incremental-mean-per-section',str(args.mean_per_section)]
+        if getattr(args,'max_per_section',None) is not None:
+            command+=['--incremental-max-per-section',str(args.max_per_section)]
+        if (getattr(args,'overlap_rate',0.0) or 0.0)>0:
+            command+=['--incremental-overlap-rate',str(args.overlap_rate)]
         exit_code=subprocess.run(command,env=env,check=False).returncode
         return exit_code
     finally:
@@ -159,7 +167,7 @@ def launch_worker(*,profile_id,target,mean_per_section,args,state,mode='delivery
     job_id=uuid.uuid4().hex[:12];args.log_dir.mkdir(parents=True,exist_ok=True)
     log=args.log_dir/f"{iso().replace(':','')}-{job_id}.log";done=args.log_dir/(job_id+'.done.json')
     command=[sys.executable,str(Path(__file__).resolve()),'--_worker','--profile-id',profile_id,
-        '--target-json',json.dumps(target.__dict__),'--mode',mode,'--mean-per-section',str(mean_per_section),
+        '--target-json',json.dumps(target.__dict__),'--mode',mode,*sampling_cli_flags(state,args,mean_per_section),
         '--output',str(args.output_dir),'--done-file',str(done),'--pool',str(args.pool),
         '--profile-map',str(args.profile_map),'--secrets',str(args.secrets),'--pacing',args.pacing,
         '--grubhub-max-option-items',str(args.grubhub_max_option_items)]
@@ -210,8 +218,10 @@ def main():
     if args.grubhub_max_option_items<0:raise SystemExit('--grubhub-max-option-items cannot be negative')
     if args.pacing=='human-breaks':raise SystemExit('Grubhub supports --pacing human or fast')
     if args._worker:
-        for key in ('profile_id','target_json','output','done_file','mean_per_section','mode'):
+        for key in ('profile_id','target_json','output','done_file','mode'):
             if not getattr(args,key):raise SystemExit('internal worker missing '+key)
+        if getattr(args,'mean_per_section',None) is None and getattr(args,'target_fraction',None) is None:
+            raise SystemExit('internal worker missing mean_per_section|target_fraction')
         return worker(args)
     return scheduler(args)
 

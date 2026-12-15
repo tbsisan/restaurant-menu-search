@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from grubhub_options import capture_key, complete_capture
 from menu_capture_storage import atomic_json, load_checkpoint, validate_object, CheckpointError
-from menu_detail_queue import plan_batch, sample_categories, capture_progress, resume_batch
+from menu_detail_queue import plan_batch, sample_categories, sample_overlap_keys, capture_progress, resume_batch
 from grubhub_observation_history import record_discovery as save_discovery
 
 
@@ -47,7 +47,7 @@ def canonical_items(url,items):
     return result
 
 
-def select_batch(state,url,items,entries,mean,rng=None):
+def select_batch(state,url,items,entries,mean,rng=None,*,target_fraction=None,max_per_section=None,overlap_rate=0.0):
     """Adapt the shared key planner to Grubhub's saved selected-item records."""
     rng = rng if rng is not None else random.Random()
     visible = canonical_items(url,items)
@@ -57,7 +57,10 @@ def select_batch(state,url,items,entries,mean,rng=None):
     for key,item in visible.items():
         groups[item.get('category_id') or item.get('category_name') or 'unknown'].append(key)
     def sample():
-        selected,_ = sample_categories(groups,successful,mean=mean,rng=rng)
+        if target_fraction is not None:
+            selected,_ = sample_categories(groups,successful,fraction=target_fraction,max_per_section=max_per_section,rng=rng)
+        else:
+            selected,_ = sample_categories(groups,successful,mean=mean,max_per_section=max_per_section,rng=rng)
         rng.shuffle(selected)
         return selected
     plan = plan_batch(visible,successful,sample,
@@ -66,12 +69,22 @@ def select_batch(state,url,items,entries,mean,rng=None):
     if active is not None:
         active['deferred_keys'] = plan['previous_deferred_keys']
         if plan['resumed']:
+            active.pop('revisit_selected', None)
             return active
         active['finished_at'] = active.get('finished_at') or now()
         state['history'] = (state.get('history',[])+[copy.deepcopy(active)])[-100:]
+    revisit_keys = []
+    if overlap_rate and overlap_rate > 0 and plan['pending_keys'] and successful:
+        revisit_keys = sample_overlap_keys(groups, successful, len(plan['pending_keys']), overlap_rate=overlap_rate, rng=rng)
     active = {'batch_id':uuid.uuid4().hex,'created_at':now(),'mean_per_section':mean,
               'selected':[{'key':key,'item':visible[key]} for key in plan['selected_keys']],
               'deferred_keys':[]}
+    if target_fraction is not None:
+        active['target_fraction'] = target_fraction
+    if max_per_section is not None:
+        active['max_per_section'] = max_per_section
+    if revisit_keys:
+        active['revisit_selected'] = [{'key':key,'item':visible[key]} for key in revisit_keys if key in visible]
     state['active_batch'] = active
     return active
 

@@ -76,8 +76,9 @@ def _validate_selection(selection):
     _optional_fields(selection, {
         'kind': (str,), 'active_batch_seed': (int,), 'live_unique_item_count': (int,),
         'per_section': (int,), 'mean_per_section': (float, int),
+        'target_fraction': (float, int), 'max_per_section': (int,), 'overlap_rate': (float, int),
     })
-    for key in ('active_batch_seed', 'live_unique_item_count', 'per_section', 'mean_per_section'):
+    for key in ('active_batch_seed', 'live_unique_item_count', 'per_section', 'mean_per_section', 'target_fraction', 'max_per_section', 'overlap_rate'):
         value = selection.get(key)
         if value is not None and (value < 0 or (isinstance(value, float) and not math.isfinite(value))):
             raise ValueError(f'invalid field: {key}')

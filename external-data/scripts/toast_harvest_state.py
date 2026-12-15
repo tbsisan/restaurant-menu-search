@@ -5,7 +5,7 @@ import copy
 import random
 import secrets
 
-from menu_detail_queue import capture_progress, plan_batch, resume_batch, sample_categories
+from menu_detail_queue import capture_progress, plan_batch, resume_batch, sample_categories, sample_overlap_keys
 from toast_options_api import reusable_capture
 from toast_discovery import verified_discovery
 
@@ -106,7 +106,16 @@ def preserve_history(harvest, document, visible_keys):
         harvest.pop('historical_entries', None)
 
 
-def sample_incremental_items(entries, *, seed, per_section, mean_per_section, excluded_item_ids):
+def sample_incremental_items(
+    entries,
+    *,
+    seed,
+    per_section,
+    mean_per_section,
+    excluded_item_ids,
+    target_fraction=None,
+    max_per_section=None,
+):
     """Use the common capped sampler; return cards in Toast menu order."""
     entries = canonical_menu_entries(entries)
     grouped = {}
@@ -115,13 +124,25 @@ def sample_incremental_items(entries, *, seed, per_section, mean_per_section, ex
         grouped.setdefault(section, []).append(str(entry['item_id']))
     selected, section_count = sample_categories(
         {section: grouped[section] for section in sorted(grouped)}, excluded_item_ids,
-        mean=mean_per_section, count=per_section, jitter=3, rng=random.Random(seed),
+        mean=mean_per_section, count=per_section, fraction=target_fraction,
+        max_per_section=max_per_section, jitter=3, rng=random.Random(seed),
     )
     selected = set(selected)
     return [entry for entry in entries if str(entry['item_id']) in selected], section_count
 
 
-def select_batch(harvest, entries, successful_keys, terminal_keys=(), *, per_section=None, mean_per_section=None):
+def select_batch(
+    harvest,
+    entries,
+    successful_keys,
+    terminal_keys=(),
+    *,
+    per_section=None,
+    mean_per_section=None,
+    target_fraction=None,
+    max_per_section=None,
+    overlap_rate=0.0,
+):
     """Resume the committed queue before drawing under the requested policy."""
     visible = {str(entry['item_id']) for entry in entries}
     resolved = set(successful_keys) | set(terminal_keys)
@@ -131,14 +152,21 @@ def select_batch(harvest, entries, successful_keys, terminal_keys=(), *, per_sec
     fresh = {}
 
     def sample():
-        incremental = per_section is not None or mean_per_section is not None
+        incremental = per_section is not None or mean_per_section is not None or target_fraction is not None
         fresh.update(kind='incremental_per_section' if incremental else 'all_items',
                      per_section=per_section, mean_per_section=mean_per_section,
                      active_batch_seed=secrets.randbits(63))
+        if target_fraction is not None:
+            fresh['target_fraction'] = target_fraction
+        if max_per_section is not None:
+            fresh['max_per_section'] = max_per_section
+        if overlap_rate and overlap_rate > 0:
+            fresh['overlap_rate'] = overlap_rate
         if incremental:
             selected, _ = sample_incremental_items(
                 entries, seed=fresh['active_batch_seed'], per_section=per_section,
-                mean_per_section=mean_per_section, excluded_item_ids=resolved,
+                mean_per_section=mean_per_section, target_fraction=target_fraction,
+                max_per_section=max_per_section, excluded_item_ids=resolved,
             )
         else:
             selected = entries
@@ -158,7 +186,18 @@ def select_batch(harvest, entries, successful_keys, terminal_keys=(), *, per_sec
                      active_batch_deferred_item_ids=plan['deferred_keys'],
                      live_unique_item_count=len(visible))
     harvest['selection'] = selection
-    return plan
+    revisit_keys = []
+    if not plan['resumed'] and overlap_rate and overlap_rate > 0 and plan['pending_keys'] and successful_keys:
+        grouped = {}
+        for entry in canonical_menu_entries(entries):
+            section = str(entry.get('section') or 'Uncategorized')
+            grouped.setdefault(section, []).append(str(entry['item_id']))
+        seed = (selection.get('active_batch_seed') or 0) ^ 0x5A5A5A
+        revisit_keys = sample_overlap_keys(
+            grouped, successful_keys, len(plan['pending_keys']),
+            overlap_rate=overlap_rate, rng=random.Random(seed),
+        )
+    return {**plan, 'revisit_keys': revisit_keys}
 
 
 def progress(harvest, visible_keys, successful_keys, failures):

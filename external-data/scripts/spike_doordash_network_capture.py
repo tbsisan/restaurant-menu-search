@@ -62,7 +62,7 @@ import requests
 from camoufox_rest_health import read_proxy_environment as proxy_from_environment
 from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
 from scrape_network_policy import verify_existing_capture_profile, require_capture_proxy
-from menu_detail_queue import plan_batch, sample_categories, capture_progress, poisson_count
+from menu_detail_queue import plan_batch, sample_categories, sample_overlap_keys, capture_progress, poisson_count
 from menu_browser_interactions import poll_until, dismiss_blockers, scroll_into_view, InteractionError
 from menu_capture_control import Pacing, run_capture, retry_allowed
 from menu_virtualized_discovery import discover, Observation, Viewport, StopDiscovery
@@ -1237,6 +1237,7 @@ def load_incremental_checkpoint(
     all_items: list[dict[str, Any]],
     incremental_per_section: int | None,
     incremental_mean_per_section: float | None,
+    incremental_target_fraction: float | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[str], int | None, str | None]:
     """Load the aggregate results plus the one active incremental batch.
 
@@ -1264,8 +1265,11 @@ def load_incremental_checkpoint(
     if canonical_store_url(str(doc.get("source_url") or "")) != canonical_store_url(store_url):
         return {}, [], None, "checkpoint_store_url_mismatch"
     selection = harvest.get("selection") or {}
-    previous_uses_poisson = selection.get("incremental_mean_per_section") is not None
-    current_uses_poisson = incremental_mean_per_section is not None
+    previous_uses_poisson = (
+        selection.get("incremental_mean_per_section") is not None
+        or selection.get("incremental_target_fraction") is not None
+    )
+    current_uses_poisson = incremental_mean_per_section is not None or incremental_target_fraction is not None
     # A Poisson mean is deliberately jittered per job.  The active item IDs
     # are already committed in the checkpoint, so a new mean should govern
     # only the *next* batch, not discard the unfinished one.  Switching
@@ -1737,10 +1741,26 @@ def sample_items_by_section(
 
 def sample_items_by_section_poisson(
     items: list[dict[str, Any]], mean_per_section: float, sample_seed: int | None, *,
+    max_per_section: int | None = None,
     excluded_item_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Capped Poisson sampling; overlapping memberships produce one fetch."""
-    return _sample_section_items(items, sample_seed, excluded_item_ids, mean=mean_per_section)
+    return _sample_section_items(
+        items, sample_seed, excluded_item_ids,
+        mean=mean_per_section, max_per_section=max_per_section,
+    )
+
+
+def sample_items_by_section_fraction(
+    items: list[dict[str, Any]], target_fraction: float, sample_seed: int | None, *,
+    max_per_section: int | None = None,
+    excluded_item_ids: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Proportional per-section Poisson sampling; optional cap for large sections."""
+    return _sample_section_items(
+        items, sample_seed, excluded_item_ids,
+        fraction=target_fraction, max_per_section=max_per_section,
+    )
 
 
 def complete_near_finished_current_menu_batch(
@@ -1920,9 +1940,15 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
     active_batch_seed: int | None = None
     status_items = all_items
 
+    incremental_target_fraction = getattr(args, "incremental_target_fraction", None)
+    incremental_max_per_section = getattr(args, "incremental_max_per_section", None)
+    incremental_overlap_rate = getattr(args, "incremental_overlap_rate", 0.0) or 0.0
+    revisit_id_set: set[str] = set()
+
     incremental_requested = (
         bool(args.incremental_per_section)
         or args.incremental_mean_per_section is not None
+        or incremental_target_fraction is not None
     )
     if incremental_requested and not args.items_file and discovery.get('status') != 'complete':
         sys.exit('Incremental discovery is incomplete; the committed detail queue was left unchanged.')
@@ -1936,6 +1962,7 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
                 all_items=all_items,
                 incremental_per_section=args.incremental_per_section,
                 incremental_mean_per_section=args.incremental_mean_per_section,
+                incremental_target_fraction=incremental_target_fraction,
             )
         if checkpoint_reason:
             if checkpoint_reason == "checkpoint_incremental_selection_changed":
@@ -1958,9 +1985,15 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
         def sample_new_batch():
             nonlocal active_batch_seed, section_count, normal_remaining_count
             active_batch_seed = secrets.randbits(63)
-            if args.incremental_mean_per_section is not None:
+            if incremental_target_fraction is not None:
+                sampled, section_count = sample_items_by_section_fraction(
+                    all_items, incremental_target_fraction, active_batch_seed,
+                    max_per_section=incremental_max_per_section,
+                    excluded_item_ids=succeeded_ids)
+            elif args.incremental_mean_per_section is not None:
                 sampled, section_count = sample_items_by_section_poisson(
                     all_items, args.incremental_mean_per_section, active_batch_seed,
+                    max_per_section=incremental_max_per_section,
                     excluded_item_ids=succeeded_ids)
             else:
                 sampled, section_count = sample_items_by_section(
@@ -1978,14 +2011,36 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
         # active list. Historical receipts remain in results_by_id, untouched.
         active_batch_ids = [key for key in plan['selected_keys'] if key not in plan['deferred_keys']]
         batch_items = [items_by_id[key] for key in plan['pending_keys']]
+        revisit_items: list[dict[str, Any]] = []
+        if not plan['resumed'] and incremental_overlap_rate > 0 and batch_items and succeeded_ids:
+            sec_groups: dict[str, list[str]] = {}
+            for it in all_items:
+                if it.get('item_id') is None:
+                    continue
+                k = str(it['item_id'])
+                for sec in item_section_memberships(it):
+                    sec_groups.setdefault(sec, []).append(k)
+            revisit_keys = sample_overlap_keys(
+                sec_groups, succeeded_ids, len(batch_items),
+                overlap_rate=incremental_overlap_rate,
+                rng=random.Random((active_batch_seed or 0) ^ 0x5A5A5A),
+            )
+            revisit_id_set = set(revisit_keys)
+            revisit_items = [items_by_id[k] for k in revisit_keys if k in items_by_id]
         if plan['resumed']:
             print(f"Resuming incremental batch: {len(batch_items)} pending items (seed={active_batch_seed})")
         elif normal_remaining_count is not None:
             print(f"Near-completion override: normal batch would leave {normal_remaining_count} "
                   f"current-menu item(s); fetching all {len(batch_items)} remaining current-menu items "
                   f"(seed={active_batch_seed})")
+        elif incremental_target_fraction is not None:
+            cap_note = f"; max={incremental_max_per_section}/section" if incremental_max_per_section else ""
+            ov_note = f" + {len(revisit_items)} overlap revisits" if revisit_items else ""
+            print(f"New fractional incremental batch: {len(batch_items)} unique items{ov_note} from {section_count} sections "
+                  f"(fraction={incremental_target_fraction:.3g}{cap_note}; seed={active_batch_seed})")
         elif args.incremental_mean_per_section is not None:
-            print(f"New Poisson incremental batch: {len(batch_items)} unique items from {section_count} sections "
+            ov_note = f" + {len(revisit_items)} overlap revisits" if revisit_items else ""
+            print(f"New Poisson incremental batch: {len(batch_items)} unique items{ov_note} from {section_count} sections "
                   f"(mean={args.incremental_mean_per_section} per section; zero allowed; seed={active_batch_seed})")
         else:
             print(f"New incremental batch: {len(batch_items)} unique items from {section_count} sections "
@@ -1997,12 +2052,15 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
             "sample_seed": None,
             "incremental_per_section": args.incremental_per_section,
             "incremental_mean_per_section": args.incremental_mean_per_section,
+            "incremental_target_fraction": incremental_target_fraction,
+            "incremental_max_per_section": incremental_max_per_section,
+            "incremental_overlap_rate": incremental_overlap_rate or None,
             "active_batch_seed": active_batch_seed,
             "active_batch_item_ids": active_batch_ids,
             "item_limit": None,
             "selected_item_count": len(all_items),
         }
-        fetch_order = batch_items
+        fetch_order = batch_items + revisit_items
     else:
         if args.sample_per_section:
             items, section_count = sample_items_by_section(
@@ -2073,6 +2131,9 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
                 'camofox_evaluate_error', 'camofox_evaluate_invalid_result'}}
 
         def checkpoint_attempt(capture, attempts):
+            if not capture['ok'] and str(item.get('item_id')) in revisit_id_set:
+                # Never overwrite a previously saved valid receipt when a realism revisit fails.
+                return
             entry = {**item, 'item_page': capture.get('item_page') if capture['ok'] else None,
                      'item_page_capture': attempts[-1], 'item_page_capture_attempts': attempts}
             if not capture['ok']:
@@ -2184,6 +2245,12 @@ def main() -> None:
                            help="full-menu mode: capture a new N +/- 3 per-section batch, preserving prior batches (0 = off)")
     p_harvest.add_argument("--incremental-mean-per-section", type=float, default=None,
                            help="full-menu mode: Poisson-sample each section with this fractional-capable mean (zero item draws allowed)")
+    p_harvest.add_argument("--incremental-target-fraction", type=float, default=None,
+                           help="full-menu mode: Poisson-sample this fraction in (0, 1] of each section's items per run")
+    p_harvest.add_argument("--incremental-max-per-section", type=int, default=None,
+                           help="optional cap on items sampled per section in incremental modes")
+    p_harvest.add_argument("--incremental-overlap-rate", type=float, default=0.0,
+                           help="optional fraction in [0, 1] of batch size to revisit from already-captured items on run 2+")
     p_harvest.add_argument("--sample-seed", type=int, default=20260813,
                            help="deterministic random seed used with --sample-per-section")
     p_harvest.add_argument("--resume", action="store_true", default=True,
@@ -2207,15 +2274,22 @@ def main() -> None:
             bool(args.sample_per_section),
             bool(args.incremental_per_section),
             args.incremental_mean_per_section is not None,
+            args.incremental_target_fraction is not None,
         ))
         if per_section_modes > 1:
-            parser.error("--sample-per-section, --incremental-per-section, and --incremental-mean-per-section cannot be combined")
-        if (args.incremental_per_section or args.incremental_mean_per_section is not None) and args.limit:
+            parser.error("--sample-per-section, --incremental-per-section, --incremental-mean-per-section, and --incremental-target-fraction cannot be combined")
+        if (args.incremental_per_section or args.incremental_mean_per_section is not None or args.incremental_target_fraction is not None) and args.limit:
             parser.error("incremental per-section modes cannot be combined with --limit")
         if args.sample_per_section < 0 or args.incremental_per_section < 0:
             parser.error("per-section counts must be positive or zero")
         if args.incremental_mean_per_section is not None and (not math.isfinite(args.incremental_mean_per_section) or args.incremental_mean_per_section <= 0):
             parser.error("--incremental-mean-per-section must be positive and finite")
+        if args.incremental_target_fraction is not None and (not math.isfinite(args.incremental_target_fraction) or not (0 < args.incremental_target_fraction <= 1.0)):
+            parser.error("--incremental-target-fraction must be in (0, 1]")
+        if args.incremental_max_per_section is not None and args.incremental_max_per_section < 1:
+            parser.error("--incremental-max-per-section must be a positive integer")
+        if not math.isfinite(args.incremental_overlap_rate) or not (0.0 <= args.incremental_overlap_rate <= 1.0):
+            parser.error("--incremental-overlap-rate must be in [0, 1]")
     try:
         client = CamoufoxRestClient(args.server, args.user)
     except ValueError as exc:

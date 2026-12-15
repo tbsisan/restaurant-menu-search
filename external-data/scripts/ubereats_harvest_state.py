@@ -14,7 +14,7 @@ from menu_capture_storage import (
     validate_object, CheckpointError,
 )
 from menu_options_storage import expand_ubereats_menu
-from menu_detail_queue import plan_batch, sample_categories, capture_progress, resume_batch
+from menu_detail_queue import plan_batch, sample_categories, sample_overlap_keys, capture_progress, resume_batch
 from ubereats_observation_history import read_discovery
 
 VERSION=1
@@ -135,16 +135,19 @@ def seed_from_menu(state,path,context,sections):
     except (OSError,ValueError,KeyError,TypeError):return
 
 
-def select_batch(state,visible,valid_keys,mean,rng=None):
+def select_batch(state,visible,valid_keys,mean,rng=None,*,target_fraction=None,max_per_section=None,overlap_rate=0.0):
     """Adapt the shared key planner to Uber Eats' versioned item receipts."""
     rng=rng if rng is not None else random.Random()
     valid_keys=set(valid_keys)
     active=state.get('active_batch')
     groups=defaultdict(list)
     for key,item in visible.items():
-        if key not in valid_keys:groups[(item['section_uuid'],item['subsection_uuid'])].append(key)
+        groups[(item['section_uuid'],item['subsection_uuid'])].append(key)
     def sample():
-        selected,_=sample_categories(groups,valid_keys,mean=mean,rng=rng)
+        if target_fraction is not None:
+            selected,_=sample_categories(groups,valid_keys,fraction=target_fraction,max_per_section=max_per_section,rng=rng)
+        else:
+            selected,_=sample_categories(groups,valid_keys,mean=mean,max_per_section=max_per_section,rng=rng)
         rng.shuffle(selected)
         return selected
     plan=plan_batch(visible,valid_keys,sample,
@@ -152,11 +155,22 @@ def select_batch(state,visible,valid_keys,mean,rng=None):
                     deferred_keys=active.get('deferred_keys',()) if active else ())
     if active is not None:
         active['deferred_keys']=plan['previous_deferred_keys']
-        if plan['resumed']:return active
+        if plan['resumed']:
+            active.pop('revisit_keys', None)
+            return active
         active['finished_at']=active.get('finished_at') or now()
         state['history']=(state.get('history',[])+[copy.deepcopy(active)])[-100:]
+    revisit_keys=[]
+    if overlap_rate and overlap_rate>0 and plan['pending_keys'] and valid_keys:
+        named_groups=defaultdict(list)
+        for key,item in visible.items():
+            named_groups[item.get('section_name') or item.get('section_uuid') or 'unknown'].append(key)
+        revisit_keys=sample_overlap_keys(named_groups,valid_keys,len(plan['pending_keys']),overlap_rate=overlap_rate,rng=rng)
     active={'batch_id':uuid.uuid4().hex,'created_at':now(),'mean_per_section':mean,
             'selected_keys':plan['selected_keys'],'deferred_keys':[]}
+    if target_fraction is not None:active['target_fraction']=target_fraction
+    if max_per_section is not None:active['max_per_section']=max_per_section
+    if revisit_keys:active['revisit_keys']=revisit_keys
     state['active_batch']=active
     return active
 

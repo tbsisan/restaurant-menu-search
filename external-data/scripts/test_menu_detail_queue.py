@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from menu_detail_queue import capture_progress, resume_batch, plan_batch, sample_categories, poisson_count
+from menu_detail_queue import capture_progress, resume_batch, plan_batch, sample_categories, sample_overlap_keys, poisson_count
 
 
 def test_resumption_keeps_order_excludes_successes_and_defers_absent_items():
@@ -132,3 +132,51 @@ def test_invalid_cap_cannot_start_an_unbounded_draw(cap):
     rng=Mock()
     with pytest.raises(ValueError):poisson_count(rng,1.5,cap)
     assert not rng.mock_calls
+
+
+def test_fractional_sampling_scales_with_section_size_and_respects_max_per_section():
+    groups = {
+        'Small': [f's{i}' for i in range(4)],
+        'Huge': [f'h{i}' for i in range(60)],
+    }
+    rng = random.Random(42)
+    huge_counts = []
+    for _ in range(50):
+        chosen, sections = sample_categories(groups, fraction=0.25, max_per_section=8, rng=rng)
+        assert sections == 2
+        huge_drawn = sum(1 for k in chosen if k.startswith('h'))
+        assert huge_drawn <= 8
+        huge_counts.append(huge_drawn)
+    # Uncapped mean for 60 * 0.25 = 15, so cap=8 should bind frequently while averaging near 8.
+    assert max(huge_counts) == 8
+    assert sum(huge_counts) / len(huge_counts) > 6.5
+
+    # Invalid fraction / max_per_section fail before touching rng
+    mock_rng = Mock()
+    for bad in ({'fraction': 0}, {'fraction': 1.2}, {'fraction': True}, {'mean': 1, 'fraction': 0.25}, {'fraction': 0.25, 'max_per_section': 0}):
+        with pytest.raises(ValueError):
+            sample_categories(groups, rng=mock_rng, **bad)
+    assert not mock_rng.mock_calls
+
+
+def test_sample_overlap_keys_biases_toward_popular_sections_and_skips_empty_states():
+    groups = {
+        'Most Ordered': ['p1', 'p2', 'p3'],
+        'Entrees': [f'e{i}' for i in range(20)],
+    }
+    done = set(groups['Most Ordered']) | set(groups['Entrees'])
+    assert sample_overlap_keys(groups, done, 10, overlap_rate=0.0) == []
+    assert sample_overlap_keys(groups, done, 0, overlap_rate=0.2) == []
+    assert sample_overlap_keys(groups, set(), 10, overlap_rate=0.2) == []
+
+    rng = random.Random(99)
+    pop_hits = 0
+    ent_hits = 0
+    for _ in range(300):
+        revisits = sample_overlap_keys(groups, done, batch_size=12, overlap_rate=0.2, rng=rng)
+        assert set(revisits) <= done
+        assert len(revisits) == len(set(revisits))
+        pop_hits += sum(1 for k in revisits if k.startswith('p'))
+        ent_hits += sum(1 for k in revisits if k.startswith('e'))
+    # Popular items (3/23 = 13% of pool) should be revisited at >1.8x their unweighted share.
+    assert (pop_hits / 3) > 1.8 * (ent_hits / 20)

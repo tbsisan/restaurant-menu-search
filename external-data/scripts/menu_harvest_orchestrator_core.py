@@ -106,6 +106,61 @@ def profile_ids(profile_map_path: Path, explicit: list[str] | None, *, prefix: s
     return [str(value) for value in result]
 
 
+def _pool_route_kinds(pool_path: Path | None) -> dict[str, str]:
+    """Map route_id -> proxy kind ('static', 'datacenter', 'rotating_residential', ...)."""
+    if pool_path is None or not Path(pool_path).is_file():
+        return {}
+    try:
+        pool = json.loads(Path(pool_path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    providers = pool.get("providers")
+    if not isinstance(providers, dict):
+        return {}
+    kinds: dict[str, str] = {}
+    for provider in providers.values():
+        if not isinstance(provider, dict):
+            continue
+        kind = str(provider.get("kind") or "").casefold()
+        for endpoint in provider.get("endpoints") or []:
+            if isinstance(endpoint, dict) and endpoint.get("id"):
+                kinds[str(endpoint["id"])] = kind
+    return kinds
+
+
+def datacenter_profile_ids(
+    profile_map_path: Path,
+    explicit: list[str] | None,
+    *,
+    pool_path: Path | None = None,
+) -> list[str]:
+    """Select all non-residential mapped profiles without requiring a ``doordash-warmup-`` prefix.
+
+    Still excludes any residential route (checked via ``pool_path`` provider kind and
+    ``route_id`` naming) so datacenter-by-default scraping never touches residential proxies
+    unless explicitly requested via ``--profile-id``.
+    """
+    if explicit:
+        return explicit
+    document = json.loads(profile_map_path.read_text(encoding="utf-8"))
+    profiles = document.get("profiles")
+    if not isinstance(profiles, list):
+        raise ValueError(f"profile map {profile_map_path} has no profiles list")
+    route_kinds = _pool_route_kinds(pool_path)
+    result: list[str] = []
+    for entry in profiles:
+        if not isinstance(entry, dict) or not entry.get("profile_id"):
+            continue
+        route_id = str(entry.get("route_id") or "")
+        kind = route_kinds.get(route_id, "")
+        if "residential" in kind or "residential" in route_id.casefold():
+            continue
+        result.append(str(entry["profile_id"]))
+    if not result:
+        raise ValueError("no datacenter/static profiles found in the profile map")
+    return result
+
+
 def profile_tabs(profile_id: str, *, server: str = DEFAULT_CAMOUFOX_REST_SERVER) -> list[dict[str, Any]]:
     if not is_official_backend(server):
         raise RuntimeError(f'Camoufox REST official backend unavailable at {server}')
@@ -252,6 +307,41 @@ def recently_used_target_keys(state: dict[str, Any], cooldown: dt.timedelta) -> 
     }
 
 
+def active_provider_counts(state: dict[str, Any]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for job in state["jobs"].values():
+        provider = job.get("provider")
+        if not provider:
+            tk = job_target_key(job)
+            provider = tk.split(":", 1)[0] if ":" in tk else ""
+        if provider:
+            counts[str(provider)] = counts.get(str(provider), 0) + 1
+    return counts
+
+
+def provider_last_started(state: dict[str, Any]) -> dict[str, dt.datetime]:
+    latest: dict[str, dt.datetime] = {}
+    for job in list(state.get("history", [])) + list(state["jobs"].values()):
+        provider = job.get("provider")
+        if not provider:
+            tk = job_target_key(job)
+            provider = tk.split(":", 1)[0] if ":" in tk else ""
+        started = parse_iso(job.get("started_at"))
+        if provider and started is not None:
+            prev = latest.get(str(provider))
+            if prev is None or started > prev:
+                latest[str(provider)] = started
+    return latest
+
+
+def _target_provider_name(target: Any) -> str:
+    prov = getattr(target, "provider", None)
+    if prov is not None and getattr(prov, "name", None):
+        return str(prov.name)
+    key = str(getattr(target, "key", ""))
+    return key.split(":", 1)[0] if ":" in key else ""
+
+
 def choose_work(
     targets: list[Any],
     modes: tuple[str, ...] | Callable[[Any], tuple[str, ...]],
@@ -259,19 +349,57 @@ def choose_work(
     cooldown: dt.timedelta,
     rng: random.Random,
     completed: set[tuple[str, str]] | None = None,
+    *,
+    max_per_provider: int | None = None,
+    provider_cooldown: dt.timedelta | None = None,
+    balance_providers: bool = False,
+    eligible_profiles: Callable[[str], list[str]] | None = None,
+    now: dt.datetime | None = None,
 ) -> tuple[Any, str] | None:
-    """Choose an eligible target/mode pair without platform-specific fields."""
+    """Choose an eligible target/mode pair without platform-specific fields.
+
+    Supports optional per-provider concurrency caps (``max_per_provider``),
+    per-provider launch spacing (``provider_cooldown``), provider-balanced
+    selection (``balance_providers``), and per-target profile eligibility checks
+    (``eligible_profiles``) so targets without an eligible idle profile do not
+    block other runnable targets.
+    """
     busy = active_target_keys(state)
     recent = recently_used_target_keys(state, cooldown)
     completed = completed or set()
     blocked = set(state.get("blocked_work", {}))
-    choices = [
-        (target, mode) for target in targets for mode in (modes(target) if callable(modes) else modes)
-        if target.key not in busy and target.key not in recent
-        and (target.key, mode) not in completed
-        and work_key(target.key, mode) not in blocked
-    ]
-    return rng.choice(choices) if choices else None
+    prov_counts = active_provider_counts(state)
+    prov_latest = provider_last_started(state) if (provider_cooldown and provider_cooldown.total_seconds() > 0) else {}
+    current_time = now or utcnow()
+
+    choices = []
+    for target in targets:
+        if target.key in busy or target.key in recent:
+            continue
+        pname = _target_provider_name(target)
+        if max_per_provider is not None and pname and prov_counts.get(pname, 0) >= max_per_provider:
+            continue
+        if provider_cooldown and provider_cooldown.total_seconds() > 0 and pname:
+            last = prov_latest.get(pname)
+            if last is not None and (current_time - last) < provider_cooldown:
+                continue
+        if eligible_profiles is not None and not eligible_profiles(target.key):
+            continue
+        for mode in (modes(target) if callable(modes) else modes):
+            if (target.key, mode) not in completed and work_key(target.key, mode) not in blocked:
+                choices.append((target, mode))
+
+    if not choices:
+        return None
+    if balance_providers:
+        by_provider: dict[str, list[tuple[Any, str]]] = {}
+        for item in choices:
+            by_provider.setdefault(_target_provider_name(item[0]), []).append(item)
+        min_active = min(prov_counts.get(p, 0) for p in by_provider)
+        least_busy = [p for p in by_provider if prov_counts.get(p, 0) == min_active]
+        chosen_provider = rng.choice(least_busy)
+        return rng.choice(by_provider[chosen_provider])
+    return rng.choice(choices)
 
 
 def exponential_interval_seconds(mean_duration: float, average_concurrency: float, rng: random.Random) -> float:
@@ -317,12 +445,69 @@ def rotating_profile_candidates(idle_profiles, target_key, state, profile_routes
             if profile_routes.get(profile) and profile_routes[profile] not in blocked_routes]
 
 
+def eligible_profile_candidates(
+    idle_profiles: list[str],
+    target_key: str,
+    state: dict[str, Any],
+    profile_routes: dict[str, str],
+    *,
+    rotate: bool = False,
+    profile_cooldown: dt.timedelta | None = None,
+    now: dt.datetime | None = None,
+) -> list[str]:
+    """Filter idle profiles by route rotation and per-(restaurant, profile/route) cooldown."""
+    candidates = rotating_profile_candidates(idle_profiles, target_key, state, profile_routes) if rotate else list(idle_profiles)
+    if not candidates or profile_cooldown is None or profile_cooldown.total_seconds() <= 0:
+        return candidates
+    cutoff = (now or utcnow()) - profile_cooldown
+    blocked_profiles: set[str] = set()
+    blocked_routes: set[str] = set()
+    for job in list(state.get("history", [])) + list(state.get("jobs", {}).values()):
+        if job_target_key(job) != target_key:
+            continue
+        started = parse_iso(job.get("started_at"))
+        if started is None or started < cutoff:
+            continue
+        pid = job.get("profile_id")
+        if pid:
+            blocked_profiles.add(str(pid))
+        route = job.get("proxy_route_id") or profile_routes.get(str(pid or ""))
+        if route:
+            blocked_routes.add(str(route))
+    return [
+        p for p in candidates
+        if p not in blocked_profiles and (not profile_routes.get(p) or profile_routes[p] not in blocked_routes)
+    ]
+
+
 def dispatch_due_at(state, now, continuous):
     return now if continuous else (parse_iso(state.get("next_dispatch_at")) or now)
 
 
 def jittered_mean_per_section(mean, jitter, rng):
     return mean if jitter == 0 else mean * rng.uniform(1 - jitter, 1 + jitter)
+
+
+def sampling_cli_flags(
+    state: dict[str, Any] | None,
+    args: Any,
+    mean_per_section: float | None = None,
+) -> list[str]:
+    """Build worker CLI flags for mean-per-section vs target-fraction, max-per-section, and overlap."""
+    ctx = (state or {}).get("_launch_sampling") if isinstance(state, dict) else None
+    target_fraction = (ctx or {}).get("target_fraction", getattr(args, "target_fraction", None))
+    max_per_section = (ctx or {}).get("max_per_section", getattr(args, "max_per_section", None))
+    overlap_rate = (ctx or {}).get("overlap_rate", getattr(args, "overlap_rate", 0.0) or 0.0)
+    flags: list[str] = []
+    if target_fraction is not None:
+        flags += ["--target-fraction", str(target_fraction)]
+    elif mean_per_section is not None:
+        flags += ["--mean-per-section", str(mean_per_section)]
+    if max_per_section is not None:
+        flags += ["--max-per-section", str(max_per_section)]
+    if overlap_rate and overlap_rate > 0:
+        flags += ["--overlap-rate", str(overlap_rate)]
+    return flags
 
 
 @dataclass
@@ -373,9 +558,20 @@ def scheduler_lock(path, enabled):
 
 
 def validate_dispatch_args(args):
+    target_fraction = getattr(args, 'target_fraction', None)
+    max_per_section = getattr(args, 'max_per_section', None)
+    overlap_rate = getattr(args, 'overlap_rate', 0.0)
+    max_per_provider = getattr(args, 'max_per_provider_concurrency', None)
+    provider_cooldown_s = getattr(args, 'provider_cooldown_seconds', 0.0)
+    profile_cooldown_h = getattr(args, 'same_restaurant_profile_cooldown_hours', None)
     if not args.status:
-        if args.mean_per_section is None or not math.isfinite(args.mean_per_section) or args.mean_per_section <= 0:
-            raise SystemExit("--mean-per-section must be greater than zero")
+        if args.mean_per_section is not None and target_fraction is not None:
+            raise SystemExit("choose either --mean-per-section or --target-fraction, not both")
+        if target_fraction is not None:
+            if not math.isfinite(target_fraction) or not (0 < target_fraction <= 1.0):
+                raise SystemExit("--target-fraction must be in (0, 1]")
+        elif args.mean_per_section is None or not math.isfinite(args.mean_per_section) or args.mean_per_section <= 0:
+            raise SystemExit("--mean-per-section must be greater than zero (or pass --target-fraction)")
         if args.average_concurrency is None or not math.isfinite(args.average_concurrency) or args.average_concurrency <= 0:
             raise SystemExit("--average-concurrency must be greater than zero")
         minimum = getattr(args,'min_concurrency',None)
@@ -384,6 +580,16 @@ def validate_dispatch_args(args):
             raise SystemExit("--min-concurrency must be between zero and the average")
         if maximum is not None and maximum < math.ceil(args.average_concurrency):
             raise SystemExit("--max-concurrency must be at least the rounded-up average")
+    if max_per_section is not None and (type(max_per_section) is not int or max_per_section < 1):
+        raise SystemExit("--max-per-section must be a positive integer")
+    if overlap_rate is not None and (not math.isfinite(overlap_rate) or not (0.0 <= overlap_rate <= 1.0)):
+        raise SystemExit("--overlap-rate must be in [0, 1]")
+    if max_per_provider is not None and (type(max_per_provider) is not int or max_per_provider < 1):
+        raise SystemExit("--max-per-provider-concurrency must be a positive integer")
+    if provider_cooldown_s is not None and (not math.isfinite(provider_cooldown_s) or provider_cooldown_s < 0):
+        raise SystemExit("--provider-cooldown-seconds cannot be negative")
+    if profile_cooldown_h is not None and (not math.isfinite(profile_cooldown_h) or profile_cooldown_h < 0):
+        raise SystemExit("--same-restaurant-profile-cooldown-hours cannot be negative")
     if not math.isfinite(args.poll_seconds) or args.poll_seconds <= 0 or not math.isfinite(args.same_restaurant_cooldown_hours) or args.same_restaurant_cooldown_hours < 0 or args.max_unproductive_attempts < 1:
         raise SystemExit("--poll-seconds must be positive and the cooldown cannot be negative")
     if not 0 <= args.mean_per_section_jitter < 1:
@@ -407,7 +613,7 @@ def run_dispatch(args, providers, *, namespaced=False, profile_busy=None):
     if len(providers) > 1 and not namespaced:
         raise ValueError('multiple providers require provider-qualified target keys')
     if args.run and not args.status:
-        profiles = profile_ids(args.profile_map, args.profile_id, prefix='doordash-warmup-')
+        profiles = datacenter_profile_ids(args.profile_map, args.profile_id, pool_path=getattr(args, 'pool', None))
         validate_dispatch_routes(args, profiles)
     if args.run and not args.status and profile_busy is None and not is_official_backend(DEFAULT_CAMOUFOX_REST_SERVER):
         raise RuntimeError('Camoufox REST with backend official-camoufox is required at http://localhost:9377; start camoufox-rest --headful or camoufox-rest')
@@ -456,7 +662,7 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
         return f'{provider.name}:{raw_key}' if namespaced else raw_key
 
     targets = [DispatchTarget(t,p,key(p,t.key)) for p in providers for t in raw_targets[p.name]]
-    profiles = profile_ids(args.profile_map, args.profile_id, prefix='doordash-warmup-')
+    profiles = datacenter_profile_ids(args.profile_map, args.profile_id, pool_path=getattr(args, 'pool', None))
     routes = {}
     if args.profile_map.exists():
         routes = {p['profile_id']:p['route_id'] for p in json.loads(args.profile_map.read_text())['profiles'] if p.get('profile_id') and p.get('route_id')}
@@ -466,6 +672,12 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
         raise ValueError('--rotate-proxies requires at least two distinct mapped proxy routes')
     rng = random.Random(args.random_seed)
     cooldown = dt.timedelta(hours=args.same_restaurant_cooldown_hours)
+    profile_cooldown_hours = getattr(args, 'same_restaurant_profile_cooldown_hours', None)
+    profile_cooldown = dt.timedelta(hours=profile_cooldown_hours) if profile_cooldown_hours is not None and profile_cooldown_hours > 0 else None
+    max_per_provider = getattr(args, 'max_per_provider_concurrency', None)
+    provider_cooldown_s = getattr(args, 'provider_cooldown_seconds', 0.0) or 0.0
+    provider_cooldown = dt.timedelta(seconds=provider_cooldown_s) if provider_cooldown_s > 0 else None
+    balance_providers = bool(getattr(args, 'balance_providers', False))
     cap = getattr(args,'max_concurrency',None) or math.ceil(args.average_concurrency)
     floor = getattr(args,'min_concurrency',None) or 0
     requested = {(t.key,mode) for t in targets for mode in t.provider.modes}
@@ -516,21 +728,77 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
         if recent:
             selection_state = {**state,'history':list(state['history']) + [{'target_key':k,'started_at':iso()} for k in recent]}
         deferred = {(delay['target_key'], delay['mode']) for delay in cooldowns.values()}
-        selected = choose_work(targets,lambda t:t.provider.modes,selection_state,cooldown,rng,completed | deferred) if can_start else None
-        print(f"active={active}/{cap} target={args.average_concurrency:g}; idle_profiles={len(idle)}; held_tabs={len(external_busy)}; paused_profiles={len(state['paused_profiles'])}; duration_ema={state['duration_ema_seconds']:.0f}s")
+        profile_filter = (
+            (lambda tk: eligible_profile_candidates(
+                idle, tk, state, routes, rotate=rotate, profile_cooldown=profile_cooldown, now=now,
+            ))
+            if (rotate or profile_cooldown is not None)
+            else None
+        )
+        selected = (
+            choose_work(
+                targets,
+                lambda t: t.provider.modes,
+                selection_state,
+                cooldown,
+                rng,
+                completed | deferred,
+                max_per_provider=max_per_provider,
+                provider_cooldown=provider_cooldown,
+                balance_providers=balance_providers,
+                eligible_profiles=profile_filter,
+                now=now,
+            )
+            if can_start
+            else None
+        )
+        prov_summary = ' '.join(f'{p}={c}' for p, c in sorted(active_provider_counts(state).items()))
+        prov_part = f' [{prov_summary}]' if prov_summary else ''
+        print(f"active={active}/{cap}{prov_part} target={args.average_concurrency:g}; idle_profiles={len(idle)}; held_tabs={len(external_busy)}; paused_profiles={len(state['paused_profiles'])}; duration_ema={state['duration_ema_seconds']:.0f}s")
         if selected:
             target, mode = selected
-            candidates = rotating_profile_candidates(idle,target.key,state,routes) if rotate else idle
+            candidates = eligible_profile_candidates(
+                idle, target.key, state, routes, rotate=rotate, profile_cooldown=profile_cooldown, now=now,
+            )
             if not candidates:
                 print('waiting for an available proxy route different from the preceding batch')
             else:
                 profile = rng.choice(candidates)
-                mean = jittered_mean_per_section(args.mean_per_section,args.mean_per_section_jitter,rng)
-                output = target.provider.output_path(target.source,mode)
-                print(f'next: {target.provider.name} {target.name} ({target.city}), {mode}, profile={profile}, mean_per_section={mean:.3g}, output={output}')
+                target_fraction_cfg = getattr(args, 'target_fraction', None)
+                if target_fraction_cfg is not None:
+                    eff_fraction = min(1.0, jittered_mean_per_section(target_fraction_cfg, args.mean_per_section_jitter, rng))
+                    # Fallback positive mean for opt-in adapters that do not yet accept --target-fraction;
+                    # adapters using sampling_cli_flags() still receive the exact eff_fraction.
+                    mean = round(max(1.0, eff_fraction * 10.0), 3)
+                    sampling_desc = f'target_fraction={eff_fraction:.3g}'
+                else:
+                    eff_fraction = None
+                    mean = jittered_mean_per_section(args.mean_per_section, args.mean_per_section_jitter, rng)
+                    sampling_desc = f'mean_per_section={mean:.3g}'
+                if getattr(args, 'max_per_section', None) is not None:
+                    sampling_desc += f', max_per_section={args.max_per_section}'
+                if (getattr(args, 'overlap_rate', 0.0) or 0.0) > 0:
+                    sampling_desc += f', overlap_rate={args.overlap_rate:g}'
+                output = target.provider.output_path(target.source, mode)
+                print(f'next: {target.provider.name} {target.name} ({target.city}), {mode}, profile={profile}, {sampling_desc}, output={output}')
                 if args.run:
-                    job = target.provider.launch(profile,target.source,mode,mean,state)
-                    job.update(provider=target.provider.name,target_key=target.key,target_name=target.name,proxy_route_id=routes.get(profile))
+                    state['_launch_sampling'] = {
+                        'target_fraction': eff_fraction,
+                        'max_per_section': getattr(args, 'max_per_section', None),
+                        'overlap_rate': getattr(args, 'overlap_rate', 0.0) or 0.0,
+                    }
+                    try:
+                        job = target.provider.launch(profile, target.source, mode, mean, state)
+                    finally:
+                        state.pop('_launch_sampling', None)
+                    job.update(provider=target.provider.name, target_key=target.key, target_name=target.name, proxy_route_id=routes.get(profile))
+                    if eff_fraction is not None:
+                        job['target_fraction'] = eff_fraction
+                        job['configured_target_fraction'] = target_fraction_cfg
+                    if getattr(args, 'max_per_section', None) is not None:
+                        job['max_per_section'] = args.max_per_section
+                    if (getattr(args, 'overlap_rate', 0.0) or 0.0) > 0:
+                        job['overlap_rate'] = args.overlap_rate
                     print(f"launched {job['job_id']} (pid {job['pid']})")
                 interval = 0 if continuous else exponential_interval_seconds(float(state['duration_ema_seconds']),args.average_concurrency,rng)
                 state['next_dispatch_at'] = iso(now + dt.timedelta(seconds=interval))

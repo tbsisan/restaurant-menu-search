@@ -38,3 +38,101 @@ def test_reap_jobs_accepts_provider_neutral_job_labels(tmp_path: Path) -> None:
     messages = core.reap_jobs(state, ema_alpha=0.25, max_unproductive_attempts=1)
     assert messages == ["reaped Toast Place (pickup): interrupted_or_failed"]
     assert "toast-location-123|pickup" in state["blocked_work"]
+
+
+def test_datacenter_profile_ids_accepts_any_static_name_and_excludes_residential(tmp_path: Path) -> None:
+    pool = tmp_path / "pool.json"
+    pool.write_text(json.dumps({
+        "providers": {
+            "static_dc": {"kind": "static", "endpoints": [{"id": "dc-01"}, {"id": "dc-02"}]},
+            "res": {"kind": "rotating_residential", "endpoints": [{"id": "res-detroit"}]},
+        }
+    }))
+    pmap = tmp_path / "profiles.json"
+    pmap.write_text(json.dumps({
+        "profiles": [
+            {"profile_id": "doordash-warmup-a", "route_id": "dc-01"},
+            {"profile_id": "harvest-custom-b", "route_id": "dc-02"},
+            {"profile_id": "detroit-home-c", "route_id": "res-detroit"},
+            {"profile_id": "other-res-d", "route_id": "webshare-residential-mi"},
+        ]
+    }))
+    assert core.datacenter_profile_ids(pmap, None, pool_path=pool) == ["doordash-warmup-a", "harvest-custom-b"]
+    assert core.datacenter_profile_ids(pmap, ["detroit-home-c"], pool_path=pool) == ["detroit-home-c"]
+
+
+def test_choose_work_enforces_max_per_provider_and_balances_providers() -> None:
+    dd_targets = [Target(f"doordash:dd-{i}") for i in range(20)]
+    cl_targets = [Target("clover:cl-1")]
+    all_targets = dd_targets + cl_targets
+    state = core.default_state()
+    state["jobs"] = {
+        "j1": {"provider": "doordash", "target_key": "doordash:dd-0", "started_at": core.iso()},
+    }
+    # With max_per_provider=1 and 1 active DoorDash job, DoorDash is skipped and Clover wins.
+    picked = core.choose_work(
+        all_targets, ("pickup",), state, timedelta(hours=1), __import__("random").Random(7),
+        max_per_provider=1,
+    )
+    assert picked is not None and picked[0].key == "clover:cl-1"
+
+    # With max_per_provider=2 and balance_providers=True, the 0-active provider (Clover) still wins ahead of 1-active DoorDash.
+    picked_bal = core.choose_work(
+        all_targets, ("pickup",), state, timedelta(hours=1), __import__("random").Random(7),
+        max_per_provider=2, balance_providers=True,
+    )
+    assert picked_bal is not None and picked_bal[0].key == "clover:cl-1"
+
+
+def test_split_restaurant_and_profile_cooldowns_allow_different_proxy_after_short_gap() -> None:
+    now = core.utcnow()
+    twenty_min_ago = core.iso(now - timedelta(minutes=20))
+    state = core.default_state()
+    state["history"] = [
+        {
+            "target_key": "doordash:store-1",
+            "profile_id": "prof-a",
+            "proxy_route_id": "dc-01",
+            "started_at": twenty_min_ago,
+        }
+    ]
+    routes = {"prof-a": "dc-01", "prof-b": "dc-02"}
+    # 15-minute restaurant cooldown has already expired after 20 minutes...
+    # ...while 24-hour (restaurant, profile/route) cooldown still blocks prof-a and allows prof-b!
+    cands = core.eligible_profile_candidates(
+        ["prof-a", "prof-b"],
+        "doordash:store-1",
+        state,
+        routes,
+        rotate=True,
+        profile_cooldown=timedelta(hours=24),
+        now=now,
+    )
+    assert cands == ["prof-b"]
+
+    target = Target("doordash:store-1")
+    picked = core.choose_work(
+        [target],
+        ("pickup",),
+        state,
+        timedelta(minutes=15),
+        __import__("random").Random(3),
+        eligible_profiles=lambda tk: core.eligible_profile_candidates(
+            ["prof-a", "prof-b"], tk, state, routes, rotate=True, profile_cooldown=timedelta(hours=24), now=now,
+        ),
+        now=now,
+    )
+    assert picked is not None and picked[0].key == "doordash:store-1"
+    # If ONLY prof-a is idle, it is still blocked by the 24h profile cooldown -> returns None!
+    blocked_same_prof = core.choose_work(
+        [target],
+        ("pickup",),
+        state,
+        timedelta(minutes=15),
+        __import__("random").Random(3),
+        eligible_profiles=lambda tk: core.eligible_profile_candidates(
+            ["prof-a"], tk, state, routes, rotate=True, profile_cooldown=timedelta(hours=24), now=now,
+        ),
+        now=now,
+    )
+    assert blocked_same_prof is None

@@ -724,13 +724,21 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
                 harvest, canonical_entries, previous, terminal_failure_ids,
                 per_section=args.incremental_per_section,
                 mean_per_section=args.incremental_mean_per_section,
+                target_fraction=getattr(args, 'incremental_target_fraction', None),
+                max_per_section=getattr(args, 'incremental_max_per_section', None),
+                overlap_rate=getattr(args, 'incremental_overlap_rate', 0.0) or 0.0,
             )
-            unique_entries = [live_by_item_id[key] for key in plan['pending_keys']]
+            revisit_ids = set(plan.get('revisit_keys') or ())
+            unique_entries = [live_by_item_id[key] for key in plan['pending_keys']] + [
+                live_by_item_id[key] for key in (plan.get('revisit_keys') or ()) if key in live_by_item_id
+            ]
             label = 'Resuming' if plan['resumed'] else 'New'
-            print(f"{label} detail batch: {len(unique_entries)} pending items "
+            ov_note = f" + {len(revisit_ids)} overlap revisits" if revisit_ids else ""
+            print(f"{label} detail batch: {len(plan['pending_keys'])} pending items{ov_note} "
                   f"(seed={harvest['selection'].get('active_batch_seed')}, "
                   f"{plan['deferred_items']} deferred)")
         else:
+            revisit_ids = set()
             harvest = {'discovery':discovery_proof,'control_stages':copy.deepcopy(journal['stages']),'run_id':run_id}
             unique_entries = canonical_entries
 
@@ -754,6 +762,9 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
                          options_captured=capture_options, harvest=harvest)
 
         def checkpoint_modal(item_id: str, modal: dict[str, Any]) -> None:
+            if item_id in revisit_ids and modal_outcome(modal) not in (MODAL_CAPTURED, MODAL_CONFIRMED_OPTIONLESS):
+                # Never overwrite a prior valid Toast receipt when an overlap revisit fails.
+                return
             apply_modal_outcome(entries_by_item_id, item_id, modal)
             if modal_outcome(modal) in (MODAL_CAPTURED, MODAL_CONFIRMED_OPTIONLESS):
                 successful_modal_by_item_id[item_id] = modal
@@ -896,6 +907,12 @@ def main() -> None:
                         help="capture a new N +/- 3 item batch per current menu section, preserving prior batches.")
     parser.add_argument("--incremental-mean-per-section", type=float, default=None,
                         help="Poisson-sample each current section using this fractional-capable mean; zero draws are valid.")
+    parser.add_argument("--incremental-target-fraction", type=float, default=None,
+                        help="Poisson-sample this fraction in (0, 1] of each section's items per run.")
+    parser.add_argument("--incremental-max-per-section", type=int, default=None,
+                        help="Optional per-section cap on items sampled in incremental mode.")
+    parser.add_argument("--incremental-overlap-rate", type=float, default=0.0,
+                        help="Optional fraction in [0, 1] of batch size to revisit from already-captured items on run 2+.")
     parser.add_argument("--no-options", action="store_true",
                         help="skip per-item option requests (or dialogs in DOM mode); capture only "
                              "card-level name/description/price. Faster without detail requests and "
@@ -912,13 +929,20 @@ def main() -> None:
     incremental_modes = sum((
         args.incremental_per_section is not None,
         args.incremental_mean_per_section is not None,
+        args.incremental_target_fraction is not None,
     ))
     if incremental_modes > 1:
-        parser.error("--incremental-per-section and --incremental-mean-per-section cannot be combined")
+        parser.error("--incremental-per-section, --incremental-mean-per-section, and --incremental-target-fraction cannot be combined")
     if args.incremental_per_section is not None and args.incremental_per_section <= 0:
         parser.error("--incremental-per-section must be positive")
     if args.incremental_mean_per_section is not None and (not math.isfinite(args.incremental_mean_per_section) or args.incremental_mean_per_section <= 0):
         parser.error("--incremental-mean-per-section must be positive and finite")
+    if args.incremental_target_fraction is not None and (not math.isfinite(args.incremental_target_fraction) or not (0 < args.incremental_target_fraction <= 1.0)):
+        parser.error("--incremental-target-fraction must be in (0, 1]")
+    if args.incremental_max_per_section is not None and args.incremental_max_per_section < 1:
+        parser.error("--incremental-max-per-section must be a positive integer")
+    if not math.isfinite(args.incremental_overlap_rate) or not (0.0 <= args.incremental_overlap_rate <= 1.0):
+        parser.error("--incremental-overlap-rate must be in [0, 1]")
     if incremental_modes and args.no_options:
         parser.error("incremental capture requires option-modal collection; remove --no-options")
     try:
