@@ -352,11 +352,29 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR)
     p.add_argument("--mean-per-section", type=float,
                    help="population mean for a worker's Poisson per-section selector")
+    p.add_argument("--target-fraction", type=float, default=None,
+                   help="proportional menu fraction per run in (0, 1]; jittered by --mean-per-section-jitter")
+    p.add_argument("--max-per-section", type=int, default=None,
+                   help="optional per-section item cap per browser run")
+    p.add_argument("--overlap-rate", type=float, default=0.0,
+                   help="fraction in [0, 1] of batch size to revisit from already-captured items on run 2+")
     p.add_argument("--mean-per-section-jitter", type=float, default=DEFAULT_MEAN_PER_SECTION_JITTER,
-                   help="bounded relative job-level mean jitter (default: 0.20 gives +/-20%%; 0 disables)")
+                   help="bounded relative job-level mean/fraction jitter (default: 0.20 gives +/-20%%; 0 disables)")
     p.add_argument("--average-concurrency", type=float,
                    help="target long-run simultaneous workers; fractional values are valid")
+    p.add_argument("--min-concurrency", type=int, default=None,
+                   help="immediately refill worker slots while active workers are below this floor")
+    p.add_argument("--max-concurrency", type=int, default=None,
+                   help="hard cap on simultaneous workers (default: ceil(average-concurrency))")
+    p.add_argument("--max-per-provider-concurrency", type=int, default=None,
+                   help="hard cap on simultaneous workers hitting the same provider")
+    p.add_argument("--provider-cooldown-seconds", type=float, default=0.0,
+                   help="minimum seconds between consecutive launches to the same provider")
+    p.add_argument("--balance-providers", action="store_true",
+                   help="balance launches across eligible providers with the fewest active workers")
     p.add_argument("--same-restaurant-cooldown-hours", type=float, default=24.0)
+    p.add_argument("--same-restaurant-profile-cooldown-hours", type=float, default=None,
+                   help="optional minimum time before the same browser profile or proxy route revisits the same restaurant")
     p.add_argument("--poll-seconds", type=float, default=30.0)
     p.add_argument("--duration-ema-alpha", type=float, default=0.25)
     p.add_argument("--max-unproductive-attempts", type=int, default=2)

@@ -399,10 +399,13 @@ def _scrape_locked(args, client):
         state['complete'] = False
         revisit_keys = set()
         if mean is not None or target_fraction is not None:
-            active = checkpoints.select_batch(
-                state, visible, initially_valid, mean,
-                target_fraction=target_fraction, max_per_section=max_per_section, overlap_rate=overlap_rate,
-            )
+            if target_fraction is not None or max_per_section is not None or overlap_rate:
+                active = checkpoints.select_batch(
+                    state, visible, initially_valid, mean,
+                    target_fraction=target_fraction, max_per_section=max_per_section, overlap_rate=overlap_rate,
+                )
+            else:
+                active = checkpoints.select_batch(state, visible, initially_valid, mean)
             revisit_keys = set(active.pop('revisit_keys', []))
             selected = set(active['selected_keys']) - set(active.get('deferred_keys', []))
         else:
@@ -525,7 +528,7 @@ def _scrape_locked(args, client):
         else:
             capture.save_json(candidate, compact_menu)
         capture.save_json(state_path, state)
-        if not options_complete and not no_options and mean is None:
+        if not options_complete and not no_options and mean is None and target_fraction is None:
             raise RuntimeError('Modifier capture incomplete; candidate saved and accepted menu retained')
         print(f'{mode}: {len(all_items)} item occurrences; complete={options_complete}; output: {menu_path.parent}', flush=True)
     except KeyboardInterrupt:
