@@ -1,0 +1,165 @@
+"""Yoshi Grubhub regressions. MENU_INTERACTIONS_TEST_REST enables about:blank fixtures."""
+import json
+import os
+from unittest.mock import patch
+import uuid
+
+import pytest
+
+import grubhub_order_mode as modes
+from test_grubhub_menu import gh
+
+
+@pytest.fixture(scope='module')
+def browser():
+    base = os.environ.get('MENU_INTERACTIONS_TEST_REST')
+    if not base:
+        pytest.skip('Set MENU_INTERACTIONS_TEST_REST for local native-input fixtures')
+    with patch('camoufox_rest_client.read_proxy_environment', return_value=None):
+        client = gh.CamoufoxRestClient(base, 'gh-controls-' + uuid.uuid4().hex[:12])
+    assert client.health()
+    tab = client._post('/tabs', {'url':'about:blank', 'locale':'en-US',
+                                'timezoneId':'America/Detroit'})['tabId']
+    try:
+        yield client, tab
+    finally:
+        client.close_tab(tab)
+        client.close_session()
+
+
+@pytest.fixture
+def page(browser):
+    client, tab = browser
+    client._post(f'/tabs/{tab}/navigate', {'url':'about:blank'})
+    return client, tab
+
+
+def install(client, tab, html, behavior=''):
+    client.evaluate(tab, '''(() => {
+        document.documentElement.innerHTML = FIXTURE;
+        window.fixtureEvents=[];
+        for(const type of ['click','wheel'])
+            document.addEventListener(type,e=>fixtureEvents.push({type:e.type,trusted:e.isTrusted}),true);
+        BEHAVIOR
+        return true;
+    })()'''.replace('FIXTURE', json.dumps(html)).replace('BEHAVIOR', behavior))
+
+
+def test_late_schedule_then_settings_before_native_pickup(page):
+    client, tab = page
+    install(client, tab, """
+        <body>
+        <label data-testid="order-method-radio-option-DELIVERY">
+          <input type="radio" name="orderMethod" value="DELIVERY" checked>Delivery</label>
+        <label data-testid="order-method-radio-option-PICKUP">
+          <input type="radio" name="orderMethod" value="PICKUP">Pickup Closed</label>
+        <div role="dialog" hidden id="modal" style="position:fixed;inset:0;background:white">
+          <button data-testid="close-cart-edit-modal">Close</button></div>
+        </body>
+    """, """
+        const modal = document.querySelector('#modal');
+        const close = modal.querySelector('button');
+        window.steps = [];
+        setTimeout(() => { modal.hidden = false; }, 400);
+        close.onclick = e => {
+          if (!e.isTrusted) return;
+          if (!steps.length) {
+            steps.push('schedule');
+            // Leave a short clear interval before the second panel appears.
+            modal.hidden=true;
+            setTimeout(()=>{modal.hidden=false},400);
+            modal.dataset.testid='cart-edit-modal';
+            close.insertAdjacentHTML('afterend','<button data-testid="whenfor-launcher">Time</button>');
+          } else {
+            steps.push('settings');
+            modal.remove();
+          }
+        };
+        document.querySelector('[value="PICKUP"]').onchange=e=>{
+          if (e.isTrusted) steps.push('pickup');
+        };
+    """)
+    assert modes.select_order_mode(client, tab, 'pickup')['selected_mode'] == 'pickup'
+    assert client.evaluate(tab, 'window.steps') == ['schedule','settings','pickup']
+
+
+@pytest.mark.parametrize('cover', ['disabled', 'overlay', 'duplicate'])
+def test_radio_presence_alone_does_not_authorize_a_click(page, cover):
+    client, tab = page
+    radio = """<label data-testid="order-method-radio-option-PICKUP">
+        <input type="radio" name="orderMethod" value="PICKUP">Pickup</label>"""
+    html = {'disabled': radio.replace('type="radio"', 'disabled type="radio"'),
+            'overlay': radio+'<div style="position:fixed;inset:0"></div>',
+            'duplicate': radio+radio}[cover]
+    install(client, tab, '<body>'+html+'</body>')
+    state = client.evaluate(tab, modes.ORDER_MODE_STATE_JS)
+    assert 'PICKUP' in state['offered'] and 'PICKUP' not in state['actionable']
+
+
+def test_seed_recovers_after_card_replacement_near_sticky_header(page):
+    from grubhub_options_api import _ensure_seed_visible
+    client, tab = page
+    install(client, tab, """
+        <body style="height:4000px;margin:0">
+          <button style="position:absolute;top:1098px;height:150px;width:300px"
+                  impressionid="310704541048">OREO PIE</button>
+          <div style="position:fixed;inset:0 0 auto;height:150px;background:white"></div>
+        </body>
+    """, """
+        window.scrollTo(0,1000);
+        const original=document.querySelector('button');
+        setTimeout(()=>original.remove(),300);
+        setTimeout(()=>{
+            const replacement=original.cloneNode(true);
+            replacement.onclick=e=>{window.opened=e.isTrusted};
+            document.body.append(replacement);
+        },750);
+    """)
+    selector = 'button[impressionid="310704541048"]'
+    _ensure_seed_visible(client, tab, selector)
+    assert client.evaluate(tab, 'document.querySelector("button").getBoundingClientRect().top') > 150
+    client.click(tab, selector)
+    assert client.evaluate(tab, 'window.opened')
+    events = client.evaluate(tab, 'fixtureEvents')
+    assert any(event['type'] == 'wheel' for event in events)
+    assert all(event['trusted'] for event in events)
+
+
+def test_detail_request_survives_full_resource_history(page, monkeypatch):
+    """Model the observed 250-entry reset during the cold opening."""
+    import grubhub_options_api as api
+
+    client, tab = page
+    install(client, tab, """
+        <body><button class="restaurant-menu-item__button" impressionid="1"
+        style="position:absolute;top:40%;height:100px;width:200px">Pie</button></body>
+    """, """
+        window.limit=250;
+        window.historyEntries=Array(249).fill({name:'https://example.invalid/picture',startTime:1});
+        performance.getEntriesByType=()=>historyEntries;
+        performance.setResourceTimingBufferSize=n=>{window.limit=n};
+        const button=document.querySelector('button');
+        button.onclick=e=>{
+            if (!e.isTrusted) return;
+            historyEntries.push({name:'https://api-gtm.grubhub.com/restaurants/2/menu_items/1?version=4&locationMode=PICKUP',startTime:2});
+            if (historyEntries.length>=window.limit) historyEntries.length=0;
+            button.insertAdjacentHTML('afterend','<div data-testid="emi-container">Pie</div>');
+        };
+        document.addEventListener('keydown',e=>{
+            if(e.isTrusted&&e.key==='Escape')document.querySelector('[data-testid="emi-container"]')?.remove();
+        });
+        window.fetch=async()=>({ok:true,status:200,text:async()=>'{}'});
+    """)
+    build = api.fetch_expression
+    def fixture_request(*args):
+        return (build(*args).replace('location.hostname', '"www.grubhub.com"')
+                .replace('location.pathname', '"/restaurant/fixture/2"'))
+
+    monkeypatch.setattr(api, 'fetch_expression', fixture_request)
+    monkeypatch.setattr(client, '_grubhub_order_mode', 'pickup', raising=False)
+    monkeypatch.setattr(client, '_grubhub_request_since', 0, raising=False)
+    monkeypatch.setattr(client, '_grubhub_api_templates', {}, raising=False)
+    response = api._read_response(client, tab, {'id':'1'})
+    assert response['request_context']['locationMode'] == 'PICKUP'
+    assert client.evaluate(tab, 'historyEntries.length') == 250
+    assert not client.evaluate(tab, api.ITEM_DIALOG_OPEN_JS)

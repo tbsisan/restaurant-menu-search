@@ -156,19 +156,48 @@ def fetch_expression(item_id, templates=None, expected_mode=None, since=0):
 
 
 def _ensure_seed_visible(client, tab, selector):
-    # Native scrolling avoids locator auto-scroll detaching a virtualized card.
+    # Category jumps can briefly mount a clickable card, then replace it or
+    # move it behind the sticky header while the native pointer is in flight.
     expression = """(() => { /* grubhub-seed-target */
       const e=document.querySelector(SELECTOR);
-      if(!e)return {found:false};
+      if(!e)return {found:false,geometry:null};
       const r=e.getBoundingClientRect(),h=innerHeight;
-      return {found:r.width>0&&r.height>0,visible:r.top>=60&&r.bottom<=h-20,
-        direction:r.top<60?'up':'down',amount:Math.max(120,Math.min(h*.7,Math.abs(r.top-h*.3)))};
+      const center=r.y+r.height/2,delta=center-h/2;
+      // The center alone can be exposed while the upper part of the card
+      // sits under navigation. Browser auto-scroll can then unmount the card.
+      const clear=[.1,.5,.9].every(f=>e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height*f)));
+      return {found:r.width>0&&r.height>0,geometry:[scrollY,r.x,r.y,r.width,r.height],
+        visible:clear&&r.top>=60&&r.bottom<=h-20&&(scrollY===0||center>=h/3),
+        blocked:e.disabled||e.getAttribute('aria-disabled')==='true'||(!clear&&Math.abs(delta)<60),
+        // At the end of the virtual list a small upward nudge can leave
+        // the page in Reviews with zero cards. Move back half a viewport.
+        direction:delta<0?'up':'down',amount:Math.max(delta<0?h*.5:120,Math.min(h*.7,Math.abs(delta)))};
     })()""".replace('SELECTOR',json.dumps(selector))
+
+    def settled_target():
+        previous = None
+        stable = 0
+        def inspect():
+            nonlocal previous, stable
+            state = client.evaluate(tab, expression)
+            if not isinstance(state, dict):
+                raise InteractionError('Cannot inspect warm-up item')
+            geometry = state.get('geometry')
+            stable = stable + 1 if state.get('found') and not state.get('blocked') and geometry and geometry == previous else 0
+            previous = geometry
+            return state if stable >= 4 else None
+
+        result = poll_until(inspect, timeout_s=5, poll_s=.25,
+                            before_poll=lambda: client.dismiss_modal(tab))
+        if not result.ready:
+            raise InteractionError('Warm-up item did not settle or was obstructed')
+        return result.value
+
     try:
-        scroll_into_view(client, tab, lambda: client.evaluate(tab, expression),
-                         before_probe=lambda: client.dismiss_modal(tab))
+        scroll_into_view(client, tab, settled_target)
     except InteractionError as exc:
-        raise ApiCaptureError('Warm-up item: '+str(exc)) from exc
+        raise ApiCaptureError(str(exc), kind='menu_item_not_actionable',
+                              retryable=True, recovery_required=True) from exc
 
 
 def _mount_seed_item(client,tab,item,css):
@@ -181,7 +210,11 @@ def _mount_seed_item(client,tab,item,css):
     # Reuse the verified category navigation and native wheel workflow. Item
     # detail URLs did not reliably restore a modal on a cold Grubhub load.
     client.click(tab,'li[role="tab"]:has-text('+json.dumps(category)+') >> nth=0')
-    time.sleep(.8)
+    # Inkster passed through a blank Reviews viewport before mounting Desserts.
+    # Let the category jump finish before sending any additional wheel input.
+    if poll_until(lambda: client.evaluate(tab,mounted), timeout_s=3, poll_s=.25,
+                  before_poll=lambda: client.dismiss_modal(tab)).ready:
+        return
     stable_bottom=0
     def inspect():
         nonlocal stable_bottom
@@ -217,7 +250,16 @@ def _read_response(client, tab, item):
         _ensure_seed_visible(client,tab,css)
         def open_item():
             client.dismiss_modal(tab)
-            client.click(tab, css+' >> nth=0')
+            # Grubhub clears the resource history when the browser's default
+            # 250 entries fill. Leave headroom for the request and lazy images.
+            client.evaluate(tab, "performance.setResourceTimingBufferSize(performance.getEntriesByType('resource').length + 1000)")
+            try:
+                client.click(tab, css+' >> nth=0')
+            except requests.HTTPError as exc:
+                if exc.response is None or exc.response.status_code not in (409, 504):
+                    raise
+                raise ApiCaptureError(f'Grubhub warm-up click failed (browser HTTP {exc.response.status_code})',
+                                      kind='menu_item_click_failed', retryable=True, recovery_required=True) from exc
         with owned_dialog(is_open=lambda: client.evaluate(tab, ITEM_DIALOG_OPEN_JS),
                           open_dialog=open_item, cleanup=lambda: close_owned_item(client,tab)):
             result = poll_until(

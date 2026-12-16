@@ -13,7 +13,8 @@ class Client:
     def evaluate(self,tab,js):
         if js=='performance.now()':return self.clock[0]*1000
         assert js==modes.ORDER_MODE_STATE_JS
-        return {'selected':self.selected,'offered':['DELIVERY','PICKUP'],'blocked':False,'last_request_mode':self.acknowledged}
+        return {'selected':self.selected,'offered':['DELIVERY','PICKUP'],'actionable':['DELIVERY','PICKUP'],
+                'blocked':False,'last_request_mode':self.acknowledged}
     def click(self,tab,selector):
         self.clicks.append(selector)
         self.selected='PICKUP' if 'PICKUP' in selector else 'DELIVERY'
@@ -49,6 +50,18 @@ def test_already_selected_mode_needs_no_click(clock):
     client=Client(clock)
     modes.select_order_mode(client,'tab','delivery')
     assert client.clicks==[]
+
+
+def test_remembered_pickup_replaces_initial_delivery_before_click(clock):
+    class Remembered(Client):
+        def evaluate(self, tab, js):
+            if self.clock[0] >= .75:
+                self.selected='PICKUP'
+            return super().evaluate(tab, js)
+
+    client=Remembered(clock, acknowledged='PICKUP')
+    assert modes.select_order_mode(client,'tab','pickup')['ui_verified']
+    assert not client.clicks
 
 
 class OutOfRangeClient(Client):

@@ -245,8 +245,12 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 lambda: capture_attempt(lambda: capture_options(client,tab_id,item,raw_dir=raw_dir,expected_mode=expected_mode)),
                 describe_attempt,checkpoint_attempt,pacing=pacing,max_attempts=2,recover=restore,
             )
-            if result.stop_reason=='recovery_failed' or (result.stop_reason!='success' and result.attempts[-1].get('recovery_required')):
+            if result.stop_reason=='recovery_failed':
                 raise RuntimeError('Grubhub context recovery failed; checkpoint saved, rerun to resume')
+            if result.stop_reason!='success' and result.attempts[-1].get('recovery_required'):
+                kind=result.attempts[-1].get('kind','unknown')
+                raise RuntimeError(f"Grubhub item {item['id']} failed after {len(result.attempts)} attempts "
+                                   f"({kind}). Checkpoint saved, rerun to resume")
             outcome=option_entries[key]
             if outcome['status']=='failed' and client.evaluate(tab_id,'!!document.querySelector(\'[data-testid="emi-container"]\')'):
                 raise RuntimeError('Option capture left an item dialog open; checkpoint saved')
