@@ -63,6 +63,14 @@ def _make_venue(
     }
 
 
+def test_clover_error_page_is_not_a_merchant():
+    for suffix in ("not-found", "not-found/?slug=false", "NOT-FOUND"):
+        url = "https://www.clover.com/online-ordering/" + suffix
+        assert planner.normalize_provider_url("clover", url) == (None, None, "invalid_clover_url")
+    url = "https://www.clover.com/online-ordering/beirutrestaurantmi"
+    assert planner.normalize_provider_url("clover", url) == (url, None, None)
+
+
 def test_url_normalization_and_doordash_bare_store_id():
     # DoorDash bare store ID works natively in orchestrate_doordash_harvests and planner
     assert orch_dd.store_id_from_url("https://www.doordash.com/store/51556066/") == "51556066"

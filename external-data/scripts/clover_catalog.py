@@ -11,11 +11,13 @@ import hashlib
 from html.parser import HTMLParser
 import json
 import re
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 METHOD = 'clover-next-flight'
 SCHEMA_VERSION = 3
 SUPPORTED_SCHEMA_VERSIONS = (1, 2, 3)
+GIFT_ITEM = 'GIFTCARD_ITEM'
+GIFT_CATEGORY = 'GIFTCARD'
 COLLECTIONS = {'items', 'categories', 'modifierGroups', 'modifiers'}
 PUSH = re.compile(r'\b(?:self|window|globalThis)\.__next_f\.push\s*\(')
 REFERENCE = re.compile(r'^\$([0-9a-f]+)(?::(.+))?$')
@@ -189,7 +191,12 @@ def extract_catalog(scripts, menu_url, source_url, *, schema_version=SCHEMA_VERS
         raise CatalogError('Catalog merchant differs from resolved menu URL')
     if requested.hostname in ('clover.com', 'www.clover.com'):
         match = re.fullmatch(r'/online-ordering/([^/]+)/?', requested.path)
-        if not match or match[1] != mid:raise CatalogError('Catalog merchant differs from requested Clover ID')
+        # Legacy links can use the exact slug bound to the resolved host above.
+        # Explicit slug=false links still require the merchant ID.
+        slug_flags = parse_qs(requested.query, keep_blank_values=True).get('slug')
+        allowed = (mid, slug) if slug_flags in (None, ['true']) else (mid,)
+        if not match or match[1] not in allowed:
+            raise CatalogError('Catalog merchant differs from requested Clover ID or slug')
     elif requested.hostname != host:
         raise CatalogError('Catalog merchant differs from requested merchant host')
     if any(n['merchantId'] != mid for n in _walk(records) if n.get('merchantId')):
@@ -206,10 +213,22 @@ def extract_catalog(scripts, menu_url, source_url, *, schema_version=SCHEMA_VERS
 def normalize_catalog(catalog, merchant, menu_url, *, include_options=True, schema_version=SCHEMA_VERSION):
     """Produce one raw entry per category occurrence, retaining stable item IDs."""
     items = _index(catalog.get('items'), 'items')
-    if not items:raise CatalogNotReady('Clover catalog has no items')
     categories, groups = catalog.get('categories'), catalog.get('modifierGroups')
     if not isinstance(categories, dict) or not isinstance(groups, dict):
         raise CatalogError('Invalid category or modifier-group collection')
+    # Clover injects a custom-value gift card outside the food menu. Retain
+    # the unmodified source catalog, but do not price this as a free dish.
+    if GIFT_ITEM in items:
+        gift = items.pop(GIFT_ITEM)
+        section = categories.get(GIFT_CATEGORY)
+        if (not isinstance(section, dict) or section.get('id') != GIFT_CATEGORY
+                or section.get('items') != [GIFT_ITEM] or gift.get('categoryIds') != [GIFT_CATEGORY]
+                or gift.get('name') != 'Gift card' or gift.get('price') != 0
+                or gift.get('modifierGroupIds') != [] or gift.get('options') != []
+                or any(key in gift for key in ('priceType', 'itemType', 'itemUrl'))):
+            raise UnsupportedCatalogError('Unsupported Clover gift card representation')
+        categories = {key:value for key,value in categories.items() if key != GIFT_CATEGORY}
+    if not items:raise CatalogNotReady('Clover catalog has no items')
     for key, category in categories.items():
         if not isinstance(category, dict) or category.get('id') != key:raise CatalogError('Invalid category ID')
         _text(category.get('name'), 'category name')
@@ -234,7 +253,9 @@ def normalize_catalog(catalog, merchant, menu_url, *, include_options=True, sche
         if not isinstance(group, dict) or group.get('id') != gid:raise CatalogError('Invalid group ID')
         if group.keys()-{'id', 'name', 'minRequired', 'maxAllowed', 'modifiers'}:
             raise UnsupportedCatalogError('Unsupported modifier group fields')
-        _text(group.get('name'), 'group name')
+        # Clover uses empty headings for some modifier groups. Group IDs
+        # preserve their identity even when several headings are empty.
+        if not isinstance(group.get('name'), str):raise CatalogError('Invalid group name')
         minimum = _integer(group.get('minRequired'), 'minimum selections')
         maximum = _integer(group.get('maxAllowed'), 'maximum selections')
         if maximum < minimum:raise CatalogError('Invalid selection range')
@@ -312,22 +333,34 @@ def prepare_capture(snapshot, source_url, *, include_options=True, schema_versio
     cards = snapshot.get('cards')
     if not isinstance(cards, list):raise CatalogError('Invalid rendered-card snapshot')
     expected = {i['id']:i for i in catalog['items']}
+    gift = expected.pop(GIFT_ITEM, None)
+    gift_seen = False
     observed = Counter()
     for card in cards:
         if not isinstance(card, dict):raise CatalogError('Invalid rendered card')
         href = card.get('href') or ''
         if not isinstance(href, str) or urlsplit(urljoin(menu_url, href)).hostname != urlsplit(menu_url).hostname:
             raise CatalogError('Rendered item link has a different origin')
+        if gift and href == '/giftcard':
+            if gift_seen or card.get('name') != gift['name'] or card.get('price') != 'Custom value':
+                raise CatalogNotReady('Unexpected Clover gift card')
+            gift_seen = True
+            continue
         iid = href.rsplit('-', 1)[-1]
         if iid not in expected:raise CatalogNotReady('Rendered inventory differs from structured catalog')
         item = expected[iid]
         if card.get('name') != item['name'].strip():raise CatalogNotReady('Rendered item name differs from catalog')
         price = card.get('price')
+        # Image Focused cards include the availability badge inside the price.
+        # Only remove it when the structured item independently says sold out.
+        if item['available'] is False and isinstance(price, str) and price.endswith('Sold Out'):
+            price = price.removesuffix('Sold Out').rstrip()
         if price is not None and not _same_price(price, item['price'], merchant['defaultCurrency']):
             raise CatalogNotReady('Rendered item price differs from catalog')
         if price is None and item['available']:
             raise CatalogNotReady('Available item lacks a rendered price')
         observed[iid] += 1
+    if gift and not gift_seen:raise CatalogNotReady('Missing Clover gift card')
     if set(observed) != set(expected):raise CatalogNotReady('Rendered inventory has not covered the catalog')
     if observed != Counter(e['item_id'] for e in entries):
         raise CatalogNotReady('Rendered category occurrences differ from catalog')
@@ -343,5 +376,6 @@ def prepare_capture(snapshot, source_url, *, include_options=True, schema_versio
         'options_scope':'flat_catalog',
         'items':entries, 'catalog':catalog, 'catalog_sha256':hashlib.sha256(canonical).hexdigest(),
         'coverage':{'unique_items':len(expected), 'card_occurrences':sum(observed.values()),
-                    'categories':len(catalog['categories']), 'groups':len(catalog['modifierGroups']),
+                    'categories':len(catalog['categories']) - int(gift_seen), 'groups':len(catalog['modifierGroups']),
+                    **({'excluded_non_menu_ids':[GIFT_ITEM]} if gift_seen else {}),
                     'choices':len(catalog['modifiers']), 'rendered_ids_match':True}}

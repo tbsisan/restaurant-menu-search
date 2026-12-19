@@ -10,7 +10,7 @@ import re
 from urllib.parse import urlsplit
 import uuid
 
-from clover_catalog import CatalogError,extract_catalog,normalize_catalog
+from clover_catalog import GIFT_CATEGORY,GIFT_ITEM,CatalogError,extract_catalog,normalize_catalog
 from clover_fulfillment import verify
 from menu_capture_storage import atomic_json,atomic_write,capture_lock,load_checkpoint,CheckpointError
 from menu_observation_history import new_history,read_history,record_observation,normalize_inventory,inventory_for,digest
@@ -23,7 +23,7 @@ def source_identity(url):
         raise ValueError('Invalid Clover URL')
     if parts.hostname in ('clover.com','www.clover.com'):
         match=re.fullmatch(r'/online-ordering/([A-Za-z0-9_-]+)/?',parts.path)
-        if match:return 'id',match[1]
+        if match and match[1].casefold() != 'not-found':return 'id',match[1]
     match=re.fullmatch(r'([a-z0-9][a-z0-9-]*)\.cloveronline\.com',parts.hostname or '')
     if match and parts.path in ('','/','/menu/all','/menu/all/'):
         return 'slug',match[1]
@@ -71,6 +71,8 @@ def prepare_history(output,url,mode,previous=None):
 
 def project_inventory(capture):
     categories={key:value['name'] for key,value in capture['catalog']['categories'].items()}
+    if any(item.get('id') == GIFT_ITEM for item in capture['catalog'].get('items', [])):
+        categories.pop(GIFT_CATEGORY, None)
     items={}
     for item in capture['items']:
         key=item['item_id']

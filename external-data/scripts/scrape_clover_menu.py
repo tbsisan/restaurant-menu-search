@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Capture Clover's embedded menu and options through official Camoufox REST.
 
-Start ~/Projects/camoufox-rest/.venv/bin/camoufox-rest --headful and configure
+Start camoufox-rest --headful and configure
 CAMOUFOX_PROXY_HOST/PORT/USERNAME/PASSWORD. Browser egress is verified before
 restaurant navigation. Full captures, including --no-options, require a proxy.
 
@@ -41,13 +41,28 @@ from scrape_network_policy import require_capture_proxy
 
 SNAPSHOT_JS = r'''(() => ({
   url: location.href,
+  ready_state: document.readyState,
+  title: document.title.slice(0, 200),
+  // Compare every legacy placement to the structured storefront before
+  // trusting a same-slug handoff. Never infer modifier data from these cards.
+  legacy_card_count: document.querySelectorAll('[data-testid="card"] [data-testid="card-item-price"]').length,
+  legacy_item_ids: [...document.querySelectorAll('[data-testid="card"]')].map(card=>card.id),
+  legacy_menu_merchants: [...new Set(performance.getEntriesByType('resource').map(entry=>{
+    if (!entry.name.startsWith(location.origin + '/oloservice/v1/merchants/')) return null;
+    return new URL(entry.name).pathname.match(/^\/oloservice\/v1\/merchants\/([A-Za-z0-9_-]+)\/menu$/)?.[1];
+  }).filter(Boolean))],
   known_blocker: __BLOCKER_PROBE__,
   fulfillment_state: __FULFILLMENT_STATE__,
   flight_scripts: [...document.scripts].filter(s => !s.src &&
     /\b(?:self|window|globalThis)\.__next_f\.push\s*\(/.test(s.textContent)).map(s => s.textContent),
-  cards: [...document.querySelectorAll('[data-testid="single-product"]')].map(card => ({
+  // Image Focused places item-name on the link and product-card-name on
+  // its heading. Count a link with a Description Focused child only once.
+  cards: [...document.querySelectorAll(
+    '[data-testid="single-product"], a[id^="item-card-"][data-testid="item-name"]:not(:has([data-testid="single-product"]))'
+  )].map(card => ({
     href: card.closest('a')?.getAttribute('href') ?? null,
-    name: card.querySelector('[data-testid="item-name"]')?.textContent.trim() ?? null,
+    name: card.querySelector(card.matches('a[data-testid="item-name"]')
+      ? '[data-testid="product-card-name"]' : '[data-testid="item-name"]')?.textContent.trim() ?? null,
     price: card.querySelector('[data-testid="product-price"]')?.textContent.trim() ?? null
   }))
 }))()'''.replace('__BLOCKER_PROBE__', BLOCKER_PROBE_JS).replace('__FULFILLMENT_STATE__',STATE_JS)

@@ -395,7 +395,7 @@ def extract_clover_identity(url: str | None) -> tuple[str, str] | None:
     host = (parts.hostname or "").casefold()
     if host in ("clover.com", "www.clover.com"):
         match = re.fullmatch(r"/online-ordering/([A-Za-z0-9_-]+)/?", parts.path)
-        if match:
+        if match and match.group(1).casefold() != "not-found":
             return "id", match.group(1)
     match = re.fullmatch(r"([a-z0-9][a-z0-9-]*)\.cloveronline\.com", host)
     if match and parts.path in ("", "/", "/menu/all", "/menu/all/"):

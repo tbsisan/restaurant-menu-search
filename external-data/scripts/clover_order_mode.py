@@ -100,9 +100,13 @@ def select_order_mode(client,tab,mode,source_url,output,*,label,pacing,delivery_
         client.click(tab,'[data-testid="restaurant-modal-add-to-cart-button"]')
         wait(lambda:select_mode_state(client,tab),lambda s:not s.get('item_title') and len(s.get('cart_items',[]))==1)
         client.click(tab,'[data-testid="cart-icon"]')
-        wait(lambda:select_mode_state(client,tab),lambda s:s.get('cart_open') and len(s.get('labels',[]))==1)
-        client.click(tab,'[data-testid="order-type-dropdown"]')
-        client.click(tab,'[data-testid="order-type-option-'+mode.upper()+'"]')
+        state=wait(lambda:select_mode_state(client,tab),lambda s:s.get('cart_open') and len(s.get('labels',[]))==1)
+        # A pickup-only cart may display the selected mode without an actionable dropdown.
+        # Recheck after selection below, and always re-enter a delivery address.
+        current=verify({**snapshot,'fulfillment_state':state},initial['merchant']['id'])
+        if mode!='pickup' or current.get('mode')!='pickup' or current.get('verified') is not True:
+            client.click(tab,'[data-testid="order-type-dropdown"]')
+            client.click(tab,'[data-testid="order-type-option-'+mode.upper()+'"]')
         chosen=None
         if mode=='delivery':
             state=wait(lambda:select_mode_state(client,tab),lambda s:s.get('address_open'),
