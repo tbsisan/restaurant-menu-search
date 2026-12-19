@@ -2,11 +2,15 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
 import camoufox_rest_client as transport
+import grubhub_order_mode as modes
+import menu_harvest_orchestrator_core as core
+import orchestrate_grubhub_harvests as fleet
 
 SCRIPT = Path(__file__).resolve().parents[2] / '.agents/skills/grubhub-menu-scraper-v2/scripts/scrape_grubhub_menu.py'
 spec = importlib.util.spec_from_file_location('grubhub_menu', SCRIPT)
@@ -14,7 +18,7 @@ gh = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gh)
 
 
-def run_fake(tmp_path, monkeypatch, max_scrolls=20, tabs=None):
+def run_fake(tmp_path, monkeypatch, max_scrolls=20, tabs=None, category='Tacos'):
     class Client:
         proxy={'host':'proxy.test','port':8000,'username':'fixture','password':'fixture'}
         calls = []
@@ -33,7 +37,7 @@ def run_fake(tmp_path, monkeypatch, max_scrolls=20, tabs=None):
             if js==gh.SCROLL_STATE_JS:return {'y':min(step*700,3500),'height':1000,'total':4500}
             if js==gh.EXTRACT_JS:
                 # A long initial flatline must not stop before reaching late items.
-                return [] if step<4 else [{'id':'1','name':'Taco','category_id':'t','category_name':'Tacos','price':'$5.00+'}]
+                return [] if step<4 else [{'id':'1','name':'Taco','category_id':'t','category_name':category,'price':'$5.00+'}]
             raise AssertionError(js)
     monkeypatch.setattr(gh,'CamoufoxRestClient',Client)
     monkeypatch.setattr(gh,'ROOT',tmp_path)
@@ -79,6 +83,54 @@ def test_missing_category_is_incomplete(tmp_path,monkeypatch):
     assert result['extraction_notes']['missing_categories']==['Drinks']
 
 
+def test_category_whitespace_only_changes_coverage_comparison(tmp_path, monkeypatch):
+    result = run_fake(tmp_path, monkeypatch, tabs=['Best Sellers', 'Dessert Cups'], category='Dessert  Cups')
+    assert result['extraction_notes']['complete']
+    assert result['extraction_notes']['missing_categories'] == []
+    assert result['menu']['sections'][0]['name'] == 'Dessert  Cups'
+    raw = tmp_path/'external-data/menu-scraping/test/menus/raw'
+    history = json.loads((raw/'grubhub-discovery-history.json').read_text())
+    snapshot = history['snapshots'][-1]
+    assert snapshot['complete']
+    assert 'missing_category_tabs' not in snapshot['warnings']
+    assert history['inventories'][snapshot['inventory_id']]['categories']['t'] == 'Dessert  Cups'
+
+
+def test_missing_category_diagnostic_preserves_original_tab():
+    assert gh.missing_category_tabs(
+        [' Dessert\u00a0Cups ', 'Dessert  Cup', 'Best   Sellers'],
+        [{'category_name': 'Dessert\t Cups'}],
+    ) == ['Dessert  Cup']
+
+
+def test_order_controls_timeout_retains_readiness_evidence_in_batch(tmp_path, monkeypatch):
+    class Client:
+        def health(self): return True
+        def open_tab(self, *args): return 'tab'
+        def wait(self, *args, **kwargs): pass
+        def close_tab(self, *args): pass
+        def close_session(self): pass
+        def evaluate(self, tab, js):
+            assert js == modes.ORDER_MODE_STATE_JS
+            return {'offered': [], 'document_state': 'complete', 'restaurant_id': '1',
+                    'restaurant_requests': 1, 'last_request_mode': 'DELIVERY',
+                    'menu_cards': 12, 'category_tabs': 3, 'dialog_visible': True,
+                    'url': 'https://example.org/?private=1'}
+
+    monkeypatch.setattr(gh.time, 'sleep', lambda _: None)
+    args = argparse.Namespace(order_mode='pickup', timezone='America/Detroit', server='test',
+                              incremental_target_fraction=.18, run_id='readiness-test')
+    with pytest.raises(modes.OrderControlsTimeout, match='readiness timeout') as error:
+        gh._scrape_locked(args, Client(), 'https://www.grubhub.com/restaurant/test/1', tmp_path, 42, -83)
+    state = json.loads((tmp_path/'menus/raw/grubhub-harvest-state.json').read_text())
+    run = state['last_run']
+    assert run['run_id'] == args.run_id and run['status'] == 'order_controls_timeout'
+    assert not run['menu_complete'] and not state['complete'] and not state['active_batch']
+    assert run['diagnostics']['menu_cards'] == 12 and run['diagnostics']['restaurant_id'] == '1'
+    assert run['diagnostics']['last_request_mode'] == 'DELIVERY'
+    assert 'private' not in str(error.value) and 'url' not in run['diagnostics']
+
+
 def test_category_scoped_duplicates_are_preserved():
     a={'id':'1','name':'Taco','price':'$5','category_id':'popularItems'}
     assert gh.dedupe_key(a)!=gh.dedupe_key({**a,'category_id':'regular'})
@@ -105,6 +157,35 @@ def test_stuck_scheduling_popup_stops_capture(monkeypatch):
     with pytest.raises(RuntimeError,match='Scheduling popup did not close'):
         client.dismiss_modal('tab')
     assert len(clicks)==1
+
+
+def test_time_chooser_and_settings_share_a_close_button(monkeypatch):
+    monkeypatch.setattr(transport,'read_proxy_environment',lambda:None)
+    monkeypatch.setattr(gh.time,'sleep',lambda _:None)
+    client=gh.CamoufoxRestClient('http://service','test')
+    moving={'view':'schedule','geometry':[796,489,44,44]}
+    schedule={'view':'schedule','geometry':[796,330,44,44]}
+    settings={'view':'settings','geometry':[796,324,44,44]}
+    states=iter(['loading',moving,schedule,schedule,schedule,schedule,settings,settings,False])
+    events=[]
+    def evaluate(*args):
+        events.append(next(states))
+        return events[-1]
+    monkeypatch.setattr(client,'evaluate',evaluate)
+    monkeypatch.setattr(client,'click',lambda tab,selector:events.append(selector))
+    assert client.dismiss_modal('tab')
+    close='[data-testid="close-cart-edit-modal"]'
+    assert events==['loading',moving,schedule,schedule,close,schedule,schedule,settings,settings,close,False]
+
+
+def test_incomplete_scheduler_never_clicks_a_moving_button(monkeypatch):
+    monkeypatch.setattr(transport,'read_proxy_environment',lambda:None)
+    monkeypatch.setattr(gh.time,'sleep',lambda _:None)
+    client=gh.CamoufoxRestClient('http://service','test')
+    monkeypatch.setattr(client,'evaluate',lambda *_:'loading')
+    monkeypatch.setattr(client,'click',lambda *_:pytest.fail('scheduler is loading'))
+    with pytest.raises(RuntimeError,match='did not finish loading'):
+        client.dismiss_modal('tab')
 
 
 def test_unknown_scheduling_state_is_not_treated_as_dismissed(monkeypatch):
@@ -242,3 +323,59 @@ def test_incremental_batch_survives_interruption_and_preserves_accepted_menu(tmp
     pickup_menu=json.loads((pickup/'grubhub-menu-test.json').read_text())
     assert pickup_menu['extraction_notes']['order_mode']=='pickup'
     assert pickup_menu['extraction_notes']['order_mode_verified']
+
+
+@pytest.mark.parametrize('same_store', [True, False])
+def test_delivery_only_blocks_only_verified_pickup_work(tmp_path, monkeypatch, same_store):
+    target = fleet.GrubhubTarget('Test', 'Detroit', 'test', 'https://www.grubhub.com/restaurant/test/1', 42, -83)
+    args = fleet.parser().parse_args([])
+    args.mode = 'pickup'
+    args.target_json = json.dumps(target.__dict__)
+    args.profile_id = ['test-profile']
+    args.output = str(tmp_path / 'output')
+    args.done_file = str(tmp_path / 'done.json')
+    args.mean_per_section = 1
+    args.pool = args.profile_map = tmp_path / 'pool'
+    args.pool.write_text('{}')
+    monkeypatch.setattr(fleet, 'load_export_file', lambda _: {})
+    monkeypatch.setattr(fleet, 'resolve_profile', lambda *_: {
+        'CAMOFOX_PROXY_HOST': 'proxy.test', 'CAMOFOX_PROXY_PORT': '8000',
+        'CAMOFOX_PROXY_USERNAME': 'fixture', 'CAMOFOX_PROXY_PASSWORD': 'fixture'})
+    monkeypatch.setattr(fleet, 'close_current_tab_only', lambda *_: None)
+    monkeypatch.setattr(gh.time, 'sleep', lambda _: None)
+
+    class Client:
+        proxy = {'host': 'proxy.test', 'port': 8000, 'username': 'fixture', 'password': 'fixture'}
+        def __init__(self, *_): pass
+        def health(self): return True
+        def open_tab(self, *_): return 'tab'
+        def wait(self, *args, **kwargs): pass
+        def close_tab(self, *_): pass
+        def close_session(self): pass
+        def evaluate(self, tab, expression):
+            if expression == modes.ORDER_MODE_STATE_JS:
+                return {'delivery_only': True, 'offered': [], 'last_request_mode': 'PICKUP'}
+            assert expression == 'location.href'
+            return target.ordering_url if same_store else 'https://www.grubhub.com/restaurant/other/2'
+
+    def run(command, **kwargs):
+        monkeypatch.setattr(sys, 'argv', command[1:])
+        with pytest.raises(SystemExit) as stopped:
+            gh.main()
+        return argparse.Namespace(returncode=stopped.value.code)
+
+    monkeypatch.setattr(gh, 'CamoufoxRestClient', Client)
+    monkeypatch.setattr(fleet.subprocess, 'run', run)
+    assert fleet.worker(args) == 2
+    state = core.default_state()
+    state['jobs']['job'] = {'target_key': target.key, 'mode': 'pickup', 'profile_id': 'test-profile',
+                            'done_file': args.done_file}
+    core.reap_jobs(state, ema_alpha=.25, max_unproductive_attempts=2)
+    if same_store:
+        assert not state['paused_profiles']
+        assert set(state['blocked_work']) == {'1|pickup'}
+        assert state['blocked_work']['1|pickup']['reason'] == 'delivery_only'
+    else:
+        assert not state['blocked_work']
+        assert not state['paused_profiles']
+        assert state['unproductive_attempts'] == {'1|pickup': 1}

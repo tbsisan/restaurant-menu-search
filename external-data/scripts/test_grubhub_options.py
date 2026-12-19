@@ -3,6 +3,7 @@ import copy
 import pytest
 
 import grubhub_options as options
+import grubhub_options_api as api
 
 
 class AccordionClient:
@@ -60,6 +61,50 @@ class AccordionClient:
 @pytest.fixture(autouse=True)
 def no_delays(monkeypatch):
     monkeypatch.setattr(options.time, 'sleep', lambda _: None)
+
+
+@pytest.mark.parametrize('mounts', [True, False])
+def test_api_seed_waits_for_late_dialog_and_closes_only_its_own(monkeypatch, mounts):
+    monkeypatch.setattr(api, '_mount_seed_item', lambda *args: None)
+    monkeypatch.setattr(api, '_ensure_seed_visible', lambda *args: None)
+
+    class Client:
+        clicked = False
+        reads = 0
+        presses = 0
+        fetched = 0
+
+        def evaluate(self, tab, js):
+            if js == api.ITEM_DIALOG_OPEN_JS:
+                if self.clicked:
+                    self.reads += 1
+                return mounts and self.reads >= 8 and not self.presses
+            if not self.clicked:
+                return {'needs_template': True}
+            self.fetched += 1
+            return {'status': 200}
+
+        def dismiss_modal(self, tab):
+            return False
+
+        def click(self, tab, selector):
+            assert not self.clicked
+            self.clicked = True
+
+        def press(self, tab, key):
+            assert key == 'Escape' and self.reads >= 8
+            self.presses += 1
+
+    client = Client()
+    if mounts:
+        assert api._read_response(client, 'tab', {'id': '1'}) == {'status': 200}
+        assert client.presses == client.fetched == 1
+    else:
+        with pytest.raises(api.ApiCaptureError) as failure:
+            api._read_response(client, 'tab', {'id': '1'})
+        assert failure.value.recovery_required
+        assert failure.value.kind == 'menu_item_dialog_timeout'
+        assert client.presses == 0 and client.fetched == 1
 
 
 def test_auto_collapsing_groups_are_saved_once_and_modal_closes():

@@ -25,6 +25,7 @@ from grubhub_options import complete_capture, read_checkpoint
 from menu_capture_storage import atomic_json, load_checkpoint, validate_object
 from grubhub_order_mode import output_directory
 from menu_harvest_orchestrator_core import (
+    browser_worker_receipt,
     HarvestProvider,close_current_tab_only,default_state,iso,run_dispatch,
     sampling_cli_flags,validate_dispatch_args,worker_is_unproductive,worker_profile_id,
 )
@@ -155,12 +156,19 @@ def worker(args):
             'active_batch_items':after['active_batch_items'],'active_batch_pending':after['active_batch_pending'],
             'artifact_complete':after['artifact_complete'] if current else False,
             'menu_complete':bool(run.get('menu_complete')) if current else False,'current_run_reported':current}
-        unproductive=not current or not metrics['menu_complete'] or worker_is_unproductive(exit_code,metrics)
+        # An explicit delivery-only listing blocks this pickup job, without
+        # pausing a healthy browser profile or blocking delivery at the store.
+        delivery_only=(current and mode=='pickup' and exit_code==2 and run.get('status')=='delivery_only')
+        unproductive=not delivery_only and (
+            not current or not metrics['menu_complete'] or worker_is_unproductive(exit_code,metrics))
         try:
             if route_validated:close_current_tab_only(profile)
         except (requests.RequestException,RuntimeError):pass
         done.parent.mkdir(parents=True,exist_ok=True)
-        atomic_json(done,{'finished_at':iso(),'exit_code':exit_code,'metrics':metrics,'unproductive':unproductive})
+        receipt=browser_worker_receipt(exit_code,metrics,unproductive)
+        if delivery_only:
+            receipt['target_failure']={'reason':'delivery_only'}
+        atomic_json(done,receipt)
 
 
 def launch_worker(*,profile_id,target,mean_per_section,args,state,mode='delivery'):

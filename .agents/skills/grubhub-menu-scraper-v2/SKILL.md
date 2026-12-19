@@ -109,6 +109,31 @@ For shared-fleet integration, use `orchestrate_menu_harvests.py --providers grub
 
 Before extending support, inspect and save concrete examples. API fixtures from Papa Johns, Camino Real and Wingstop live in `external-data/scripts/fixtures/grubhub-options-api/`; tests cover included toppings, size-dependent prices, portion ancestry, quantities, request-context retention, warm-up cleanup, raw artifacts and resumability. The earlier seven saved DOM cases remain fallback tests. See `artifacts/grubhub-options-investigation/structured-api-validation.md` for the implementation and live checks.
 
+## Closed stores and pickup availability
+
+Grubhub can expose prices and item options while pickup is closed. The worker
+waits up to 90 seconds for fulfillment controls before the 16-second mode
+selection check. A blank loading page alone gives no evidence about hours.
+The scheduler and order settings can appear in sequence with the same close
+button. The worker waits for the controls and button position to settle,
+closes each distinct screen once, and leaves the proposed time unconfirmed.
+The first item request and its dialog can arrive in either order. Both must
+be observed before leaving the warm-up step.
+
+A visible delivery-only notice prevents pickup capture even when the profile
+remembers a previous pickup request. The fleet blocks only that listing's
+pickup work when the restaurant ID and run ID match. A missing mode control
+or a timeout alone cannot establish that a restaurant is delivery-only.
+
+Some pickup-only locations have no fulfillment radio buttons. When Grubhub
+shows the pickup-only dialog, use its “Switch to pickup” button once. Verify
+that the dialog closed, the pickup-only header is visible and a fresh request
+for that restaurant acknowledges pickup. The header can appear while the
+current request still specifies delivery.
+
+Compare category tabs with card categories after collapsing whitespace.
+Keep the original labels in the captured menu and observation history.
+
 ## Extraction Snippet
 
 Run this via Camoufox REST `/evaluate` after each scroll stop. It returns only mounted sections/items, not the page HTML:

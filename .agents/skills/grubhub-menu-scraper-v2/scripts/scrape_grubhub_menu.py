@@ -29,15 +29,15 @@ import requests
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "external-data/scripts"))
 from scrape_network_policy import require_capture_proxy
-from camoufox_rest_client import CamoufoxRestClient as BaseCamoufoxRestClient
+from camoufox_rest_client import CamoufoxRestClient as BaseCamoufoxRestClient, run_capture_cli
 from grubhub_options import capture_options, capture_key, read_checkpoint, write_checkpoint, complete_capture
-from grubhub_order_mode import output_directory, select_order_mode
+from grubhub_order_mode import output_directory, select_order_mode, PickupUnavailable, OrderControlsTimeout
 from grubhub_harvest_batch import read_batch, select_batch, progress as batch_progress, record_discovery
-from grubhub_observation_history import prepare_history, history_path
+from grubhub_observation_history import prepare_history, history_path, missing_category_tabs
 from menu_capture_storage import atomic_json, capture_lock, CheckpointError, CaptureLockedError
 from menu_browser_interactions import dismiss_blockers, InteractionError, poll_until
 from menu_capture_control import Pacing, run_capture
-from grubhub_capture_control import capture_attempt, describe_attempt, recover_detail_context
+from grubhub_capture_control import capture_attempt, describe_attempt, recover_detail_context, restaurant_identity
 from menu_virtualized_discovery import discover, Observation, Viewport, StopDiscovery
 
 # Must stay in sync with the "Extraction Snippet" section of ../SKILL.md.
@@ -82,7 +82,17 @@ SCHEDULE_MODAL_VISIBLE_JS = r"""
   if(!button || !button.getClientRects().length)return false;
   const r=button.getBoundingClientRect();
   const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
-  return !!hit && (hit===button || button.contains(hit));
+  if (!hit || (hit!==button && !button.contains(hit))) return false;
+  const modal = button.closest('[data-testid="cart-edit-modal"]');
+  if (!modal) return true; // Legacy single-view popup.
+  const visible = selector => Boolean(modal.querySelector(selector)?.getClientRects().length);
+  // The scheduler's close button moves while the time choices load.
+  // Closing it can reveal a settings page with the same close button.
+  // The empty selector container appears before the actual time tabs.
+  const geometry = [r.x, r.y, r.width, r.height];
+  if (visible('[data-testid^="when-for-tab-"]')) return {view:'schedule',geometry};
+  if (visible('[data-testid="whenfor-launcher"]')) return {view:'settings',geometry};
+  return 'loading';
 })()
 """.strip()
 
@@ -98,10 +108,27 @@ class CamoufoxRestClient(BaseCamoufoxRestClient):
         lead to another scheduling overlay.
         """
         def probe():
-            visible = self.evaluate(tab_id, SCHEDULE_MODAL_VISIBLE_JS)
-            if not isinstance(visible, bool):
+            previous = None
+            def settled(state):
+                nonlocal previous
+                if not isinstance(state, dict):
+                    previous = None
+                    return state != 'loading'
+                stable = state == previous
+                previous = state
+                return stable
+
+            result = poll_until(lambda: self.evaluate(tab_id, SCHEDULE_MODAL_VISIBLE_JS),
+                                ready=settled, timeout_s=10, poll_s=.25)
+            if not result.ready:
+                raise InteractionError('Grubhub scheduling controls did not finish loading')
+            view = result.value.get('view') if isinstance(result.value, dict) else result.value
+            if view is False:
+                return None
+            if view is not True and view not in ('schedule', 'settings'):
                 raise InteractionError('Cannot inspect Grubhub scheduling popup')
-            return {'kind':'Scheduling popup', 'selector':'[data-testid="close-cart-edit-modal"]'} if visible else None
+            kind = 'Order settings' if view == 'settings' else 'Scheduling popup'
+            return {'kind':kind, 'selector':'[data-testid="close-cart-edit-modal"]'}
         return bool(dismiss_blockers(self, tab_id, probe, max_actions=2, timeout_s=3, poll_s=.15))
 
 
@@ -300,8 +327,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                       f"stalls={progress['stalled_frames']} bottom_stable={progress['stable_bottom_frames']}")
 
             if progress['phase']=='finished':
-                seen={item.get('category_name') for item in items if item.get('category_name')}
-                missing=[name for name in category_tabs if name not in seen and 'Best Seller' not in name]
+                missing=missing_category_tabs(category_tabs, items)
                 inventory_complete=bool(items) and progress['stop_reason']=='bottom_stable' and not missing
                 discovery_evidence=record_discovery(observation_state,raw_dir,items,category_tabs,inventory_complete,
                     traversal=progress,started_at=discovery_started_at,timezone=args.timezone,
@@ -322,8 +348,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         discovered_items=traversal.items
         stop=traversal.progress['frames']
         bottom_stable=traversal.progress['stop_reason']=='bottom_stable'
-        seen_categories={item.get('category_name') for item in discovered_items if item.get('category_name')}
-        missing_tabs=[t for t in category_tabs if t not in seen_categories and "Best Seller" not in t]
+        missing_tabs=missing_category_tabs(category_tabs, discovered_items)
         if missing_tabs:
             print(f"  warning: category tabs with no extracted items: {missing_tabs}",file=sys.stderr)
 
@@ -361,6 +386,19 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             batch_state['complete']=discovery_complete and summary['options_complete']
             atomic_json(batch_path,batch_state)
 
+    except OrderControlsTimeout as exc:
+        if batch_mode:
+            batch_state['last_run'].update(status='order_controls_timeout', diagnostics=exc.diagnostics)
+            atomic_json(batch_path, batch_state)
+        raise
+    except PickupUnavailable:
+        # Only mark a listing unavailable if the current page still belongs
+        # to this job. A redirect or lost browser must not block another store.
+        if (batch_mode and expected_mode == 'pickup' and restaurant_identity(url)
+                and restaurant_identity(client.evaluate(tab_id, 'location.href')) == restaurant_identity(url)):
+            batch_state['last_run']['status'] = 'delivery_only'
+            atomic_json(batch_path, batch_state)
+        raise
     finally:
         client.close_tab(tab_id)
         client.close_session()
@@ -505,10 +543,10 @@ def main() -> None:
         parser.error("scroll and stall limits must be positive")
     try:
         scrape(args)
-    except (CheckpointError, CaptureLockedError) as exc:
+    except (CheckpointError, CaptureLockedError, PickupUnavailable) as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(2)
 
 
 if __name__ == "__main__":
-    main()
+    run_capture_cli(main)

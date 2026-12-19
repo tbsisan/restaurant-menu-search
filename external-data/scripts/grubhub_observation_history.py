@@ -19,6 +19,17 @@ def history_path(raw_dir):
     return Path(raw_dir)/'grubhub-discovery-history.json'
 
 
+def missing_category_tabs(tabs, items):
+    """Rendered tab text collapses whitespace that card impression IDs preserve."""
+    seen = {' '.join(item['category_name'].split()) for item in items if item.get('category_name')}
+    missing = []
+    for label in tabs:
+        key = ' '.join(label.split())
+        if key not in seen and 'Best Seller' not in key:
+            missing.append(label)
+    return missing
+
+
 def scope(source_url, mode):
     parsed = urlsplit(source_url)
     match = re.fullmatch(r'/restaurant/[^/]+/(\d+)/?', parsed.path)
@@ -125,7 +136,7 @@ def record_discovery(raw_dir, source_url, mode, items, tabs, complete, *, traver
     finished_at = finished_at or datetime.now(utc_timezone.utc).isoformat()
     projected, categories, warnings, conflicts = project_inventory(items)
     traversal = traversal or {}
-    missing = [name for name in tabs if name not in categories.values() and 'Best Seller' not in name]
+    missing = missing_category_tabs(tabs, items)
     if missing:
         warnings.append('missing_category_tabs')
     if traversal.get('overlap_review_required'):
@@ -140,7 +151,7 @@ def record_discovery(raw_dir, source_url, mode, items, tabs, complete, *, traver
     observation_id = (run_id or uuid.uuid4().hex)+':discovery'
     history = record_observation(history_path(raw_dir),scope=expected,items=projected,categories=categories,
         started_at=started_at or finished_at,finished_at=finished_at,timezone=timezone,
-        context={'schedule_kind':'unverified','mode_evidence':'native_radio' if verified else 'unverified',
+        context={'schedule_kind':'unverified','mode_evidence':mode_context.get('mode_evidence','native_radio') if verified else 'unverified',
                  'last_restaurant_request_mode':request_mode,
                  'timezone_evidence':'configured' if timezone else 'unknown'},
         complete=complete,stop_reason=traversal.get('stop_reason') or ('inventory_complete' if complete else 'incomplete'),

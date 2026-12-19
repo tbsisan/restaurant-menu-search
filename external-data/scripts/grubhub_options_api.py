@@ -262,16 +262,25 @@ def _read_response(client, tab, item):
                                       kind='menu_item_click_failed', retryable=True, recovery_required=True) from exc
         with owned_dialog(is_open=lambda: client.evaluate(tab, ITEM_DIALOG_OPEN_JS),
                           open_dialog=open_item, cleanup=lambda: close_owned_item(client,tab)):
-            result = poll_until(
-                lambda: client.evaluate(tab, expression),
-                ready=lambda value: not isinstance(value, dict) or not value.get('needs_template'),
-                timeout_s=10, poll_s=.25, max_attempts=40,
-                before_poll=lambda: client.dismiss_modal(tab),
-            )
+            # The item request can precede the dialog. Retain the response
+            # immediately, then wait for the dialog so cleanup cannot miss it.
+            # Never fetch the same item again just to check the UI.
+            def seed_ready():
+                nonlocal response
+                if isinstance(response, dict) and response.get('needs_template'):
+                    response = client.evaluate(tab, expression)
+                    if isinstance(response, dict) and response.get('needs_template'):
+                        return False
+                return client.evaluate(tab, ITEM_DIALOG_OPEN_JS) is True
+
+            result = poll_until(seed_ready, timeout_s=10, poll_s=.25, max_attempts=40,
+                                before_poll=lambda: client.dismiss_modal(tab))
             if not result.ready:
-                raise ApiCaptureError('Item opening did not expose a request template',
-                                      kind='menu_item_template_timeout',retryable=True,recovery_required=True)
-            response = result.value
+                if isinstance(response, dict) and response.get('needs_template'):
+                    raise ApiCaptureError('Item opening did not expose a request template',
+                                          kind='menu_item_template_timeout',retryable=True,recovery_required=True)
+                raise ApiCaptureError('Grubhub item dialog did not appear after opening',
+                                      kind='menu_item_dialog_timeout',retryable=True,recovery_required=True)
     if isinstance(response, dict) and response.get('template') and response.get('restaurant_id'):
         client._grubhub_api_templates = {**templates, response['restaurant_id']: response['template']}
     return response

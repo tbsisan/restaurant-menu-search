@@ -64,6 +64,93 @@ def test_remembered_pickup_replaces_initial_delivery_before_click(clock):
     assert not client.clicks
 
 
+def test_slow_restaurant_load_has_its_own_budget(clock):
+    class Slow(Client):
+        def evaluate(self,tab,js):
+            if clock[0] < 82:
+                return {'offered': [], 'selected': None}
+            return super().evaluate(tab,js)
+    client=Slow(clock,delayed=True)
+    assert modes.select_order_mode(client,'tab','pickup')['ui_verified']
+    assert clock[0]>=84.5
+    assert len(client.clicks)==1
+
+
+def test_empty_shell_times_out_without_clicking(clock):
+    client=Client(clock)
+    client.evaluate=lambda *_: {'offered': [], 'selected': None}
+    with pytest.raises(RuntimeError,match='readiness timeout'):
+        modes.select_order_mode(client,'tab','pickup')
+    assert clock[0]==modes.CONTROL_READY_TIMEOUT_S
+    assert not client.clicks
+
+
+class PickupOnlyClient(Client):
+    """Grubhub shows the pickup-only header while it still uses delivery."""
+    def __init__(self, clock, **overrides):
+        super().__init__(clock)
+        self.overrides = overrides
+        self.already_switched = False
+
+    def evaluate(self, tab, js):
+        if js == 'performance.now()':
+            return self.clock[0] * 1000
+        assert js == modes.ORDER_MODE_STATE_JS
+        switched = self.already_switched or bool(self.clicks)
+        return dict({'offered': [], 'selected': None, 'pickup_prompt': not switched,
+                     'dialog_visible': not switched, 'pickup_switch': not switched, 'pickup_header': True,
+                     'request_matches_restaurant': True, 'restaurant_requests': 2 if switched else 1,
+                     'last_request_mode': 'PICKUP' if switched else 'DELIVERY'}, **self.overrides)
+
+    def click(self, tab, selector):
+        assert selector == modes.PICKUP_ONLY_SWITCH
+        self.clicks.append(selector)
+
+
+def test_pickup_only_prompt_switches_once_and_records_header_evidence(clock):
+    client = PickupOnlyClient(clock)
+    result = modes.select_order_mode(client, 'tab', 'pickup')
+    assert client.clicks == [modes.PICKUP_ONLY_SWITCH]
+    assert result['mode_evidence'] == 'pickup_only_header_and_request'
+    assert result['last_restaurant_request_mode'] == 'PICKUP'
+    assert client._grubhub_order_mode == 'pickup' and not client._grubhub_api_templates
+
+
+def test_pickup_only_session_already_acknowledged(clock):
+    client = PickupOnlyClient(clock)
+    client.already_switched = True
+    assert modes.select_order_mode(client, 'tab', 'pickup')['ui_verified']
+    assert not client.clicks
+
+
+@pytest.mark.parametrize('override', [
+    {'request_matches_restaurant': False}, {'last_request_mode': 'DELIVERY'},
+    {'restaurant_requests': 1}, {'pickup_header': False}, {'pickup_prompt': True},
+])
+def test_pickup_only_header_cannot_verify_a_stale_or_missing_transition(clock, override):
+    client = PickupOnlyClient(clock, **override)
+    with pytest.raises(RuntimeError, match='did not settle'):
+        modes.select_order_mode(client, 'tab', 'pickup')
+    assert client.clicks == [modes.PICKUP_ONLY_SWITCH]
+    assert client._grubhub_api_templates == {'1':'old-context'}
+
+
+def test_pickup_only_prompt_does_not_switch_requested_delivery(clock):
+    client = PickupOnlyClient(clock)
+    with pytest.raises(RuntimeError, match='pickup-only'):
+        modes.select_order_mode(client, 'tab', 'delivery')
+    assert not client.clicks
+
+
+def test_delivery_only_overrides_remembered_pickup_request(clock):
+    client=Client(clock)
+    client.evaluate=lambda *_: {'offered': [], 'delivery_only': True, 'last_request_mode':'PICKUP'}
+    with pytest.raises(modes.PickupUnavailable):
+        modes.select_order_mode(client,'tab','pickup')
+    assert clock[0]==0 and not client.clicks
+    assert client._grubhub_api_templates=={'1':'old-context'}
+
+
 class OutOfRangeClient(Client):
     def __init__(self,clock,stuck=False):
         super().__init__(clock)
