@@ -8,6 +8,25 @@ from test_ubereats_menu_navigation import MenuPage, catalog, traverse, CONTEXT, 
 def no_wait(monkeypatch):
     monkeypatch.setattr(capture.time, 'sleep', lambda *_: None)
 
+@pytest.mark.parametrize('flag,tree,alternate,accepted', [
+    (False, [], [], True), (None, [], [], False), (True, [], [], False),
+    (0, [], [], False), (False, None, [], False), (False, [], ['other'], False)])
+def test_explicit_item_flag_overrides_only_store_hint(flag, tree, alternate, accepted):
+    item = {'platform_item_id':'drink', 'section_uuid':'menu', 'subsection_uuid':'beverages',
+            'has_customizations':True, 'currency':'USD'}
+    body = dict(CONTEXT['request_body'], menuItemUuid='drink', sectionUuid='menu', subsectionUuid='beverages')
+    data = dict(uuid='drink', sectionUuid='menu', subsectionUuid='beverages', price=438,
+                customizationsList=tree, customizationDetailsItems=alternate)
+    if flag is not None:
+        data['hasCustomizations'] = flag
+    raw = {'endpoint':'getMenuItemV1', 'request_body':body,
+           'response':{'http_status':200, 'body':{'status':'success', 'data':data}}}
+    if accepted:
+        assert capture.validate_item_response(raw, CONTEXT, item) == []
+        data['uuid'] = 'wrong'
+    with pytest.raises(RuntimeError):
+        capture.validate_item_response(raw, CONTEXT, item)
+
 
 @pytest.mark.parametrize('problem', [None, 'domain', 'store', 'menu', 'mode', 'time', 'route'])
 def test_menu_link_replaces_disappearing_popover_with_verified_navigation(problem):

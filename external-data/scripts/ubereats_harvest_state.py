@@ -88,9 +88,12 @@ def read_artifact(artifact):
 
 def metadata(result,groups,artifact):
     data=result['response']['body']['data']
-    return {'options':groups,'options_capture_status':'captured','option_tree_complete':True,
-            'options_scope':'all_returned_configurations','options_raw_artifact':artifact,
-            'options_resolved_subsection_uuid':data['subsectionUuid'],'options_base_price_minor_units':data['price']}
+    fields = {'options':groups,'options_capture_status':'captured','option_tree_complete':True,
+              'options_scope':'all_returned_configurations','options_raw_artifact':artifact,
+              'options_resolved_subsection_uuid':data['subsectionUuid'],'options_base_price_minor_units':data['price']}
+    if any(group.get('selection_bounds_valid') is False for group in groups):
+        fields['review_flags'] = ['inconsistent_modifier_selection_bounds']
+    return fields
 
 
 def reusable_entry(entry,context,item,allowed):

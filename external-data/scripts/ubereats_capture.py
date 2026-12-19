@@ -446,7 +446,12 @@ def normalize_options(data, currency):
             for bound in ('minPermitted', 'maxPermitted'):
                 if not isinstance(raw.get(bound), int) or isinstance(raw[bound], bool) or raw[bound] < 0:
                     raise RuntimeError('Missing/invalid modifier selection bounds')
-            if raw['minPermitted'] > raw['maxPermitted']:raise RuntimeError('Inconsistent selection bounds')
+            # Uber can display "Choose between 1 and 0" with all choices
+            # disabled. Preserve that source defect for review without
+            # inferring a purchase price or replacing zero with unlimited.
+            zero_max_required = raw['minPermitted'] == 1 and raw['maxPermitted'] == 0
+            if raw['minPermitted'] > raw['maxPermitted'] and not zero_max_required:
+                raise RuntimeError('Inconsistent selection bounds')
             if raw['minPermitted'] and not raw['options']:raise RuntimeError('Required group has no options')
             key = '/'.join((*path, str(index) + ':' + raw['uuid']))
             group = {**copy.deepcopy(raw), 'group_key': key, 'group': raw.get('title'),
@@ -454,6 +459,8 @@ def normalize_options(data, currency):
                      'parent_group_key': parent_key, 'parent_option_id': parent_option,
                      'required': raw['minPermitted'] > 0, 'min_select': raw['minPermitted'],
                      'max_select': raw['maxPermitted'], 'options': []}
+            if zero_max_required:
+                group['selection_bounds_valid'] = False
             groups.append(group)
             option_ids = set()
             for option in raw['options']:
@@ -511,6 +518,11 @@ def validate_item_response(result, context, item, allowed_contexts=None):
     if (data.get('uuid') != item['platform_item_id']
             or (data.get('sectionUuid'), data.get('subsectionUuid')) not in allowed):
         raise RuntimeError('Item response identity/context mismatch')
-    if not data.get('customizationsList') and (data.get('hasCustomizations') or item.get('has_customizations')):
-        raise RuntimeError('Customization indicator conflicts with empty modifier tree')
+    # The store can advertise customizations even for a plain bottled drink.
+    # Only an explicit false on the identified detail can override that hint.
+    # normalize_options still rejects absent or alternate modifier trees.
+    if data.get('customizationsList') == []:
+        flag = data.get('hasCustomizations')
+        if flag is not False and (flag is not None or item.get('has_customizations')):
+            raise RuntimeError('Customization indicator conflicts with empty modifier tree')
     return normalize_options(data, item['currency'])
