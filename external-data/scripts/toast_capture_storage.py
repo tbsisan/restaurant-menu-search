@@ -122,6 +122,17 @@ def validate_toast_checkpoint(document: dict) -> dict:
     return document
 
 
+def same_toast_source(saved, requested):
+    """Ignore only Google's referral token. Keep all other URL fields verbatim."""
+    def identity(url):
+        base, marker, fragment = url.partition('#')
+        path, separator, query = base.partition('?')
+        fields = query.split('&') if separator else []
+        return path, [field for field in fields if not field.startswith('rwg_token=')], marker + fragment
+
+    return isinstance(saved, str) and isinstance(requested, str) and identity(saved) == identity(requested)
+
+
 def read_toast_checkpoint(path: Path, *, source_url: str | None = None) -> dict | None:
     document = load_checkpoint(path, fields={'result': list})
     if document is None:
@@ -131,6 +142,6 @@ def read_toast_checkpoint(path: Path, *, source_url: str | None = None) -> dict 
         validate_toast_checkpoint(document)
     except ValueError as exc:
         raise CheckpointError(path, 'checkpoint_invalid_schema', str(exc)) from exc
-    if source_url is not None and document.get('source_url') != source_url:
+    if source_url is not None and not same_toast_source(document.get('source_url'), source_url):
         raise CheckpointError(path, 'checkpoint_source_url_mismatch')
     return document

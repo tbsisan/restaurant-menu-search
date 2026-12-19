@@ -1,11 +1,17 @@
 """Static Toast inventory discovery and source-bound JSON-LD coverage receipts."""
 import hashlib
 import json
+import re
+import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import requests
 
+from menu_browser_interactions import (
+    PAGE_CHALLENGE_TIMEOUT_S, InteractionError, page_challenge_signal,
+)
+from toast_browser_interactions import wait_for_toast_challenge
 from menu_capture_control import Pacing
 from menu_capture_storage import atomic_json, atomic_write, read_artifact, validate_object
 from menu_virtualized_discovery import Observation, StopDiscovery, discover_static
@@ -30,13 +36,32 @@ def _clean(value):
     return ' '.join(value.split()).casefold() if isinstance(value, str) else ''
 
 
+def hosted_order_redirect(requested, observed):
+    """A Toast-hosted store can serve its scripts without a toasttab.com URL."""
+    source, target = urlsplit(requested), urlsplit(observed)
+    route = re.fullmatch(r'/online/([^/]+)/?', source.path)
+    if not (source.scheme == target.scheme == 'https' and source.netloc.lower() == 'order.toasttab.com'
+            and re.fullmatch(r'[a-z0-9][a-z0-9-]*\.toast\.site', target.netloc.lower())
+            and route and target.path in ('/order/'+route[1], '/order/'+route[1]+'/')):
+        return False
+    mode = parse_qs(source.query, keep_blank_values=True).get('diningOption')
+    return not mode or parse_qs(target.query, keep_blank_values=True).get('diningOption') == mode
+
+
+def branded_order_signature(requested, observed, signature):
+    """Use the same DOM and origin evidence at navigation and receipt replay."""
+    return (isinstance(signature, dict) and signature.get('hasFulfillmentPanel') is True
+            and signature.get('hasItemCard') is True
+            and (signature.get('hasToastAsset') is True or hosted_order_redirect(requested, observed)))
+
+
 def _source_matches(requested, resolved, snapshot):
     wanted, accepted, current = map(menu_page_identity, (requested, resolved, snapshot['source_url']))
     if current != accepted:
         return False
     if wanted != accepted and not (urlsplit(requested).hostname == 'order.toasttab.com' and
-            wanted[1] == accepted[1] and all((snapshot.get('signature') or {}).get(key) is True
-            for key in ('hasFulfillmentPanel', 'hasItemCard', 'hasToastAsset'))):
+            wanted[1] == accepted[1] and branded_order_signature(
+                requested, snapshot['source_url'], snapshot.get('signature'))):
         return False
     for url in (requested, resolved):
         mode = parse_qs(urlsplit(url).query).get('diningOption')
@@ -45,10 +70,94 @@ def _source_matches(requested, resolved, snapshot):
     return True
 
 
+def _challenge_signal(snapshot):
+    if not isinstance(snapshot, dict):
+        return None
+    signature = snapshot.get('signature')
+    title = signature.get('title') if isinstance(signature, dict) else None
+    return page_challenge_signal(snapshot.get('source_url'), title)
+
+
+def _category_repairs(snapshot, structure, groups):
+    """Recover skipped subheadings only with an exact, ordered inventory match.
+
+    Toast sometimes omits the h3 for a sole child named like its parent. The
+    DOM walker then keeps the *previous* h3 until the next visible heading.
+    Never infer this from item membership alone. Every occurrence, including
+    repeated IDs across categories, must occupy its JSON-LD position.
+    """
+    cards, headings = snapshot['cards'], snapshot['headings']
+    if (structure['matching_roots'] != 1 or structure['issues'] or
+            not all(isinstance(row, dict) for row in cards + headings)):
+        return []
+    sections = {g['group_id']: g for g in structure['sections']}
+    visible = [h for h in headings if h.get('section_id') is not None]
+    ids = {h['section_id'] for h in visible}
+    if (not visible or [h['section_id'] for h in visible] != [key for key in groups if key in ids]):
+        return []
+    # A leading Featured shelf can only add duplicates. It must never supply
+    # a missing ordinary occurrence, even when the first subheading is hidden.
+    start = len(cards) - sum(len(g['item_ids']) for g in groups.values())
+    if start < 0:
+        return []
+    previous = None
+    if start:
+        featured = [c.get('item_id') for c in cards[:start]]
+        ordinary = {c.get('item_id') for c in cards[start:] if c.get('section_id') in ids}
+        if (len(set(featured)) != start or not set(featured) <= ordinary or
+                not any(_clean(h.get('name')) == 'featured items' for h in headings) or
+                any(_clean(c.get('section')) != 'featured items' or c.get('section_id') is not None
+                    for c in cards[:start])):
+            return []
+        previous = (None, 'featured items')
+    repairs = []
+    names = {h['section_id']: _clean(h.get('name')) for h in visible}
+    for key, group in groups.items():
+        name = _clean(group['name'])
+        stop = start + len(group['item_ids'])
+        block = cards[start:stop]
+        if [c.get('item_id') for c in block] != group['item_ids']:
+            return []
+        reason = None
+        if key in names:
+            previous = (key, names[key])
+            if names[key] != name:
+                if names[key] != name + 'offers':
+                    return []
+                reason = 'offers_badge'
+        else:
+            parent = sections.get(group.get('only_child_of'))
+            if (not previous or not parent or parent['item_ids'] or _clean(parent['name']) != name):
+                return []
+            reason = 'omitted_same_name_subheading'
+        if any((c.get('section_id'), _clean(c.get('section'))) != previous for c in block):
+            return []
+        if reason:
+            # Never choose between multiple real sections for a repaired
+            # card. Explicitly headed repeats elsewhere remain supported.
+            if any(len(structure['item_groups'][item]) != 1 for item in group['item_ids']):
+                return []
+            repairs.append({'start': start, 'stop': stop, 'section_id': key,
+                            'section': group['name'], 'reason': reason})
+        start = stop
+    return repairs
+
+
+def inventory_cards(snapshot, checks):
+    """Project checked category assignments without rewriting the raw evidence."""
+    cards = list(snapshot['cards'])
+    for repair in checks.get('category_repairs', []):
+        for index in range(repair['start'], repair['stop']):
+            cards[index] = {**cards[index], 'section_id': repair['section_id'], 'section': repair['section']}
+    return cards
+
+
 def coverage(snapshot, requested, resolved):
     """Check full item/category membership; Featured shelves do not fill gaps."""
     validate_object(snapshot, fields={'source_url': str, 'cards': list, 'headings': list, 'jsonld': list})
     reasons = []
+    if _challenge_signal(snapshot):
+        reasons.append('challenge_blocked')
     if not _source_matches(requested, resolved, snapshot):
         reasons.append('source_changed')
     structure = menu_structure(snapshot['source_url'], snapshot['jsonld'], allow_root_order=True, strict_ids=False)
@@ -60,7 +169,9 @@ def coverage(snapshot, requested, resolved):
         reasons.append('structured_category_name_missing')
     expected_pairs = {(group_id, item) for group_id, group in groups.items() for item in group['item_ids']}
     actual, pairs, invalid, ambiguous, unpriced = set(), set(), [], [], set()
-    for index, card in enumerate(snapshot['cards']):
+    repairs = [] if reasons else _category_repairs(snapshot, structure, groups)
+    corrections = {'category_repairs': repairs} if repairs else {}
+    for index, card in enumerate(inventory_cards(snapshot, corrections)):
         if not isinstance(card, dict) or not isinstance(card.get('item_id'), str) or not card['item_id']:
             invalid.append(index)
             continue
@@ -83,7 +194,7 @@ def coverage(snapshot, requested, resolved):
             ambiguous.append(item)
         else:
             pairs.add((group_id, item))
-    seen_groups = set()
+    seen_groups = {repair['section_id'] for repair in repairs}
     for heading in snapshot['headings']:
         if not isinstance(heading, dict):
             raise ValueError('invalid_menu_heading')
@@ -102,7 +213,7 @@ def coverage(snapshot, requested, resolved):
                           (invalid, 'invalid_cards'), (ambiguous, 'ambiguous_card_categories')):
         if value:
             reasons.append(reason)
-    return {'complete': not reasons, 'reasons': sorted(set(reasons)),
+    return {**corrections, 'complete': not reasons, 'reasons': sorted(set(reasons)),
             'expected_items': len(expected), 'rendered_items': len(actual),
             'expected_categories': len(groups), 'expected_category_items': len(expected_pairs),
             'missing_item_ids': sorted(missing), 'unexpected_item_ids': sorted(extra),
@@ -137,11 +248,23 @@ def discover_menu(client, tab, expression, output, requested, resolved, *, polic
     pacing = pacing if pacing is not None else Pacing({'static_discovery': SETTLE_S})
     latest, checks = {}, {}
     last_bound={};bound_cards={}
+    challenge_wait_s = 0.0
     progress_path = Path(str(Path(output).resolve()) + '.discovery.json')
 
+    def snapshot():
+        return client.evaluate(tab, expression)
+
     def read():
-        nonlocal latest, checks,last_bound
-        latest = client.evaluate(tab, expression)
+        nonlocal latest, checks, last_bound, challenge_wait_s
+        latest = snapshot()
+        if _challenge_signal(latest):
+            waited = wait_for_toast_challenge(snapshot, _challenge_signal, latest,
+                                              timeout_s=max(0.0, PAGE_CHALLENGE_TIMEOUT_S - challenge_wait_s))
+            challenge_wait_s += waited.elapsed_s
+            latest = waited.value
+            if not waited.ready:
+                checks = {'complete': False, 'reasons': ['challenge_blocked'], 'challenge_signal': _challenge_signal(latest)}
+                raise StopDiscovery('challenge_timeout')
         try:
             if isinstance(latest,dict) and isinstance(latest.get('cards'),list) and _source_matches(requested,resolved,latest):
                 last_bound=latest
@@ -159,7 +282,7 @@ def discover_menu(client, tab, expression, output, requested, resolved, *, polic
         if 'source_changed' in checks.get('reasons', []):
             raise StopDiscovery('source_changed')
         digest = hashlib.sha256(json.dumps(latest, sort_keys=True, allow_nan=False).encode()).hexdigest()
-        return Observation(latest['cards'], {'snapshot_sha256': digest, 'coverage': checks})
+        return Observation(inventory_cards(latest, checks), {'snapshot_sha256': digest, 'coverage': checks})
 
     def publish(items, progress):
         atomic_json(progress_path, {'schema_version': 1, 'method': METHOD, 'requested_source_url': requested,
@@ -174,11 +297,11 @@ def discover_menu(client, tab, expression, output, requested, resolved, *, polic
 
     result = discover_static(read, _card_key, **policy, ready=lambda observation: checks.get('complete') is True,
                              on_progress=publish, settle=lambda: pacing.pause('static_discovery'),
-                             browser_errors=(requests.RequestException,))
+                             browser_errors=(requests.RequestException,),
+                             clock=lambda: time.monotonic() - challenge_wait_s)
     if result.error is not None:
         raise result.error
     if result.progress['stop_reason'] != 'inventory_stable' or checks.get('complete') is not True:
-        from menu_browser_interactions import InteractionError
         raise InteractionError('Toast discovery incomplete ('+result.progress['stop_reason']+': '+
                                ', '.join(checks.get('reasons', []))+'); existing checkpoint left unchanged')
     accepted = {'schema_version': 1, 'method': METHOD, 'requested_source_url': requested,
@@ -188,8 +311,9 @@ def discover_menu(client, tab, expression, output, requested, resolved, *, polic
     artifact = _archive(output,accepted)
     atomic_json(progress_path, {**accepted, 'observed_items': result.items, 'accepted_artifact': artifact})
     proof={'schema_version':1,'method':METHOD,'complete':True,'artifact':artifact}
-    if on_observation is not None:proof['observation']=on_observation(accepted,artifact,latest['cards'])
-    return latest['cards'],proof
+    cards = inventory_cards(latest, checks)
+    if on_observation is not None:proof['observation']=on_observation(accepted,artifact,cards)
+    return cards,proof
 
 
 def inventory_signature(snapshot):
@@ -229,7 +353,7 @@ def verified_discovery(document, *, require_final=False):
                 return False
             checks = coverage(accepted['snapshot'], document['source_url'], accepted['resolved_source_url'])
             if not (checks['complete'] and checks == accepted['coverage'] and
-                    _cards(accepted['snapshot']['cards']) == _cards(document['result'])):
+                    _cards(inventory_cards(accepted['snapshot'], checks)) == _cards(document['result'])):
                 return False
             signatures.append(inventory_signature(accepted['snapshot']))
         return all(signature == signatures[0] for signature in signatures)

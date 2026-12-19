@@ -60,7 +60,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from camoufox_rest_client import (
-    CamoufoxRestClient as SharedCamoufoxRestClient, ProxyVerificationError,
+    CamoufoxRestClient as SharedCamoufoxRestClient, ProxyVerificationError, run_capture_cli,
     direct_egress_ip, parse_ip as parse_public_ip,  # Compatibility exports for saved investigation scripts.
 )
 from camoufox_rest_health import read_proxy_environment as proxy_from_environment
@@ -70,11 +70,15 @@ from toast_capture_control import (
     Pacer, ToastBatchError, CONTROL_DELAYS, MAX_OPEN_ATTEMPTS, MAX_CAPTURE_ATTEMPTS,
     operation_attempt, detail_attempt, describe_attempt,
 )
-from toast_discovery import snapshot_expression, discover_menu, same_discovery
+from toast_discovery import (snapshot_expression, discover_menu, same_discovery,
+                             branded_order_signature, hosted_order_redirect)
 import toast_observation_history as observations
-from menu_browser_interactions import poll_until, owned_dialog, InteractionError
+from menu_browser_interactions import (
+    PAGE_IDENTITY_JS, page_challenge_signal, poll_until, owned_dialog, InteractionError,
+)
 from toast_browser_interactions import (
     ITEM_CONTROL_SELECTOR, MENU_DOM_JS, PREPARE_ITEM_FOR_CLICK_JS, ANY_DIALOG_OPEN_JS, ToastItemDialog,
+    browser_read_failure, wait_for_toast_challenge,
     prepare_item_for_click, prepare_item_target, wait_for_menu,
 )
 from menu_options_storage import compact_toast_document
@@ -163,8 +167,8 @@ Boolean(document.querySelector(
 # Toast's restaurant-branded order domains use the same DOM contract as its
 # order.toasttab.com mirror. This small, read-only signature is deliberately
 # stronger than merely matching a familiar ``/order/<slug>`` URL: it combines
-# an actual Toast fulfillment control, Toast-hosted application assets, and an
-# item-card selector that the scraper itself relies on.
+# an actual Toast fulfillment control and an item-card selector with either
+# Toast-hosted application assets or a verified Toast-hosted order route.
 TOAST_ORDER_PAGE_SIGNATURE_JS = r"""
 JSON.stringify({
   readyState: document.readyState,
@@ -172,7 +176,8 @@ JSON.stringify({
   hasItemCard: Boolean(document.querySelector(__CONTROLS__)),
   hasToastAsset: Array.from(document.scripts).some(function(script) {
     return /(?:^|\.)toast(?:tab)?\.com(?:\/|$)/i.test(script.src || '');
-  })
+  }),
+  title: document.title || ''
 })
 """.strip().replace('__CONTROLS__', json.dumps(ITEM_CONTROL_SELECTOR))
 
@@ -215,7 +220,7 @@ def toast_order_page_signature(client: CamoufoxRestClient, tab_id: str) -> dict[
     try:
         signature = client.evaluate(tab_id, TOAST_ORDER_PAGE_SIGNATURE_JS)
     except requests.RequestException as exc:
-        return {"status": "unreachable", "detail": str(exc)}
+        return browser_read_failure(exc)
     if not isinstance(signature, dict):
         return {"status": "invalid_signature", "detail": str(signature)}
     return signature
@@ -226,15 +231,18 @@ def verify_tab_target(client: CamoufoxRestClient, tab_id: str, source_url: str) 
 
     Toast can route ``order.toasttab.com/online/<slug>`` to a restaurant's own
     domain at ``/order/<slug>``. The destination is accepted only when that
-    slug matches and the live DOM still bears all three Toast order-page
-    signals. Any other host/path remains a hard mismatch.
+    slug matches and the order-page signature verifies the destination.
     """
     try:
-        observed = client.evaluate(tab_id, "location.href")
+        state = client.evaluate(tab_id, PAGE_IDENTITY_JS)
     except requests.RequestException as exc:
-        return {"status": "unreachable", "detail": str(exc)}
-    if not isinstance(observed, str):
-        return {"status": "invalid_url", "detail": str(observed)}
+        return browser_read_failure(exc)
+    observed = state.get("url") if isinstance(state, dict) else None
+    if not isinstance(observed, str) or not observed:
+        return {"status": "invalid_url", "detail": str(state)}
+    challenge = page_challenge_signal(observed, state.get("title"))
+    if challenge:
+        return {"status": "challenge_pending", "reason": challenge}
     expected_identity = toast_target_identity(source_url)
     observed_identity = toast_target_identity(observed)
     if expected_identity is not None and expected_identity == observed_identity:
@@ -243,8 +251,12 @@ def verify_tab_target(client: CamoufoxRestClient, tab_id: str, source_url: str) 
     observed_slug = toast_order_slug(observed)
     if is_toasttab_order_host(source_url) and expected_slug and expected_slug == observed_slug:
         signature = toast_order_page_signature(client, tab_id)
-        required = ("hasFulfillmentPanel", "hasItemCard", "hasToastAsset")
-        if all(signature.get(key) is True for key in required):
+        if signature.get("status") == "unreachable":
+            return signature
+        sig_challenge = page_challenge_signal(observed, signature.get("title"))
+        if sig_challenge:
+            return {"status": "challenge_pending", "reason": sig_challenge}
+        if branded_order_signature(source_url, observed, signature):
             return {
                 "status": "match",
                 "url": observed,
@@ -272,21 +284,31 @@ def verify_or_wait_branded_target(
     timeout_s: float = 15.0,
     poll_s: float = 0.5,
 ) -> dict[str, Any]:
-    """Allow a same-slug branded page to load before checking its full Toast signature."""
+    """Wait for challenge clearance or branded hydration before accepting a tab."""
     def hydrating(identity):
         signature = identity.get("signature", {})
         return (
             identity.get("reason") == "same_slug_redirect_lacks_toast_order_page_signature"
-            and (signature.get("readyState") == "loading" or signature.get("hasToastAsset") is True)
+            and (signature.get("readyState") == "loading" or signature.get("hasToastAsset") is True
+                 or hosted_order_redirect(source_url, identity["observed"]))
         )
 
     def read():
         return verify_tab_target(client, tab_id, source_url)
 
-    identity = read()
-    if hydrating(identity):
-        identity = poll_until(read, ready=lambda value: not hydrating(value),
-                              timeout_s=timeout_s, poll_s=poll_s).value
+    def verify():
+        identity = read()
+        if hydrating(identity):
+            identity = poll_until(read, ready=lambda value: not hydrating(value),
+                                  timeout_s=timeout_s, poll_s=poll_s).value
+        return identity
+
+    identity = verify()
+    if identity.get("status") == "challenge_pending":
+        waited = wait_for_toast_challenge(verify, lambda value: value.get("status") == "challenge_pending", identity)
+        identity = waited.value
+        if not waited.ready:
+            identity = {**identity, "status": "challenge_timeout"}
     return identity
 
 
@@ -321,6 +343,9 @@ def recover_tab(
     try:
         tab_id = client.open_tab(source_url, lat, lon, timezone_id)
         client.wait(tab_id, timeout_ms=25000)
+        identity = verify_or_wait_branded_target(client, tab_id, source_url)
+        if identity.get("status") != "match":
+            raise RuntimeError(f"Recovered tab did not match requested Toast page ({identity})")
         wait_for_menu(client, tab_id, EXTRACT_MENU_JS)
     except (requests.RequestException, ProxyVerificationError, RuntimeError) as exc:
         print(f"  reopen failed: {exc}", file=sys.stderr)
@@ -664,9 +689,20 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
         def check_target():
             identity = verify_or_wait_branded_target(client, tab_id, args.url)
             if identity.get('status') == 'unreachable':
-                raise requests.ConnectionError('Toast target could not be inspected')
+                raise requests.ConnectionError(
+                    f"Toast target could not be inspected ({identity.get('error_type')}, HTTP {identity.get('http_status')})"
+                )
+            if identity.get('status') == 'challenge_timeout':
+                raise ToastBatchError(
+                    f"Toast page challenge timed out ({identity['reason']}).", kind='challenge_timeout',
+                )
             if identity.get('status') != 'match':
-                raise RuntimeError('Refusing unexpected Toast tab')
+                detail = (
+                    f"reason={identity.get('reason') or identity.get('status')}, "
+                    f"observed={identity.get('observed') or identity.get('url')}, "
+                    f"signature={identity.get('signature')}"
+                )
+                raise RuntimeError(f'Refusing unexpected Toast tab ({detail})')
             return identity
         resolved_url = stage('target', check_target)['url']
 
@@ -956,4 +992,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    run_capture_cli(main)

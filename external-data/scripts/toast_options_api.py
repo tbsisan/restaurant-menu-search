@@ -109,13 +109,14 @@ def menu_structure(source_url, jsonld, *, allow_root_order=False, strict_ids=Tru
         except ValueError:
             return unquote(value)
 
-    def visit(value, group=None):
+    def visit(value, group=None, only_child=False):
         if isinstance(value, list):
             for child in value:
-                visit(child, group)
+                visit(child, group, only_child)
         elif isinstance(value, dict):
             kind = value.get('@type')
             if kind == 'MenuSection':
+                parent = group
                 ident = urlsplit(value.get('@id', ''))
                 if identify(value.get('@id', '')) != identity:
                     raise ValueError('menu_section_source_mismatch')
@@ -123,7 +124,11 @@ def menu_structure(source_url, jsonld, *, allow_root_order=False, strict_ids=Tru
                 old = sections.get(group['group_id'])
                 if old is not None and old['name'] != group['name']:
                     issues.append('conflicting_section_names')
-                sections.setdefault(group['group_id'], {**group, 'item_ids': []})
+                section = sections.setdefault(group['group_id'], {**group, 'item_ids': []})
+                if only_child and parent and old is None:
+                    section['only_child_of'] = parent['group_id']
+                elif old is not None:
+                    section.pop('only_child_of', None)
             if kind == 'MenuItem' and group is not None:
                 if not value.get('url'):
                     issues.append('menu_item_url_missing')
@@ -137,9 +142,11 @@ def menu_structure(source_url, jsonld, *, allow_root_order=False, strict_ids=Tru
                     ids = sections[group['group_id']]['item_ids']
                     if item not in ids:
                         ids.append(item)
-            for child in value.values():
+            for key, child in value.items():
                 if isinstance(child, (dict, list)):
-                    visit(child, group)
+                    sole = (kind == 'MenuSection' and key == 'hasMenuSection'
+                            and isinstance(child, list) and len(child) == 1)
+                    visit(child, group, sole)
 
     def menus(value):
         nonlocal roots

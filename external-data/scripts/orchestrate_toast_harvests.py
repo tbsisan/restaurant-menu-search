@@ -39,6 +39,7 @@ from toast_capture_storage import read_toast_checkpoint, STORAGE_ERROR_EXIT_CODE
 from toast_harvest_state import checkpoint_progress
 
 from menu_harvest_orchestrator_core import (
+    browser_worker_receipt,
     HarvestProvider,
     run_dispatch,
     sampling_cli_flags,
@@ -269,10 +270,7 @@ def worker(args: argparse.Namespace) -> int:
                 close_current_tab_only(profile_id)
         except (requests.RequestException, RuntimeError):
             pass
-        atomic_json(done_path, {
-            "finished_at": iso(), "exit_code": exit_code,
-            "metrics": metrics, "unproductive": unproductive,
-        })
+        atomic_json(done_path, browser_worker_receipt(exit_code, metrics, unproductive))
 
 
 def launch_worker(

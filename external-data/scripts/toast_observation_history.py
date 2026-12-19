@@ -12,6 +12,8 @@ from menu_capture_storage import (atomic_json, atomic_write, capture_lock, load_
     read_artifact, CheckpointError)
 from menu_observation_history import (new_history, read_history, record_observation,
     inventory_for, normalize_inventory, digest)
+from toast_capture_storage import same_toast_source
+from toast_discovery import coverage, inventory_cards
 from toast_options_api import menu_page_identity, menu_structure
 
 
@@ -33,22 +35,34 @@ def scope(url):
             'source_url':url,'order_mode':mode}
 
 
+def _history_for_source(path, url):
+    """Keep the original scope for atomic appends, including its exact source URL."""
+    expected = scope(url)
+    history = read_history(path)
+    if history is None:
+        return new_history(expected)
+    stored = history['scope']
+    if not same_toast_source(stored['source_url'], url) or {**stored, 'source_url': url} != expected:
+        raise CheckpointError(path, 'observation_history_invalid', 'Observation history scope mismatch')
+    return history
+
+
 def prepare_history(output,url,checkpoint=None):
-    path=history_path(output);expected=scope(url)
+    path=history_path(output)
     with capture_lock(str(path)+'.lock'):
         if path.exists():
-            return read_history(path,scope=expected)
+            return _history_for_source(path, url)
         proof=((checkpoint or {}).get('harvest') or {}).get('discovery') or {}
         journal=load_checkpoint(journal_path(output))
         if 'observation' in proof or (journal or {}).get('observation'):
             raise CheckpointError(path,'toast_observation_history_missing')
-        history=new_history(expected);sources=[]
+        history=new_history(scope(url));sources=[]
         directory=Path(output).resolve().parent/(Path(output).stem+'-raw')/'toast-discovery'
         for source in sorted(directory.glob('*.json')):
             document=load_checkpoint(source)
             if document.get('observation_system'):
                 raise CheckpointError(path,'toast_observation_history_missing')
-            if document.get('requested_source_url',document.get('source_url'))!=url:
+            if not same_toast_source(document.get('requested_source_url',document.get('source_url')), url):
                 raise CheckpointError(source,'toast_legacy_discovery_scope_mismatch')
             sources.append({'path':str(source.resolve()),'sha256':hashlib.sha256(source.read_bytes()).hexdigest()})
         # Older menu-only checkpoints have no discovery times or immutable
@@ -114,12 +128,13 @@ def observer(output,url,timezone,*,phase,run_id=None):
     def record(receipt,artifact,cards):
         snapshot=receipt.get('snapshot') or {}
         items,categories,warnings,conflicts=project_inventory(snapshot,cards)
-        expected=scope(url);checks=receipt.get('coverage') or {}
+        expected=_history_for_source(history_path(output), url)['scope'];checks=receipt.get('coverage') or {}
         if not receipt['complete']:warnings.append('discovery_incomplete')
         if expected['order_mode'] not in ('pickup','delivery'):warnings.append('unverified_order_mode')
         history=record_observation(history_path(output),scope=expected,items=items,categories=categories,
             started_at=started,finished_at=datetime.now(utc_timezone.utc).isoformat(),timezone=timezone,
             context={'schedule_kind':'unverified','mode_evidence':'source_url',
+                     'requested_source_url':url,
                      'source_dining_option':parse_qs(urlsplit(url).query).get('diningOption',[None])[-1],
                      'resolved_source_url':snapshot.get('source_url'),'timezone_evidence':'configured'},
             complete=receipt['complete'],stop_reason=receipt['traversal'].get('stop_reason') or 'unknown',
@@ -143,13 +158,16 @@ def current_observation(document,*,output=None,require_final=False):
         first=proof.get('observation')
         if first is None:
             if output is None:return True
-            history=read_history(history_path(output),scope=scope(document['source_url']))
+            history=_history_for_source(history_path(output),document['source_url'])
             return not history['snapshots']
-        history=read_history(first['history_path'],scope=scope(document['source_url']))
+        history=_history_for_source(first['history_path'],document['source_url'])
         initial=next(row for row in history['snapshots'] if row['observation_id']==first['observation_id'])
         if initial['inventory_id']!=first['inventory_id'] or not initial['complete']:return False
         accepted=json.loads(read_artifact(proof['artifact']))
-        items,categories,_,_=project_inventory(accepted['snapshot'],accepted['snapshot']['cards'])
+        snapshot = accepted['snapshot']
+        checks = coverage(snapshot, document['source_url'], accepted['resolved_source_url'])
+        if not checks['complete'] or checks != accepted['coverage']:return False
+        items,categories,_,_=project_inventory(snapshot,inventory_cards(snapshot, checks))
         if normalize_inventory(items,categories)!=inventory_for(history,initial):return False
         if initial['diagnostics']['source_artifact']!=proof['artifact']:return False
         latest=history['snapshots'][-1]
