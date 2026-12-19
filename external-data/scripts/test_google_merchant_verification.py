@@ -106,3 +106,64 @@ def test_placeholder_order_button_does_not_hide_real_ordering_link():
     snap = '- link "Order" [e7]:\n  - /url: #\n' + HEADER + SIGNUP
     content = d.readable_merchant_content(HOME, snap)
     assert d.first_party_ordering(HOME, content) == (True, '', LOCATOR)
+
+
+@pytest.mark.parametrize('catalog_matches, organic_matches', [(True, True), (False, True), (False, False)])
+def test_unresolved_google_panel_checks_merchant_sites_independently(tmp_path, monkeypatch,
+                                                                    catalog_matches, organic_matches):
+    catalog = 'https://old-local-cafe.example/'
+    organic = 'https://localcafe.example/'
+    search = 'https://www.google.com/search?q=local+cafe+taylor'
+    entry = {'name': 'Local Cafe', 'city': 'Taylor', 'street': '123 Main St',
+             'address': '123 Main St, Taylor, MI 48180', 'website': catalog, 'id': 'cafe', 'file_key': 'cafe'}
+    google = (f'- link "Local Cafe https://localcafe.example" [e1]:\n  - /url: {organic}\n'
+              '  - heading "Local Cafe" [level=3]\n- button "About this result" [e2]\n'
+              '- text: Read our menu and hours.')
+    chow = 'https://ordering.chownow.com/order/16133/locations/22907'
+
+    def homepage(matches, checkout):
+        street = entry['street'] if matches else '125 Main St'
+        return (f'- heading "Local Cafe" [level=1]\n- text: {street}, Taylor, MI 48180\n'
+                f'- link "ORDER ONLINE HERE" [e3]:\n  - /url: {checkout}\n'
+                '- link "ORDER PARTY TRAYS HERE" [e4]:\n'
+                '  - /url: https://order.chownow.com/catering/16133/locations/22907')
+
+    sites = {catalog: homepage(catalog_matches, chow if catalog_matches else 'https://order.toasttab.com/online/other-branch'),
+             organic: homepage(organic_matches, chow)}
+    visit = Mock(side_effect=lambda tab, url, **kwargs: (url, sites[url]))
+    session = object.__new__(DiscoverySession)
+    session.job, session.tab = tmp_path, object()
+    session.search_pages = lambda *_: iter([('local cafe taylor', 1, (search, google))])
+
+    def evidence(stage, observed):
+        session.evidence_paths.append(stage)
+        return observed
+
+    session.evidence = evidence
+    session.debug_screenshot = Mock()
+    monkeypatch.setattr(d, 'visit_external_link', visit)
+    monkeypatch.setattr(d, 'inspect_first_party_site', session.inspect_first_party_site)
+    monkeypatch.setattr(d, 'SNAPSHOT_DIR', tmp_path)
+
+    record, _ = session.investigate(entry)
+
+    assert [args[1] for args, _ in visit.call_args_list] == ([catalog] if catalog_matches else [catalog, organic])
+    if catalog_matches or organic_matches:
+        assert record.result == 'merchant_website_only'
+        assert record.platforms == ['ChowNow'] and record.pos_url == chow
+        source, = record.provider_sources['ChowNow']
+        assert source['branch_identity'] == 'merchant_website_address'
+        assert source['website_found_via'] == ('catalog' if catalog_matches else 'google_organic_result')
+    else:
+        assert record.result == 'resolution_failed' and not record.platforms
+
+
+def test_homepage_directions_corroborate_branch_with_misspelled_street():
+    entry = {'name': 'Fresh Subs Dearborn', 'street': '22905 Michigan Ave', 'city': 'Dearborn',
+             'address': '22905 Michigan Ave, Dearborn, MI 48124', 'point': [42.3027001, -83.2576466]}
+    page = ('- link "22905 Michingan Ave Dearborn, MI 48124" [e1]:\n'
+            '  - /url: https://maps.google.com/?daddr=42.3027067%2C-83.2576467')
+    home = 'https://www.freshsubsdearborn.com/'
+    assert d.merchant_branch_identity(entry, home, page) == 'merchant_website_directions'
+    assert not d.merchant_branch_identity(entry, home, page.replace('42.3027067', '42.309'))
+    assert not d.merchant_branch_identity(entry, 'https://another-sandwich-shop.example/', page)

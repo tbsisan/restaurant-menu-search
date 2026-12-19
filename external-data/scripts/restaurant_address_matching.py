@@ -92,10 +92,10 @@ class AddressComparison:
     conflicting: tuple
     letter_as_unit: bool = False
 
-    def supports_branch(self, *, same_phone=False):
-        if self.conflicting or 'number' not in self.agreed or 'name' not in self.agreed:
-            return False
-        return True
+    def supports_branch(self, *, same_phone=False, allow_street_type_conflict=False):
+        return ('number' in self.agreed and 'name' in self.agreed
+                and (not self.conflicting
+                     or (allow_street_type_conflict and self.conflicting == ('street_type',))))
 
 
 def compare_streets(left, right, *, city=''):
@@ -121,7 +121,7 @@ def compare_streets(left, right, *, city=''):
     return AddressComparison(tuple(agreed), tuple(missing), tuple(conflicting), a != left_address or b != right_address)
 
 
-def address_in_text(street, city, text, *, same_phone=False):
+def address_in_text(street, city, text, *, same_phone=False, allow_street_type_conflict=False, expected_zip=''):
     """Compare a numbered address ending at the requested city within one result."""
     expected = parse_street(street, city)
     if not expected.number or not expected.name or not city:
@@ -138,6 +138,10 @@ def address_in_text(street, city, text, *, same_phone=False):
         state = re.match(r',\s*([A-Z]{2})(?=\s+\d{5}\b|\s*[,.;]|\s*$)', text[loc.end():])
         if state and state[1] != 'MI':
             continue
+        if expected_zip:
+            zipcode = re.match(r'\s*,?\s*(?:(?:MI|Michigan)\s+)?(\d{5})\b', text[loc.end():], re.I)
+            if zipcode and zipcode[1] != expected_zip:
+                continue
         # Start at the last mention of the target house number before this city.
         # Reject intervening prose/other addresses rather than mixing branches.
         prefix = text[:loc.start()].rstrip(' \t\n,.')
@@ -154,6 +158,7 @@ def address_in_text(street, city, text, *, same_phone=False):
         fields = candidate.split(',')
         if not all(UNIT.fullmatch(part.strip()) for part in fields[1:]):
             continue
-        if compare_streets(street, candidate, city=city).supports_branch(same_phone=same_phone):
+        if compare_streets(street, candidate, city=city).supports_branch(
+                same_phone=same_phone, allow_street_type_conflict=allow_street_type_conflict):
             return True
     return False

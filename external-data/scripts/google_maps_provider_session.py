@@ -112,33 +112,36 @@ class DiscoverySession:
             return False, '', ''
         scoped = d.merchant_branch_content(content, self.current)
         result = d.first_party_ordering(resolved_url, scoped)
+        if observe and observe(resolved_url, content, result) is False:
+            return False, '', ''
         mentioned = d.organic_platforms(scoped, self.current['name'], city=self.current['city'], street=self.current['street'], merchant_page=True)
         self.site_platforms.update(p for p in mentioned if p != 'Owner' or result[1] == 'Owner')
-        if observe:
-            observe(resolved_url, content, result)
         return result
 
-    def finish_sources(self, entry, panel, search_url, record, followups, alternate_panels=()):
+    def finish_sources(self, entry, panel, search_url, record, followups, alternate_panels=(), organic_pages=()):
         # Verify Google provider links while the browser is still responsive.
         # The merchant site is the final optional navigation for the listing.
         followups.finish(self.tab, entry, record)
+        pages = [(search_url, panel), *alternate_panels]
         if followups.pending_homepage:
             website, via, search_url = followups.pending_homepage
         else:
             website, via = d.business_website_candidate(panel, entry['name'], page_url=search_url,
                                                        catalog_website=entry.get('website', ''))
             if via != 'google_sidebar':
-                for other_url, other_panel in alternate_panels:
+                for other_url, other_panel in pages[1:]:
                     link, source = d.business_website_candidate(other_panel, entry['name'], page_url=other_url,
                                                                 catalog_website='')
                     if link and (source == 'google_sidebar' or not website):
                         website, via, search_url = link, source, other_url
                     if via == 'google_sidebar':
                         break
-        if website:
-            followups.apply_homepage(self.tab, entry, record, website, via, search_url)
-            record.platforms = sorted(set(record.platforms) | self.site_platforms)
-            followups.apply_observations(record)
+        trusted_website = website if via in {'google_sidebar', 'catalog'} else ''
+        if not (trusted_website and followups.apply_homepage(self.tab, entry, record, trusted_website, via, search_url)):
+            followups.verify_homepage_candidates(self.tab, entry, record, organic_pages or pages,
+                                                tried_website=trusted_website)
+        record.platforms = sorted(set(record.platforms) | self.site_platforms)
+        followups.apply_observations(record)
 
     def require_manual_check(self, tab):
         url, snapshot = d.snapshot(tab.tab_id)
@@ -307,7 +310,8 @@ class DiscoverySession:
                 return record, surfaces
             card = d.matching_location(entry, resolved[1])
             alternates = ((other_url, panel) for other_url, panel in panels.items() if other_url != url)
-            self.finish_sources(entry, card.snapshot if card else resolved[1], resolved[0], record, followups, alternates)
+            self.finish_sources(entry, card.snapshot if card else resolved[1], resolved[0], record, followups, alternates,
+                                [(url, snap) for url, snap, _ in pages])
             if self.blocked_sites:
                 record.note += ' First-party human verification prevented inspection; provider coverage is incomplete.'
             return record, surfaces
@@ -335,10 +339,14 @@ class DiscoverySession:
         if record.platforms:
             record.result = 'organic_links_only'
             record.note += ' Branch identified independently from organic results.'
-            if entry.get('website'):
-                followups.apply_homepage(self.tab, entry, record, entry['website'], 'catalog', pages[0][0])
-                record.platforms = sorted(set(record.platforms) | self.site_platforms)
-                followups.apply_observations(record)
+        followups.verify_homepage_candidates(self.tab, entry, record, [(url, snap) for url, snap, _ in pages],
+                                            catalog_website=entry.get('website', ''))
+        if followups.verified_homepage:
+            if record.result == 'resolution_failed':
+                record.result = 'merchant_website_only'
+                record.note += ' Branch verified independently on its website.'
+            record.platforms = sorted(set(record.platforms) | self.site_platforms)
+            followups.apply_observations(record)
         return record, surfaces
 
     def inspect_panel(self, entry, resolved, followups):
