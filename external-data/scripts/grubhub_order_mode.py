@@ -47,7 +47,9 @@ ORDER_MODE_STATE_JS = r'''(() => {
    ? [...pickupPrompt.querySelectorAll('button')].filter(e=>e.innerText.trim()==='Switch to pickup' &&
        !e.disabled && e.getClientRects().length) : [];
  const singleHeader=document.querySelector('[data-testid="single-order-method-available-header"]');
- const pickupHeader=!!singleHeader?.getClientRects().length && /^Pickup only\b/i.test(singleHeader.innerText.trim());
+ const singleHeaderText=singleHeader?.getClientRects().length ? singleHeader.innerText.trim() : '';
+ const pickupHeader=/^Pickup only\b/i.test(singleHeaderText);
+ const deliveryHeader=/^Delivery only\b/i.test(singleHeaderText);
  const outOfRange=!!rangeButton&&(()=>{
    const r=rangeButton.getBoundingClientRect();
    if(!r.width||!r.height)return false;
@@ -78,6 +80,7 @@ ORDER_MODE_STATE_JS = r'''(() => {
  return {...diagnostics,selected:inputs.find(e=>e.checked)?.value||null,last_request_mode:acknowledged,
    offered:inputs.map(e=>e.value),actionable,
    pickup_prompt:!!pickupPrompt,pickup_switch:switches.length===1,pickup_header:pickupHeader,
+   delivery_header:deliveryHeader,
    request_matches_restaurant:sameRestaurant,
    out_of_range:outOfRange, delivery_only:deliveryOnly,
    blocked:outOfRange||dialogs.length>0||!!document.querySelector('[data-testid="close-cart-edit-modal"]')&&(()=>{
@@ -109,17 +112,28 @@ def select_order_mode(client,tab,mode):
                 and state.get('request_matches_restaurant') and state.get('last_request_mode')=='PICKUP'
                 and (switched_after is None or state.get('restaurant_requests', 0)>switched_after))
 
+    def verified_delivery_only(state):
+        # Grubhub also renders single-order-method-available-header="Delivery only"
+        # without an interactive modal (e.g. Oyaki Sushi). Require restaurant-matched
+        # DELIVERY acknowledgement when inferring from the header alone.
+        return bool(state.get('delivery_only')) or (
+            bool(state.get('delivery_header')) and not state.get('offered')
+            and not state.get('pickup_prompt') and not state.get('pickup_header')
+            and bool(state.get('request_matches_restaurant'))
+            and state.get('last_request_mode')=='DELIVERY'
+        )
+
     def read_state():
         state=client.evaluate(tab,ORDER_MODE_STATE_JS)
         if not isinstance(state,dict):raise RuntimeError('Cannot inspect Grubhub order mode')
-        if mode=='pickup' and state.get('delivery_only'):
+        if mode=='pickup' and verified_delivery_only(state):
             raise PickupUnavailable('Grubhub pickup unavailable: this location is delivery-only')
         return state
 
     # The splash page can be fully loaded long before the restaurant request.
     # Keep that read-only wait separate from the shorter transition budget.
     controls=poll_until(read_state, ready=lambda state: bool(
-        state.get('offered') or state.get('out_of_range') or state.get('blocked') or state.get('delivery_only')
+        state.get('offered') or state.get('out_of_range') or state.get('blocked') or verified_delivery_only(state)
         or state.get('pickup_switch') or verified_pickup_only(state)),
         timeout_s=CONTROL_READY_TIMEOUT_S, poll_s=1)
     if not controls.ready:
@@ -153,7 +167,10 @@ def select_order_mode(client,tab,mode):
             selected_at=None;settled_at=None
             return state, False
         now=time.monotonic()
-        if state.get('selected')==wanted or verified_pickup_only(state):
+        verified_single = verified_pickup_only(state) or (
+            mode=='delivery' and verified_delivery_only(state) and not state.get('dialog_visible')
+        )
+        if state.get('selected')==wanted or verified_single:
             if selected_at is None:selected_at=now
             if state.get('blocked'):
                 settled_at=None
@@ -179,12 +196,21 @@ def select_order_mode(client,tab,mode):
         client._grubhub_order_mode=mode
         client._grubhub_api_templates={}
         client._grubhub_request_since=client.evaluate(tab,'performance.now()')
+        if verified_pickup_only(state):
+            mode_evidence='pickup_only_header_and_request'
+        elif mode=='delivery' and verified_delivery_only(state):
+            mode_evidence='delivery_only_header_and_request'
+        else:
+            mode_evidence='native_radio'
         return {'selected_mode':mode,'ui_verified':True,'last_restaurant_request_mode':state.get('last_request_mode'),
-                'mode_evidence':'pickup_only_header_and_request' if verified_pickup_only(state) else 'native_radio'}
+                'mode_evidence':mode_evidence}
     if state.get('out_of_range'):
         raise RuntimeError('Grubhub out-of-range popup did not close after switching to pickup')
     raise RuntimeError(f"Grubhub order mode did not settle to {mode} "
-                       f"(selected={state.get('selected')}, actionable={state.get('actionable')}, "
+                       f"(selected={state.get('selected')}, offered={state.get('offered')}, "
+                       f"actionable={state.get('actionable')}, pickup_header={state.get('pickup_header')}, "
+                       f"delivery_header={state.get('delivery_header')}, "
+                       f"last_request_mode={state.get('last_request_mode')}, "
                        f"blocked={state.get('blocked')}, clicked={clicked})")
 
 

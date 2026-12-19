@@ -379,3 +379,76 @@ def test_delivery_only_blocks_only_verified_pickup_work(tmp_path, monkeypatch, s
         assert not state['blocked_work']
         assert not state['paused_profiles']
         assert state['unproductive_attempts'] == {'1|pickup': 1}
+
+
+def test_viewport_honors_firefox_scroll_max_y_only_when_unlocked_and_dialog_free():
+    # Unlocked, dialog-free page where documentElement.scrollHeight exceeds window.scrollMaxY + innerHeight
+    vp = gh.viewport_from_scroll_state({
+        'y': 13934, 'height': 946, 'total': 17090,
+        'max_y': 13934, 'body_overflow': 'visible', 'dialogs': 0,
+    })
+    assert vp.total == 13934 + 946
+
+    # Modal-locked or dialog-open page must NEVER shrink total to fake at_bottom
+    locked = gh.viewport_from_scroll_state({
+        'y': 500, 'height': 946, 'total': 17090,
+        'max_y': 500, 'body_overflow': 'hidden', 'dialogs': 0,
+    })
+    assert locked.total == 17090
+
+    with_dialog = gh.viewport_from_scroll_state({
+        'y': 500, 'height': 946, 'total': 17090,
+        'max_y': 500, 'body_overflow': 'visible', 'dialogs': 1,
+    })
+    assert with_dialog.total == 17090
+
+
+def test_stationary_wheel_scroll_uses_native_pagedown_fallback_when_unlocked(tmp_path, monkeypatch):
+    class StuckWheelClient:
+        proxy = {'host': 'proxy.test', 'port': 8000, 'username': 'fixture', 'password': 'fixture'}
+        def __init__(self, *a):
+            self.y = 0
+            self.presses = []
+        def health(self): return True
+        def open_tab(self, *a): return 'tab'
+        def wait(self, *a, **kw): pass
+        def dismiss_modal(self, *a): pass
+        def screenshot(self, *a): return None
+        def close_tab(self, *a): pass
+        def close_session(self): pass
+        def scroll(self, tab, amount, direction='down'):
+            # Wheel stalls once y reaches 1000 (simulating a hover/wheel-capturing widget).
+            if direction == 'down' and self.y < 1000:
+                self.y = min(1000, self.y + amount)
+        def press(self, tab, key):
+            self.presses.append(key)
+            if key == 'PageDown':
+                self.y = min(2000, self.y + 1000)
+        def evaluate(self, tab, js):
+            if js == gh.CATEGORY_TABS_JS: return ['Tacos']
+            if js == gh.SCROLL_STATE_JS:
+                return {'y': self.y, 'height': 1000, 'total': 3000,
+                        'max_y': 2000, 'body_overflow': 'visible', 'dialogs': 0}
+            if js == gh.EXTRACT_JS:
+                return [{'id': '1', 'name': 'Taco', 'category_id': 't', 'category_name': 'Tacos', 'price': '$5.00'}]
+            raise AssertionError(js)
+
+    created = []
+    def factory(*a):
+        c = StuckWheelClient(*a)
+        created.append(c)
+        return c
+
+    monkeypatch.setattr(gh, 'CamoufoxRestClient', factory)
+    monkeypatch.setattr(gh, 'ROOT', tmp_path)
+    monkeypatch.setattr(gh.time, 'sleep', lambda _: None)
+    gh.scrape(argparse.Namespace(
+        url='https://www.grubhub.com/restaurant/test/1', sources_file=None,
+        restaurant_slug='test', restaurant_name='Test', latitude=42, longitude=-83,
+        timezone='America/Detroit', address='', server='http://service', user='test',
+        max_stalls=3, max_scrolls=20, no_options=True,
+    ))
+    out = json.loads((tmp_path / 'external-data/menu-scraping/test/menus/grubhub-menu-test.json').read_text())
+    assert out['extraction_notes']['complete'] is True
+    assert 'PageDown' in created[0].presses
+

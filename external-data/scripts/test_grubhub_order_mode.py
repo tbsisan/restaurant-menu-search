@@ -151,6 +151,48 @@ def test_delivery_only_overrides_remembered_pickup_request(clock):
     assert client._grubhub_api_templates=={'1':'old-context'}
 
 
+def test_delivery_only_header_raises_pickup_unavailable_when_restaurant_acknowledged(clock):
+    client=Client(clock)
+    client.evaluate=lambda *_: {
+        'offered': [], 'selected': None, 'actionable': [], 'blocked': False,
+        'delivery_only': False, 'delivery_header': True, 'pickup_header': False,
+        'pickup_prompt': False, 'request_matches_restaurant': True,
+        'last_request_mode': 'DELIVERY', 'restaurant_requests': 1,
+    }
+    with pytest.raises(modes.PickupUnavailable):
+        modes.select_order_mode(client,'tab','pickup')
+    assert clock[0]==0 and not client.clicks
+
+
+def test_delivery_only_header_requires_restaurant_acknowledgement(clock):
+    client=Client(clock)
+    client.evaluate=lambda *_: {
+        'offered': [], 'selected': None, 'actionable': [], 'blocked': True,
+        'delivery_only': False, 'delivery_header': True, 'pickup_header': False,
+        'pickup_prompt': False, 'request_matches_restaurant': False,
+        'last_request_mode': 'DELIVERY', 'restaurant_requests': 1,
+    }
+    with pytest.raises(RuntimeError, match='delivery_header=True'):
+        modes.select_order_mode(client,'tab','pickup')
+
+
+def test_delivery_only_header_verifies_delivery_capture(clock):
+    client=Client(clock)
+    def read(tab, js):
+        if js=='performance.now()': return clock[0]*1000
+        return {
+            'offered': [], 'selected': None, 'actionable': [], 'blocked': False,
+            'dialog_visible': False, 'delivery_only': False, 'delivery_header': True,
+            'pickup_header': False, 'pickup_prompt': False, 'request_matches_restaurant': True,
+            'last_request_mode': 'DELIVERY', 'restaurant_requests': 1,
+        }
+    client.evaluate=read
+    result=modes.select_order_mode(client,'tab','delivery')
+    assert result['ui_verified']
+    assert result['mode_evidence']=='delivery_only_header_and_request'
+    assert not client.clicks
+
+
 class OutOfRangeClient(Client):
     def __init__(self,clock,stuck=False):
         super().__init__(clock)

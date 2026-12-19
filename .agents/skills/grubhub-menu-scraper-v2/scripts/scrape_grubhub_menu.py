@@ -70,7 +70,36 @@ JSON.stringify(Array.from(document.querySelectorAll('article.restaurant-menu-ite
 }))
 """.strip()
 
-SCROLL_STATE_JS = "({y:window.scrollY,height:window.innerHeight,total:document.documentElement.scrollHeight})"
+SCROLL_STATE_JS = (
+    "(() => ({"
+    "y:window.scrollY,"
+    "height:window.innerHeight,"
+    "total:document.documentElement.scrollHeight,"
+    "max_y:(typeof window.scrollMaxY==='number'&&Number.isFinite(window.scrollMaxY))?window.scrollMaxY:null,"
+    "body_overflow:getComputedStyle(document.body).overflowY,"
+    "dialogs:Array.from(document.querySelectorAll('[role=\"dialog\"],[data-testid=\"modal-backdrop\"]')).filter(n=>n.getClientRects().length).length"
+    "}))()"
+)
+
+
+def viewport_from_scroll_state(value: dict[str, Any]) -> Viewport:
+    """Build discovery Viewport, honoring Firefox scrollMaxY only when unlocked and dialog-free."""
+    y, height, total = value.get('y'), value.get('height'), value.get('total')
+    base = Viewport(y, height, total)
+    max_y = value.get('max_y')
+    body_overflow = value.get('body_overflow')
+    dialogs = value.get('dialogs') or 0
+    if (
+        not isinstance(max_y, bool)
+        and isinstance(max_y, (int, float))
+        and math.isfinite(max_y)
+        and max_y > 0
+        and body_overflow != 'hidden'
+        and dialogs == 0
+        and max_y + base.height < base.total
+    ):
+        return Viewport(base.y, base.height, max_y + base.height)
+    return base
 
 CATEGORY_TABS_JS = r"""
 JSON.stringify(Array.from(document.querySelectorAll('li[role="tab"]')).map(el => (el.innerText || '').trim()).filter(Boolean))
@@ -292,18 +321,47 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             items=[{k:v for k,v in item.items() if k!='in_viewport'} for item in result.value]
             return Observation(items,{'mounted_items':len(items)},visible)
 
+        last_scroll_state: dict[str, Any] = {}
+        prev_scroll_y: float | None = None
+        wheel_stuck_count = 0
+
         def valid_position(value):
             if not isinstance(value,dict):return False
-            try:Viewport(value.get('y'),value.get('height'),value.get('total'))
+            try:viewport_from_scroll_state(value)
             except ValueError:return False
             return True
 
         def read_position():
+            nonlocal last_scroll_state, prev_scroll_y, wheel_stuck_count
             result=poll_until(lambda:client.evaluate(tab_id,SCROLL_STATE_JS),ready=valid_position,
                               timeout_s=2,poll_s=.3,max_attempts=3)
             if not result.ready:raise StopDiscovery('scroll_state_invalid')
             value=result.value
-            return Viewport(value['y'],value['height'],value['total'])
+            vp=viewport_from_scroll_state(value)
+            at_bottom=vp.y + vp.height >= vp.total - 8
+            if prev_scroll_y is not None and not at_bottom and abs(vp.y - prev_scroll_y) <= 2:
+                wheel_stuck_count += 1
+            else:
+                wheel_stuck_count = 0
+            prev_scroll_y = vp.y
+            last_scroll_state = {
+                'max_y': value.get('max_y'),
+                'body_overflow': value.get('body_overflow'),
+                'dialogs': value.get('dialogs'),
+                'doc_scroll_height': value.get('total'),
+                'effective_total': vp.total,
+            }
+            return vp
+
+        def scroll_forward(amount):
+            client.scroll(tab_id, amount)
+            if (
+                wheel_stuck_count >= 1
+                and last_scroll_state.get('body_overflow') != 'hidden'
+                and (last_scroll_state.get('dialogs') or 0) == 0
+                and hasattr(client, 'press')
+            ):
+                client.press(tab_id, 'PageDown')
 
         def capture_mounted(items):
             nonlocal option_attempts
@@ -320,7 +378,8 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             nonlocal discovery_evidence
             atomic_json(raw_dir/'grubhub-discovery-progress.json',{
                 'schema_version':1,'source_url':url,'order_mode':expected_mode,'run_id':run_id,
-                'complete':False,'items':items,'category_tabs':category_tabs,'traversal':progress})
+                'complete':False,'items':items,'category_tabs':category_tabs,
+                'scroll_diagnostics':last_scroll_state,'traversal':progress})
             if progress['phase']=='frame':
                 row=progress['scroll_trace'][-1]
                 print(f"  stop {progress['frames']}: new={row['new_items']} total_unique={len(items)} "
@@ -337,7 +396,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                     atomic_json(batch_path,batch_state)
 
         discovery_started_at=datetime.now(timezone.utc).isoformat()
-        traversal=discover(read_items,read_position,lambda amount:client.scroll(tab_id,amount),dedupe_key,
+        traversal=discover(read_items,read_position,scroll_forward,dedupe_key,
             max_scrolls=args.max_scrolls,stable_bottom_frames=args.max_stalls,
             before_read=lambda:client.dismiss_modal(tab_id),on_progress=checkpoint_discovery,
             on_items=capture_mounted if collect_options and not batch_mode else None,
