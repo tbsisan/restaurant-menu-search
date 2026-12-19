@@ -347,7 +347,21 @@ def _scrape_locked(args, client):
         raise RuntimeError(f'Official Camoufox REST unavailable at {args.server}; start camoufox-rest --headful')
     tab_id = None
     try:
-        tab_id = client.open_tab(args.url, args.latitude, args.longitude, args.timezone)
+        try:
+            tab_id = client.open_tab(args.url, args.latitude, args.longitude, args.timezone)
+        except requests.HTTPError as error:
+            # POST /tabs initially visits the IP echo service. The REST client
+            # closes retained tabs on navigation failure. Don't replay target
+            # navigation, failed verification or an operation on a live tab.
+            response = error.response
+            if (response is None or response.status_code != 504
+                    or response.url != client.server + '/tabs' or not client.proxy
+                    or client.route_verified or client.current_tab() is not None):
+                raise
+            notes['initial_tab_retry'] = state['last_run']['initial_tab_retry'] = 'egress_page_504'
+            capture.save_json(state_path, state)
+            pacing.pause('retry')
+            tab_id = client.open_tab(args.url, args.latitude, args.longitude, args.timezone)
         if not client.route_verified:
             raise RuntimeError('Proxy browser egress was not verified; capture refused')
         client.wait(tab_id, timeout_ms=3000)

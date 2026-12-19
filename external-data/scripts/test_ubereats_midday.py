@@ -1,7 +1,11 @@
 """Midday regressions, using synthetic pickup receipts and browser doubles."""
 import json
+from unittest.mock import Mock
 import pytest
+import requests
+import scrape_ubereats_menu as scraper
 import ubereats_capture as capture
+from test_ubereats_capture import run_capture
 from test_ubereats_menu_navigation import MenuPage, catalog, traverse, CONTEXT, URL as MENU_URL
 
 @pytest.fixture(autouse=True)
@@ -26,6 +30,32 @@ def test_explicit_item_flag_overrides_only_store_hint(flag, tree, alternate, acc
         data['uuid'] = 'wrong'
     with pytest.raises(RuntimeError):
         capture.validate_item_response(raw, CONTEXT, item)
+
+@pytest.mark.parametrize('path,code,retained,retry,success', [
+    ('/tabs',504,None,True,True), ('/tabs',504,None,True,False),
+    ('/tabs/t/navigate',504,None,False,False), ('/tabs',502,None,False,False),
+    ('/tabs',504,'retained',False,False)])
+def test_only_initial_egress_navigation_retries_once(tmp_path, monkeypatch, path, code, retained, retry, success):
+    args, client = run_capture(tmp_path, monkeypatch)
+    client.server = args.server
+    response = requests.Response()
+    response.status_code, response.url = code, client.server + path
+    client.current_tab.return_value = retained
+    client.route_verified = False
+    def open_tab(*args):
+        if not success or client.open_tab.call_count == 1:
+            raise requests.HTTPError(response=response)
+        client.route_verified = True
+        return 'owned'
+    client.open_tab.side_effect = open_tab
+    if success:
+        scraper.scrape(args)
+    else:
+        with pytest.raises(requests.HTTPError):
+            scraper.scrape(args)
+    assert client.open_tab.call_count == (2 if retry else 1)
+    state = json.loads((tmp_path/'pickup/ubereats-harvest-state.json').read_text())
+    assert ('initial_tab_retry' in state['last_run']) == retry
 
 
 @pytest.mark.parametrize('problem', [None, 'domain', 'store', 'menu', 'mode', 'time', 'route'])
