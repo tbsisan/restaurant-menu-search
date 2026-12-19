@@ -213,7 +213,11 @@ def test_doordash_harvest_compaction_roundtrip_and_size_reduction(tmp_path: Path
     mm_raw = load_menu(raw_file, "r1", "doordash", mode="pickup")
     mm_comp = load_menu(cp_path, "r1", "doordash", mode="pickup")
     mm_parsed = load_menu(parsed_path, "r1", "doordash", mode="pickup")
-    assert len(mm_raw) == len(mm_comp) == 20
+    # Shelf observations refer to three of the same twenty entrées.
+    expected = [(f"item-{i}", "Entrees") for i in range(20)]
+    expected += [(f"item-{i}", "Most Ordered") for i in range(3)]
+    for menu in (mm_raw, mm_comp):
+        assert [(item.id, item.category) for item in menu] == expected
     assert option_text(mm_raw[0].options) == option_text(mm_comp[0].options)
     assert "Extra Feta Cheese" in option_text(mm_comp[0].options)
     assert "Coke" not in option_text(mm_comp[0].options)  # cross-sell filtered!
