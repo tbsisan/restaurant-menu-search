@@ -15,6 +15,32 @@ class FulfillmentError(InteractionError):
     """A requested service/address cannot be verified; changing proxies won't fix it."""
 
 
+class OrderingUnavailable(FulfillmentError):
+    """Clover explicitly reports that the merchant isn't taking online orders."""
+
+    def __init__(self, banner, snapshot=None):
+        super().__init__(banner)
+        self.snapshot = snapshot
+
+
+def listed_service_hours(snapshot, mode):
+    """Use the requested service's weekly schedule even when ordering is disabled."""
+    if snapshot is None:
+        return []
+    try:
+        services = source_merchant(snapshot).get('services') or []
+    except FulfillmentError:
+        return []
+    matching = [s.get('hours') for s in services if isinstance(s, dict) and s.get('type') == mode.upper()]
+    if len(matching) != 1 or not isinstance(matching[0], dict):
+        return []
+    def clock(value):
+        return value[:2]+':'+value[2:] if isinstance(value, str) and re.fullmatch(r'\d{4}', value) else None
+    return [{'dayOfWeek':day.title(), 'opens':clock(span.get('start')), 'closes':clock(span.get('end'))}
+            for day, spans in matching[0].items() if isinstance(spans, list)
+            for span in spans if isinstance(span, dict)]
+
+
 STATE_JS=r'''(() => {
  const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&getComputedStyle(e).visibility!=='hidden'};
  const read=k=>{try{return JSON.parse(sessionStorage.getItem(k))}catch{return null}};
@@ -22,7 +48,10 @@ STATE_JS=r'''(() => {
  const dialogs=[...document.querySelectorAll('[role="dialog"]')].filter(visible);
  const buttons=[...document.querySelectorAll('[data-testid="order-type-dropdown"]')].filter(visible);
  const cart=local('restaurantCart');
+ const banner=[...document.querySelectorAll('[data-testid="not-accepting-order-banner"]')]
+   .find(e=>visible(e)&&e.innerText.trim());
  return {url:location.href,labels:buttons.map(e=>e.getAttribute('aria-label')),
+   ordering_banner:banner?.innerText.replace(/\s+/g,' ').trim().slice(0,600) || null,
    scheduled:read('scheduledTime'),delivery_address:local('deliveryAddress'),
    cart_items:Array.isArray(cart)?cart.map(e=>({key:e.key,id:e.value?.id,name:e.value?.name,quantity:e.value?.quantity})):[],
    cart_open:dialogs.some(d=>d.querySelector('button[aria-label="Close cart"]')),
@@ -49,12 +78,21 @@ def source_merchant(snapshot, merchant_id=None):
     return next(iter(unique.values()))
 
 
+def ordering_banner(snapshot):
+    state = snapshot.get('fulfillment_state')
+    if isinstance(state, dict) and state.get('url') == snapshot.get('url'):
+        text = state.get('ordering_banner')
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+    return None
+
+
 def verify(snapshot, merchant_id):
     """Rebuildable evidence from one browser observation; storage alone is insufficient."""
     state=snapshot.get('fulfillment_state')
     unknown={'mode':'unknown','verified':False}
     if not isinstance(state,dict):return unknown
-    if state.get('url')!=snapshot.get('url'):return unknown
+    if state.get('url')!=snapshot.get('url') or ordering_banner(snapshot):return unknown
     if not state.get('cart_open') or state.get('blocking_dialogs') or state.get('rejected'):return unknown
     labels={'Order type In-store pickup':'pickup','Order type Delivery':'delivery'}
     values=state.get('labels')

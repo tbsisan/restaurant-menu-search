@@ -192,14 +192,21 @@ def worker(args):
         current = after['run_id'] == run_id and report.get('status') == 'success'
         complete = exit_code == 0 and current and after['artifact_complete']
         kind = 'validated_catalog' if complete else kind or failure_kind(report,exit_code)
+        unavailable = (exit_code == 2 and kind == 'ordering_unavailable'
+                       and report.get('status') == 'ordering_unavailable')
         metrics = {'successful_before':before['successful'], 'successful_after':after['successful'],
             'new_successful':after['successful'] if complete else 0,
             'active_batch_items':after['successful'], 'active_batch_pending':0,
             'artifact_complete':complete, 'catalog_complete':complete, 'completion_scope':'catalog','order_mode':mode,
-            'current_run_reported':current, 'run_id':run_id, 'failure_kind':None if complete else kind,
+            'current_run_reported':current or unavailable, 'run_id':run_id, 'failure_kind':None if complete or unavailable else kind,
             'checkpoint_error':after['checkpoint_error'], 'attempts_report':str(output)+'.attempts.json'}
+        if unavailable:
+            attempt = report['attempts'][-1]
+            metrics['ordering_availability'] = {'status':'ordering_unavailable',
+                'banner':attempt.get('reason'), 'observed_at':attempt.get('observed_at'),
+                **{k:attempt[k] for k in ('availability','hours_observation','operating_status') if k in attempt}}
         atomic_json(args.done_file,{'finished_at':iso(),'exit_code':exit_code,'metrics':metrics,
-            'unproductive':not complete and kind not in TARGET_FAILURES,
+            'unproductive':not complete and not unavailable and kind not in TARGET_FAILURES,
             'target_failure':{'reason':kind} if not complete and kind in TARGET_FAILURES else None})
         # The scraper closes only its owned tab in finally. Never close every
         # tab in a shared profile here; another user tab could have appeared.

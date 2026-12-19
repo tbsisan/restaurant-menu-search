@@ -7,8 +7,8 @@ import time
 
 import requests
 
-from clover_catalog import CatalogError, CatalogNotReady
-from clover_fulfillment import FulfillmentError
+from clover_catalog import CatalogError, CatalogNotReady, extract_catalog
+from clover_fulfillment import FulfillmentError, OrderingUnavailable, ordering_banner
 from clover_browser_interactions import dismiss_known_blockers
 from clover_capture_control import BrowserResponseError
 from clover_capture_storage import DISCOVERY_METHOD, archive, fingerprint, rebuild
@@ -141,6 +141,17 @@ def discover_menu(client, tab, expression, output, source_url, *, include_option
             observation.update(status='blocker_cleared',dismissed=dismiss_known_blockers(client,tab))
             return Observation([],{'ready':False,'reason':'recognized_blocker_cleared'})
         try:
+            banner = ordering_banner(snapshot) if isinstance(snapshot, dict) else None
+            if banner:
+                # Bind the notice to this merchant even if cards haven't rendered.
+                # A legacy handoff must still pass its full inventory comparison.
+                if legacy is None:
+                    extract_catalog(snapshot.get('flight_scripts'), snapshot.get('url'), source_url)
+                else:
+                    verify_legacy_menu(legacy, rebuild(snapshot, source_url, include_options))
+                latest.clear()  # retain the banner observation, never a prior open cart
+                observation.update(status='ordering_unavailable', reason=banner)
+                raise StopDiscovery('ordering_unavailable')
             capture = rebuild(snapshot, source_url, include_options)
             if legacy is not None:verify_legacy_menu(legacy, capture)
             if mode is not None and not (capture['fulfillment'].get('verified') is True and
@@ -170,6 +181,8 @@ def discover_menu(client, tab, expression, output, source_url, *, include_option
                 latest.get('artifact',last_artifact),{**last_progress,'stop_reason':'interrupted'},False)
         raise
     if result.error is not None:raise result.error
+    if result.progress['stop_reason'] == 'ordering_unavailable':
+        raise OrderingUnavailable(ordering_banner(last_snapshot), last_snapshot)
     if result.progress['stop_reason'] != 'inventory_stable':
         raise CatalogNotReady('Clover catalog did not become ready: '+result.progress['stop_reason'])
     # Shared discovery accumulates historical items. Publish the latest complete

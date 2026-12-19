@@ -15,6 +15,7 @@ See external-data/menu-scraping/clover-scraper.md for usage and limitations.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import hashlib
 import json
 import re
@@ -28,7 +29,8 @@ import requests
 from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
 from clover_catalog import CatalogError, UnsupportedCatalogError
 from clover_browser_interactions import BLOCKER_PROBE_JS
-from clover_fulfillment import STATE_JS, MODES, FulfillmentError
+from clover_fulfillment import STATE_JS, MODES, FulfillmentError, OrderingUnavailable, listed_service_hours
+from restaurant_ordering_availability import hours_observation, mark_temporary_closure
 from clover_order_mode import select_order_mode
 from clover_capture_control import BackendError, BrowserResponseError, MAX_ATTEMPTS, classify, pacer
 from clover_capture_storage import (archive, read_clover_capture, seal_runtime_capture, validate_inventory_proof)
@@ -141,6 +143,13 @@ def scrape(args: argparse.Namespace) -> None:
                 'complete':capture['complete'], 'completion_scope':'catalog'}}
         except known_errors as error:
             value = {'error':error, 'diagnostic':classify(error)}
+            if isinstance(error, OrderingUnavailable):
+                specs = listed_service_hours(error.snapshot, mode)
+                if specs:
+                    diagnostic = value['diagnostic']
+                    observed = datetime.fromisoformat(diagnostic['observed_at']).astimezone(ZoneInfo(args.timezone))
+                    diagnostic['availability'] = 'not_accepting_orders'
+                    mark_temporary_closure(diagnostic, hours_observation(specs, observed, 'clover_'+mode+'_hours'))
         progress = load_checkpoint(progress_path) if discovery_started else None
         if progress is not None and str(progress.get('attempt_label','')).startswith(label):
             value['diagnostic']['evidence'] = archive(output, label+'-discovery', progress)
@@ -182,7 +191,8 @@ def scrape(args: argparse.Namespace) -> None:
             report('running',[])
             result = run_capture(attempt, lambda value:value['diagnostic'], checkpoint,
                 max_attempts=MAX_ATTEMPTS, pacing=pacing, recover=recover)
-            report(result.stop_reason, result.attempts)
+            unavailable = isinstance(result.value.get('error'), OrderingUnavailable)
+            report('ordering_unavailable' if unavailable else result.stop_reason, result.attempts)
             if 'error' in result.value:raise result.value['error']
             capture = result.value['document']
         except BaseException as error:
@@ -221,6 +231,9 @@ def main() -> None:
     except ProxyVerificationError:
         print('Clover proxy verification failed; target capture refused', file=sys.stderr)
         raise SystemExit(5)
+    except OrderingUnavailable as error:
+        print('Clover ordering_unavailable: '+str(error), file=sys.stderr)
+        raise SystemExit(2)
     except (CatalogError, BackendError, BrowserResponseError, InteractionError, requests.RequestException) as error:
         print('Clover capture failed: '+classify(error)['kind']+'; inspect '+str(args.output)+'.attempts.json',
               file=sys.stderr)

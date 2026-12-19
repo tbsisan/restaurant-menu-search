@@ -1,11 +1,13 @@
 """Clover failure policy; shared control owns retry/checkpoint/backoff ordering."""
+from datetime import datetime, timezone
+
 import requests
 
 from camoufox_rest_client import ProxyVerificationError
 from clover_catalog import CatalogError, CatalogNotReady, UnsupportedCatalogError
 from menu_capture_control import Pacing
 from menu_browser_interactions import InteractionError
-from clover_fulfillment import FulfillmentError
+from clover_fulfillment import FulfillmentError, OrderingUnavailable
 
 MAX_ATTEMPTS = 2
 DELAYS = {'retry': (1.0, 2.0), 'static_discovery': .25}
@@ -35,6 +37,9 @@ def classify(error):
         result['kind'] = 'backend_unavailable'
     elif isinstance(error, BrowserResponseError):
         result['kind'] = 'browser_response_invalid'
+    elif isinstance(error, OrderingUnavailable):
+        result.update(kind='ordering_unavailable', reason=str(error),
+                      observed_at=datetime.now(timezone.utc).isoformat())
     elif isinstance(error, FulfillmentError):
         result.update(kind='fulfillment_unverified',reason=str(error))
     elif isinstance(error, InteractionError):
