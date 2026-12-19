@@ -47,6 +47,9 @@ def parser():
     # Keep the established scheduling flags and their defaults consistent.
     p=doordash.parser()
     p.description=__doc__
+    p.add_argument('--restaurant-cooldown-jitter', type=float, nargs=2, metavar=('LOW', 'HIGH'),
+                   help='Relative jitter for listing and profile reuse waits, e.g. -0.20 0.50. '
+                        'Leaves the provider launch minimum unchanged.')
     p.set_defaults(state=ROOT/'external-data/raw-untracked/menu-orchestrator-state.local.json',
                    log_dir=ROOT/'external-data/raw-untracked/menu-orchestrator-logs',
                    output_dir=None,order_mode='both')

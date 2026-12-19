@@ -40,6 +40,29 @@ def test_reap_jobs_accepts_provider_neutral_job_labels(tmp_path: Path) -> None:
     assert "toast-location-123|pickup" in state["blocked_work"]
 
 
+def test_incomplete_discovery_and_lost_worker_count_only_against_the_listing(tmp_path):
+    state = core.default_state()
+    for i in range(2):
+        done = tmp_path / f'worker-{i}.json'
+        if i == 0:
+            receipt = core.browser_worker_receipt(0, {'new_successful': 0, 'menu_complete': False}, True)
+            done.write_text(json.dumps(receipt))
+        state['jobs'][str(i)] = dict(done_file=str(done), started_at=core.iso(), profile_id='a',
+                                     target_key='grubhub:123', mode='pickup')
+        core.reap_jobs(state, ema_alpha=.25, max_unproductive_attempts=2)
+        assert not state['paused_profiles']
+        assert state['unproductive_attempts'] == {'grubhub:123|pickup': i + 1}
+        assert bool(state['blocked_work']) == (i == 1)
+    assert list(state['blocked_work']) == ['grubhub:123|pickup']
+
+
+def test_legacy_profile_evidence_respects_explicit_neutral_assessment():
+    metrics = {'failure_kind': 'proxy_verification_error'}
+    assert core.profile_failure_reason(metrics) == 'proxy_verification_error'
+    assert core.profile_failure_reason({**metrics, 'failure_effect': 'neutral'}) is None
+    assert core.profile_failure_reason({'failure_kind': 'worker_failed'}) is None
+
+
 def test_datacenter_profile_ids_accepts_any_static_name_and_excludes_residential(tmp_path: Path) -> None:
     pool = tmp_path / "pool.json"
     pool.write_text(json.dumps({

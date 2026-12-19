@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import random
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -81,10 +82,28 @@ def test_reaping_failed_worker_blocks_qualified_work_and_releases_other_provider
     Path(job['done_file']).write_text(json.dumps({'finished_at':core.iso(),'exit_code':1,'unproductive':True,'metrics':{'new_successful':0}}))
     core.run_dispatch(setup,adapters,namespaced=True)
     state=core.read_state(setup.state)
-    assert job['profile_id'] in state['paused_profiles']
+    assert not state['paused_profiles']
+    assert state['history'][-1]['failure_scope'] == 'work'
     assert core.work_key(job['target_key'],job['mode']) in state['blocked_work']
     remaining=next(iter(state['jobs'].values()))
     assert remaining['provider']!=job['provider']
+
+
+def test_profile_verification_failure_pauses_only_the_assigned_profile(setup, tmp_path):
+    adapters = [provider(tmp_path, 'doordash')]
+    core.run_dispatch(setup, adapters, namespaced=True)
+    job, = core.read_state(setup.state)['jobs'].values()
+    receipt = core.browser_worker_receipt(core.PROFILE_FAILURE_EXIT_CODE, {}, True)
+    Path(job['done_file']).write_text(json.dumps(receipt))
+    core.run_dispatch(setup, adapters, namespaced=True)
+    state = core.read_state(setup.state)
+    assert state['history'][-1]['failure_scope'] == 'profile'
+    assert list(state['paused_profiles']) == [job['profile_id']]
+    assert state['paused_profiles'][job['profile_id']]['reason'] == 'browser_profile_verification_failed'
+    assert not state['unproductive_attempts'] and not state['blocked_work']
+    replacement, = state['jobs'].values()
+    assert replacement['profile_id'] != job['profile_id']
+    assert replacement['target_key'] == job['target_key']
 
 
 def test_timed_retry_survives_restart_and_releases_profile_and_work_at_deadline(setup, tmp_path, monkeypatch):
@@ -126,6 +145,78 @@ def test_terminal_item_failures_block_target_without_pausing_profile(setup,tmp_p
     assert state['blocked_work']['toast:same-source-key|takeout']['item_ids']==['bad']
     assert state['paused_profiles']=={}
     assert not state['jobs']
+
+
+def test_jitter_survives_restart_and_applies_to_checkpoint_and_profile(setup, tmp_path, monkeypatch):
+    setup.same_restaurant_cooldown_hours = 0.25
+    setup.same_restaurant_profile_cooldown_hours = 2
+    setup.restaurant_cooldown_jitter = fleet.parser().parse_args(
+        ['--restaurant-cooldown-jitter', '-0.20', '0.50']).restaurant_cooldown_jitter
+    setup.profile_id = ['a', 'alias-a', 'b']
+    adapter = provider(tmp_path, 'doordash')
+    started = core.utcnow().replace(microsecond=0)
+    now = started
+    monkeypatch.setattr(core, 'utcnow', lambda: now)
+    key = 'doordash:same-source-key'
+    state = core.default_state()
+    state['key_namespace'] = 'provider'
+    state['history'].append(dict(target_key=key, started_at=core.iso(started),
+                                 profile_id='a', proxy_route_id='one'))
+    core.write_state(setup.state, state)
+    waits = []
+    saved = started + timedelta(minutes=3)
+
+    def recent(targets, wait):
+        waits.append(wait)
+        return {t.key for t in targets if now - saved < wait}
+
+    adapter.recent = recent
+    assert core.run_dispatch(setup, [adapter], namespaced=True) == 0
+    wait = waits[0]
+    assert timedelta(minutes=12) <= wait <= timedelta(minutes=22.5)
+    now = saved + wait - timedelta(seconds=1)
+    assert core.run_dispatch(setup, [adapter], namespaced=True) == 0
+    assert not core.read_state(setup.state)['jobs']
+    now += timedelta(seconds=2)
+    assert core.run_dispatch(setup, [adapter], namespaced=True) == 0
+    assert waits == [wait] * 3
+    job, = core.read_state(setup.state)['jobs'].values()
+    assert job['profile_id'] == 'b'
+
+
+@pytest.mark.parametrize('offset,minutes,profile_minutes', [(-0.2, 12, 96), (0.5, 22.5, 180)])
+def test_jitter_extremes_and_provider_minimum(offset, minutes, profile_minutes):
+    started = core.utcnow().replace(microsecond=0)
+    key = 'doordash:store'
+    state = core.default_state()
+    state['history'].append(dict(target_key=key, started_at=core.iso(started),
+                                 profile_id='a', proxy_route_id='one'))
+    jitter = (offset, offset)
+
+    def can_start(target, elapsed):
+        return core.choose_work(
+            [Target(target)], ('pickup',), state, timedelta(minutes=15), random.Random(1),
+            provider_cooldown=timedelta(seconds=120), restaurant_cooldown_jitter=jitter,
+            now=started + elapsed) is not None
+
+    assert not can_start(key, timedelta(minutes=minutes, seconds=-1))
+    assert can_start(key, timedelta(minutes=minutes, seconds=1))
+    assert not can_start('doordash:other', timedelta(seconds=119))
+    assert can_start('doordash:other', timedelta(seconds=120))
+    assert can_start('toast:store', timedelta(seconds=1))
+    routes = {'a': 'one', 'alias-a': 'one', 'b': 'two'}
+    for seconds, expected in [(-1, ['b']), (1, list(routes))]:
+        assert core.eligible_profile_candidates(
+            list(routes), key, state, routes, profile_cooldown=timedelta(hours=2),
+            restaurant_cooldown_jitter=jitter,
+            now=started + timedelta(minutes=profile_minutes, seconds=seconds)) == expected
+
+
+@pytest.mark.parametrize('bounds', [(-1.1, 0.5), (0.5, -0.2), (0, float('inf')), (float('nan'), 0)])
+def test_invalid_restaurant_cooldown_jitter(setup, bounds):
+    setup.restaurant_cooldown_jitter = bounds
+    with pytest.raises(SystemExit, match='restaurant-cooldown-jitter'):
+        core.validate_dispatch_args(setup)
 
 
 def test_artifact_cooldown_and_external_tabs_hold_work(setup,tmp_path,monkeypatch):
@@ -279,3 +370,19 @@ def test_fleet_grubhub_adapter_honors_requested_mode_and_output_root(monkeypatch
     import orchestrate_grubhub_harvests as gh
     t=gh.GrubhubTarget('Test','Detroit','test','https://www.grubhub.com/restaurant/test/1',42,-83)
     assert captured[0].output_path(t,'pickup')==tmp_path/'grubhub/test/pickup/menus/raw/grubhub-harvest-state.json'
+
+
+def test_ordering_unavailable_skips_only_this_dispatch(setup, tmp_path):
+    adapters = [provider(tmp_path, 'clover')]
+    assert core.run_dispatch(setup, adapters, namespaced=True) == 0
+    job, = core.read_state(setup.state)['jobs'].values()
+    Path(job['done_file']).write_text(json.dumps({
+        'finished_at':core.iso(), 'exit_code':2, 'unproductive':False,
+        'metrics':{'ordering_availability':{'status':'ordering_unavailable'}}}))
+    assert core.run_dispatch(setup, adapters, namespaced=True) == 2
+    state = core.read_state(setup.state)
+    assert state['history'][-1]['status'] == 'ordering_unavailable'
+    assert not state['jobs'] and not state['blocked_work']
+    assert not state['paused_profiles'] and not state['unproductive_attempts']
+    assert core.run_dispatch(setup, adapters, namespaced=True) == 0
+    assert len(core.read_state(setup.state)['jobs']) == 1

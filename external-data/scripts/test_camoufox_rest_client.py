@@ -111,6 +111,39 @@ def test_create_navigation_error_cleans_up_returned_tab(monkeypatch):
     close.assert_called_once_with('failed-tab')
 
 
+@pytest.mark.parametrize('status,reason,profile_failure', [
+    (409, 'Session profile conflict; close the session before changing settings', True),
+    (409, 'Target is not visible and enabled', False),
+    (502, 'Browser operation failed', False),
+    (504, 'Browser operation timed out', False),
+])
+def test_capture_cli_distinguishes_profile_conflict_from_operation_errors(monkeypatch, status, reason, profile_failure):
+    c = client(monkeypatch, proxy=True)
+    response = Mock(status_code=status)
+    response.json.return_value = {'error': reason}
+    monkeypatch.setattr(c, '_post', Mock(side_effect=requests.HTTPError(response=response)))
+    with pytest.raises(SystemExit if profile_failure else requests.HTTPError) as caught:
+        transport.run_capture_cli(lambda: c.open_tab('https://store.test', 42, -83, 'America/Detroit'))
+    if profile_failure:
+        assert caught.value.code == transport.PROFILE_FAILURE_EXIT_CODE
+
+
+def test_capture_cli_separates_profile_egress_from_host_probe_failure(monkeypatch):
+    c = client(monkeypatch, proxy=True)
+    post = Mock(return_value={'tabId': 'tab'})
+    monkeypatch.setattr(c, '_post', post)
+    monkeypatch.setattr(c, 'close_tab', Mock())
+    monkeypatch.setattr(c, 'evaluate', lambda *a, **kw: '198.51.100.1')
+    with pytest.raises(SystemExit) as caught:
+        transport.run_capture_cli(lambda: c.open_tab('https://store.test', 42, -83, 'America/Detroit'))
+    assert caught.value.code == transport.PROFILE_FAILURE_EXIT_CODE
+    assert post.call_count == 1
+    c.direct_egress_resolver = lambda: None
+    with pytest.raises(transport.ProxyVerificationError):
+        transport.run_capture_cli(lambda: c.open_tab('https://store.test', 42, -83, 'America/Detroit'))
+    assert post.call_count == 1
+
+
 def test_direct_ip_lookup_ignores_process_proxy_environment(monkeypatch):
     session = Mock(); session.__enter__ = Mock(return_value=session); session.__exit__ = Mock(return_value=False)
     response = Mock(); response.text = '198.51.100.1\n'; session.get.return_value = response

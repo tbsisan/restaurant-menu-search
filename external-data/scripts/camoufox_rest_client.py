@@ -6,6 +6,7 @@ import hashlib
 from datetime import datetime, timezone
 import json
 import os
+import sys
 import time
 from typing import Any, Callable
 
@@ -14,10 +15,35 @@ import requests
 from camoufox_rest_health import is_official_backend, read_proxy_environment, validate_proxy_settings
 
 EGRESS_URLS = ('https://icanhazip.com/', 'https://api.ipify.org/')
+LOCATION_JS = """(async () => {
+  if ((await navigator.permissions.query({name:'geolocation'})).state !== 'granted') return null;
+  const point = await new Promise(resolve => navigator.geolocation.getCurrentPosition(
+    p => resolve([p.coords.latitude, p.coords.longitude]), () => resolve(null),
+    {timeout: 5000, maximumAge: 0}));
+  return {point, locale:navigator.language, timezone:Intl.DateTimeFormat().resolvedOptions().timeZone};
+})()"""
 
 
 class ProxyVerificationError(RuntimeError):
-    """Browser egress could not be distinguished from the direct connection."""
+    """The host or browser route could not be verified."""
+
+
+class BrowserProfileError(ProxyVerificationError):
+    """The assigned browser profile failed a binding or egress check."""
+
+
+# Reserved for capture CLIs that use run_capture_cli. Generic process failures,
+# host IP lookup errors, and individual browser operations use normal exits.
+PROFILE_FAILURE_EXIT_CODE = 79
+
+
+def run_capture_cli(main):
+    """Carry a confirmed profile failure across the scraper subprocess boundary."""
+    try:
+        return main()
+    except BrowserProfileError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(PROFILE_FAILURE_EXIT_CODE) from None
 
 
 def parse_ip(value: Any) -> str | None:
@@ -69,8 +95,10 @@ class CamoufoxRestClient:
         self.proxy = read_proxy_environment() if proxy is None else validate_proxy_settings(proxy)
         self.geo_mode = geo_mode if geo_mode is not None else os.environ.get(
             'CAMOUFOX_PROXY_GEO_MODE', os.environ.get('CAMOFOX_PROXY_GEO_MODE', 'proxy-locked'))
-        if self.geo_mode not in ('proxy-locked', 'explicit-wins'):
-            raise ValueError('CAMOUFOX_PROXY_GEO_MODE must be proxy-locked or explicit-wins')
+        if self.geo_mode not in ('proxy-locked', 'explicit-wins', 'session-location'):
+            raise ValueError('Invalid CAMOUFOX_PROXY_GEO_MODE')
+        if self.geo_mode == 'session-location' and not self.proxy:
+            raise ProxyVerificationError('Session location requires a configured proxy')
         self.direct_egress_resolver = direct_egress_resolver or direct_egress_ip
         self.route_verified = False
         self.egress_evidence = None
@@ -97,7 +125,7 @@ class CamoufoxRestClient:
             if direct is None:
                 raise ProxyVerificationError('Cannot determine direct egress; target navigation refused')
             settings.update(proxy=self.proxy, geoMode=self.geo_mode, url=EGRESS_URLS[0])
-        if not self.proxy or self.geo_mode == 'explicit-wins':
+        if not self.proxy or self.geo_mode in ('explicit-wins', 'session-location'):
             settings.update(locale='en-US', timezoneId=timezone_id,
                             geolocation={'latitude': lat, 'longitude': lon})
         try:
@@ -105,15 +133,27 @@ class CamoufoxRestClient:
         except requests.HTTPError as exc:
             # The service retains a tab and returns its ID on navigation failure.
             try:
-                tab = exc.response.json().get('tabId')
+                details = exc.response.json()
+                tab = details.get('tabId')
             except (ValueError, AttributeError):
+                details = {}
                 tab = None
             if tab:
                 self.close_tab(tab)
+            if (exc.response is not None and exc.response.status_code == 409
+                    and str(details.get('error', '')).startswith('Session profile conflict')):
+                raise BrowserProfileError('Camoufox session profile conflict') from exc
             raise
         if self.proxy:
             try:
                 self.verify_proxy_egress(tab, direct)
+                if self.geo_mode == 'session-location':
+                    # Verify on the HTTPS echo page, before visiting the restaurant.
+                    observed = self.evaluate(tab, LOCATION_JS, timeout=12)
+                    expected = {'point': [lat, lon], 'locale': 'en-US', 'timezone': timezone_id}
+                    if observed != expected:
+                        raise BrowserProfileError('Browser location, locale or timezone did not match the job')
+                    self.egress_evidence['location'] = observed
                 self._post(f'/tabs/{tab}/navigate', {'url': url})
                 self.route_verified = True
             except BaseException:
@@ -134,7 +174,7 @@ class CamoufoxRestClient:
                 observed = None
             if observed:
                 if observed == direct:
-                    raise ProxyVerificationError(
+                    raise BrowserProfileError(
                         'Proxy egress verification failed: browser IP matches this process\'s direct egress')
                 self.egress_evidence = {
                     'verified': True, 'method': 'browser_ip_echo_vs_direct',
@@ -144,7 +184,7 @@ class CamoufoxRestClient:
                 }
                 return observed
             time.sleep(.5)
-        raise ProxyVerificationError('Proxy egress verification failed: no parseable browser IP')
+        raise BrowserProfileError('Proxy egress verification failed: no parseable browser IP')
 
     def current_tab(self) -> str | None:
         """Read live tab IDs; an unavailable service is not an empty session."""

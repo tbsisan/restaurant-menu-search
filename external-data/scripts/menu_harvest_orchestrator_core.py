@@ -4,8 +4,8 @@
 Providers keep their own menu discovery, per-item collection, artifact schema,
 and worker command.  This module owns only the operational concerns shared by
 those workers: profile availability, persistent supervisor state, stochastic
-dispatch timing, restaurant-wide cooldowns, and circuit breaking after a
-worker makes no progress.
+dispatch timing, restaurant-wide cooldowns, and separate circuit breakers
+for profile health and repeated failures of an individual listing.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import requests
+from camoufox_rest_client import PROFILE_FAILURE_EXIT_CODE
 from camoufox_rest_health import is_official_backend
 from scrape_network_policy import validate_dispatch_routes
 
@@ -231,7 +232,33 @@ def active_profile_cooldowns(state: dict[str, Any]) -> dict[str, dict]:
             if delay['retry_at'] > now}
 
 
-def reap_jobs(state: dict[str, Any], *, ema_alpha: float, max_unproductive_attempts: int) -> list[str]:
+def browser_worker_receipt(exit_code: int, metrics: dict, unproductive: bool) -> dict:
+    """Normalize the four browser scrapers that use run_capture_cli."""
+    if exit_code == PROFILE_FAILURE_EXIT_CODE:
+        unproductive = True
+        metrics = {**metrics, "failure_kind": "browser_profile_verification_failed",
+                   "failure_effect": "profile", "profile_health_effect": "pause"}
+    return {"finished_at": iso(), "exit_code": exit_code,
+            "metrics": metrics, "unproductive": unproductive}
+
+
+def profile_failure_reason(metrics: Any) -> str | None:
+    """Only an explicit adapter assessment can implicate a profile."""
+    if not isinstance(metrics, dict):
+        return None
+    kind = metrics.get("failure_kind")
+    if (metrics.get("failure_effect") == "profile"
+            or metrics.get("profile_health_effect") in ("pause", "negative")):
+        return kind if isinstance(kind, str) and kind else "profile_failure"
+    # Older adapters such as Clover report the verification error directly.
+    if ("failure_effect" not in metrics and "profile_health_effect" not in metrics
+            and kind in ("proxy_verification_error", "ProxyVerificationError", "BrowserProfileError")):
+        return kind
+    return None
+
+
+def reap_jobs(state: dict[str, Any], *, ema_alpha: float, max_unproductive_attempts: int,
+              unavailable: set[tuple[str, str]] | None = None) -> list[str]:
     """Move completed worker records into history and enforce health guards."""
     messages: list[str] = []
     for job_id, job in list(state["jobs"].items()):
@@ -250,6 +277,13 @@ def reap_jobs(state: dict[str, Any], *, ema_alpha: float, max_unproductive_attem
         job["finished_at"] = iso(finished_at)
         job["exit_code"] = exit_code
         job["status"] = "finished" if exit_code == 0 and not unproductive else "interrupted_or_failed"
+        metrics = job["worker_metrics"]
+        availability = metrics.get("ordering_availability") if isinstance(metrics, dict) else None
+        if (not unproductive and isinstance(availability, dict)
+                and availability.get("status") == "ordering_unavailable"):
+            job["status"] = "ordering_unavailable"
+            if unavailable is not None:
+                unavailable.add((job_target_key(job), job["mode"]))
         if done and not unproductive and isinstance(done.get('retry_at'), str):
             retry_at = parse_iso(done['retry_at'])
             if retry_at and retry_at.utcoffset() is not None:
@@ -265,14 +299,20 @@ def reap_jobs(state: dict[str, Any], *, ema_alpha: float, max_unproductive_attem
             # this registered job, never from worker-controlled receipt keys.
             state['blocked_work'][work_key(job_target_key(job), str(job['mode']))] = {
                 'blocked_at':iso(finished_at), 'reason':target_failure['reason'], 'job_id':job_id}
-        if unproductive:
+        # A failed route says nothing about the listing. A failed scrape,
+        # including a missing receipt, says nothing about the route.
+        profile_reason = profile_failure_reason(job["worker_metrics"]) if unproductive else None
+        if profile_reason:
+            job["failure_scope"] = "profile"
             state["paused_profiles"][job["profile_id"]] = {
                 "paused_at": iso(finished_at),
-                "reason": "worker_returned_no_new_successes" if exit_code == 0 else "worker_nonzero_exit",
+                "reason": profile_reason,
                 "job_id": job_id,
                 "restaurant": job_target_name(job),
                 "mode": job["mode"],
             }
+        elif unproductive:
+            job["failure_scope"] = "work"
             key = work_key(job_target_key(job), str(job["mode"]))
             attempts = int(state["unproductive_attempts"].get(key, 0)) + 1
             state["unproductive_attempts"][key] = attempts
@@ -297,13 +337,22 @@ def active_target_keys(state: dict[str, Any]) -> set[str]:
     return {job_target_key(job) for job in state["jobs"].values()}
 
 
-def recently_used_target_keys(state: dict[str, Any], cooldown: dt.timedelta) -> set[str]:
-    cutoff = utcnow() - cooldown
+def jittered_cooldown(base, jitter, target_key, started_at, profile_id=None):
+    """Draw once per visit and scope, reproducibly across polls and restarts."""
+    if not jitter or not base:
+        return base
+    seed = json.dumps([target_key, started_at, profile_id])
+    return base * (1 + random.Random(seed).uniform(*jitter))
+
+
+def recently_used_target_keys(state: dict[str, Any], cooldown: dt.timedelta, *, jitter=None, now=None) -> set[str]:
+    now = now or utcnow()
     records = list(state["history"]) + list(state["jobs"].values())
     return {
         job_target_key(job)
         for job in records
-        if (started_at := parse_iso(job.get("started_at"))) and started_at >= cutoff
+        if (started_at := parse_iso(job.get("started_at")))
+        and now - started_at < jittered_cooldown(cooldown, jitter, job_target_key(job), job["started_at"])
     }
 
 
@@ -352,6 +401,7 @@ def choose_work(
     *,
     max_per_provider: int | None = None,
     provider_cooldown: dt.timedelta | None = None,
+    restaurant_cooldown_jitter=None,
     balance_providers: bool = False,
     eligible_profiles: Callable[[str], list[str]] | None = None,
     now: dt.datetime | None = None,
@@ -365,7 +415,7 @@ def choose_work(
     block other runnable targets.
     """
     busy = active_target_keys(state)
-    recent = recently_used_target_keys(state, cooldown)
+    recent = recently_used_target_keys(state, cooldown, jitter=restaurant_cooldown_jitter, now=now)
     completed = completed or set()
     blocked = set(state.get("blocked_work", {}))
     prov_counts = active_provider_counts(state)
@@ -453,22 +503,25 @@ def eligible_profile_candidates(
     *,
     rotate: bool = False,
     profile_cooldown: dt.timedelta | None = None,
+    restaurant_cooldown_jitter=None,
     now: dt.datetime | None = None,
 ) -> list[str]:
     """Filter idle profiles by route rotation and per-(restaurant, profile/route) cooldown."""
     candidates = rotating_profile_candidates(idle_profiles, target_key, state, profile_routes) if rotate else list(idle_profiles)
     if not candidates or profile_cooldown is None or profile_cooldown.total_seconds() <= 0:
         return candidates
-    cutoff = (now or utcnow()) - profile_cooldown
+    now = now or utcnow()
     blocked_profiles: set[str] = set()
     blocked_routes: set[str] = set()
     for job in list(state.get("history", [])) + list(state.get("jobs", {}).values()):
         if job_target_key(job) != target_key:
             continue
         started = parse_iso(job.get("started_at"))
-        if started is None or started < cutoff:
-            continue
         pid = job.get("profile_id")
+        if started is None or now - started >= jittered_cooldown(
+            profile_cooldown, restaurant_cooldown_jitter, target_key, job["started_at"], pid
+        ):
+            continue
         if pid:
             blocked_profiles.add(str(pid))
         route = job.get("proxy_route_id") or profile_routes.get(str(pid or ""))
@@ -558,6 +611,11 @@ def scheduler_lock(path, enabled):
 
 
 def validate_dispatch_args(args):
+    jitter = getattr(args, 'restaurant_cooldown_jitter', None)
+    if jitter is not None:
+        low, high = jitter
+        if not (math.isfinite(low) and math.isfinite(high) and -1 <= low <= high):
+            raise SystemExit("--restaurant-cooldown-jitter requires finite values with -1 <= LOW <= HIGH")
     target_fraction = getattr(args, 'target_fraction', None)
     max_per_section = getattr(args, 'max_per_section', None)
     overlap_rate = getattr(args, 'overlap_rate', 0.0)
@@ -672,6 +730,7 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
         raise ValueError('--rotate-proxies requires at least two distinct mapped proxy routes')
     rng = random.Random(args.random_seed)
     cooldown = dt.timedelta(hours=args.same_restaurant_cooldown_hours)
+    jitter = getattr(args, 'restaurant_cooldown_jitter', None)
     profile_cooldown_hours = getattr(args, 'same_restaurant_profile_cooldown_hours', None)
     profile_cooldown = dt.timedelta(hours=profile_cooldown_hours) if profile_cooldown_hours is not None and profile_cooldown_hours > 0 else None
     max_per_provider = getattr(args, 'max_per_provider_concurrency', None)
@@ -681,15 +740,31 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
     cap = getattr(args,'max_concurrency',None) or math.ceil(args.average_concurrency)
     floor = getattr(args,'min_concurrency',None) or 0
     requested = {(t.key,mode) for t in targets for mode in t.provider.modes}
+    # The notice describes current availability. Skip repeats in this dispatch
+    # without creating a persistent work block or tying up a profile.
+    unavailable = set()
 
     while True:
-        for message in reap_jobs(state,ema_alpha=args.duration_ema_alpha,max_unproductive_attempts=args.max_unproductive_attempts):
+        for message in reap_jobs(state,ema_alpha=args.duration_ema_alpha,
+                                 max_unproductive_attempts=args.max_unproductive_attempts, unavailable=unavailable):
             print(message)
         completed, recent = set(), set()
+        if jitter:
+            # The last checkpoint write can be later than launch. Use the same
+            # duration for both clocks, even when a fresh process checks them.
+            last_start = {job_target_key(j): j.get('started_at')
+                          for j in [*state['history'], *state['jobs'].values()]}
         for provider in providers:
             source = raw_targets[provider.name]
             completed.update((key(provider,k),m) for k,m in provider.completed(source))
-            recent.update(key(provider,k) for k in provider.recent(source,cooldown))
+            if jitter:
+                for target in source:
+                    tk = key(provider, target.key)
+                    wait = jittered_cooldown(cooldown, jitter, tk, last_start.get(tk))
+                    if target.key in provider.recent([target], wait):
+                        recent.add(tk)
+            else:
+                recent.update(key(provider,k) for k in provider.recent(source,cooldown))
             if provider.blocked:
                 for (raw_key,mode), detail in provider.blocked(source).items():
                     work = work_key(key(provider,raw_key),mode)
@@ -717,6 +792,11 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
             print('all remaining requested work is blocked; stopping for manual review')
             if args.run:write_state(args.state,state)
             return 2
+        if not state['jobs'] and requested <= completed | blocked | unavailable:
+            print(f'ordering unavailable for {len(requested & unavailable)} requested mode(s), '
+                  f'{len(blocked)} blocked. Stopping with incomplete captures.')
+            if args.run:write_state(args.state,state)
+            return 2
         if not healthy and not state['jobs']:
             print('all configured profiles are paused; stopping for manual review')
             if args.run:write_state(args.state,state)
@@ -724,13 +804,12 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
         now = utcnow()
         due = now if active < floor else dispatch_due_at(state,now,continuous)
         can_start = active < cap and bool(idle) and now >= due
-        selection_state = state
-        if recent:
-            selection_state = {**state,'history':list(state['history']) + [{'target_key':k,'started_at':iso()} for k in recent]}
         deferred = {(delay['target_key'], delay['mode']) for delay in cooldowns.values()}
+        deferred.update(pair for pair in requested if pair[0] in recent)
         profile_filter = (
             (lambda tk: eligible_profile_candidates(
                 idle, tk, state, routes, rotate=rotate, profile_cooldown=profile_cooldown, now=now,
+                restaurant_cooldown_jitter=jitter,
             ))
             if (rotate or profile_cooldown is not None)
             else None
@@ -739,12 +818,13 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
             choose_work(
                 targets,
                 lambda t: t.provider.modes,
-                selection_state,
+                state,
                 cooldown,
                 rng,
-                completed | deferred,
+                completed | deferred | unavailable,
                 max_per_provider=max_per_provider,
                 provider_cooldown=provider_cooldown,
+                restaurant_cooldown_jitter=jitter,
                 balance_providers=balance_providers,
                 eligible_profiles=profile_filter,
                 now=now,
@@ -759,6 +839,7 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
             target, mode = selected
             candidates = eligible_profile_candidates(
                 idle, target.key, state, routes, rotate=rotate, profile_cooldown=profile_cooldown, now=now,
+                restaurant_cooldown_jitter=jitter,
             )
             if not candidates:
                 print('waiting for an available proxy route different from the preceding batch')
