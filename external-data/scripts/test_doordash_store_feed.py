@@ -1,0 +1,250 @@
+"""Exercise both storepageFeed projections through the real discovery adapter."""
+import argparse
+import json
+import subprocess
+
+import pytest
+
+import parse_doordash_itempage as parser
+import spike_doordash_network_capture as dd
+
+URL = "https://www.doordash.com/store/pizza-42/78/?pickup=true"
+MODE = "FULFILLMENT_METHOD_PICKUP"
+
+
+def apollo():
+    card = dict(__typename="MenuPageItem", id="12", name="Pie", description="Tomato",
+                displayPrice="$$8.50+", ratingDisplayString="96% (1,230)")
+    groups = [dict(name="Most Ordered", id="popular-items", items=[card]),
+              dict(name="Pizza", id="category-13", items=[card])]
+    manifest = [dict(name=g["name"], id=g["id"].removeprefix("category-"),
+                     numItems=1, next=dict(cursor="")) for g in groups]
+    feed = dict(storeHeader=dict(id="42"), menuBook=dict(id="78", menuCategories=manifest),
+                itemLists=groups)
+    query = dict(variables=dict(storeId="42", menuId=None, fulfillmentType="Pickup"),
+                 data=dict(storepageFeed=feed))
+    return dict(additionalPlatformProps=dict(apolloCacheData=[query]))
+
+
+def card(key, number=12, name="Pie"):
+    tracking = "rx-item-card-" + ("horizontal" if key == "grid" else "vertical")
+    return dict(key=key, data={
+        "props.item-id": f"i_{number}", "props.store-id": "42", "props.menu-id": "78",
+        "props.fulfillment-method": MODE, "props.component-tracking-id": tracking,
+        "title.content": name, "props.currency-code": "USD",
+        tracking + ".on-tap": {"action": {"parameters": {
+            "path": f"mosaic-item?store_id=42&menu_id=78&item_id=i_{number}"}}},
+    })
+
+
+def mosaic():
+    regular = card("grid")
+    regular["data"].update({
+        "description.content": "Tomato", "price-slot.children": [
+            {"data": {"dollar.content": "8", "cent.content": "50+"}}],
+        "callout-secondary-slot.children": [{"data": {"props.text": "96% (1,230)"}}],
+    })
+    blocks = [
+        {"props.section-title": "Picked for you", "props.category-id": "picked",
+         "items.children": [card("first", 34, "Special"), card("second")]},
+        {"props.section-title": "Most ordered", "props.category-id": "popular",
+         "items.children": [card("popular")]},
+        {"props.section-title": "$$12 Deals", "props.category-id": "id-13"},
+        {"rx-item-category-grid.children": [regular]},
+    ]
+    components = [dict(content=dict(elements=[dict(data=data)])) for data in blocks]
+    data = dict(page_metadata=dict(selected_menu_id="78", selected_fulfillment_method=MODE),
+                mosaic_page_response=dict(page_name="rx_store", components=components))
+    return dict(initialReactQueryState=dict(queries=[
+        dict(queryKey=["unrelated"]), dict(queryKey=["storepageFeed"], state=dict(data=data))]))
+
+
+def extract(props, **overrides):
+    """Run the actual JavaScript in Node with a small model of each rendered DOM."""
+    record = [[None, None, None, dict(platformProps=props)]]
+    payload = "self.__next_f.push(" + json.dumps([1, "75:" + json.dumps(record) + "\n"]) + ")"
+    harness = r"""
+    const vm = require('vm'), p = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+    const location = {href:p.url};
+    const titles = ['Picked for you', 'Most ordered', '$12 Deals'];
+    const gridCard = {querySelector: s => s.includes('title')
+      ? {dataset:{ccComponent:p.key}, textContent:p.name}
+      : {textContent:s.includes('dollar') ? '8' : p.cents}};
+    const document = {
+      scripts: p.scripts.map(textContent => ({textContent})),
+      querySelectorAll: s => {
+        if (s === 'h2') return ['Most Ordered','Pizza'].map(textContent => ({textContent}));
+        if (s.includes('category-nav')) return titles.map(innerText => ({innerText}));
+        if (s.includes('carousel')) return ['2','1'].map(ccItemCount =>
+          ({querySelector: () => ({dataset:{ccItemCount}})}));
+        if (s.includes('category-grid')) return [{dataset:{ccItemCount:p.count},
+          querySelectorAll: () => [gridCard]}];
+        if (s.includes('rx-item-card')) return [gridCard];
+        throw Error('Unexpected selector');
+      }
+    };
+    console.log(JSON.stringify(vm.runInNewContext(p.js, {document,location,URLSearchParams})));
+    """
+    fixture = dict(url=URL, js=dd.STORE_FEED_JS, scripts=[payload], key="grid", name="Pie", cents="50+")
+    return json.loads(subprocess.check_output(
+        ["node", "-e", harness], input=json.dumps({**fixture, **overrides}), text=True, timeout=10))
+
+
+class Browser:
+    def __init__(self, feed, *, mosaic_count=0, final=None):
+        self.feed = feed
+        self.state = dict(url=URL, feed_candidate=True, rendered_menu_card_count=1,
+                          mosaic_card_count=mosaic_count, problem_signals=[])
+        self.final = final or {}
+        self.states = 0
+        self.card = dict(item_id="12", name="Pie", card_price="$8.50+", section="Pizza")
+        self.scrolls = []
+
+    def evaluate(self, tab, expression):
+        if expression == dd.DISCOVERY_PAGE_STATE_JS:
+            self.states += 1
+            return {**self.state, **(self.final if self.states > 1 else {})}
+        if expression == dd.STORE_FEED_JS:
+            return self.feed
+        return {
+            dd.PAGE_IDENTITY_JS: {"url": URL, "title": "Pizza"},
+            dd.DISMISS_PROBE_JS: {"visible": False},
+            dd.RESET_COLLECTION_JS: {"url": URL},
+            dd.COLLECT_STEP_JS: {"items": [self.card]},
+            dd.SCROLL_TOP_PROBE_JS: {"found": True, "visible": True},
+            dd.SCROLL_STATE_JS: {"y": 0, "h": 800, "viewport": 800},
+        }[expression]
+
+    def scroll(self, tab, amount, direction="down"):
+        self.scrolls.append(amount)
+
+
+@pytest.fixture(autouse=True)
+def no_delay(monkeypatch):
+    monkeypatch.setattr(dd.time, "sleep", lambda _: None)
+
+
+@pytest.mark.parametrize("layout", ["apollo", "mosaic"])
+def test_default_inventory_and_detail_projection(layout, tmp_path):
+    new = layout == "mosaic"
+    browser = Browser(extract(mosaic() if new else apollo()), mosaic_count=int(new))
+    progress = []
+    output = tmp_path / "items.json"
+    items, discovery = dd.collect_items(browser, "tab", checkpoint_path=output,
+        progress_callback=lambda items, state: progress.append((len(items), state["stop_reason"])))
+    assert discovery["source"] == "live_structured" and discovery["status"] == "complete"
+    assert discovery["structured"]["layout"] == layout
+    assert discovery["structured"]["placements"] == (4 if new else 2)
+    assert not browser.scrolls and discovery["scrolls_attempted"] == 0
+    assert progress == [(len(items), "structured_verified")]
+    assert json.loads(output.read_text()) == items
+    assert [item["item_id"] for item in items] == (["12", "34"] if new else ["12"])
+    pie = items[0]
+    assert pie["sections"] == (["$12 Deals"] if new else ["Pizza"])
+    assert pie["shelf_positions"] == ({"Picked for you": 2, "Most ordered": 1} if new else {"Most Ordered": 1})
+    assert (pie["card_price"], pie["like_percent"], pie["like_review_count"]) == ("$8.50+", 96, 1230)
+    parsed = parser.parse_item({**pie, "item_page": {"itemHeader": {"name": "Pie", "unitAmount": 850}}})
+    assert parsed["ingredients_or_description"] == "Tomato"
+    assert parsed["shelf_positions"] == pie["shelf_positions"]
+    if new:
+        assert items[1]["card_price"] is None and items[1]["sections"] == ["Uncategorized"]
+
+
+@pytest.mark.parametrize("change,reason", [
+    ({"count": "2"}, "item_count_mismatch"), ({"name": "Other"}, "rendered_card_mismatch"),
+    ({"key": "wrong"}, "rendered_card_mismatch"), ({"cents": "50"}, "rendered_card_mismatch"),
+])
+def test_unverified_new_grid_cannot_be_certified_by_partial_legacy_cards(change, reason):
+    feed = extract(mosaic(), **change)
+    _, discovery = dd.collect_items(Browser(feed, mosaic_count=1), "tab")
+    assert discovery["structured"]["error"] == reason
+    assert discovery["status"] == "incomplete"
+
+
+def test_mismatched_item_action_rejected():
+    props = mosaic()
+    data = props["initialReactQueryState"]["queries"][1]["state"]["data"]
+    blocks = data["mosaic_page_response"]["components"]
+    blocks[-1]["content"]["elements"][0]["data"]["rx-item-category-grid.children"][0]["data"]["props.item-id"] = "i_13"
+    assert extract(props)["error"] == "card_identity_mismatch"
+
+
+@pytest.mark.parametrize("problem", ["missing", "truncated", "pagination", "count", "rendered", "ambiguous"])
+def test_legacy_scroll_fallback_uses_only_observed_cards(problem):
+    props = apollo()
+    queries = props["additionalPlatformProps"]["apolloCacheData"]
+    category = queries[0]["data"]["storepageFeed"]["menuBook"]["menuCategories"][1]
+    if problem == "pagination":
+        category["next"]["cursor"] = "more"
+    if problem == "count":
+        category["numItems"] = 2
+    if problem == "ambiguous":
+        queries.append(queries[0])
+    overrides = {"missing": [], "truncated": ["self.__next_f.push([1,"]}.get(problem)
+    feed = extract(props, scripts=overrides) if overrides is not None else extract(props)
+    browser = Browser(feed)
+    if problem == "rendered":
+        browser.card["item_id"] = "99"
+    items, discovery = dd.collect_items(browser, "tab")
+    assert discovery["structured"]["error"]
+    assert discovery["source"] == "live_virtualized_scroll" and discovery["status"] == "complete"
+    assert [i["item_id"] for i in items] == [browser.card["item_id"]]
+    assert items[0]["like_percent"] is None and "shelf_positions" not in items[0]
+
+
+@pytest.mark.parametrize("key,value", [("store_id", "43"), ("menu_id", "79"), ("mode", "Delivery")])
+def test_identity_checked_against_current_url(key, value):
+    feed = {**extract(apollo()), key: value}
+    with pytest.raises(ValueError, match="feed_identity_mismatch"):
+        dd.store_feed_items(feed, URL)
+
+
+@pytest.mark.parametrize("final", [{"url": URL.replace("78", "99")}, {"problem_signals": ["access denied"]}])
+def test_page_changed_during_read_never_publishes_candidate(final):
+    observed = []
+    items, discovery = dd.collect_items(Browser(extract(apollo()), final=final), "tab",
+                                        checkpoint_callback=observed.append)
+    assert discovery["status"] == "incomplete" and items == [] and observed == [[]]
+
+
+def test_incremental_harvest_uses_numeric_ids_and_resumes_details(tmp_path, monkeypatch):
+    browser = Browser(extract(mosaic()), mosaic_count=1)
+    browser.proxy = dict(host="proxy.test", port=8000, username="test", password="test")
+    browser.current_tab = lambda: "tab"
+    query = tmp_path / "query"
+    query.write_text("fixture")
+    monkeypatch.setattr(dd, "QUERY_PATH", query)
+    monkeypatch.setattr(dd, "verify_existing_capture_profile", lambda *a: None)
+    monkeypatch.setattr(dd.Pacer, "maybe_browse_menu", lambda *a: None)
+    monkeypatch.setattr(dd, "browse_to_menu_section", lambda *a: None)
+    calls = []
+
+    def fetch(client, tab, store, item_id, query, fulfillment_type):
+        calls.append((store, item_id, fulfillment_type))
+        return {"ok": True, "item_page": {"itemHeader": {"id": item_id}},
+                "diagnostic": {"outcome": "success", "fulfillment_type": fulfillment_type}}
+
+    monkeypatch.setattr(dd, "fetch_item_page", fetch)
+    output = tmp_path / "harvest.json"
+    args = argparse.Namespace(store_id="42", output=output, url=URL, order_mode="pickup",
+        items_file=None, sample_per_section=0, incremental_per_section=0, incremental_mean_per_section=None,
+        incremental_target_fraction=1.0, sample_seed=1, limit=0, resume=True, pacing="fast", latitude=0,
+        longitude=0, timezone="America/Detroit")
+    dd.cmd_harvest(browser, args)
+    dd.cmd_harvest(browser, args)
+    assert sorted(calls) == [("42", "12", "Pickup"), ("42", "34", "Pickup")]
+    saved = dd.read_harvest_checkpoint(output)
+    assert len(saved["items"]) == 2 and saved["complete"]
+    assert saved["harvest"]["discovery"]["source"] == "live_structured"
+    assert saved["items"][0]["shelf_positions"]["Most ordered"] == 1
+    assert len(dd.read_discovery_history(dd.discovery_history_path(output))["snapshots"]) == 2
+
+
+def test_delivery_feed_uses_the_same_inventory_checks():
+    props = json.loads(json.dumps(mosaic()).replace(MODE, "FULFILLMENT_METHOD_DELIVERY"))
+    url = URL.split("?")[0]
+    feed = extract(props, url=url, count="1")
+    assert feed["mode"] == "Delivery"
+    assert [i["item_id"] for i in dd.store_feed_items(feed, url)] == ["12", "34"]
+    with pytest.raises(ValueError, match="feed_identity_mismatch"):
+        dd.store_feed_items(feed, URL)

@@ -6,8 +6,14 @@ propagate to the scraper's recovery policy instead of looking like absent UI.
 from contextlib import contextmanager
 from dataclasses import dataclass
 import math
+import sys
 import time
 from typing import Any, Callable
+
+
+PAGE_CHALLENGE_TIMEOUT_S = 60.0
+PAGE_CHALLENGE_POLL_S = 1.0
+PAGE_IDENTITY_JS = "JSON.stringify({url: location.href, title: document.title})"
 
 
 class InteractionError(RuntimeError):
@@ -24,11 +30,12 @@ class PollResult:
 
 def poll_until(read: Callable, *, ready: Callable = bool, timeout_s: float = 10,
                poll_s: float | Callable = .25, max_attempts: int | None = None,
-               before_poll: Callable | None = None) -> PollResult:
+               before_poll: Callable | None = None, clock: Callable[[], float] | None = None) -> PollResult:
     """Read immediately, then wait within both a deadline and an attempt cap.
 
     The cap also bounds callers with mocked clocks/sleeps. A variable interval
     requires an explicit cap. This function never catches browser exceptions.
+    A caller can supply a monotonic clock that excludes a separate wait budget.
     """
     if not math.isfinite(timeout_s) or timeout_s < 0:
         raise ValueError('timeout_s must be finite and nonnegative')
@@ -40,14 +47,15 @@ def poll_until(read: Callable, *, ready: Callable = bool, timeout_s: float = 10,
         max_attempts = math.ceil(timeout_s / poll_s) + 1
     if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
         raise ValueError('max_attempts must be a positive integer')
-    started = time.monotonic()
+    clock = time.monotonic if clock is None else clock
+    started = clock()
     deadline = started + timeout_s
     for attempt in range(1, max_attempts + 1):
         if before_poll:
             before_poll()
         value = read()
         matched = bool(ready(value))
-        now = time.monotonic()
+        now = clock()
         if matched or attempt == max_attempts or now >= deadline:
             return PollResult(value, matched, attempt, now - started)
         interval = poll_s() if callable(poll_s) else poll_s
@@ -55,6 +63,26 @@ def poll_until(read: Callable, *, ready: Callable = bool, timeout_s: float = 10,
             raise ValueError('poll interval must be finite and positive')
         time.sleep(min(interval, deadline - now))
     raise AssertionError('unreachable')
+
+
+def page_challenge_signal(url: str | None, title: str | None = None) -> str | None:
+    """Detect the challenge markers used by the menu scrapers."""
+    if isinstance(url, str) and '__cf_chl_' in url.lower():
+        return 'cloudflare_challenge_url'
+    title = ' '.join(title.lower().split()) if isinstance(title, str) else ''
+    for phrase in ('just a moment', 'attention required', 'checking your browser',
+                   'verify you are human', 'access denied'):
+        if phrase in title:
+            return phrase
+    return None
+
+
+def wait_for_page_challenge(read: Callable, challenged: Callable, *, timeout_s: float | None = None) -> PollResult:
+    """Wait for an observed challenge to clear by reading the same tab."""
+    budget = PAGE_CHALLENGE_TIMEOUT_S if timeout_s is None else timeout_s
+    print(f'Waiting up to {budget:g}s for the page challenge to clear.', file=sys.stderr, flush=True)
+    return poll_until(read, ready=lambda value: not challenged(value),
+                      timeout_s=budget, poll_s=PAGE_CHALLENGE_POLL_S)
 
 
 def dismiss_blockers(client, tab, probe: Callable, *, max_actions: int = 3,

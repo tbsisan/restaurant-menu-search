@@ -93,13 +93,14 @@ def _accumulate(accumulated, observation, key, merge):
 
 def discover_static(read_items, key, *, max_observations=61, stable_frames=2,
                     min_observations=3, timeout_s=15, ready=None, merge=None,
-                    before_read=None, on_progress=None, settle=None, browser_errors=()):
+                    before_read=None, on_progress=None, settle=None, browser_errors=(), clock=None):
     """Accumulate mounted snapshots without viewport reads or scrolling.
 
     Stability compares the current full observation, including removals and
     provider info, rather than its historical union. Providers own the optional
     readiness gate and final completeness check. Snapshots are durable before
     another read/wait; failed publication and interrupts propagate.
+    A supplied monotonic clock can exclude time spent waiting for the page.
     """
     if (any(type(value) is not int or value < 1 for value in
             (max_observations, stable_frames, min_observations)) or
@@ -112,7 +113,8 @@ def discover_static(read_items, key, *, max_observations=61, stable_frames=2,
     state = {'phase': 'starting', 'stop_reason': None, 'frames': 0,
              'observed_item_count': 0, 'current_item_count': 0, 'stable_frames': 0, 'ready': False}
     publishing = False
-    started = time.monotonic()
+    clock = time.monotonic if clock is None else clock
+    started = clock()
 
     def publish(phase):
         nonlocal publishing
@@ -150,7 +152,7 @@ def discover_static(read_items, key, *, max_observations=61, stable_frames=2,
                           'stable_frames': state['stable_frames'], 'ready': accepted,
                           'extraction': copy.deepcopy(observation.info)})
             publish('frame')
-            if time.monotonic() - started >= timeout_s:
+            if clock() - started >= timeout_s:
                 return finish('time_limit_reached')
             if accepted and state['frames'] >= min_observations and state['stable_frames'] >= stable_frames:
                 return finish('inventory_stable')
@@ -177,11 +179,13 @@ def discover(read_items, read_viewport, scroll, key, *, max_scrolls=60,
              max_scroll_pixels=None, bottom_tolerance=8, geometry_tolerance=1,
              merge=None, before_read=None, on_items=None, on_progress=None,
              settle=None, browser_errors=(), scroll_back=None, recovery_settle=None,
-             overlap_policy=OverlapPolicy()):
+             overlap_policy=OverlapPolicy(), scroll_limit_reached=None):
     """Accumulate all mounted windows and return a reason, not a completeness claim.
 
     The budget counts wheel actions; a final read always follows the last
-    allowed action. Bottom confirmation requires consecutive bottom reads with
+    allowed action. An optional provider predicate can end the scroll budget
+    early based on the latest frame, after bottom and stall checks. It cannot
+    extend max_scrolls. Bottom confirmation requires consecutive bottom reads with
     unchanged geometry and no new/updated items. Stationary mid-list failure
     is separate from ordinary item stalls while the document keeps moving.
     Checkpoint errors and interrupts propagate; selected browser errors return
@@ -317,7 +321,9 @@ def discover(read_items, read_viewport, scroll, key, *, max_scrolls=60,
                 return finish('bottom_stable')
             if state['stationary_frames'] >= stationary_frames:
                 return finish('scroll_stalled')
-            if state['scrolls'] >= max_scrolls:
+            if state['scrolls'] >= max_scrolls or (
+                scroll_limit_reached and scroll_limit_reached(copy.deepcopy(trace[-1]))
+            ):
                 return finish('scroll_limit_reached')
             previous, previous_bottom, previous_visible = position, bottom, visible
             if gap is not None:

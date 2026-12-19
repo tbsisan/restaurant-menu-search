@@ -17,6 +17,56 @@ def no_wait(monkeypatch):
     monkeypatch.setattr(dd.time,'sleep',lambda _:None)
 
 
+class LongDoorDashMenu(ScriptedDiscoveryClient):
+    """An overlapping card grid ending in a footer with no visible cards."""
+    def __init__(self, bottom, last_item):
+        super().__init__(cards=1)
+        self.bottom = bottom
+        self.last_item = last_item
+
+    def evaluate(self, tab, js, timeout=60):
+        step = len(self.scrolls)
+        # The first empty footer frame prompts a backtrack and restore, both
+        # charged against the same wheel budget as ordinary forward steps.
+        retreat = step == self.bottom - 2
+        if js == dd.SCROLL_STATE_JS:
+            y = min(step, self.bottom - 3) * 560 - (240 if retreat else 0)
+            if step >= self.bottom:
+                y = (self.bottom - 2) * 560
+            return {'y': y, 'viewport': 800, 'h': (self.bottom - 2) * 560 + 800}
+        if js == dd.COLLECT_STEP_JS:
+            end = min(8 + step * 6, self.last_item)
+            return {'items': [{'item_id': str(i), 'section': 'Lunch', 'sections': ['Lunch'],
+                               'name': str(i), 'card_price': '$5', 'like_percent': None,
+                               'like_review_count': None, 'in_viewport': step < self.bottom - 3 or retreat}
+                              for i in range(end - 8, end)]}
+        return super().evaluate(tab, js, timeout)
+
+
+@pytest.mark.parametrize('bottom, last_item', [(60, 313), (73, 416)])
+def test_doordash_adaptive_limit_requires_stable_bottom(bottom, last_item):
+    client = LongDoorDashMenu(bottom, last_item)
+    items, discovery = dd.collect_items(client, 'tab')
+    assert len(items) == last_item
+    assert discovery['initial_scroll_budget'] == 60
+    assert discovery['scrolls_attempted'] == bottom + 4
+    assert discovery['scroll_trace'][-1]['stable_bottom_frames'] == 4
+    assert discovery['status'] == 'complete' and discovery['stop_reason'] == 'bottom_stable'
+
+
+@pytest.mark.parametrize('cap, bottom, last_item, expected', [
+    (60, 60, 313, 60),       # An explicit cap never grants extra confirmation actions.
+    (None, 300, 1508, 120),  # Continuous progress still hits the hard ceiling.
+    (None, 300, 48, 60),     # Scrolling through empty space cannot earn more budget.
+    (None, 300, 398, 70),    # Progress stopped during the extension.
+])
+def test_doordash_scroll_limits_keep_truncated_menus_incomplete(cap, bottom, last_item, expected):
+    client = LongDoorDashMenu(bottom, last_item)
+    items, discovery = dd.collect_items(client, 'tab', max_scrolls=cap)
+    assert items and len(client.scrolls) == discovery['scrolls_attempted'] == expected
+    assert discovery['status'] == 'incomplete' and discovery['stop_reason'] == 'scroll_limit_reached'
+
+
 def test_doordash_late_membership_and_ratings_are_checkpointed_without_new_ids():
     class Client(ScriptedDiscoveryClient):
         def evaluate(self,tab,js,timeout=60):

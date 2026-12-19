@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
 """Spike: intercept DoorDash's in-page network traffic to find item modifier data.
 
-Motivation: DoorDash's store-page JSON-LD (see parse_doordash_jsonld.py) carries
-only name/description/price per MenuItem - no modifier groups, no size variants.
-Confirmed by grepping a full saved store page: no __NEXT_DATA__, no Apollo cache,
-no optionList/extraOptions/minNumOptions anywhere in the HTML. So the modifier
-data has to arrive on demand when an item is opened. This script finds out what
-request delivers it, so a real scraper can read that response instead of
-clicking through every option in the DOM (the expensive path Rezku needs).
+Discover the live menu from the embedded storepageFeed, validating it against
+the rendered page before trusting its inventory. Legacy card traversal remains
+available when the feed cannot be verified. Modifier groups and size variants
+still come from itemPage, the request the page makes when opening an item.
 
 Method: monkeypatch window.fetch and XMLHttpRequest *after* page load, so every
 subsequent request records {method, url, request body, status, response body}
@@ -49,6 +46,7 @@ import datetime as dt
 import json
 import math
 import random
+import re
 import secrets
 import sys
 import time
@@ -60,10 +58,13 @@ from zoneinfo import ZoneInfo
 import requests
 
 from camoufox_rest_health import read_proxy_environment as proxy_from_environment
-from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
+from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError, run_capture_cli
 from scrape_network_policy import verify_existing_capture_profile, require_capture_proxy
 from menu_detail_queue import plan_batch, sample_categories, sample_overlap_keys, capture_progress, poisson_count
-from menu_browser_interactions import poll_until, dismiss_blockers, scroll_into_view, InteractionError
+from menu_browser_interactions import (
+    PAGE_CHALLENGE_TIMEOUT_S, PAGE_IDENTITY_JS, page_challenge_signal, wait_for_page_challenge,
+    poll_until, dismiss_blockers, scroll_into_view, InteractionError,
+)
 from menu_capture_control import Pacing, run_capture, retry_allowed
 from menu_virtualized_discovery import discover, Observation, Viewport, StopDiscovery
 from menu_capture_storage import (
@@ -84,8 +85,12 @@ MENU_CARD_SELECTORS = (
     'a[href*="/item/"]',
 )
 MENU_CARD_SELECTORS_JS = json.dumps(MENU_CARD_SELECTORS)
+STORE_FEED_JS = Path(__file__).with_name("doordash_store_feed.js").read_text(encoding="utf-8")
 MAX_ITEM_PAGE_CAPTURE_ATTEMPTS = 2
 MAX_DISCOVERY_STATE_ATTEMPTS = 3
+DISCOVERY_SCROLL_BUDGET = 60
+DISCOVERY_SCROLL_CEILING = 120
+DISCOVERY_STABLE_FRAMES = 4
 
 
 # Patches fetch + both XHR entry points. Kept idempotent so re-running `record`
@@ -253,14 +258,16 @@ SCROLL_TOP_PROBE_JS = """(() => {
   return {found:true,visible:y<=2,direction:'up',amount:Math.max(1,y)};
 })()"""
 
-# Category headings are the same h2 nodes used to label collected item cards.
+# Both legacy h2 headings and Mosaic section titles are scroll targets.
 # Revisit one before harvesting that category's selected items so the visible
 # browser state follows the request sequence rather than remaining at the
 # bottom after discovery.
 SECTION_TARGET_JS = r"""(function(){
   var wanted = __SECTION_NAME__;
   function normalized(value) { return (value || '').replace(/\s+/g, ' ').trim(); }
-  var heading = Array.from(document.querySelectorAll('h2')).find(function(node) {
+  var headings = Array.from(document.querySelectorAll('[data-testid="rx-section-title"]'));
+  if (!headings.length) { headings = Array.from(document.querySelectorAll('h2')); }
+  var heading = headings.find(function(node) {
     return normalized(node.textContent) === wanted;
   });
   if (!heading) { return JSON.stringify({found: false, section: wanted}); }
@@ -296,6 +303,8 @@ DISCOVERY_PAGE_STATE_JS = r"""
     if (id && !cardById[id]) { cardById[id] = card; }
   });
   var cards = Object.keys(cardById).map(function(id) { return cardById[id]; });
+  var mosaicCards = Array.from(document.querySelectorAll('[data-testid^="rx-item-card-"]'));
+  cards = cards.concat(mosaicCards);
   var visibleCards = cards.filter(function(el) {
     var rect = el.getBoundingClientRect();
     var style = window.getComputedStyle(el);
@@ -316,6 +325,8 @@ DISCOVERY_PAGE_STATE_JS = r"""
   var problems = phrases.filter(function(phrase) { return text.indexOf(phrase) !== -1; });
   return JSON.stringify({
     ready_state: document.readyState,
+    feed_candidate: !!document.scripts && document.scripts.length > 0,
+    mosaic_card_count: mosaicCards.length,
     rendered_menu_card_count: cards.length,
     visible_menu_card_count: visibleCards.length,
     category_headings: Array.from(new Set(headings)).slice(0, 100),
@@ -505,15 +516,12 @@ class Pacer(Pacing):
     def maybe_browse_menu(self, client: "CamoufoxRestClient", tab_id: str) -> dict[str, Any] | None:
         """Occasionally make one small menu-browsing scroll between requests.
 
-        Discovery already scrolls slowly enough to mount every virtualized
-        card.  This is deliberately separate: it is rare, only runs after a
-        successful option capture, and never waits longer than two seconds.
+        This runs only after a successful option capture and is independent
+        of structured discovery or the virtualized scroll fallback.
         """
         if self.mode == "fast" or self.count < self.next_browse:
             return None
 
-        # Discovery ends at the bottom, so favor an upward glance first while
-        # still allowing a small downward correction on later browsing beats.
         direction = -1 if random.random() < 0.7 else 1
         pixels = direction * random.randint(180, 460)
         try:
@@ -584,14 +592,35 @@ def require_tab(client: CamoufoxRestClient) -> str:
     return tab_id
 
 
+def read_page_identity(client: CamoufoxRestClient, tab_id: str) -> dict[str, Any]:
+    def read():
+        state = client.evaluate(tab_id, PAGE_IDENTITY_JS)
+        return state if isinstance(state, dict) else {}
+
+    def challenged(state):
+        return page_challenge_signal(state.get("url"), state.get("title"))
+
+    state = read()
+    if challenged(state):
+        state = wait_for_page_challenge(read, challenged).value
+    return state
+
+
 def cmd_open(client: CamoufoxRestClient, args: argparse.Namespace) -> None:
     tab_id = client.open_tab(args.url, args.latitude, args.longitude, args.timezone)
     client.wait(tab_id, timeout_ms=25000)
     time.sleep(3)
-    dismissed = dismiss_interstitials(client, tab_id)
-    final_url = client.evaluate(tab_id, "location.href")
-    title = client.evaluate(tab_id, "document.title")
+    state = read_page_identity(client, tab_id)
+    final_url, title = state.get("url"), state.get("title")
     print(f"tab={tab_id}\nurl={final_url}\ntitle={title}")
+    challenge = page_challenge_signal(final_url, title)
+    if challenge:
+        print(f"DoorDash page challenge timed out ({challenge}).", file=sys.stderr)
+        sys.exit(2)
+    if not final_url:
+        print("DoorDash open could not inspect the browser tab.", file=sys.stderr)
+        sys.exit(2)
+    dismissed = dismiss_interstitials(client, tab_id)
     if dismissed:
         print(f"dismissed: {dismissed!r}")
 
@@ -661,6 +690,12 @@ def discovery_page_state(client: CamoufoxRestClient, tab_id: str) -> dict[str, A
             "category_headings": [],
             "problem_signals": ["discovery_page_state_unavailable"],
         }
+    problems = state.get("problem_signals") or []
+    challenge = page_challenge_signal(state.get("url"), state.get("title"))
+    if not challenge and "verify you are human" in problems:
+        challenge = "verify you are human"
+    if challenge:
+        state = {**state, "challenge_signal": challenge, "problem_signals": list(dict.fromkeys([*problems, challenge]))}
     return state
 
 
@@ -670,21 +705,42 @@ def wait_for_initial_menu_render(
     timeout_s: float = 12.0,
     poll_s: float = 0.4,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Wait briefly for hydration without treating a ready zero-card DOM as success."""
+    """Wait for a usable menu, giving an observed challenge its own time budget."""
+    challenge_wait_s = 0.0
+    attempts = 0
+    started = time.monotonic()
+
+    def read_state():
+        return discovery_page_state(client, tab_id)
+
+    def read():
+        nonlocal challenge_wait_s, attempts
+        state = read_state()
+        if not state.get("challenge_signal") and dismiss_interstitials(client, tab_id):
+            state = read_state()
+        if state.get("challenge_signal"):
+            waited = wait_for_page_challenge(
+                read_state, lambda state: state.get("challenge_signal"),
+                timeout_s=max(0.0, PAGE_CHALLENGE_TIMEOUT_S - challenge_wait_s),
+            )
+            challenge_wait_s += waited.elapsed_s
+            attempts += waited.attempts
+            state = waited.value
+        return state
+
     result = poll_until(
-        lambda: discovery_page_state(client, tab_id),
+        read,
         ready=lambda state: state.get("rendered_menu_card_count", 0) > 0 or state.get("problem_signals"),
-        timeout_s=timeout_s, poll_s=poll_s,
-        # Closed-store blockers can mount after the initial dismissal probe.
-        before_poll=lambda: dismiss_interstitials(client, tab_id),
+        timeout_s=timeout_s, poll_s=poll_s, clock=lambda: time.monotonic() - challenge_wait_s,
     )
     latest = result.value
-    outcome = ("menu_cards_rendered" if latest.get("rendered_menu_card_count", 0) > 0 else
+    outcome = ("challenge_timeout" if latest.get("challenge_signal") else
+               "menu_cards_rendered" if latest.get("rendered_menu_card_count", 0) > 0 else
                "page_problem_signaled" if latest.get("problem_signals") else "timed_out_without_menu_cards")
     return latest, {
         "outcome": outcome,
-        "waited_ms": round(result.elapsed_s * 1000),
-        "polls": result.attempts,
+        "waited_ms": round((time.monotonic() - started) * 1000),
+        "polls": result.attempts + attempts,
     }
 
 
@@ -762,7 +818,8 @@ def summarize_discovery(
         (initial_page.get("problem_signals") or []) + (final_page.get("problem_signals") or [])
     ))
     if problems:
-        stop_reason = "page_problem_signaled"
+        if stop_reason != "challenge_timeout":
+            stop_reason = "page_problem_signaled"
         status = "incomplete"
         page_usable = "no"
     elif not items:
@@ -770,7 +827,7 @@ def summarize_discovery(
             stop_reason = "no_menu_items_observed"
         status = "incomplete"
         page_usable = "unknown"
-    elif stop_reason == "bottom_stable":
+    elif stop_reason in {"bottom_stable", "structured_verified"}:
         status = "complete"
         page_usable = "yes"
     else:
@@ -778,7 +835,7 @@ def summarize_discovery(
         page_usable = "yes"
 
     return {
-        "source": "live_virtualized_scroll",
+        "source": "live_structured" if stop_reason == "structured_verified" else "live_virtualized_scroll",
         "status": status,
         "stop_reason": stop_reason,
         "page_usable": page_usable,
@@ -794,15 +851,124 @@ def summarize_discovery(
     }
 
 
+def discovery_budget_exhausted(frame: dict[str, Any]) -> bool:
+    """Permit extra scrolling for a growing menu or to confirm its bottom."""
+    if frame['scrolls'] < DISCOVERY_SCROLL_BUDGET:
+        return False
+    # A footer can leave no cards visible while the bottom settles. Require
+    # prior item evidence, and bound mid-list stalls even if the page moves.
+    return not frame['observed_item_count'] or (
+        not frame['at_bottom'] and frame['stalled_frames'] > DISCOVERY_STABLE_FRAMES
+    )
+
+
+def store_feed_items(feed: dict[str, Any], url: str) -> list[dict[str, Any]]:
+    """Bind a projected feed to the live store, then fold placements by item ID."""
+    parsed = urlsplit(url)
+    path = re.fullmatch(r"/store/[^/]+(?:/(\d+))?/?", parsed.path)
+    menu = feed.get("menu_id")
+    store = store_id_from_url(url)
+    if (parsed.scheme != "https" or parsed.hostname not in {"doordash.com", "www.doordash.com"}
+            or not path or not store or feed.get("store_id") != store
+            or not isinstance(menu, str) or not menu.isdecimal() or path[1] not in (None, menu)
+            or feed.get("mode") != fulfillment_type_from_url(url)):
+        raise ValueError("feed_identity_mismatch")
+
+    by_id = {}
+    groups = feed["groups"]
+    if not any(g["items"] and not g["shelf"] for g in groups):
+        raise ValueError("no_regular_items")
+    # Prefer the regular listing and menu order over a shorter shelf card.
+    for group in sorted(groups, key=lambda g: g["shelf"]):
+        section = group["section"]
+        if not section or not group["category_id"]:
+            raise ValueError("missing_category")
+        for rank, card in enumerate(group["items"], 1):
+            key = card["item_id"]
+            if not isinstance(key, str) or not key.isdecimal() or not card["name"]:
+                raise ValueError("invalid_card")
+            rating = re.search(r"\b(\d{1,3})%\s*\(([\d,]+)\)", card.get("rating") or "")
+            item = by_id.setdefault(key, {
+                "item_id": key, "name": card["name"], "description": None,
+                "card_price": None, "like_percent": None, "like_review_count": None,
+                "section": section, "sections": [], "category_ids": [], "shelf_positions": {},
+            })
+            for field in ("description", "card_price"):
+                if not item[field] and card.get(field):
+                    item[field] = card[field]
+            if rating and item["like_percent"] is None:
+                item["like_percent"] = int(rating[1])
+                item["like_review_count"] = int(rating[2].replace(",", ""))
+            if group["shelf"]:
+                item["shelf_positions"].setdefault(section, rank)
+            else:
+                if section not in item["sections"]:
+                    item["sections"].append(section)
+                if group["category_id"] not in item["category_ids"]:
+                    item["category_ids"].append(group["category_id"])
+    for item in by_id.values():
+        if not item["sections"]:
+            item["section"] = "Uncategorized"
+            item["sections"] = ["Uncategorized"]
+    return list(by_id.values())
+
+
+def read_store_feed(client, tab_id, url, initial_page):
+    """Return verified items or a compact rejection reason for the scroll fallback."""
+    evidence = {}
+    try:
+        feed = client.evaluate(tab_id, STORE_FEED_JS)
+        if not isinstance(feed, dict) or not feed.get("url"):
+            return [], {"error": "invalid_feed"}
+        if feed.get("url") != url or initial_page.get("url") != url:
+            raise StopDiscovery("collection_state_url_mismatch")
+        evidence["layout"] = feed.get("layout")
+        if feed.get("error"):
+            return [], {**evidence, "error": feed["error"]}
+        items = store_feed_items(feed, url)
+        if feed["layout"] == "apollo":
+            if initial_page.get("mosaic_card_count"):
+                raise ValueError("layout_mismatch")
+            step = client.evaluate(tab_id, COLLECT_STEP_JS)
+            if not isinstance(step, dict) or step.get("error"):
+                raise ValueError("rendered_cards_unavailable")
+            if initial_page.get("rendered_menu_card_count") and not step["items"]:
+                raise ValueError("rendered_cards_disappeared")
+            by_id = {item["item_id"]: item for item in items}
+            for card in step["items"]:
+                match = by_id.get(str(card["item_id"]))
+                if not match or any(card.get(k) and card[k] != match[k] for k in ("name", "card_price")):
+                    raise ValueError("rendered_card_mismatch")
+            evidence["rendered_cards"] = len(step["items"])
+        elif feed["layout"] == "mosaic" and feed["rendered_cards"] > 0:
+            evidence["rendered_cards"] = feed["rendered_cards"]
+        else:
+            raise ValueError("unknown_layout")
+        evidence.update(menu_id=feed["menu_id"], groups=len(feed["groups"]),
+                        placements=sum(len(g["items"]) for g in feed["groups"]),
+                        unique_items=len(items))
+        return items, evidence
+    except StopDiscovery:
+        raise
+    except (KeyError, TypeError, AttributeError, RuntimeError):
+        return [], {**evidence, "error": "invalid_feed"}
+    except ValueError as error:
+        reason = str(error)
+        return [], {**evidence, "error": reason if re.fullmatch("[a-z_]+", reason) else "invalid_feed"}
+
+
 def collect_items(
     client: CamoufoxRestClient,
     tab_id: str,
-    max_scrolls: int = 60,
+    max_scrolls: int | None = None,
     checkpoint_path: Path | None = None,
     checkpoint_callback: Callable[[list[dict[str, Any]]], None] | None = None,
     progress_callback: Callable | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Adapt shared traversal to DoorDash's URL-bound cards and evidence schema."""
+    adaptive = max_scrolls is None
+    if adaptive:
+        max_scrolls = DISCOVERY_SCROLL_CEILING
     if type(max_scrolls) is not int or max_scrolls<0:
         raise ValueError('Invalid discovery scroll budget')
     items = []
@@ -812,13 +978,15 @@ def collect_items(
     initial_wait = {"outcome":"not_started", "waited_ms":0, "polls":0}
     progress = {'scrolls':0,'frames':0,'scroll_trace':[],'stop_reason':None}
     collection_url = None
+    structured = None
     browser_error = None
     retries = {'collection_step':0,'scroll_state':0}
 
     def save_progress(observed, snapshot):
         nonlocal items, progress
         items, progress = observed, snapshot
-        if checkpoint_path:write_json_checkpoint(checkpoint_path,items)
+        if checkpoint_path and progress.get('stop_reason') != 'challenge_timeout':
+            write_json_checkpoint(checkpoint_path, items)
         if checkpoint_callback:checkpoint_callback(items)
         if progress_callback:progress_callback(items,snapshot)
 
@@ -845,30 +1013,46 @@ def collect_items(
         return Viewport(value['y'],value['viewport'],value['h'])
 
     try:
-        dismiss_interstitials(client,tab_id)
         initial_page,initial_wait=wait_for_initial_menu_render(client,tab_id)
         final_page=initial_page
-        if initial_wait['outcome']=='page_problem_signaled':raise StopDiscovery('page_problem_signaled')
+        if initial_wait['outcome'] in {'page_problem_signaled', 'challenge_timeout'}:
+            raise StopDiscovery(initial_wait['outcome'])
         reset=client.evaluate(tab_id,RESET_COLLECTION_JS)
         if not isinstance(reset,dict) or not isinstance(reset.get('url'),str):
             raise StopDiscovery('collection_state_reset_failed')
         collection_url=reset['url']
-        scroll_into_view(client,tab_id,lambda:client.evaluate(tab_id,SCROLL_TOP_PROBE_JS),
-                         max_scrolls=3,before_probe=lambda:dismiss_interstitials(client,tab_id))
-        time.sleep(1.)
-        pacing=Pacing({'discovery_scroll':(.85,1.55),'overlap_recovery':(1.6,2.6)})
-        result=discover(read_items,read_position,lambda amount:client.scroll(tab_id,amount),
-            lambda item:str(item['item_id']) if item.get('item_id') not in (None,'') else None,
-            merge=merge_discovery_item,max_scrolls=max_scrolls,stable_bottom_frames=4,
-            max_scroll_pixels=700,bottom_tolerance=2,
-            before_read=lambda:dismiss_interstitials(client,tab_id),
-            on_progress=save_progress,settle=lambda:pacing.pause('discovery_scroll'),
-            scroll_back=lambda amount:client.scroll(tab_id,amount,direction='up'),
-            recovery_settle=lambda:pacing.pause('overlap_recovery'),
-            browser_errors=(requests.RequestException,))
-        items,progress=result.items,result.progress
-        browser_error=result.error
-        if browser_error is None:final_page=discovery_page_state(client,tab_id)
+        candidate = []
+        if initial_page.get("feed_candidate") and not initial_page.get("problem_signals"):
+            candidate, structured = read_store_feed(client, tab_id, collection_url, initial_page)
+        if candidate:
+            final_page = discovery_page_state(client, tab_id)
+            if final_page.get("problem_signals"):
+                raise StopDiscovery("page_problem_signaled")
+            if final_page.get("url") != collection_url:
+                raise StopDiscovery("collection_state_url_mismatch")
+            if structured["layout"] == "apollo" and final_page.get("mosaic_card_count"):
+                raise StopDiscovery("layout_mismatch")
+            save_progress(candidate, {**progress, "phase": "finished", "frames": 1,
+                                      "observed_item_count": len(candidate),
+                                      "stop_reason": "structured_verified"})
+        else:
+            scroll_into_view(client,tab_id,lambda:client.evaluate(tab_id,SCROLL_TOP_PROBE_JS),
+                             max_scrolls=3,before_probe=lambda:dismiss_interstitials(client,tab_id))
+            time.sleep(1.)
+            pacing=Pacing({'discovery_scroll':(.85,1.55),'overlap_recovery':(1.6,2.6)})
+            result=discover(read_items,read_position,lambda amount:client.scroll(tab_id,amount),
+                lambda item:str(item['item_id']) if item.get('item_id') not in (None,'') else None,
+                merge=merge_discovery_item,max_scrolls=max_scrolls,stable_bottom_frames=DISCOVERY_STABLE_FRAMES,
+                scroll_limit_reached=discovery_budget_exhausted if adaptive else None,
+                max_scroll_pixels=700,bottom_tolerance=2,
+                before_read=lambda:dismiss_interstitials(client,tab_id),
+                on_progress=save_progress,settle=lambda:pacing.pause('discovery_scroll'),
+                scroll_back=lambda amount:client.scroll(tab_id,amount,direction='up'),
+                recovery_settle=lambda:pacing.pause('overlap_recovery'),
+                browser_errors=(requests.RequestException,))
+            items,progress=result.items,result.progress
+            browser_error=result.error
+            if browser_error is None:final_page=discovery_page_state(client,tab_id)
     except StopDiscovery as error:
         save_progress(items,{**progress,'phase':'finished','stop_reason':error.reason})
     except requests.RequestException as error:
@@ -876,6 +1060,9 @@ def collect_items(
         save_progress(items,{**progress,'phase':'finished','stop_reason':'browser_error'})
 
     reason=progress['stop_reason']
+    if reason == "bottom_stable" and (initial_page.get("mosaic_card_count") or final_page.get("mosaic_card_count")):
+        # Legacy scrolling cannot identify Mosaic-only cards by stable ID.
+        reason = "unverified_mosaic_inventory"
     if reason=='browser_error':reason='browser_lost_during_discovery'
     trace=[{'step':row['frame'],'observed_item_count':row['observed_item_count'],
             'new_items_since_previous_step':row['new_items'],'updated_items':row['updated_items'],
@@ -887,12 +1074,19 @@ def collect_items(
     discovery=summarize_discovery(items=items,initial_page=initial_page,final_page=final_page,
         initial_wait=initial_wait,stop_reason=reason,scrolls_attempted=progress['scrolls'],
         max_scrolls=max_scrolls,scroll_trace=trace)
+    if adaptive:
+        discovery['initial_scroll_budget'] = DISCOVERY_SCROLL_BUDGET
+    if structured is not None:
+        discovery["structured"] = structured
     discovery['traversal']=progress
     discovery['overlap_review_required']=progress.get('overlap_review_required',False)
     if any(retries.values()):discovery['transient_evaluation_retries']={k:v for k,v in retries.items() if v}
     if browser_error is not None:
         discovery['browser_error']={'kind':'camofox_evaluate_error','message':response_excerpt(browser_error)}
-    if collection_url:discovery['collection_state']={'url':collection_url,'selector_contract':list(MENU_CARD_SELECTORS)}
+    if collection_url:
+        selectors = (['[data-testid^="rx-item-card-"]'] if structured and structured.get("layout") == "mosaic"
+                     and reason == "structured_verified" else list(MENU_CARD_SELECTORS))
+        discovery["collection_state"] = {"url": collection_url, "selector_contract": selectors}
     return items,discovery
 
 
@@ -1040,14 +1234,81 @@ def store_id_from_url(url: str) -> str | None:
     return None
 
 
+def harvest_source_url(
+    store_id: str,
+    live_url: str,
+    requested_url: str | None,
+    saved_url: str | None,
+    *,
+    previous_collection_url: str | None = None,
+    collection_url: str | None = None,
+) -> str:
+    """Bind a verified DoorDash redirect to the existing history/checkpoint key.
+
+    The saved slug must be the one explicitly opened or the one verified on the
+    live tab. A missing menu suffix may be filled in, but explicit menu IDs
+    must agree across all evidence, even if the initial tab omitted its ID.
+    """
+    live = canonical_store_url(live_url)
+    requested = canonical_store_url(requested_url) if requested_url else live
+    saved = canonical_store_url(saved_url) if saved_url is not None else live
+    origin = urlsplit(live)
+    if origin.scheme != "https" or origin.netloc not in ("www.doordash.com", "doordash.com"):
+        raise ValueError("Invalid DoorDash origin")
+    menus = set()
+
+    def store_segment(url: str) -> str:
+        parsed = urlsplit(url)
+        if (parsed.scheme, parsed.netloc, parsed.query) != (origin.scheme, origin.netloc, origin.query):
+            raise ValueError("DoorDash origin or fulfillment mismatch")
+        match = re.fullmatch(r"/store/((?:[^/]+-)?([0-9]+))(?:/([0-9]+))?", parsed.path)
+        if not match or match[2] != store_id:
+            raise ValueError("DoorDash store path or ID mismatch")
+        if match[3]:
+            menus.add(match[3])
+        return match[1]
+
+    verified = store_segment(live)
+    aliases = {verified, store_segment(requested)}
+    if store_segment(saved) not in aliases:
+        raise ValueError("DoorDash checkpoint slug mismatch")
+    if previous_collection_url and store_segment(canonical_store_url(previous_collection_url)) not in aliases:
+        raise ValueError("DoorDash previous collection slug mismatch")
+    if collection_url is not None and store_segment(canonical_store_url(collection_url)) != verified:
+        raise ValueError("DoorDash collection slug mismatch")
+    if len(menus) > 1:
+        raise ValueError("DoorDash menu ID mismatch")
+    return saved
+
+
+def same_store_collection_url(
+    collection_url: str, verified_store_url: str, *, requested_url: str | None = None,
+    saved_url: str | None = None, previous_collection_url: str | None = None,
+) -> bool:
+    """Validate the collection against the verified tab and any earlier menu IDs."""
+    try:
+        store_id = store_id_from_url(verified_store_url)
+        if not store_id:
+            return False
+        harvest_source_url(store_id, verified_store_url, requested_url, saved_url,
+                           previous_collection_url=previous_collection_url, collection_url=collection_url)
+    except ValueError:
+        return False
+    return True
+
+
 def verify_tab_store(client: CamoufoxRestClient, tab_id: str, store_id: str) -> dict[str, Any]:
     """Require a live tab to identify itself as the intended DoorDash store."""
     try:
-        url = client.evaluate(tab_id, "location.href")
+        state = read_page_identity(client, tab_id)
     except requests.RequestException as exc:
         return {"status": "unavailable", "message": response_excerpt(exc)}
+    url = state.get("url")
     if not isinstance(url, str) or not url:
         return {"status": "unverified", "message": "location.href was unavailable"}
+    challenge = page_challenge_signal(url, state.get("title"))
+    if challenge:
+        return {"status": "challenge_timeout", "message": challenge}
     observed_store_id = store_id_from_url(url)
     if observed_store_id is None:
         return {"status": "unverified", "url": canonical_store_url(url), "message": "store ID not present in URL"}
@@ -1367,12 +1628,21 @@ def update_discovery_history(
     observed_at: str,
     started_at: str | None = None,
     timezone: str | None = None,
+    verified_tab_url: str | None = None,
+    requested_url: str | None = None,
+    previous_collection_url: str | None = None,
 ) -> dict[str, Any]:
     """DoorDash projection; generic storage/absence semantics live in the library."""
     scope = discovery_history_scope(store_url, store_id)
     collection_url = (discovery.get('collection_state') or {}).get('url')
-    if collection_url and canonical_store_url(collection_url) != scope['source_url']:
-        raise ValueError('Discovery collection URL differs from the verified store/mode')
+    if collection_url and not same_store_collection_url(
+        collection_url, verified_tab_url or store_url, requested_url=requested_url, saved_url=store_url,
+        previous_collection_url=previous_collection_url,
+    ):
+        raise ValueError(
+            f"Discovery collection URL differs from the verified store/mode: "
+            f"{canonical_store_url(collection_url)!r} != {scope['source_url']!r}"
+        )
     snapshot = discovery_snapshot(items, discovery, observed_at)
     warnings = ['overlap_review_required'] if snapshot['overlap_review_required'] else []
     if any(item_section_memberships(item) == ['?'] for item in items):
@@ -1520,12 +1790,12 @@ def recover_tab(
         return None
     client.wait(tab_id, timeout_ms=25000)
     time.sleep(3)
-    dismiss_interstitials(client, tab_id)
     identity = verify_tab_store(client, tab_id, store_id)
     if (identity.get("status") != "match"
             or fulfillment_type_from_url(identity["url"]) != fulfillment_type_from_url(store_url)):
         print(f"  recovered tab did not match target store: {identity}", file=sys.stderr)
         return None
+    dismiss_interstitials(client, tab_id)
     return tab_id
 
 
@@ -1815,6 +2085,8 @@ def _cmd_items_locked(client: CamoufoxRestClient, args: argparse.Namespace) -> N
     verify_existing_capture_profile(client, args, "DoorDash items")
     tab_id = require_tab(client)
     items, discovery = collect_items(client, tab_id, checkpoint_path=args.output)
+    if discovery['stop_reason'] == 'challenge_timeout':
+        sys.exit("DoorDash page challenge timed out during menu discovery.")
     sections: dict[str, int] = {}
     for it in items:
         for section in item_section_memberships(it):
@@ -1849,33 +2121,36 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
     if tab_identity.get("status") != "match":
         print(f"Open tab is not verified for store {store_id}: {tab_identity}", file=sys.stderr)
         sys.exit(2)
-    store_url = tab_identity["url"]
-    fulfillment_type = fulfillment_type_from_url(store_url)
+    live_url = tab_identity["url"]
+    fulfillment_type = fulfillment_type_from_url(live_url)
     requested_mode = getattr(args, "order_mode", "auto")
     if requested_mode != "auto" and requested_mode.lower() != fulfillment_type.lower():
         sys.exit(f"Requested {requested_mode} mode does not match the live URL; open the correct mode first.")
     # Never overwrite an old/mixed-mode checkpoint just because it cannot be
     # resumed. Preserve that evidence and require a new destination instead.
+    history_path = discovery_history_path(args.output)
+    history = read_discovery_history(history_path) if not args.items_file else None
+    saved_url = history["scope"]["source_url"] if history else None
+    previous_collection_url = None
     if existing_document is not None:
         mode_error = checkpoint_fulfillment_error(existing_document, fulfillment_type)
         if mode_error:
             sys.exit(f"Refusing to overwrite {args.output}: {mode_error}. Use a new output path.")
-        if (str(existing_document.get('store_id')) != store_id or
-                canonical_store_url(str(existing_document.get('source_url') or '')) != store_url):
+        if str(existing_document.get('store_id')) != store_id:
             sys.exit(f"Refusing to overwrite {args.output}: checkpoint store/source mismatch. Use a new output path.")
+        saved_url = str(existing_document.get('source_url') or '')
+        previous_discovery = existing_document["harvest"].get("discovery") or {}
+        previous_collection_url = (previous_discovery.get("collection_state") or {}).get("url")
+    try:
+        store_url = harvest_source_url(store_id, live_url, args.url, saved_url,
+                                       previous_collection_url=previous_collection_url)
+    except ValueError as exc:
+        sys.exit(f"Refusing to overwrite {args.output}: checkpoint store/source mismatch ({exc}).")
+    if history and history["scope"] != discovery_history_scope(store_url, store_id):
+        raise CheckpointError(history_path, "observation_history_scope_mismatch")
     print(f"Fulfillment mode: {fulfillment_type} (page URL, itemPage requests, and checkpoints)")
-    if args.url:
-        requested_url = canonical_store_url(args.url)
-        if store_id_from_url(requested_url) != store_id or requested_url != store_url:
-            print(
-                f"--url does not identify the same store request as the live tab: "
-                f"{requested_url!r} vs {store_url!r}",
-                file=sys.stderr,
-            )
-            sys.exit(2)
 
     discovery_path = discovery_checkpoint_path(args.output)
-    history_path = discovery_history_path(args.output)
     if args.items_file:
         try:
             loaded_items = json.loads(args.items_file.read_text())
@@ -1914,6 +2189,9 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
         history = update_discovery_history(
             history_path,
             store_url=store_url,
+            verified_tab_url=live_url,
+            requested_url=args.url,
+            previous_collection_url=previous_collection_url,
             store_id=store_id,
             items=items,
             discovery=discovery,
@@ -1933,6 +2211,8 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
             f"Live discovery: {len(items)} items; recorded observation {len(history['snapshots'])} "
             f"in {history_path}"
         )
+        if discovery['stop_reason'] == 'challenge_timeout':
+            sys.exit("DoorDash page challenge timed out during menu discovery.")
 
     all_items = items
     results_by_id: dict[str, dict[str, Any]] = {}
@@ -2256,7 +2536,7 @@ def main() -> None:
     p_harvest.add_argument("--resume", action="store_true", default=True,
                            help="skip items already present in the output file (default on)")
     p_harvest.add_argument("--no-resume", dest="resume", action="store_false")
-    p_harvest.add_argument("--url", default=None, help="store URL used to reopen the tab after a browser crash")
+    p_harvest.add_argument("--url", default=None, help="original store URL opened before any DoorDash menu redirect")
     p_harvest.add_argument("--order-mode", choices=("auto", "pickup", "delivery"), default="auto",
                            help="infer from live URL, or require it to match this explicit mode")
     p_harvest.add_argument("--latitude", type=float, default=42.197513)
@@ -2305,4 +2585,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    run_capture_cli(main)

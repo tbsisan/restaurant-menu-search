@@ -253,7 +253,7 @@ def parse_item(entry: dict[str, Any]) -> dict[str, Any] | None:
     base = money(header.get("unitAmount"))
     low, high = required_bounds(groups)
     option_index = build_option_index(groups)
-    description = header.get("description") or ""
+    description = header.get("description") or entry.get("description") or ""
     title = header.get("name") or entry.get("name") or ""
 
     item: dict[str, Any] = {
@@ -268,6 +268,8 @@ def parse_item(entry: dict[str, Any]) -> dict[str, Any] | None:
     }
     if entry.get("item_id") is not None:
         item["source_item_id"] = str(entry["item_id"])
+    if entry.get("shelf_positions"):
+        item["shelf_positions"] = entry["shelf_positions"]
     if cross_sell:
         item["cross_sell"] = cross_sell
     badges = build_dietary_badges(option_index, f"{title} {description}")

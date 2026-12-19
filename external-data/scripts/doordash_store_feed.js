@@ -1,0 +1,136 @@
+// Read public menu fields from the server-rendered React Flight stream. Parse
+// JSON only. Never execute page scripts or return the raw cache to the client.
+(() => {
+  const all = selector => Array.from(document.querySelectorAll(selector));
+  const clean = value => (value || '').replace(/\s+/g, ' ').trim();
+  const decode = value => value?.startsWith('$$') ? value.slice(1) : value;
+  const text = value => clean(decode(value));
+  const check = (ok, reason) => { if (!ok) throw new Error(reason); };
+  const feeds = [];
+  let layout = null;
+  function readFeeds() {
+    const chunks = [];
+    for (const script of document.scripts) {
+      const src = script.textContent.trim();
+      if (!src.startsWith('self.__next_f.push(')) continue;
+      const [type, chunk] = JSON.parse(src.slice(src.indexOf('(') + 1, src.lastIndexOf(')')));
+      if (type === 1) chunks.push(chunk);
+    }
+    for (const line of chunks.flatMap(chunk => chunk.split('\n'))) {
+      if (!line.includes('platformProps') || !line.includes('storepageFeed')) continue;
+      const record = JSON.parse(line.slice(line.indexOf(':') + 1));
+      const props = record?.[0]?.[3]?.platformProps;
+      for (const q of props?.additionalPlatformProps?.apolloCacheData || []) {
+        if (q.data?.storepageFeed) feeds.push({layout:'apollo', query:q});
+      }
+      for (const q of props?.initialReactQueryState?.queries || []) {
+        if (q.queryKey?.[0] === 'storepageFeed') feeds.push({layout:'mosaic', query:q});
+      }
+    }
+  }
+
+  function apollo(query) {
+    const {storeHeader, menuBook, itemLists} = query.data.storepageFeed;
+    const {storeId, menuId, fulfillmentType} = query.variables;
+    check(String(storeId) === String(storeHeader.id) && (menuId == null ||
+          String(menuId) === String(menuBook.id)), 'apollo_identity_mismatch');
+    const categories = menuBook.menuCategories;
+    check(categories.length === itemLists.length, 'category_count_mismatch');
+    const headings = all('h2').map(h => clean(h.textContent)).filter(Boolean);
+    const groups = itemLists.map((list, i) => {
+      const category = categories[i], section = text(list.name);
+      check([category.id, 'category-' + category.id].includes(list.id) &&
+            section === text(category.name) && headings.includes(section), 'category_mismatch');
+      check(!category.next?.cursor && category.numItems === list.items.length, 'item_count_mismatch');
+      const shelf = list.id === 'popular-items' || /^(most ordered|picked for you)$/i.test(section);
+      const items = list.items.map(item => {
+        check(item.__typename === 'MenuPageItem', 'unknown_item_type');
+        return {item_id:String(item.id), name:text(item.name), description:decode(item.description),
+                card_price:decode(item.displayPrice), rating:item.ratingDisplayString};
+      });
+      return {section, category_id:String(category.id), shelf, items};
+    });
+    return {store_id:String(storeHeader.id), menu_id:String(menuBook.id), mode:fulfillmentType, groups};
+  }
+
+  function mosaic(query) {
+    const {page_metadata:meta, mosaic_page_response:page} = query.state.data;
+    const menu = String(meta.selected_menu_id), method = meta.selected_fulfillment_method;
+    check(page.page_name === 'rx_store', 'unknown_page');
+    const cards = new Map(), groups = [];
+    let store;
+    function card(child) {
+      const d = child.data, id = d['props.item-id'], key = child.key;
+      const tracking = d['props.component-tracking-id'];
+      const path = d[tracking + '.on-tap']?.action?.parameters?.path;
+      const action = new URLSearchParams(path?.split('?')[1]);
+      store ??= d['props.store-id'];
+      check(/^i_\d+$/.test(id) && d['props.menu-id'] === menu && d['props.store-id'] === store &&
+            d['props.fulfillment-method'] === method && action.get('item_id') === id &&
+            action.get('store_id') === store && action.get('menu_id') === menu, 'card_identity_mismatch');
+      check(key && !cards.has(key), 'ambiguous_component');
+      const price = d['price-slot.children']?.[0]?.data;
+      const dollars = price?.['dollar.content'], cents = price?.['cent.content'];
+      check(!price || (d['props.currency-code'] === 'USD' && /^\d[\d,]*$/.test(dollars) &&
+            /^\d\d\+?$/.test(cents)), 'unknown_display_price');
+      const rating = ['callout-slot.children','callout-secondary-slot.children','tag-slot.children']
+        .flatMap(k => (d[k] || []).map(x => x.data?.['props.text'])).join(' ');
+      const item = {item_id:id.slice(2), name:text(d['title.content']),
+                    description:decode(d['description.content']),
+                    card_price:price ? '$' + dollars + '.' + cents : null, rating};
+      cards.set(key, item);
+      return item;
+    }
+
+    const blocks = page.components.map(c => c.content?.elements?.[0]?.data);
+    for (const [index, block] of blocks.entries()) {
+      const grid = block?.['rx-item-category-grid.children'];
+      const children = grid || block?.['items.children'];
+      if (!children || (!grid && !children.some(c => c.data?.['props.item-id']))) continue;
+      const header = grid ? blocks[index - 1] : block;
+      groups.push({section:text(header['props.section-title']), category_id:header['props.category-id'],
+                   shelf:!grid, items:children.map(card)});
+    }
+    // Catch cards under unknown containers, even if the visible ones all match.
+    const rawCards = JSON.stringify(page).match(/"props\.item-id":/g) || [];
+    check(rawCards.length === cards.size, 'unmapped_feed_cards');
+    const nav = all('[data-testid="category-nav-vertical-item"]').map(n => clean(n.innerText));
+    check(nav.length === groups.length && groups.every((g,i) => g.section === nav[i]), 'category_mismatch');
+    const grids = all('[data-testid="rx-item-category-grid"]');
+    const shelves = all('[data-testid="rx-item-carousel-with-nav-arrows"]');
+    let gi = 0, si = 0;
+    for (const group of groups) {
+      const node = group.shelf ? shelves[si++]?.querySelector('[data-testid="items"]') : grids[gi++];
+      let count = node?.dataset.ccItemCount;
+      // Singleton grids omit the count, but mount their only card directly.
+      if (count == null && !group.shelf && node?.querySelectorAll('[data-testid^="rx-item-card-"]').length === 1)
+        count = '1';
+      check(count === String(group.items.length), 'item_count_mismatch');
+    }
+    check(gi === grids.length && si === shelves.length, 'grid_count_mismatch');
+    const rendered = all('[data-testid^="rx-item-card-"]');
+    check(rendered.length, 'no_rendered_cards');
+    for (const node of rendered) {
+      const title = node.querySelector('[data-testid="title"]');
+      const item = cards.get(title?.dataset.ccComponent);
+      const dollars = node.querySelector('[data-testid="dollar"]')?.textContent;
+      const cents = node.querySelector('[data-testid="cent"]')?.textContent;
+      const price = dollars == null && cents == null ? null : '$' + dollars + '.' + cents;
+      check(item && item.name === clean(title.textContent) && item.card_price === price, 'rendered_card_mismatch');
+    }
+    const mode = {FULFILLMENT_METHOD_PICKUP:'Pickup', FULFILLMENT_METHOD_DELIVERY:'Delivery'}[method];
+    return {store_id:store, menu_id:menu, mode, groups, rendered_cards:rendered.length};
+  }
+
+  try {
+    readFeeds();
+    check(feeds.length === 1, feeds.length ? 'ambiguous_feed' : 'feed_missing');
+    layout = feeds[0].layout;
+    const menu = layout === 'apollo' ? apollo(feeds[0].query) : mosaic(feeds[0].query);
+    return {url:location.href, layout, ...menu};
+  } catch (error) {
+    // Do not leak script snippets from JSON parser errors.
+    const reason = /^[a-z_]+$/.test(error.message) ? error.message : 'invalid_feed';
+    return {url:location.href, layout, error:reason};
+  }
+})()

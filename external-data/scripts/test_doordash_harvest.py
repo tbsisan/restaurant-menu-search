@@ -300,8 +300,8 @@ def test_pickup_url_identity_and_recovery_preserve_mode(monkeypatch) -> None:
         def wait(self, *args, **kwargs):
             pass
         def evaluate(self, tab, expression):
-            assert expression == "location.href"
-            return normalized
+            assert expression == spike.PAGE_IDENTITY_JS
+            return {"url": normalized}
 
     monkeypatch.setattr(spike, "dismiss_interstitials", lambda *args: None)
     assert spike.recover_tab(RecoverClient(), normalized, "42", 0, 0, "America/Detroit") == "new-tab"
@@ -309,7 +309,7 @@ def test_pickup_url_identity_and_recovery_preserve_mode(monkeypatch) -> None:
     class WrongModeClient(RecoverClient):
         opened = True
         def evaluate(self, tab, expression):
-            return "https://www.doordash.com/store/test-42/"
+            return {"url": "https://www.doordash.com/store/test-42/"}
 
     assert spike.recover_tab(WrongModeClient(), normalized, "42", 0, 0, "America/Detroit") is None
 
@@ -348,8 +348,8 @@ def test_cmd_harvest_infers_pickup_saves_mode_and_resumes_without_refetch(tmp_pa
         proxy={'host':'proxy.test','port':8000,'username':'fixture','password':'fixture'}
         def current_tab(self): return "tab"
         def evaluate(self, tab, expression):
-            assert expression == "location.href"
-            return url
+            assert expression == spike.PAGE_IDENTITY_JS
+            return {"url": url}
     args = argparse.Namespace(store_id="42", output=tmp_path / "capture.json", url=None, order_mode="auto",
         items_file=None, sample_per_section=0, incremental_per_section=0, incremental_mean_per_section=None,
         sample_seed=1, limit=0, resume=True, pacing="human", latitude=0, longitude=0, timezone="America/Detroit")
@@ -565,16 +565,18 @@ class ScriptedDiscoveryClient:
     ("client", "max_scrolls", "expected_status", "expected_stop"),
     [
         (ScriptedDiscoveryClient(cards=5), 60, "complete", "bottom_stable"),
-        (ScriptedDiscoveryClient(cards=0, problem="verify you are human"), 60, "incomplete", "page_problem_signaled"),
+        (ScriptedDiscoveryClient(cards=0, problem="verify you are human"), 60, "incomplete", "challenge_timeout"),
+        (ScriptedDiscoveryClient(cards=0, problem="this store is closed"), 60, "incomplete", "page_problem_signaled"),
         (ScriptedDiscoveryClient(cards=3, grows=True, at_bottom=False), 6, "incomplete", "scroll_limit_reached"),
     ],
-    ids=["small_menu", "bot_check", "growing_at_scroll_cap"],
+    ids=["small_menu", "bot_check", "closed_store", "growing_at_scroll_cap"],
 )
-def test_discovery_outcomes(client, max_scrolls, expected_status, expected_stop) -> None:
+def test_discovery_outcomes(client, max_scrolls, expected_status, expected_stop, monkeypatch) -> None:
+    monkeypatch.setattr(spike, "PAGE_CHALLENGE_TIMEOUT_S", 0)
     items, discovery = spike.collect_items(client, "tab", max_scrolls=max_scrolls)
     assert discovery["status"] == expected_status
     assert discovery["stop_reason"] == expected_stop
-    if expected_stop == "page_problem_signaled":
+    if expected_stop in {"challenge_timeout", "page_problem_signaled"}:
         assert items == []
         assert discovery["page_usable"] == "no"
     else:

@@ -55,6 +55,7 @@ from spike_doordash_network_capture import read_harvest_checkpoint
 from menu_detail_queue import capture_progress
 
 from menu_harvest_orchestrator_core import (
+    browser_worker_receipt,
     HarvestProvider,
     rotating_profile_candidates,
     sampling_cli_flags,
@@ -321,20 +322,15 @@ def worker(args: argparse.Namespace) -> int:
             "active_batch_pending": after["active_batch_pending"],
             "artifact_complete": after["complete"],
         }
-        # A Poisson incremental draw can legitimately select zero remaining
-        # items.  That is a no-op batch, not evidence that the profile is
-        # unhealthy.  A nonempty unfinished batch that made no progress still
-        # trips the profile circuit breaker, as does any worker error.
+        # A zero-item draw is legitimate. A nonempty unfinished batch with
+        # no progress counts against the listing unless the route failed.
         unproductive = worker_is_unproductive(exit_code, metrics)
         try:
             if route_validated:close_current_tab_only(profile_id)
-        except requests.RequestException:
+        except (requests.RequestException, RuntimeError):
             pass
         done_path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_json(done_path, {
-            "finished_at": iso(), "exit_code": exit_code,
-            "metrics": metrics, "unproductive": unproductive,
-        })
+        atomic_json(done_path, browser_worker_receipt(exit_code, metrics, unproductive))
 
 
 def launch_worker(

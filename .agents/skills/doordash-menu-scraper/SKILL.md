@@ -20,11 +20,11 @@ There are two routes. **Prefer the itemPage GraphQL route.** The JSON-LD route
 is the fallback, kept because it still works on saved HTML and on
 `order.online`-style surfaces.
 
-| | itemPage GraphQL | JSON-LD |
+| | storepageFeed + itemPage GraphQL | JSON-LD |
 |---|---|---|
 | Modifier groups / options | yes, complete | **none at all** |
 | Per-size topping pricing | yes, in one response | none |
-| Category coverage | complete | drops whole categories |
+| Category coverage | checked against the live menu | can drop whole categories |
 | Needs a live browser | yes | no (works on saved HTML) |
 
 JSON-LD carries only `name` / `description` / `offers.price`. It also silently
@@ -43,7 +43,10 @@ POST https://www.doordash.com/graphql/itemPage?operation=itemPage
 **Only `storeId` + `itemId` matter.** The real page also sends a base64
 `cursorContext.itemCursor`, a `consumerId` and an `x-csrftoken` - all omissible,
 and no sign-in is needed. `storeId` is the numeric id in the store URL;
-`itemId` is `data-item-id` on each `[data-testid="MenuItem"]` card.
+`itemId` comes from the embedded `storepageFeed`. On Mosaic pages, use the
+numeric part of `props.item-id` after checking the item action. The title's
+`data-cc-component` links one rendered placement to the feed and can change
+between loads. Older cards expose `data-item-id` directly.
 
 Query captured verbatim at
 `external-data/menu-scraping/doordash_spike/itempage-query.graphql`.
@@ -55,10 +58,17 @@ Query captured verbatim at
 2. Open the store page with Playwright. Dismiss recognized app-install or
    closed-store modals through browser controls and verify disappearance.
    Recheck late-appearing modals even when cards are already mounted.
-3. Scroll into the menu before concluding that zero initial item IDs means
-   missing data. Accumulate items through the virtualized grid, then harvest
-   the same-origin itemPage response for the selected items. Reuse the query
-   and parsing logic; use official Playwright navigation/evaluation/interaction.
+3. Both `items` and `harvest` default to the embedded store feed.
+   `external-data/scripts/doordash_store_feed.js` reads the React Flight JSON.
+   Check the store, selected menu and fulfillment mode. Compare Apollo's item
+   lists with its category manifest, headings and mounted cards. On Mosaic,
+   compare the ordered navigation, grid and shelf counts, and mounted cards.
+   A verified inventory records `live_structured` and `structured_verified`.
+4. Inspect `discovery.structured.error` on fallback. The legacy scroll pass
+   discovers cards independently. Mosaic cards without trustworthy item IDs
+   leave discovery incomplete. Never fill a gap with an older daypart.
+5. Fetch the same-origin itemPage response for each selected item. The feed
+   alone does not establish modifier choices or the minimum buyable price.
 
 The existing `spike_doordash_network_capture.py` browser client uses the
 Camoufox REST compatibility service at `~/Projects/camoufox-rest`, which owns
@@ -114,8 +124,10 @@ python .claude/skills/doordash-menu-scraper/scripts/extract_doordash_jsonld.py \
 ```
 
 `parse_doordash_jsonld.py` needs a `--ratings` DOM extraction to work around the
-"Most Ordered" duplicate rollup and the dropped categories. The itemPage route
-needs neither: keying by `data-item-id` folds carousel duplicates automatically.
+"Most Ordered" duplicate rollup and the dropped categories. Structured discovery
+keeps one record per item ID. Regular sections drive sampling. One-based
+`shelf_positions` preserve "Picked for you" and "Most ordered" separately.
+Items found only on a shelf remain in the inventory under `Uncategorized`.
 
 ## Known pitfalls
 
@@ -133,9 +145,8 @@ needs neither: keying by `data-item-id` folds carousel duplicates automatically.
   after dismissal is not an empty-menu result: scrolling mounted items in the
   Paradise retest. Keep scrolling-based discovery separate from modifier-fetch
   completeness; pending item captures alone do not prove dayparting.
-- **The menu is a virtualized grid.** Only ~10 cards are mounted at once, so a
-  single `querySelectorAll` misses nearly everything. Scroll top-to-bottom
-  accumulating into a map keyed by item id.
+- **The menu is a virtualized grid.** Mounted cards cover only part of the menu.
+  The legacy fallback scrolls top-to-bottom and accumulates stable item IDs.
 - **Daypart history is observational.** Every normal harvest rediscovers the
   live menu before detail selection. The shared `menu_observation_history.py`
   stores distinct inventories once and preserves timestamped observations,
