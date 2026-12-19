@@ -1,0 +1,152 @@
+"""Regression cases for Stardust's orphan IDs and Za Bros' mid-run price change."""
+import copy
+import json
+
+import pytest
+
+import scrape_ubereats_menu as scraper
+import ubereats_capture as capture
+import ubereats_harvest_state as state
+from ubereats_menu_navigation import reconcile_inventory
+from test_ubereats_capture import run_capture, tiny_store
+
+
+@pytest.fixture(autouse=True)
+def no_delay(monkeypatch):
+    monkeypatch.setattr(capture.time, 'sleep', lambda _: None)
+
+
+def orphan_store():
+    store = tiny_store()['data']
+    top = store['sections'][0]
+    top['isTop'] = True
+    top['subsectionUuids'] += ['orphan1', 'orphan2']
+    payload = store['catalogSectionsMap'][top['uuid']][0]['payload']['standardItemsPayload']
+    payload['catalogItems'][0]['title'] = 'Wings & Fries'
+    seo = {'name': payload['title']['text'], 'hasMenuItem': [
+        {'name': i['title'].replace('&','&amp;')} for i in payload['catalogItems']]}
+    store['metaJson'] = json.dumps({'hasMenu': {'hasMenuSection': [seo]}})
+    return store
+
+
+def test_orphans_require_matching_top_menu_and_exact_dom_evidence():
+    store = orphan_store()
+    sections, checks = capture.inventory(store, 'pickup')
+    assert not checks['complete']
+    assert checks['declaration_only_candidates'] == ['orphan1', 'orphan2']
+    cards = [{'section_name': s['name'], 'item_id': i['platform_item_id']} for s in sections for i in s['items']]
+    progress = {'stop_reason': 'bottom_stable'}
+    verified = reconcile_inventory(checks, sections, cards, progress)
+    assert verified['complete'] and verified['loaded_categories'] == 1 and verified['declared_categories'] == 3
+    for altered in [cards[1:], cards + [dict(cards[0], section_name='Hidden')], cards + [dict(cards[0], item_id='other')]]:
+        assert not reconcile_inventory(checks, sections, altered, progress)['complete']
+    for altered in [dict(progress, overlap_review_required=True), dict(progress, stop_reason='scroll_limit_reached')]:
+        assert not reconcile_inventory(checks, sections, cards, altered)['complete']
+
+
+@pytest.mark.parametrize('mutation', ['missing_metadata', 'different_item', 'secondary_menu', 'paginated'])
+def test_unsupported_catalog_gaps_remain_incomplete(mutation):
+    store = orphan_store()
+    if mutation == 'missing_metadata':
+        del store['metaJson']
+    elif mutation == 'different_item':
+        store['metaJson'] = store['metaJson'].replace('Wings', 'Fries')
+    elif mutation == 'secondary_menu':
+        store['sections'][0]['isTop'] = False
+    else:
+        store['catalogSectionPagingInfo']['nextPageToken'] = 'more'
+    _, checks = capture.inventory(store, 'pickup')
+    assert not checks['complete'] and not checks.get('declaration_only_candidates')
+
+
+def test_message_banner_is_not_an_undeclared_menu_section():
+    store = tiny_store()['data']
+    banner = {'type': 'EATER_MESSAGE', 'catalogSectionUUID': 'message',
+              'payload': {'type': 'eaterMessagingPayload', 'eaterMessagingPayload': {'eaterMessage': {}}}}
+    store['catalogSectionsMap'][store['sections'][0]['uuid']].append(banner)
+    assert capture.inventory(store, 'pickup')[1]['complete']
+    banner['payload']['eaterMessagingPayload']['eaterMessage']['catalogItems'] = [{}]
+    assert not capture.inventory(store, 'pickup')[1]['complete']
+
+
+def simulate_price_change(tmp_path, monkeypatch, *, unstable=False):
+    args, client = run_capture(tmp_path, monkeypatch)
+    ctx, original = capture.verified_context()
+    updated = copy.deepcopy(original)
+    data = updated['response']['body']['data']
+    category = next(iter(data['catalogSectionsMap'].values()))[0]
+    category['payload']['standardItemsPayload']['catalogItems'][0]['price'] += 100
+    prices = {i['uuid']: i['price'] for i in category['payload']['standardItemsPayload']['catalogItems']}
+    replies = iter([updated, original if unstable else updated])
+    monkeypatch.setattr(capture, 'read_store', lambda *a: next(replies))
+    get_options = capture.capture_options
+
+    def current(client, tab, context, item, allowed):
+        item = {**item, 'price_minor_units': prices[item['platform_item_id']]}
+        return get_options(client, tab, context, item, allowed)
+
+    monkeypatch.setattr(capture, 'capture_options', current)
+    return args, updated
+
+
+def test_confirmed_price_only_update_rekeys_validated_fresh_receipts(tmp_path, monkeypatch):
+    args, updated = simulate_price_change(tmp_path, monkeypatch)
+    scraper.scrape(args)
+    folder = tmp_path / 'pickup'
+    doc = json.loads((folder / 'menu.json').read_text())
+    assert doc['extraction_notes']['price_refresh']['changed_items'] == 1
+    assert capture.signature(doc['menu']['sections']) == capture.signature(
+        capture.inventory(updated['response']['body']['data'], 'pickup')[0])
+    path = folder / 'ubereats-harvest-state.json'
+    metrics = state.harvest_metrics(path, mode='pickup')
+    assert metrics['artifact_complete'] and metrics['successful'] == 2 and not metrics['active_batch_pending']
+    saved = json.loads(path.read_text())
+    assert set(saved['entries']) == set(saved['active_batch']['selected_keys'])
+    assert len(json.loads((folder / 'ubereats-discovery-history.json').read_text())['snapshots']) == 2
+
+
+def test_price_update_without_confirmation_preserves_old_menu(tmp_path, monkeypatch):
+    args, _ = simulate_price_change(tmp_path, monkeypatch, unstable=True)
+    dest = tmp_path / 'pickup/menu.json'
+    dest.parent.mkdir()
+    dest.write_text('previous')
+    with pytest.raises(RuntimeError, match='catalog changed'):
+        scraper.scrape(args)
+    assert dest.read_text() == 'previous'
+    assert not state.harvest_metrics(dest.with_name('ubereats-harvest-state.json'), mode='pickup')['artifact_complete']
+
+
+def test_prior_batch_receipts_cannot_be_moved_to_a_new_price(tmp_path, monkeypatch):
+    args, _ = run_capture(tmp_path, monkeypatch)
+    scraper.scrape(args)
+    path = tmp_path / 'pickup/ubereats-harvest-state.json'
+    previous = json.loads(path.read_text())['entries']
+    args, _ = simulate_price_change(tmp_path, monkeypatch)
+    with pytest.raises(RuntimeError, match='catalog changed'):
+        scraper.scrape(args)
+    assert json.loads(path.read_text())['entries'] == previous
+
+
+def test_reconciled_catalog_requires_same_gaps_at_both_reads(tmp_path, monkeypatch):
+    args, _ = run_capture(tmp_path, monkeypatch)
+    ctx, original = capture.verified_context()
+    store = original['response']['body']['data']
+    top = store['sections'][0]
+    top['isTop'] = True
+    top['subsectionUuids'].append('orphan')
+    payload = store['catalogSectionsMap'][top['uuid']][0]['payload']['standardItemsPayload']
+    seo = {'name': payload['title']['text'], 'hasMenuItem': [
+        {'name': i['title']} for i in payload['catalogItems']]}
+    store['metaJson'] = json.dumps({'hasMenu': {'hasMenuSection': [seo]}})
+    monkeypatch.setattr(capture, 'verified_context', lambda *a: (ctx, copy.deepcopy(original)))
+    monkeypatch.setattr(capture, 'read_store', lambda *a: copy.deepcopy(original))
+    scraper.scrape(args)
+    path = tmp_path / 'pickup/ubereats-harvest-state.json'
+    assert state.harvest_metrics(path, mode='pickup')['artifact_complete']
+    dest = path.with_name('menu.json')
+    saved = dest.read_bytes()
+    args, _ = run_capture(tmp_path, monkeypatch)
+    monkeypatch.setattr(capture, 'verified_context', lambda *a: (ctx, copy.deepcopy(original)))
+    with pytest.raises(RuntimeError, match='catalog changed'):
+        scraper.scrape(args)
+    assert dest.read_bytes() == saved

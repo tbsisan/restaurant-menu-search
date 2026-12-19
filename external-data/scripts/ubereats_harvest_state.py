@@ -114,6 +114,57 @@ def valid_entries(state,context,sections):
     return result
 
 
+def price_refresh_plan(state, context, sections, updated, captured_now):
+    """Only remap a price-only change confirmed by fresh, matching detail receipts.
+
+    An earlier batch's modifiers must never follow an item across a price change.
+    Validate the actual receipts again and leave the checkpoint untouched until
+    a second store read independently confirms the updated prices.
+    """
+    def category_labels(rows):
+        return {(s['menu_uuid'], s['platform_section_id']): s['name'] for s in rows}
+
+    if not captured_now or category_labels(sections) != category_labels(updated):
+        return None
+    original = canonical_items(context, sections)
+    current = canonical_items(context, updated)
+    if len(original) != len(current):
+        return None
+    updated_items = {(i['section_uuid'], i['subsection_uuid'], i['platform_item_id']): i
+                     for i in current.values()}
+    changed = {}
+    for key, item in original.items():
+        latest = updated_items.get((item['section_uuid'], item['subsection_uuid'], item['platform_item_id']))
+        if latest is None:
+            return None
+        new_key = item_key(context, latest)
+        if new_key != key:
+            if new_key != item_key(context, {**item, 'price_minor_units': latest['price_minor_units']}):
+                return None
+            changed[key] = new_key
+    valid = valid_entries(state, context, sections)
+    if not captured_now.intersection(changed) or not captured_now.issubset(valid):
+        return None
+    for key, detail in valid.items():
+        if key in changed and key not in captured_now:
+            return None
+        if detail['options_base_price_minor_units'] != current[changed.get(key, key)]['price_minor_units']:
+            return None
+    return changed
+
+
+def apply_price_refresh(state, changed, captured_now):
+    """Move just this run's verified receipts and current queue to the new keys."""
+    for key in captured_now.intersection(changed):
+        entry = state['entries'].pop(key)
+        state['entries'][changed[key]] = {**entry, 'key': changed[key], 'original_key': key}
+    batch = state.get('active_batch')
+    if batch:
+        for field in ('selected_keys', 'deferred_keys', 'revisit_keys'):
+            if field in batch:
+                batch[field] = [changed.get(key, key) for key in batch[field]]
+
+
 def seed_from_menu(state,path,context,sections):
     """Import validated old standalone receipts, never its asserted options."""
     try:
@@ -216,7 +267,11 @@ def harvest_metrics(path,target=None,mode='delivery'):
                 store=validate_object(receipt['response']['body']['data'])
                 if store.get('uuid')!=scope['store_uuid']:return result
                 observed,checks=inventory(store,mode)
-                if not checks['complete'] or signature(observed)!=signature(sections):return result
+                if not checks['complete']:
+                    corroborated = evidence.get('inventory_checks',{}).get('declaration_only_category_ids')
+                    if (not corroborated or checks.get('declaration_only_candidates') != corroborated
+                            or not evidence.get('dom_coverage',{}).get('complete')):return result
+                if signature(observed)!=signature(sections):return result
             menu=read_artifact(state['accepted_menu'])
             validate_object(menu,fields={'restaurant':dict,'menu':dict,'extraction_notes':dict,'request_context':dict})
             published=canonical_items(context,menu['menu']['sections'])

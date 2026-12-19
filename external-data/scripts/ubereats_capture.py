@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import base64
 import copy
+import html
 import json
 import math
+import re
 import time
 import uuid
+from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -278,6 +281,33 @@ def finite_price(value):
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
 
 
+def _matches_top_menu(store, sections, missing):
+    """JSON-LD describes the default menu only. Use its names and counts, never prices."""
+    top = [m['uuid'] for m in store['sections'] if m.get('isTop') is True]
+    if len(top) != 1 or any(menu != top[0] for menu, _ in missing):
+        return False
+    expected = Counter((s['name'], tuple(sorted(i['name'] for i in s['items'])))
+                       for s in sections if s['menu_uuid'] == top[0])
+    try:
+        metadata = json.loads(store['metaJson'])['hasMenu']['hasMenuSection']
+        observed = Counter((html.unescape(s['name']).strip(),
+                            tuple(sorted(html.unescape(i['name']).strip() for i in s['hasMenuItem'])))
+                           for s in metadata if s['name'].strip().casefold() != 'featured items')
+    except (TypeError, ValueError, AttributeError, KeyError):
+        return False
+    return bool(expected) and expected == observed
+
+
+def _message_only(section):
+    payload = section.get('payload')
+    return (section.get('type') == 'EATER_MESSAGE' and isinstance(payload, dict)
+            and set(payload) == {'type', 'eaterMessagingPayload'}
+            and payload['type'] == 'eaterMessagingPayload'
+            and isinstance(payload['eaterMessagingPayload'], dict)
+            and isinstance(payload['eaterMessagingPayload'].get('eaterMessage'), dict)
+            and '"catalogItems"' not in json.dumps(payload))
+
+
 def inventory(store, mode):
     """Only declared menu sections; ignore recommendation catalogs outside them."""
     errors = []
@@ -343,14 +373,21 @@ def inventory(store, mode):
                                'has_customizations': item.get('hasCustomizations'),
                                'is_available': item.get('isAvailable'), 'is_sold_out': item.get('isSoldOut')})
             result.append({'name': title.strip(), 'platform_section_id': sid, 'menu_uuid': menu_id, 'items': parsed})
-        extra = set(mapped) - set(declared)
+        extra = {sid for sid in set(mapped) - set(declared) if not _message_only(mapped[sid])}
         if extra:errors.append('undeclared_catalog_sections:' + ','.join(sorted(extra)))
     count = sum(len(s['items']) for s in result)
     if not count:errors.append('empty_inventory')
     if not store.get('currencyCode'):errors.append('missing_currency')
-    return result, {'complete': not errors, 'errors': sorted(set(errors)), 'item_occurrences': count,
+    checks = {'complete': not errors, 'errors': sorted(set(errors)), 'item_occurrences': count,
                     'unique_item_ids': len({i['platform_item_id'] for s in result for i in s['items']}),
                     'declared_categories': len(expected), 'loaded_categories': len(seen_sections)}
+    # A dangling UUID in the main menu can be absent from every item source.
+    # Keep inventory incomplete until all menus have been independently traversed.
+    missing = expected - seen_sections
+    if (missing and all(e.startswith('missing_category:') for e in errors)
+            and _matches_top_menu(store, result, missing)):
+        checks['declaration_only_candidates'] = sorted(sid for _, sid in missing)
+    return result, checks
 
 
 def signature(sections):

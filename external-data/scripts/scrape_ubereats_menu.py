@@ -35,6 +35,7 @@ from menu_virtualized_discovery import discover, Observation, Viewport, StopDisc
 import ubereats_capture as capture
 import ubereats_harvest_state as checkpoints
 import ubereats_observation_history as observations
+from ubereats_menu_navigation import menu_coverage, reconcile_inventory, traverse_menus
 from scrape_network_policy import require_capture_proxy
 
 JSONLD_JS = r"""
@@ -362,10 +363,11 @@ def _scrape_locked(args, client):
         def record_inventory(source_ref,observed_sections,checks,*,started_at,phase,progress=None,cards=(),reason=None):
             nonlocal discovery_document
             progress=progress or {}
-            dom=capture.check_coverage(observed_sections,cards)
+            dom=menu_coverage(observed_sections,cards)
             complete=bool(checks['complete'] and dom['complete'] and progress.get('stop_reason')=='bottom_stable')
             warnings=[]
             if not checks['complete']:warnings.append('inventory_incomplete')
+            if checks.get('declaration_only_category_ids'):warnings.append('declaration_only_category_ids')
             if not dom['complete']:warnings.append('dom_coverage_incomplete')
             if progress.get('overlap_review_required'):warnings.append('overlap_review_required')
             if phase=='final-inventory':warnings.append('inventory_changed_after_discovery')
@@ -385,24 +387,29 @@ def _scrape_locked(args, client):
             state['last_run'].update(menu_complete=complete,observation=pointer)
             capture.save_json(state_path,state)
 
-        if not inventory_checks['complete']:
+        if not inventory_checks['complete'] and not inventory_checks.get('declaration_only_candidates'):
             record_inventory(store_artifact,sections,inventory_checks,started_at=discovery_started_at,
                              phase='discovery',reason='inventory_incomplete')
             raise RuntimeError('Incomplete Uber Eats inventory: ' + ', '.join(inventory_checks['errors']))
         def checkpoint_discovery(items,progress):
+            nonlocal inventory_checks
             notes['traversal']=progress
             notes['overlap_review_required']=progress['overlap_review_required']
             notes['discovery_progress_artifact']=capture.save_json(raw_dir/'discovery-progress.json',{
                 'schema_version':1,'source_url':args.url,'order_mode':mode,'run_id':run_id,'capture_id':capture_id,
                 'request_context':context,'complete':False,'items':items,'traversal':progress})
             if progress['phase']=='finished':
+                inventory_checks = reconcile_inventory(inventory_checks, sections, items, progress)
+                notes['inventory_checks'] = inventory_checks
                 record_inventory(store_artifact,sections,inventory_checks,started_at=discovery_started_at,
                                  phase='discovery',progress=progress,cards=items)
-        traversal=scroll_until_stable(client,tab_id,max_passes=args.max_scrolls,on_progress=checkpoint_discovery)
+        traversal=traverse_menus(client, tab_id, store, context, scroll_menu=scroll_until_stable,
+                                 dismiss=close_known_modals, max_scrolls=args.max_scrolls,
+                                 on_progress=checkpoint_discovery)
         ratings=traversal.pop('items')
-        coverage = capture.check_coverage(sections, ratings)
+        coverage = menu_coverage(sections, ratings)
         notes.update(traversal=traversal, dom_coverage=coverage)
-        if not coverage['complete']:
+        if not coverage['complete'] or not inventory_checks['complete']:
             capture.save_json(raw_dir / 'partial-ratings.json', {'result': ratings})
             raise RuntimeError('Incomplete Uber Eats DOM/category coverage')
         capture.attach_ratings(sections, ratings)
@@ -450,6 +457,7 @@ def _scrape_locked(args, client):
         discovery_sections = copy.deepcopy(sections)
         attempted = successful = 0
         new_successes=set()
+        captured_now=set()
         consecutive_failures = 0
         allowed_contexts = {}
         for section in sections:
@@ -484,6 +492,7 @@ def _scrape_locked(args, client):
                         state['entries'][key]={'key':key,'status':'captured','captured_at':checkpoints.now(),
                             'raw_artifact':artifact,'item_id':item['platform_item_id'],**diagnostic_fields}
                         item.update(metadata);item.pop('options_error',None);reusable[key]=metadata
+                        captured_now.add(key)
                         if not is_revisit:
                             new_successes.add(key);successful=len(new_successes)
                     elif is_revisit:
@@ -522,7 +531,36 @@ def _scrape_locked(args, client):
         final_raw = capture.read_store(client, tab_id, context)
         final_artifact = capture.save_json(raw_dir / 'store-end.json', final_raw)
         final_sections, final_checks = capture.inventory(final_raw['response']['body']['data'], mode)
-        stable = final_checks['complete'] and capture.signature(sections) == capture.signature(final_sections)
+        final_checks = reconcile_inventory(final_checks, final_sections, ratings, traversal['progress'])
+        stable = (final_checks['complete'] and capture.signature(sections) == capture.signature(final_sections)
+                  and final_checks.get('declaration_only_category_ids') == inventory_checks.get('declaration_only_category_ids'))
+        if (not stable and final_checks['complete'] and not final_checks.get('declaration_only_candidates')
+                and not inventory_checks.get('declaration_only_candidates')):
+            changes = checkpoints.price_refresh_plan(state, context, sections, final_sections, captured_now)
+            if changes:
+                # A store can switch price lists between initial render and the
+                # first item read. Keep both observations and confirm the second
+                # price list once, using the same verified mode and order time.
+                confirmation = capture.read_store(client, tab_id, context)
+                confirmed_artifact = capture.save_json(raw_dir / 'store-price-confirmation.json', confirmation)
+                confirmed_sections, confirmed_checks = capture.inventory(confirmation['response']['body']['data'], mode)
+                if confirmed_checks['complete'] and confirmed_sections == final_sections:
+                    notes['price_refresh'] = {'changed_items': len(changes), 'original_store': store_artifact}
+                    store_artifact, final_artifact = final_artifact, confirmed_artifact
+                    store = final_raw['response']['body']['data']
+                    inventory_checks = notes['inventory_checks'] = final_checks
+                    refreshed = checkpoints.canonical_items(context, final_sections)
+                    for key, item in visible.items():
+                        latest = refreshed[changes.get(key, key)]
+                        for field in ('price_minor_units', 'price', 'price_text'):
+                            item[field] = latest[field]
+                    checkpoints.apply_price_refresh(state, changes, captured_now)
+                    visible = checkpoints.canonical_items(context, sections)
+                    reusable = {changes.get(key, key): value for key, value in reusable.items()}
+                    state['selection'] = checkpoints.progress(state, visible, reusable)
+                    record_inventory(store_artifact, final_sections, final_checks, started_at=final_started_at,
+                                     phase='price-refresh', progress=traversal['progress'], cards=ratings)
+                    stable = True
         notes['inventory_stable'] = stable
         if not stable:
             notes['inventory_complete'] = False
