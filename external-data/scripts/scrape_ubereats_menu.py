@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from camoufox_rest_client import CamoufoxRestClient
+from camoufox_rest_client import BrowserProfileError, CamoufoxRestClient, run_capture_cli
 from menu_capture_storage import atomic_write
 from menu_options_storage import compact_ubereats_menu
 from menu_browser_interactions import dismiss_blockers, poll_until, InteractionError
@@ -137,7 +137,25 @@ COOKIE_NOTICE_STATE_JS = r'''(() => {
  if(!button||!button.getClientRects().length)return {present:false};
  const r=button.getBoundingClientRect();
  const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
- return {present:true,actionable:!!hit&&(hit===button||button.contains(hit))};
+ const state={present:true,actionable:!!hit&&(hit===button||button.contains(hit))};
+ // The fixed US privacy panel has role=dialog even when the menu remains usable.
+ // Leave both privacy choices untouched unless it intercepts a menu control.
+ const panel=button.closest('#privacy-cookie-banners-root');
+ if(!panel || !panel.querySelector('button[data-tracking-name="cookie-preferences-sloo-opt-out"]') ||
+    panel.closest('[aria-modal="true"],dialog[open]') || getComputedStyle(panel).position!=='fixed')
+   return state;
+ const controls=document.querySelectorAll('[data-testid^="modality-option-"],button#menu-switcher,'+
+   '#store-desktop-vertical-menu-nav :is(button,[role="button"])');
+ for(const target of controls){
+   if(target.getAttribute('aria-checked')==='true' || target.closest(':disabled,[disabled],[aria-disabled="true"],[inert]'))continue;
+   const box=target.getBoundingClientRect();
+   const x=box.left+box.width/2,y=box.top+box.height/2;
+   if(!box.width||!box.height||x<0||x>=innerWidth||y<0||y>=innerHeight)continue;
+   const top=document.elementFromPoint(x,y);
+   if(!top)return {present:true,actionable:false};
+   if(panel.contains(top))return state;
+ }
+ return {...state,passive:true};
 })()'''
 
 
@@ -147,13 +165,15 @@ def dismiss_cookie_notice(client: CamoufoxRestClient, tab_id: str) -> bool:
         max_actions=1,timeout_s=5,poll_s=.25,before_click=_require_actionable_blocker))
 
 
-def _cookie_blocker(client,tab_id):
+def _cookie_blocker(client,tab_id,*,ignore_passive=False):
     state=client.evaluate(tab_id,COOKIE_NOTICE_STATE_JS)
     if not isinstance(state,dict) or not isinstance(state.get('present'),bool):
         raise InteractionError('Cannot inspect Uber Eats cookie notice')
     if not state['present']:return None
     if not isinstance(state.get('actionable'),bool):
         raise InteractionError('Cannot inspect Uber Eats cookie control')
+    if ignore_passive and state.get('passive') is True:
+        return None
     return {'kind':'Uber Eats cookie acknowledgement','selector':COOKIE_ACK_SELECTOR,
             'actionable':state['actionable']}
 
@@ -164,7 +184,17 @@ def _require_actionable_blocker(state):
 
 
 def close_known_modals(client: CamoufoxRestClient, tab_id: str) -> None:
-    """Dismiss recognized non-item modal surfaces and cookie notices."""
+    """Dismiss recognized non-item modals and blocking cookie notices."""
+    cookie_clicked=False
+
+    def before_click(state):
+        nonlocal cookie_clicked
+        _require_actionable_blocker(state)
+        if state['selector']==COOKIE_ACK_SELECTOR:
+            if cookie_clicked:
+                raise InteractionError('Uber Eats cookie notice reappeared after acknowledgement')
+            cookie_clicked=True
+
     def probe():
         modal=client.evaluate(tab_id,MODAL_STATE_JS)
         if isinstance(modal,dict) and modal.get('item_dialog'):
@@ -172,9 +202,10 @@ def close_known_modals(client: CamoufoxRestClient, tab_id: str) -> None:
         if modal is not None:
             if not isinstance(modal,dict):raise InteractionError('Cannot inspect Uber Eats modal')
             return modal
-        return _cookie_blocker(client,tab_id)
+        # Once clicked, require disappearance even if the notice moves away.
+        return _cookie_blocker(client,tab_id,ignore_passive=not cookie_clicked)
     dismiss_blockers(client,tab_id,probe,max_actions=3,timeout_s=5,poll_s=.2,
-                     before_click=_require_actionable_blocker)
+                     before_click=before_click)
 
 
 def card_discovery_key(card):
@@ -582,10 +613,12 @@ def main() -> None:
     checkpoints.install_interrupt_handler()
     try:
         scrape(args)
+    except BrowserProfileError:
+        raise
     except (RuntimeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(2) from None
 
 
 if __name__ == "__main__":
-    main()
+    run_capture_cli(main)

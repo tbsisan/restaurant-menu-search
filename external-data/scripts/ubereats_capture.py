@@ -15,18 +15,38 @@ import requests
 
 from parse_ubereats_jsonld import merge_id_ratings
 from menu_capture_storage import atomic_json as save_json
-from menu_browser_interactions import poll_until, scroll_into_view
+from menu_browser_interactions import InteractionError, poll_until
 
-MODE_STATE_JS = r'''(() => ({url:location.href,selected:[...document.querySelectorAll('[data-testid^="modality-option-"]')].filter(e=>e.getAttribute('aria-checked')==='true').map(e=>e.getAttribute('data-testid').replace('modality-option-','')),offered:[...document.querySelectorAll('[data-testid^="modality-option-"]')].filter(e=>e.getAttribute('aria-disabled')!=='true').map(e=>e.getAttribute('data-testid').replace('modality-option-',''))}))()'''
+MODE_STATE_JS = r'''(() => {
+ const buttons = [...document.querySelectorAll('[data-testid^="modality-option-"]')];
+ const mode = e => e.dataset.testid.replace('modality-option-', '');
+ return {url:location.href,
+   selected:buttons.filter(e=>e.getAttribute('aria-checked')==='true').map(mode),
+   offered:buttons.filter(e=>e.getAttribute('aria-disabled')!=='true').map(mode)};
+})()'''
 BOOTSTRAP_JS = r'''(() => {const e=document.getElementById('__REACT_QUERY_STATE__');if(!e)return null;const d=JSON.parse(decodeURIComponent(e.textContent.trim()).replace(/\\u0022/g,'"'));return d.queries.filter(q=>Array.isArray(q.queryKey)&&q.queryKey[0]==='getStoreV1').map(q=>({queryKey:q.queryKey,data:q.state.data}));})()'''
 
+PICKUP_READY_S = 60
 MODE_TARGET_JS = r'''(() => {
  const e=document.querySelector(SELECTOR);
  if(!e)return {found:false};
- const r=e.getBoundingClientRect(),h=innerHeight;
- return {found:r.width>0&&r.height>0,visible:r.top>=0&&r.bottom<=h,
-   direction:r.top<0?'up':'down',amount:Math.max(80,Math.min(h*.7,Math.abs(r.top-h*.3)))};
+ const style=getComputedStyle(e), r=e.getBoundingClientRect();
+ if(e.closest(':disabled,[disabled],[aria-disabled="true"],[inert]') || style.pointerEvents==='none')
+   return {found:true,blocked:'disabled'};
+ if(!r.width || !r.height || style.visibility!=='visible')
+   return {found:true,blocked:'hidden'};
+ const x=r.left+r.width/2,y=r.top+r.height/2;
+ if(y<0 || y>=innerHeight)
+   return {found:true,visible:false,direction:y<0?'up':'down',
+           amount:Math.max(80,Math.min(innerHeight*.7,Math.abs(y-innerHeight*.3)))};
+ const hit=document.elementFromPoint(x,y);
+ if(!hit || !e.contains(hit))return {found:true,blocked:'obstructed'};
+ return {found:true,visible:true};
 })()'''
+
+
+class ModeSelectionFailed(InteractionError):
+    """The requested mode never settled after the normal readiness checks."""
 
 
 class CaptureReadError(RuntimeError):
@@ -62,33 +82,114 @@ def mode_path(path, mode):
 
 
 def select_mode(client, tab, mode, dismiss):
-    wanted = mode.upper()
     if mode not in ('pickup', 'delivery'):
         raise ValueError('An explicit pickup or delivery mode is required')
-    clicked = False
-    settled = 0
+    wanted = mode.upper()
+    opposite = 'DELIVERY' if wanted == 'PICKUP' else 'PICKUP'
+    selector = '[data-testid="modality-option-' + wanted + '"]'
+
     def inspect():
-        nonlocal clicked, settled
         dismiss(client, tab)
         state = client.evaluate(tab, MODE_STATE_JS)
-        if not isinstance(state, dict):
+        if not isinstance(state, dict) or not all(
+                isinstance(state.get(key), list) for key in ('selected', 'offered')):
             raise RuntimeError('Cannot inspect Uber Eats order mode')
-        if state.get('selected') == [wanted]:
-            settled += 1
-        else:
-            settled = 0
-            if not clicked and wanted in state.get('offered', []):
-                selector='[data-testid="modality-option-' + wanted + '"]'
-                scroll_into_view(client,tab,
-                    lambda: client.evaluate(tab,MODE_TARGET_JS.replace('SELECTOR',json.dumps(selector))),
-                    max_scrolls=24,before_probe=lambda: dismiss(client,tab))
-                client.click(tab,selector)
-                clicked = True
         return state
-    result=poll_until(inspect,ready=lambda state: settled>=5,
-                      timeout_s=16,poll_s=.25,max_attempts=64)
-    if result.ready:return result.value
-    raise RuntimeError('Uber Eats order mode did not settle to ' + mode)
+
+    def can_switch(state, *, retry=False):
+        return (wanted in state['offered'] and
+                (state['selected'] == [opposite] or (not retry and not state['selected'])))
+
+    target_js = MODE_TARGET_JS.replace('SELECTOR', json.dumps(selector))
+    readiness_s = PICKUP_READY_S if mode == 'pickup' else 16
+    deadline = time.monotonic() + readiness_s
+    last_blocker = None
+
+    def inspect_target():
+        nonlocal last_blocker
+        target = client.evaluate(tab, target_js)
+        if not isinstance(target, dict) or not isinstance(target.get('found'), bool):
+            raise InteractionError('Cannot inspect Uber Eats mode target')
+        last_blocker = target.get('blocked') if target['found'] else 'not mounted'
+        return None if last_blocker else target
+
+    def wait_for_mode(*, allow_switch, retry=False):
+        settled = 0
+        scrolls = 0
+        interval = .25
+
+        def ready(state):
+            nonlocal settled, scrolls, interval, last_blocker
+            interval = .25
+            settled = settled + 1 if state['selected'] == [wanted] else 0
+            if not allow_switch or not can_switch(state, retry=retry):
+                if allow_switch:
+                    last_blocker = 'not offered' if wanted not in state['offered'] else 'selection unstable'
+                return settled >= 5
+
+            # A disabled or covered control can already be in the viewport.
+            # Recheck mode and hit target together after every wait or wheel.
+            target = inspect_target()
+            if target is None:
+                return False
+            if target.get('visible') is True:
+                # Dismissing a modal can change the target's parent or hit area
+                # while the radio itself still reports the mode as offered.
+                if not can_switch(inspect(), retry=retry):
+                    return False
+                fresh = inspect_target()
+                return fresh is not None and fresh.get('visible') is True
+            direction, amount = target.get('direction'), target.get('amount')
+            if (target.get('visible') is not False or direction not in ('up', 'down') or
+                    not isinstance(amount, (int, float)) or not math.isfinite(amount) or amount <= 0):
+                raise InteractionError('Invalid Uber Eats mode target geometry')
+            if scrolls >= 24:
+                raise InteractionError('Uber Eats mode control stayed offscreen after 24 scrolls')
+            last_blocker = 'offscreen'
+            if time.monotonic() < deadline:
+                client.scroll(tab, max(1, round(amount)), direction=direction)
+                scrolls += 1
+                interval = .3
+            return False
+
+        if not allow_switch:
+            return poll_until(inspect, ready=ready, timeout_s=16, poll_s=.25, max_attempts=64)
+        remaining = max(0, deadline - time.monotonic())
+        return poll_until(inspect, ready=ready, timeout_s=remaining, poll_s=lambda: interval,
+                          max_attempts=math.ceil(remaining / .25) + 1)
+
+    # A slow native click can consume the entire readiness window. Always
+    # start a separate verification window after the action returns.
+    clicks = timeouts = 0
+    for attempt in range(2):
+        result = wait_for_mode(allow_switch=True, retry=attempt > 0)
+        if not result.ready or result.value['selected'] == [wanted]:
+            break
+        clicks += 1
+        try:
+            client.click(tab, selector)
+        except (requests.Timeout, requests.HTTPError) as exc:
+            if isinstance(exc, requests.HTTPError) and getattr(exc.response, 'status_code', None) != 504:
+                raise
+            # The browser may already have acted. Only retry a timeout when
+            # verification still shows the opposite mode and a fresh target.
+            timeouts += 1
+            result = wait_for_mode(allow_switch=False)
+            if not can_switch(result.value, retry=True):
+                break
+        else:
+            result = wait_for_mode(allow_switch=False)
+            break
+    if result.ready and result.value['selected'] == [wanted]:
+        return result.value
+
+    def summary(field):
+        return ','.join(v if v in (wanted, opposite) else 'other' for v in result.value[field][:3]) or 'none'
+
+    raise ModeSelectionFailed(
+        f'Uber Eats order mode did not settle to {mode} '
+        f'(selected={summary("selected")}, offered={summary("offered")}, '
+        f'blocker={last_blocker or "none"}, clicks={clicks}, click_timeouts={timeouts})')
 
 
 def bootstrap_context(queries, expected_id, mode):

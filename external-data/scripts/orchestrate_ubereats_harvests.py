@@ -115,7 +115,7 @@ def worker(args):
             if route_validated:close_current_tab_only(profile)
         except (requests.RequestException,RuntimeError):pass
         done=Path(args.done_file)
-        atomic_json(done,{'finished_at':iso(),'exit_code':exit_code,'metrics':metrics,'unproductive':unproductive})
+        atomic_json(done,browser_worker_receipt(exit_code,metrics,unproductive))
 
 
 def launch_worker(*,profile_id,target,mean_per_section,args,state,mode='delivery'):

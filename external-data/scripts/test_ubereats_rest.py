@@ -1,7 +1,10 @@
 """Uber Eats native interactions, using offline browser fakes."""
+import json
+import subprocess
 from unittest.mock import Mock
 
 import pytest
+import requests
 
 import scrape_ubereats_menu as uber
 import ubereats_capture as capture
@@ -98,6 +101,88 @@ def test_recognized_modal_is_closed_before_the_cookie_notice_under_it():
     client.evaluate.side_effect=evaluate
     uber.close_known_modals(client,'tab')
     assert clicked==['#close',uber.COOKIE_ACK_SELECTOR]
+
+
+def test_fixed_cookie_panel_only_blocks_controls_it_covers():
+    # Dynasty and VARA had no visible switch. Basha had a clear Pickup switch
+    # to the left of the panel. Model both layouts, then move the switch under it.
+    script = """
+        const innerWidth=1536,innerHeight=730;
+        const getComputedStyle=()=>({position:'fixed'});
+        const panel={
+          querySelector:s=>s.includes('cookie-preferences-sloo-opt-out'),
+          closest:()=>null, contains:e=>e===button
+        };
+        const button={
+          getClientRects:()=>[{}], getBoundingClientRect:()=>({x:1443,y:662,width:61,height:36}),
+          closest:s=>s==='#privacy-cookie-banners-root'?panel:null
+        };
+        const control={
+          getAttribute:()=>null, closest:()=>null,
+          getBoundingClientRect:()=>({left:425,top:365,width:50,height:20})
+        };
+        let controls=[],top=control;
+        const document={
+          querySelector:()=>button,querySelectorAll:()=>controls,
+          elementFromPoint:x=>x>1440?button:top
+        };
+        const probe=()=>""" + uber.COOKIE_NOTICE_STATE_JS + """;
+        const missing=probe();
+        controls=[control];
+        const clear=probe();
+        top=button;
+        const blocked=probe();
+        top=null;
+        console.log(JSON.stringify([missing,clear,blocked,probe()]));
+    """
+    missing, clear, blocked, unknown = json.loads(subprocess.check_output(['node', '-e', script], text=True))
+    client=Mock()
+    for state in [missing,clear]:
+        assert state['present'] and state['actionable']
+        client.evaluate.side_effect=[None,state]
+        uber.close_known_modals(client,'tab')
+        client.click.assert_not_called()
+    client.evaluate.side_effect=[None,unknown]
+    with pytest.raises(InteractionError,match='obscured'):
+        uber.close_known_modals(client,'tab')
+    client.click.assert_not_called()
+    client.evaluate.side_effect=[None,blocked,None,{'present':False}]
+    uber.close_known_modals(client,'tab')
+    client.click.assert_called_once_with('tab',uber.COOKIE_ACK_SELECTOR)
+
+
+def test_moved_cookie_notice_still_requires_disappearance_after_click():
+    client=Mock()
+    def evaluate(tab,js):
+        if js==uber.MODAL_STATE_JS:return None
+        return {'present':True,'actionable':True,'passive':client.click.called}
+    client.evaluate.side_effect=evaluate
+    with pytest.raises(InteractionError,match='cookie acknowledgement did not close'):
+        uber.close_known_modals(client,'tab')
+    client.click.assert_called_once_with('tab',uber.COOKIE_ACK_SELECTOR)
+
+
+def test_modal_interrupting_cookie_verification_cannot_cause_a_second_acknowledgement():
+    client=Mock()
+    cookie={'present':True,'actionable':True}
+    modal={'kind':'Uber Eats Close dialog','selector':'#close'}
+    client.evaluate.side_effect=[None,cookie,modal,None,cookie]
+    with pytest.raises(InteractionError,match='reappeared'):
+        uber.close_known_modals(client,'tab')
+    assert [c.args[1] for c in client.click.call_args_list]==[uber.COOKIE_ACK_SELECTOR,'#close']
+
+
+@pytest.mark.parametrize('status', [409,502])
+def test_cookie_click_transport_failure_propagates_without_replay(status):
+    client=Mock()
+    client.evaluate.side_effect=[None,{'present':True,'actionable':True}]
+    response=requests.Response()
+    response.status_code=status
+    client.click.side_effect=requests.HTTPError(response=response)
+    with pytest.raises(requests.HTTPError) as exc:
+        uber.close_known_modals(client,'tab')
+    assert exc.value.response.status_code==status
+    client.click.assert_called_once_with('tab',uber.COOKIE_ACK_SELECTOR)
 
 
 def test_stuck_recognized_modal_is_clicked_once_then_fails():
