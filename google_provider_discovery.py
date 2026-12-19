@@ -36,6 +36,7 @@ from dataclasses import InitVar, dataclass, field
 from functools import lru_cache
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "external-data/scripts"))
 from discovery_storefronts import CHOOSER_HOSTS, CUSTOM_PROVIDERS, MARKETPLACES, PROVIDER_FAMILIES, ROUTE_PROVIDERS, provider_key, storefront
@@ -43,6 +44,7 @@ from scrape_network_policy import block_unverified_capture
 from menu_browser_interactions import poll_until
 from menu_capture_storage import atomic_json, atomic_write
 from restaurant_discovery_eligibility import canadian_address
+from restaurant_ordering_availability import hours_observation, listed_hours_status
 from restaurant_address_matching import address_in_text, compare_streets, parse_street
 from restaurant_name_matching import compare_names, name_words
 
@@ -404,6 +406,22 @@ class Tab:
         except RuntimeError:
             return []
         return data['result'] if isinstance(data.get('result'), list) else []
+
+    def restaurant_hours(self):
+        expression = """() => [...document.querySelectorAll('script[type="application/ld+json"]')]
+          .flatMap(s => { try { const v = JSON.parse(s.textContent); return Array.isArray(v) ? v : [v]; }
+                            catch { return []; } })
+          .flatMap(v => v && Array.isArray(v['@graph']) ? v['@graph'] : [v])
+          .filter(v => v && (v['@type'] === 'Restaurant' ||
+                             Array.isArray(v['@type']) && v['@type'].includes('Restaurant')))
+          .flatMap(v => v.openingHoursSpecification || [])"""
+        try:
+            data = _request('POST', f'/tabs/{self.tab_id}/evaluate', {'userId': USER_ID, 'expression': expression})
+        except CamofoxDown:
+            raise
+        except RuntimeError:
+            return []
+        return data.get('result') if isinstance(data.get('result'), list) else []
 
     def checkout_asset_hosts(self, page_url):
         """Read loaded resource hosts only while still on the inspected merchant page."""
@@ -2727,8 +2745,17 @@ class GoogleOrderingLinks:
                         matched = storefront_address_matches(entry, landed, snap)
                     else:
                         matched = address_in_text(entry.get('street', ''), entry.get('city', ''), snap)
-                visits.append({'provider': vendor, 'source_url': url, 'landed_url': landed,
-                               'required_address_check': verify_branch, 'address_matched': matched if verify_branch else None})
+                visit = {'provider': vendor, 'source_url': url, 'landed_url': landed,
+                               'required_address_check': verify_branch, 'address_matched': matched if verify_branch else None}
+                if vendor in {'Uber Eats', 'Postmates'} and re.search(r'\bnot accepting orders\b', snap, re.I):
+                    visit['availability'] = 'not_accepting_orders'
+                    if hasattr(tab, 'restaurant_hours'):
+                        hours = tab.restaurant_hours()
+                        observed_at = datetime.now(ZoneInfo('America/Detroit'))
+                        observation = hours_observation(hours, observed_at, 'restaurant_json_ld')
+                        observation['conflict'] = observation['status'] == 'within_listed_hours'
+                        visit['hours_observation'] = observation
+                visits.append(visit)
                 if not matched:
                     continue
             if not landed or domain_of(landed) == 'tables.toasttab.com':

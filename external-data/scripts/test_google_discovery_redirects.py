@@ -107,6 +107,27 @@ def test_confirmed_pickup_picker_skips_organic_followup(picker, organic, monkeyp
     pending.finish(object(), ENTRY, record)
 
 
+def test_ubereats_not_accepting_orders_is_saved_as_location_status(monkeypatch, tmp_path):
+    monkeypatch.setattr(d, 'SNAPSHOT_DIR', tmp_path)
+    url = 'https://www.ubereats.com/store/local-cafe/123'
+    monkeypatch.setattr(d, 'visit_external_link',
+                        lambda tab, url, *args: (url, '10 Fort St, Trenton, MI\nNot accepting orders'))
+    pending = d.GoogleOrderingLinks()
+    pending.remember('Uber Eats', url, SEARCH, verify_branch=True)
+    pending.finish(object(), ENTRY, d.Record('Local Cafe', 'Trenton', 'no_chooser'))
+    visits = json.loads(next(tmp_path.glob('*.provider-redirects.json')).read_text())
+    assert visits[0]['availability'] == 'not_accepting_orders'
+
+
+def test_listed_hours_support_overnight_and_unknown():
+    from datetime import datetime
+    hours = [{'dayOfWeek': ['Monday'], 'opens': '20:00', 'closes': '02:00'},
+             {'dayOfWeek': ['Tuesday'], 'opens': '11:00', 'closes': '19:40'}]
+    assert d.listed_hours_status(hours, datetime(2026, 12, 15, 1, 0)) == 'within_listed_hours'
+    assert d.listed_hours_status(hours, datetime(2026, 12, 15, 12, 0)) == 'within_listed_hours'
+    assert d.listed_hours_status(hours, datetime(2026, 12, 15, 3, 0)) == 'outside_listed_hours'
+    assert d.listed_hours_status([], datetime(2026, 12, 15, 12, 0)) == 'unknown'
+
 
 def test_known_destinations_and_challenge():
     url = '/url?q=https%3A%2F%2Ftoast.app%2Fcafe%2Forder'
@@ -222,3 +243,22 @@ def test_expired_google_link_reuses_catalog_homepage():
     tab = Tab({signed: ('https://www.google.com/search', 'Expired link'), home: (home, snap)})
     assert d.inspect_merchant_homepage(tab, signed, home) == (True, 'Toast', 'https://order.toasttab.com/online/cafe')
     assert tab.loaded == [signed, home]
+
+
+def test_existing_uber_visit_records_hours_conflict_without_classifying_closure(monkeypatch, tmp_path):
+    url = 'https://www.ubereats.com/store/local-cafe/123'
+    monkeypatch.setattr(d, 'visit_external_link',
+                        lambda *args: (url, '10 Fort St, Trenton, MI\nNot accepting orders'))
+    class WithHours:
+        def restaurant_hours(self):
+            return [{'dayOfWeek':['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'],
+                     'opens':'00:00','closes':'24:00'}]
+    pending = d.GoogleOrderingLinks()
+    pending.remember('Uber Eats', url, SEARCH, verify_branch=True)
+    record = d.Record('Local Cafe', 'Trenton', 'no_chooser')
+    pending.finish(WithHours(), ENTRY, record)
+    visit, = json.loads(next(tmp_path.glob('*.provider-redirects.json')).read_text())
+    assert 'operating_status' not in visit
+    assert visit['availability'] == 'not_accepting_orders'
+    assert visit['hours_observation']['conflict']
+    assert record.result != 'temporarily_closed'
