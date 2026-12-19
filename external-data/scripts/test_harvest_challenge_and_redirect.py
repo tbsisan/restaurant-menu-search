@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import requests
 
 import menu_browser_interactions as browser
 import orchestrate_doordash_harvests as dd_fleet
@@ -17,6 +18,7 @@ from toast_test_support import inventory_snapshot
 
 
 DD_SOURCE = "https://www.doordash.com/store/la-pita-restaurant-dearborn-24687927/?pickup=true"
+GOLCONDA = "https://www.doordash.com/store/golconda-nawabs-indian-cuisine-dearborn-691905/52959747/?pickup=true"
 TOAST_SOURCE = "https://order.toasttab.com/online/avenue?diningOption=takeout"
 
 
@@ -40,7 +42,7 @@ def clock(monkeypatch):
 def test_doordash_open_waits_on_the_same_tab(clock, monkeypatch, capsys, clears) -> None:
     client = Mock()
     client.open_tab.return_value = "tab-cf"
-    def evaluate(tab, expression):
+    def evaluate(tab, expression, **kwargs):
         assert tab == "tab-cf" and expression == browser.PAGE_IDENTITY_JS
         return {"url": DD_SOURCE, "title": "Menu" if clears and clock() >= 18 else "Just a moment..."}
     client.evaluate.side_effect = evaluate
@@ -65,16 +67,93 @@ def test_doordash_open_waits_on_the_same_tab(clock, monkeypatch, capsys, clears)
     client.click.assert_not_called()
 
 
+def http_error(status):
+    response = requests.Response()
+    response.status_code = status
+    return requests.HTTPError("private tab URL", response=response)
+
+
+def test_golconda_open_survives_interrupted_page_reads(clock, monkeypatch, capsys):
+    client = Mock()
+    client.open_tab.return_value = "original"
+    reads = []
+
+    def evaluate(tab, expression, *, timeout=None):
+        assert (tab, expression) == ("original", browser.PAGE_IDENTITY_JS)
+        reads.append((clock(), timeout))
+        if clock() < 13:
+            return {"url": GOLCONDA, "title": "Just a moment..."}
+        if clock() < 15:
+            raise http_error(502)
+        if clock() == 15:
+            return None
+        return {"url": GOLCONDA, "title": "Golconda Nawab’s"}
+
+    client.evaluate.side_effect = evaluate
+    dismiss = Mock()
+    monkeypatch.setattr(dd, "dismiss_interstitials", dismiss)
+    args = argparse.Namespace(url=GOLCONDA, latitude=42.3, longitude=-83.2, timezone="America/Detroit")
+    dd.cmd_open(client, args)
+    assert clock() == 16
+    assert all(0 < timeout <= 63 - at for at, timeout in reads[1:])
+    client.open_tab.assert_called_once()
+    client.refresh.assert_not_called()
+    client.click.assert_not_called()
+    dismiss.assert_called_once_with(client, "original")
+    message = capsys.readouterr().err
+    assert message.count("HTTP 502") == 1 and "private tab URL" not in message
+
+
+@pytest.mark.parametrize("first_error", [True, False])
+def test_doordash_initial_read_error_or_missing_tab_is_not_retried(clock, first_error):
+    client = Mock()
+    pending = {"url": GOLCONDA, "title": "Just a moment..."}
+    client.evaluate.side_effect = [http_error(502)] if first_error else [pending, http_error(404)]
+    assert dd.verify_tab_store(client, "original", "691905")["status"] == "unavailable"
+    assert client.evaluate.call_count == (1 if first_error else 2)
+    assert clock() == 0
+
+
+def test_doordash_interrupted_discovery_cannot_reset_deadline_or_replace_checkpoint(tmp_path, clock):
+    client = Mock()
+    output = tmp_path / "items.json"
+    output.write_text("prior items")
+    client.evaluate.side_effect = [
+        {"url": GOLCONDA, "title": "Just a moment..."}, *[requests.Timeout()] * 61
+    ]
+    items, diagnostics = dd.collect_items(client, "original", checkpoint_path=output)
+    assert items == [] and diagnostics["stop_reason"] == "challenge_timeout"
+    assert output.read_text() == "prior items"
+    assert clock() == browser.PAGE_CHALLENGE_TIMEOUT_S
+    client.scroll.assert_not_called()
+    client.click.assert_not_called()
+
+
+def test_doordash_late_read_cannot_confirm_clearance_after_deadline(clock):
+    client = Mock()
+
+    def evaluate(tab, expression, *, timeout=None):
+        if timeout is None:
+            return {"url": GOLCONDA, "title": "Just a moment..."}
+        browser.time.sleep(timeout + 1)
+        return {"url": GOLCONDA, "title": "Menu"}
+
+    client.evaluate.side_effect = evaluate
+    assert dd.verify_tab_store(client, "original", "691905")["status"] == "challenge_timeout"
+    assert client.evaluate.call_count == 2
+
+
 @pytest.mark.parametrize('destination, status', [(DD_SOURCE, 'match'), (DD_SOURCE.replace('24687927', '42'), 'mismatch')])
 def test_doordash_verify_tab_store_rechecks_identity_after_challenge(clock, destination, status) -> None:
     client = Mock()
     client.evaluate.side_effect = [
         {"url": DD_SOURCE + "&__cf_chl_tk=abc", "title": "Just a moment..."},
+        requests.ConnectionError(),
         {"url": DD_SOURCE, "title": "Checking your browser"},
         {"url": destination, "title": "Menu"},
     ]
     assert dd.verify_tab_store(client, "tab-1", "24687927")["status"] == status
-    assert clock() == browser.PAGE_CHALLENGE_POLL_S
+    assert clock() == 2 * browser.PAGE_CHALLENGE_POLL_S
     client.refresh.assert_not_called()
 
 
@@ -82,8 +161,10 @@ def test_doordash_discovery_waits_for_challenge_then_hydration(clock, monkeypatc
     client = Mock()
     dismiss = Mock(return_value=None)
     monkeypatch.setattr(dd, 'dismiss_interstitials', dismiss)
-    def evaluate(tab, expression):
+    def evaluate(tab, expression, **kwargs):
         assert expression == dd.DISCOVERY_PAGE_STATE_JS
+        if 6 <= clock() < 9:
+            raise http_error(502)
         return {"url": DD_SOURCE, "title": "Just a moment..." if clock() < 17 else "Menu",
                 "rendered_menu_card_count": int(clock() >= 18)}
     client.evaluate.side_effect = evaluate

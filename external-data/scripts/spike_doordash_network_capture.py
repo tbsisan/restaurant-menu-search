@@ -592,9 +592,28 @@ def require_tab(client: CamoufoxRestClient) -> str:
     return tab_id
 
 
+def _wait_for_doordash_challenge(read, challenged, initial, timeout_s):
+    """A fresh URL and title are required to confirm the end of a challenge."""
+    deadline = time.monotonic() + timeout_s
+
+    def probe():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return initial
+        # The normal REST read timeout (90s) can exceed the entire wait.
+        state = read(timeout=remaining)
+        if (time.monotonic() > deadline
+                or not isinstance(state.get("url"), str) or not state["url"].strip()
+                or not isinstance(state.get("title"), str)):
+            return initial
+        return state
+
+    return wait_for_page_challenge(probe, challenged, initial, provider="DoorDash", timeout_s=timeout_s)
+
+
 def read_page_identity(client: CamoufoxRestClient, tab_id: str) -> dict[str, Any]:
-    def read():
-        state = client.evaluate(tab_id, PAGE_IDENTITY_JS)
+    def read(**kwargs):
+        state = client.evaluate(tab_id, PAGE_IDENTITY_JS, **kwargs)
         return state if isinstance(state, dict) else {}
 
     def challenged(state):
@@ -602,7 +621,7 @@ def read_page_identity(client: CamoufoxRestClient, tab_id: str) -> dict[str, Any
 
     state = read()
     if challenged(state):
-        state = wait_for_page_challenge(read, challenged).value
+        state = _wait_for_doordash_challenge(read, challenged, state, PAGE_CHALLENGE_TIMEOUT_S).value
     return state
 
 
@@ -679,9 +698,9 @@ def dismiss_interstitials(client: CamoufoxRestClient, tab_id: str) -> str | None
     return "; ".join(found["kind"] for found in dismissed) or None
 
 
-def discovery_page_state(client: CamoufoxRestClient, tab_id: str) -> dict[str, Any]:
+def discovery_page_state(client: CamoufoxRestClient, tab_id: str, **kwargs) -> dict[str, Any]:
     """Get compact evidence about whether the rendered page is menu-usable."""
-    state = client.evaluate(tab_id, DISCOVERY_PAGE_STATE_JS) or {}
+    state = client.evaluate(tab_id, DISCOVERY_PAGE_STATE_JS, **kwargs) or {}
     if not isinstance(state, dict):
         return {
             "ready_state": "unknown",
@@ -710,8 +729,8 @@ def wait_for_initial_menu_render(
     attempts = 0
     started = time.monotonic()
 
-    def read_state():
-        return discovery_page_state(client, tab_id)
+    def read_state(**kwargs):
+        return discovery_page_state(client, tab_id, **kwargs)
 
     def read():
         nonlocal challenge_wait_s, attempts
@@ -719,8 +738,8 @@ def wait_for_initial_menu_render(
         if not state.get("challenge_signal") and dismiss_interstitials(client, tab_id):
             state = read_state()
         if state.get("challenge_signal"):
-            waited = wait_for_page_challenge(
-                read_state, lambda state: state.get("challenge_signal"),
+            waited = _wait_for_doordash_challenge(
+                read_state, lambda state: state.get("challenge_signal"), state,
                 timeout_s=max(0.0, PAGE_CHALLENGE_TIMEOUT_S - challenge_wait_s),
             )
             challenge_wait_s += waited.elapsed_s

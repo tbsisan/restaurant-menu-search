@@ -1,51 +1,15 @@
 """Toast selectors/ownership over the shared bounded native interaction helpers."""
 import json
-import sys
 import uuid
 
-import requests
-
 from menu_browser_interactions import (
+    browser_read_failure as browser_read_failure,
     InteractionError, close_dialog, dismiss_blockers, poll_until, scroll_into_view, wait_for_page_challenge,
 )
 
 
-def browser_read_failure(error):
-    """Keep transport evidence without copying session URLs or request details."""
-    status = getattr(error.response, 'status_code', None)
-    transient = (500 <= status < 600 if isinstance(status, int) else
-                 isinstance(error, (requests.ConnectionError, requests.Timeout, requests.HTTPError)))
-    return {'status': 'unreachable', 'error_type': type(error).__name__,
-            'http_status': status, 'transient': transient}
-
-
 def wait_for_toast_challenge(read, challenged, initial, *, timeout_s=None):
-    """Keep polling the same tab if navigation interrupts an in-progress read.
-
-    A lost read proves neither clearance nor a changed restaurant. Keep the
-    confirmed challenge as the pending state until a real read succeeds. The
-    original deadline still applies, and missing tabs go to normal recovery.
-    """
-    reported = set()
-
-    def probe():
-        try:
-            value = read()
-        except requests.RequestException as error:
-            value = browser_read_failure(error)
-            if not value['transient']:
-                raise
-        if isinstance(value, dict) and value.get('status') == 'unreachable' and value.get('transient'):
-            label = value['error_type']
-            if value['http_status'] is not None:
-                label += f" HTTP {value['http_status']}"
-            if label not in reported:
-                print(f"Toast page read interrupted ({label}). Continuing the same wait.", file=sys.stderr)
-                reported.add(label)
-            return initial
-        return value
-
-    return wait_for_page_challenge(probe, challenged, timeout_s=timeout_s)
+    return wait_for_page_challenge(read, challenged, initial, provider='Toast', timeout_s=timeout_s)
 
 
 ANY_DIALOG_OPEN_JS = "Boolean(document.querySelector('[role=dialog]'))"

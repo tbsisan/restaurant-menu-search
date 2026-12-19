@@ -10,6 +10,8 @@ import sys
 import time
 from typing import Any, Callable
 
+import requests
+
 
 PAGE_CHALLENGE_TIMEOUT_S = 60.0
 PAGE_CHALLENGE_POLL_S = 1.0
@@ -77,11 +79,45 @@ def page_challenge_signal(url: str | None, title: str | None = None) -> str | No
     return None
 
 
-def wait_for_page_challenge(read: Callable, challenged: Callable, *, timeout_s: float | None = None) -> PollResult:
-    """Wait for an observed challenge to clear by reading the same tab."""
+def browser_read_failure(error):
+    """Keep transport evidence without copying session URLs or request details."""
+    status = getattr(error.response, 'status_code', None)
+    transient = (500 <= status < 600 if isinstance(status, int) else
+                 isinstance(error, (requests.ConnectionError, requests.Timeout, requests.HTTPError)))
+    return {'status': 'unreachable', 'error_type': type(error).__name__,
+            'http_status': status, 'transient': transient}
+
+
+def wait_for_page_challenge(read: Callable, challenged: Callable, initial: dict, *,
+                            provider: str, timeout_s: float | None = None) -> PollResult:
+    """Keep polling the same tab if navigation interrupts an in-progress read.
+
+    A lost read proves neither clearance nor a changed restaurant. Keep the
+    confirmed challenge as the pending state until a real read succeeds. The
+    original deadline still applies, and missing tabs go to normal recovery.
+    """
+    reported = set()
+
+    def probe():
+        try:
+            value = read()
+        except requests.RequestException as error:
+            value = browser_read_failure(error)
+            if not value['transient']:
+                raise
+        if isinstance(value, dict) and value.get('status') == 'unreachable' and value.get('transient'):
+            label = value['error_type']
+            if value['http_status'] is not None:
+                label += f" HTTP {value['http_status']}"
+            if label not in reported:
+                print(f"{provider} page read interrupted ({label}). Continuing the same wait.", file=sys.stderr)
+                reported.add(label)
+            return initial
+        return value
+
     budget = PAGE_CHALLENGE_TIMEOUT_S if timeout_s is None else timeout_s
     print(f'Waiting up to {budget:g}s for the page challenge to clear.', file=sys.stderr, flush=True)
-    return poll_until(read, ready=lambda value: not challenged(value),
+    return poll_until(probe, ready=lambda value: not challenged(value),
                       timeout_s=budget, poll_s=PAGE_CHALLENGE_POLL_S)
 
 
