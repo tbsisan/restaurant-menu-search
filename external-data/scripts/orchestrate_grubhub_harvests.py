@@ -28,6 +28,7 @@ from menu_harvest_orchestrator_core import (
     HarvestProvider,close_current_tab_only,default_state,iso,run_dispatch,
     sampling_cli_flags,validate_dispatch_args,worker_is_unproductive,worker_profile_id,
 )
+from harvest_location import location_flags
 from resolve_proxy_env import load_export_file,resolve_profile
 
 ROOT=Path(__file__).resolve().parents[2]
@@ -133,8 +134,7 @@ def worker(args):
         env.update({k.replace('CAMOFOX_','CAMOUFOX_',1):v for k,v in resolved.items() if k.startswith('CAMOFOX_')})
         command=[sys.executable,str(SCRAPER),'--url',target.ordering_url,
             '--restaurant-slug',target.slug,'--restaurant-name',target.name,
-            '--address',target.address,'--latitude',str(target.latitude),'--longitude',str(target.longitude),
-            '--timezone',target.timezone,'--user',profile,'--order-mode',mode,
+            '--address',target.address,*location_flags(env, 'grubhub', target),'--user',profile,'--order-mode',mode,
             '--output-dir',str(output/target.slug),
             '--pacing',args.pacing,'--run-id',run_id,'--max-option-items',str(args.grubhub_max_option_items)]
         if getattr(args,'target_fraction',None) is not None:

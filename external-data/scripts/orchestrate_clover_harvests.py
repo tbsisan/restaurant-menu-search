@@ -25,6 +25,7 @@ from clover_fulfillment import MODES
 from clover_observation_history import source_identity,current_observation
 from menu_capture_storage import CheckpointError, atomic_json, load_checkpoint
 from menu_harvest_orchestrator_core import HarvestProvider, iso, run_dispatch, worker_profile_id
+from harvest_location import location_flags
 from resolve_proxy_env import load_export_file, resolve_profile
 from scrape_network_policy import require_resolved_route
 
@@ -171,6 +172,7 @@ def worker(args):
         env.update(resolved)
         env.update({k.replace('CAMOFOX_','CAMOUFOX_',1):v for k,v in resolved.items() if k.startswith('CAMOFOX_')})
         command = [sys.executable,str(SCRAPER),source_url,str(output),'--user',profile,'--run-id',run_id,'--order-mode',mode]
+        command += location_flags(env, 'clover', target)
         if args.clover_delivery_address:command+=['--delivery-address',args.clover_delivery_address]
         exit_code = subprocess.run(command,env=env,check=False).returncode
         after = harvest_metrics(output,target,mode=mode,max_age_hours=args.clover_max_age_hours)

@@ -80,6 +80,7 @@ from menu_harvest_orchestrator_core import (
     work_key,
     write_state,
 )
+from harvest_location import location_flags
 from resolve_proxy_env import (
     DEFAULT_POOL,
     DEFAULT_PROFILE_MAP,
@@ -288,11 +289,14 @@ def worker(args: argparse.Namespace) -> int:
                 env[key.replace("CAMOFOX_", "CAMOUFOX_", 1)] = value
         url = order_url(restaurant.doordash_url, mode)
         common = [sys.executable, str(SCRAPER), "--user", profile_id]
-        opened = subprocess.run(common + ["open", url], env=env, check=False)
-        if opened.returncode:
-            return opened.returncode
+        location = location_flags(env, "doordash", restaurant)
+        opened = subprocess.run(common + ["open", url, *location], env=env, check=False)
+        exit_code = opened.returncode
+        if exit_code:
+            return exit_code
         harvest_cmd = common + [
-            "harvest", restaurant.store_id, args.output,
+            "harvest", restaurant.store_id, args.output, *location,
+            "--url", url,
             "--pacing", args.pacing,
             "--order-mode", mode,
         ]

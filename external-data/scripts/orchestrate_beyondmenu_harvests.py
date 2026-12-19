@@ -24,6 +24,7 @@ from beyondmenu_observation_history import read_capture,current_observation
 from beyondmenu_capture_control import OPTIONS_REQUEST_DELAY
 from menu_capture_storage import CheckpointError,atomic_json,load_checkpoint
 from menu_harvest_orchestrator_core import HarvestProvider,iso,run_dispatch,sampling_cli_flags,worker_profile_id,worker_is_unproductive
+from harvest_location import location_flags
 from resolve_proxy_env import load_export_file,resolve_profile
 from scrape_network_policy import require_resolved_route
 
@@ -188,6 +189,7 @@ def worker(args):
         if (getattr(args,'overlap_rate',0.0) or 0.0)>0:
             command+=['--overlap-rate',str(args.overlap_rate)]
         command+=['--options-delay',*map(str,args.beyondmenu_options_delay)]
+        command += location_flags(env, 'beyondmenu', target)
         if args.beyondmenu_delivery_address:command+=['--delivery-address',args.beyondmenu_delivery_address]
         exit_code=subprocess.run(command,env=env,check=False).returncode
         if exit_code==3:kind='local_storage_error'

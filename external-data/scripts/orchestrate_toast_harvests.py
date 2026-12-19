@@ -61,6 +61,7 @@ from menu_harvest_orchestrator_core import (
     work_key,
     write_state,
 )
+from harvest_location import location_flags
 from resolve_proxy_env import (
     DEFAULT_POOL,
     DEFAULT_PROFILE_MAP,
@@ -225,7 +226,7 @@ def worker(args: argparse.Namespace) -> int:
                 env[key.replace("CAMOFOX_", "CAMOUFOX_", 1)] = value
         cmd = [
             sys.executable, str(SCRAPER), target.ordering_url, str(output),
-            "--user", profile_id,
+            "--user", profile_id, *location_flags(env, "toast", target),
             "--pacing", args.pacing,
         ]
         if getattr(args, "target_fraction", None) is not None:

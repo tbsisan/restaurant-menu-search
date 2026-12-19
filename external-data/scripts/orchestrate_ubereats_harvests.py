@@ -17,7 +17,8 @@ from urllib.parse import urlsplit
 
 import requests
 
-from menu_harvest_orchestrator_core import HarvestProvider,close_current_tab_only,iso,run_dispatch,sampling_cli_flags,worker_is_unproductive,worker_profile_id
+from menu_harvest_orchestrator_core import HarvestProvider,browser_worker_receipt,close_current_tab_only,iso,run_dispatch,sampling_cli_flags,worker_is_unproductive,worker_profile_id
+from harvest_location import location_flags
 from resolve_proxy_env import load_export_file,resolve_profile
 from scrape_network_policy import require_resolved_route
 from ubereats_capture import store_id_from_url
@@ -89,7 +90,7 @@ def worker(args):
         base=Path(args.output)/target.slug/'menus'
         command=[sys.executable,str(SCRAPER),target.ordering_url,str(base/'ubereats-jsonld.json'),str(base/'ubereats-ratings.json'),
                  '--menu-output',str(base/'ubereats-menu.json'),'--order-mode',mode,'--user',profile,
-                 '--latitude',str(target.latitude),'--longitude',str(target.longitude),'--timezone',target.timezone,
+                 *location_flags(env, 'ubereats', target),
                  '--evidence-dir',str(base/'ubereats-evidence'),
                  '--max-option-items',str(args.ubereats_max_option_items),'--pacing',args.pacing,'--run-id',run_id]
         if getattr(args,'target_fraction',None) is not None:
