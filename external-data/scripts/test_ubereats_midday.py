@@ -1,16 +1,27 @@
 """Midday regressions, using synthetic pickup receipts and browser doubles."""
+from datetime import datetime
 import json
 from unittest.mock import Mock
+from zoneinfo import ZoneInfo
+
 import pytest
 import requests
+
 import scrape_ubereats_menu as scraper
 import ubereats_capture as capture
-from test_ubereats_capture import run_capture
+from test_menu_browser_interactions_rest import browser, page
+from test_ubereats_capture import URL, run_capture, tiny_store
 from test_ubereats_menu_navigation import MenuPage, catalog, traverse, CONTEXT, URL as MENU_URL
+
+NOW = datetime(2026, 12, 16, 15, 15, tzinfo=ZoneInfo("America/Detroit"))
+HOURS = json.dumps({'openingHoursSpecification': [
+    {'dayOfWeek': 'Wednesday', 'opens': '15:00', 'closes': '22:00'}]})
+
 
 @pytest.fixture(autouse=True)
 def no_wait(monkeypatch):
     monkeypatch.setattr(capture.time, 'sleep', lambda *_: None)
+
 
 @pytest.mark.parametrize('flag,tree,alternate,accepted', [
     (False, [], [], True), (None, [], [], False), (True, [], [], False),
@@ -30,6 +41,69 @@ def test_explicit_item_flag_overrides_only_store_hint(flag, tree, alternate, acc
         data['uuid'] = 'wrong'
     with pytest.raises(RuntimeError):
         capture.validate_item_response(raw, CONTEXT, item)
+
+
+def test_ordering_paused_only_implies_closure_during_open_hours():
+    store = {'closedMessage':'Not accepting orders right now', 'metaJson':HOURS, 'isOrderable':True}
+    notice = capture.ordering_notice(store, 'pickup', NOW)
+    assert notice['operating_status'] == 'temporarily_closed'
+    assert notice['hours_observation']['timezone'] == 'America/Detroit'
+    assert 'operating_status' not in capture.ordering_notice(store, 'pickup', NOW.replace(hour=22))
+    store.update(metaJson='invalid')
+    assert 'operating_status' not in capture.ordering_notice(store, 'pickup', NOW)
+    store.update(workingHoursTagline='Open until 10:00 PM', closedMessage='')
+    assert capture.ordering_notice(store, 'pickup', NOW, banner='Not accepting orders')['operating_status'] == 'temporarily_closed'
+    assert capture.ordering_notice(store, 'pickup', NOW) is None
+
+
+def test_verified_menu_remains_readable_with_ordering_paused(tmp_path, monkeypatch):
+    args, _ = run_capture(tmp_path, monkeypatch)
+    context, raw = capture.verified_context()
+    raw['response']['body']['data'].update(metaJson='{}', closedMessage='Not accepting orders',
+                                          workingHoursTagline='Open until 10:00 PM')
+    monkeypatch.setattr(capture, 'verified_context', lambda *a: (context, raw))
+    scraper.scrape(args)
+    root = tmp_path/'pickup'
+    state = json.loads((root/'ubereats-harvest-state.json').read_text())
+    assert state['complete']
+    notice = state['last_run']['ordering_availability']
+    assert notice['operating_status'] == 'temporarily_closed'
+    history = json.loads((root/'ubereats-discovery-history.json').read_text())
+    assert history['snapshots'][-1]['diagnostics']['ordering_availability'] == notice
+
+
+@pytest.mark.parametrize('message,wrong_id,expected', [
+    ('Pickup not available', False, 'pickup_unavailable'),
+    ('Delivery unavailable', False, None), ('Pickup not available', True, None)])
+def test_failed_switch_status_probe_is_never_price_evidence(tmp_path, monkeypatch, message, wrong_id, expected):
+    args, client = run_capture(tmp_path, monkeypatch)
+    query = tiny_store()
+    query['queryKey'][1]['diningMode'] = query['queryKey'][2]['diningMode'] = 'DELIVERY'
+    original = client.evaluate.side_effect
+    def read(tab, js):
+        if js == capture.MODE_STATE_JS:
+            return {'url':URL, 'selected':['DELIVERY']}
+        if js == capture.BOOTSTRAP_JS:
+            return [query]
+        return original(tab, js)
+    client.evaluate.side_effect = read
+    data = {'uuid':'wrong' if wrong_id else query['data']['uuid'], 'closedMessage':message,
+            'workingHoursTagline':'Open until 6:30 PM'}
+    post = Mock(return_value={'response':{'body':{'data':data}}})
+    monkeypatch.setattr(capture, 'post_read', post)
+    monkeypatch.setattr(capture, 'verified_context', Mock(side_effect=capture.ModeSelectionFailed('stuck')))
+    with pytest.raises(RuntimeError, match='Pickup not available' if expected else 'stuck'):
+        scraper.scrape(args)
+    assert post.call_count == 1 and post.call_args.args[-1]['diningMode'] == 'PICKUP'
+    state = json.loads((tmp_path/'pickup/ubereats-harvest-state.json').read_text())
+    run = state['last_run']
+    assert not run['menu_complete'] and not state['complete']
+    notice = run.get('ordering_availability', {})
+    assert notice.get('availability') == expected and 'operating_status' not in notice
+    if expected:
+        assert not notice['hours_observation']['conflict']
+    assert run['status'] == ('ordering_unavailable' if expected else 'failed')
+
 
 @pytest.mark.parametrize('path,code,retained,retry,success', [
     ('/tabs',504,None,True,True), ('/tabs',504,None,True,False),
@@ -91,3 +165,61 @@ def test_menu_link_replaces_disappearing_popover_with_verified_navigation(proble
     else:
         assert len(traverse(page, [])['items']) == 314
     assert mid not in page.clicks
+
+
+def test_actual_picker_and_order_notice_in_browser(page):
+    from ubereats_menu_navigation import PICKER_JS
+    client, tab = page
+    mid = '32bb6a90-6979-5a93-9dc1-e7ca25443fba'
+    menus = [{'title':'Menu', 'uuid':'original'}, {'title':'Daily Entree', 'uuid':mid}]
+    link = MENU_URL + '/' + mid + '?ps=1'
+    client.evaluate(tab, """(() => {
+      document.body.innerHTML = `
+        <p hidden><span data-testid="rich-text">Not accepting orders</span></p>
+        <div data-testid="store-item-drink"><p><span data-testid="rich-text">Not accepting orders</span></p></div>
+        <button data-testid="modality-option-PICKUP" aria-checked="true">Pickup</button>
+        <button id="menu-switcher">Menu</button>
+        <div data-baseweb="popover"><ul><li><a href="LINK">Daily Entree</a></li></ul></div>`;
+    })()""".replace("LINK", link))
+    state = client.evaluate(tab, capture.MODE_STATE_JS)
+    assert state['ordering_banner'] is None and state['selected'] == ['PICKUP']
+    client.evaluate(tab, 'document.querySelector("p[hidden]").hidden=false')
+    assert client.evaluate(tab, capture.MODE_STATE_JS)['ordering_banner'] == 'Not accepting orders'
+    result = client.evaluate(tab, PICKER_JS.replace('MENU_ARGS', json.dumps([menus, menus[1]])))
+    assert result['href'] == link and result['current'] == 'original'
+
+
+@pytest.mark.parametrize('stale,verified,expected', [(False,False,False), (True,False,True), (False,True,False)])
+def test_worker_separates_availability_from_capture_failure(tmp_path, monkeypatch, stale, verified, expected):
+    import orchestrate_ubereats_harvests as fleet
+    from test_ubereats_harvest_orchestrator import RESOLVED, target
+
+    args = fleet.parser().parse_args([])
+    args.profile_id, args.target_json = ['profile'], json.dumps(target().__dict__)
+    args.mode, args.output, args.done_file = 'pickup', tmp_path/'data', tmp_path/'done.json'
+    args.pool = args.profile_map = tmp_path/'config'
+    args.pool.write_text('{}')
+    monkeypatch.setattr(fleet, 'resolve_profile', lambda *a: RESOLVED)
+    monkeypatch.setattr(fleet, 'load_export_file', lambda *a: {})
+    monkeypatch.setattr(fleet, 'close_current_tab_only', lambda *_: None)
+    run = {}
+    monkeypatch.setattr(fleet, 'harvest_metrics', lambda *a: {
+        'successful':0, 'artifact_complete':False, 'active_batch_items':1,
+        'active_batch_pending':1, 'last_run':run})
+    def execute(cmd, **kw):
+        run.update(run_id='old' if stale else cmd[cmd.index('--run-id')+1],
+                   status='incomplete' if verified else 'ordering_unavailable',
+                   menu_complete=verified, new_successful=int(verified),
+                   ordering_availability={'availability':'not_accepting_orders',
+                                          'operating_status':'temporarily_closed'})
+        return Mock(returncode=0 if verified else 2)
+    monkeypatch.setattr(fleet.subprocess, 'run', execute)
+    fleet.worker(args)
+    done = json.loads(args.done_file.read_text())
+    assert done['unproductive'] is expected
+    info = done['metrics'].get('ordering_availability')
+    if stale:
+        assert info is None
+    else:
+        assert info['operating_status'] == 'temporarily_closed'
+        assert (info.get('status') == 'ordering_unavailable') == (not verified)

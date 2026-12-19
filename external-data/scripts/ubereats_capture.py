@@ -19,11 +19,16 @@ import requests
 from parse_ubereats_jsonld import merge_id_ratings
 from menu_capture_storage import atomic_json as save_json
 from menu_browser_interactions import InteractionError, poll_until
+from restaurant_ordering_availability import hours_observation, mark_temporary_closure
 
 MODE_STATE_JS = r'''(() => {
  const buttons = [...document.querySelectorAll('[data-testid^="modality-option-"]')];
  const mode = e => e.dataset.testid.replace('modality-option-', '');
- return {url:location.href,
+ const notice = [...document.querySelectorAll('p > span[data-testid="rich-text"]')].find(e =>
+   /^not accepting (?:online )?orders(?: right now)?[.!]?$/i.test(e.textContent.trim()) &&
+   !e.closest('[data-testid^="store-item-"],[role="dialog"]') &&
+   e.getClientRects().length && getComputedStyle(e).visibility === 'visible');
+ return {url:location.href, ordering_banner:notice?.innerText.trim() || null,
    selected:buttons.filter(e=>e.getAttribute('aria-checked')==='true').map(mode),
    offered:buttons.filter(e=>e.getAttribute('aria-disabled')!=='true').map(mode)};
 })()'''
@@ -260,7 +265,57 @@ def read_store(client, tab, context):
     result = post_read(client, tab, 'getStoreV1', context['request_body'])
     if result['response']['body']['data'].get('uuid') != context['store_uuid']:
         raise RuntimeError('Store response identity mismatch')
+    if state.get('ordering_banner') and store_id_from_url(state['url']) == context['store_uuid']:
+        result['ordering_banner'] = state['ordering_banner']
     return result
+
+
+def ordering_notice(store, mode, observed_at, *, banner=None):
+    """Report the storefront at observation time, independently of menu readability."""
+    message = ' '.join(str(store.get('closedMessage') or '').split())
+    general = r'not accepting (?:online )?orders(?: right now)?[.!]?'
+    if banner and re.fullmatch(general, banner, re.I):
+        message = banner
+    if re.fullmatch(general, message, re.I):
+        reason = 'not_accepting_orders'
+    elif re.fullmatch(mode + r' (?:not available|unavailable)[.!]?', message, re.I):
+        reason = mode + '_unavailable'
+    else:
+        return None
+    result = {'availability': reason, 'banner': message, 'order_mode': mode,
+              'observed_at': observed_at.isoformat()}
+    try:
+        specs = json.loads(store.get('metaJson') or '{}').get('openingHoursSpecification')
+    except (ValueError, TypeError, AttributeError):
+        specs = None
+    if isinstance(specs, dict):
+        specs = [specs]
+    hours = hours_observation(specs if isinstance(specs, list) else [], observed_at, 'restaurant_json_ld')
+    tagline = str(store.get('workingHoursTagline') or '').strip()
+    if hours['status'] == 'unknown' and re.fullmatch(r'Open (?:24 hours|until .+)', tagline, re.I):
+        hours.update(source='workingHoursTagline', tagline=tagline, status='within_listed_hours')
+    mark_temporary_closure(result, hours)
+    return result
+
+
+def failed_mode_notice(client, tab, url, mode, observed_at):
+    """One status-only read after a stuck switch. Never certify its prices."""
+    if client.route_verified is not True:
+        return None
+    expected = store_id_from_url(url)
+    state = client.evaluate(tab, MODE_STATE_JS)
+    if store_id_from_url(state.get('url', '')) != expected:
+        return None
+    other = 'delivery' if mode == 'pickup' else 'pickup'
+    if state.get('selected') != [other.upper()]:
+        return None
+    context = bootstrap_context(client.evaluate(tab, BOOTSTRAP_JS), expected, other)
+    body = dict(context['request_body'], diningMode=mode.upper())
+    response = post_read(client, tab, 'getStoreV1', body)
+    store = response['response']['body']['data']
+    if store.get('uuid') == expected:
+        return ordering_notice(store, mode, observed_at, banner=state.get('ordering_banner'))
+    return None
 
 
 def verified_context(client, tab, url, mode, dismiss):

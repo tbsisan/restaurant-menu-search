@@ -366,10 +366,29 @@ def _scrape_locked(args, client):
             raise RuntimeError('Proxy browser egress was not verified; capture refused')
         client.wait(tab_id, timeout_ms=3000)
         discovery_started_at=checkpoints.now()
-        context, store_raw = capture.verified_context(client, tab_id, args.url, mode, close_known_modals)
+        try:
+            context, store_raw = capture.verified_context(client, tab_id, args.url, mode, close_known_modals)
+        except capture.ModeSelectionFailed as error:
+            try:
+                notice = capture.failed_mode_notice(client, tab_id, args.url, mode, datetime.now(ZoneInfo(args.timezone)))
+            except (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as probe_error:
+                notes['availability_probe_error'] = type(probe_error).__name__
+                notice = None
+            if notice:
+                notes['ordering_availability'] = state['last_run']['ordering_availability'] = notice
+                notes['status'] = 'ordering_unavailable'
+                raise InteractionError(f"Uber Eats {mode}: {notice['banner']}") from error
+            raise
         notes.update(order_mode_verified=True, request_context=context)
         store_artifact = capture.save_json(raw_dir / 'store-start.json', store_raw)
         store = store_raw['response']['body']['data']
+        notice = capture.ordering_notice(store, mode, datetime.now(ZoneInfo(args.timezone)),
+                                         banner=store_raw.get('ordering_banner'))
+        if notice:
+            # Ordering can be paused while a verified pickup menu remains readable.
+            notes['ordering_availability'] = state['last_run']['ordering_availability'] = notice
+            capture.save_json(state_path, state)
+            print(f"Uber Eats {mode}: {notice['banner']} ({notice.get('operating_status', notice['availability'])})")
         sections, inventory_checks = capture.inventory(store, mode)
         notes['inventory_checks'] = inventory_checks
         discovery_document=None
@@ -390,6 +409,7 @@ def _scrape_locked(args, client):
                 started_at=started_at,finished_at=finished,timezone=args.timezone,complete=complete,
                 stop_reason=reason or progress.get('stop_reason') or 'inventory_unverified',warnings=warnings,
                 diagnostics={'source_artifact':source_ref,'inventory_errors':checks.get('errors',[]),
+                    **({'ordering_availability':notice} if notice else {}),
                     'missing_dom_occurrences':len(dom['missing_occurrences']),
                     'unexpected_dom_item_ids':dom['unexpected_item_ids'],'overlap_gaps':progress.get('overlap_gaps',[])},
                 observation_id=run_id+':'+phase)
@@ -624,7 +644,8 @@ def _scrape_locked(args, client):
             notes.update(status='failed', complete=False)
         notes['error_type'] = type(exc).__name__
         notes['error'] = str(exc)
-        state['last_run'].update(status='failed', error=type(exc).__name__, finished_at=checkpoints.now())
+        status = 'ordering_unavailable' if notes['status'] == 'ordering_unavailable' else 'failed'
+        state['last_run'].update(status=status, error=type(exc).__name__, finished_at=checkpoints.now())
         capture.save_json(state_path, state)
         raise
     finally:

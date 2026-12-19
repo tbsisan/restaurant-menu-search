@@ -111,6 +111,11 @@ def worker(args):
                  'artifact_complete':after['artifact_complete'] if current else False,
                  'menu_complete':bool(run.get('menu_complete')) if current else False,'current_run_reported':current}
         unproductive=not current or not metrics['menu_complete'] or worker_is_unproductive(exit_code,metrics)
+        if current and isinstance(run.get('ordering_availability'), dict):
+            metrics['ordering_availability'] = dict(run['ordering_availability'])
+            if exit_code == 2 and run.get('status') == 'ordering_unavailable':
+                metrics['ordering_availability']['status'] = 'ordering_unavailable'
+                unproductive = False
         if current and run.get('initial_tab_retry'):
             metrics['initial_tab_retry'] = run['initial_tab_retry']
         try:
