@@ -171,7 +171,8 @@ def price_reference(left, rights, trusted_pairs):
         comparisons.append(dict(candidate_index=i, restaurant=summary(scoped,6),
                                 category_pair=summary(local,4)))
     return dict(direction='candidate source price divided by left source price',
-                basis='Unique high-confidence identity links, excluding the left item and every shortlisted candidate; no Jev links.',
+                basis='Accepted identity anchors and unique same-name pairs within matching categories can supply price evidence. '
+                      'The reference excludes the left item and every shortlisted candidate.',
                 caveat='Descriptive snapshot averages, not guaranteed current markup policies. Unknown fulfillment remains unverified. '
                        'Inconsistent or sparse averages are weak context, not an expected price rule. '
                        'Price agreement cannot establish item identity or override explicit variant differences.',
@@ -193,9 +194,10 @@ def match_menus(left: list[Item], right: list[Item], judge: Callable | None = No
         for item in items:
             if norm(item.category) != 'most ordered':
                 continue
-            equivalent = [x for x in regular if x.id == item.id or
-                          (norm(x.name) == norm(item.name) and
-                           x.price_cents == item.price_cents)]
+            equivalent = [x for x in regular if x.id == item.id]
+            if not equivalent:
+                equivalent = [x for x in regular if norm(x.name) == norm(item.name) and
+                              x.price_cents == item.price_cents]
             popularity.append(dict(item=asdict(item),
                                    linked_item_ids=[equivalent[0].id] if len(equivalent) == 1 else []))
         return regular
@@ -205,8 +207,13 @@ def match_menus(left: list[Item], right: list[Item], judge: Callable | None = No
         if len({x.id for x in side}) != len(side): raise ValueError('Duplicate source item IDs; deduplicate by ID before matching')
     if max_judgments < 0: raise ValueError('max_judgments must be nonnegative')
     identities = {id(x): identity(x) for x in left+right}
+    section_keys = {id(x): (norm(x.category), identities[id(x)][0]) for x in left + right}
     ln, rn = Counter(identities[id(x)][0] for x in left), Counter(identities[id(x)][0] for x in right)
+    left_section_counts = Counter(section_keys[id(x)] for x in left)
+    right_section_counts = Counter(section_keys[id(x)] for x in right)
     anchors = []
+    price_anchors = []
+    section_price_pairs = set()
     pairs = []
     for a in left:
         for b in right:
@@ -216,26 +223,39 @@ def match_menus(left: list[Item], right: list[Item], judge: Callable | None = No
             desc = similarity(a.description,b.description)
             if name < .55 and desc < .55: continue
             exact = bool(an) and an == bn
-            # Unknown qualifiers don't count as agreeing qualifiers for seed learning.
+            # Identity anchors require agreement on known qualifiers.
             context_ok = (not a.description or not b.description or desc >= .55)
             category_ok = (not a.category or not b.category or similarity(a.category,b.category) >= .6 or desc >= .8)
             anchor = exact and ln[an] == rn[bn] == 1 and aa == ba and not bad and context_ok and category_ok
             if anchor: anchors.append((a,b))
+            section_key = section_keys[id(a)]
+            section_price_anchor = (
+                exact and not bad and bool(section_key[0]) and section_key == section_keys[id(b)]
+                and left_section_counts[section_key] == right_section_counts[section_key] == 1
+            )
+            if section_price_anchor:
+                section_price_pairs.add((a.id, b.id))
+            if anchor or section_price_anchor:
+                price_anchors.append((a, b))
             score = .97 if anchor else .72*name + .16*desc + .07*similarity(option_text(a.options),option_text(b.options)) + .05*similarity(a.category,b.category)
             pairs.append(dict(left_id=a.id, right_id=b.id, score=score, name_score=name,
                               description_score=desc, conflicts=bad, anchor=anchor,
                               price=None, price_comparable=comparable(a,b), status='rejected' if bad else 'review'))
     cats = defaultdict(list)
-    for a,b in anchors: cats[(norm(a.category),norm(b.category))].append((a,b))
+    for a,b in price_anchors: cats[(section_keys[id(a)][0], section_keys[id(b)][0])].append((a,b))
     # Leave the evaluated pair out of its own price model (including anchors).
     left_by = {a.id:a for a in left}; right_by = {b.id:b for b in right}
     for p in pairs:
         if p['conflicts']: continue
         a,b = left_by[p['left_id']], right_by[p['right_id']]
         if not comparable(a,b): continue
-        independent = [(x,y) for x,y in anchors if x.id != a.id and y.id != b.id and comparable(x,y) and price_scope(x,y)==price_scope(a,b)]
-        category = (norm(a.category),norm(b.category))
-        local = [(x,y) for x,y in independent if (norm(x.category),norm(y.category)) == category]
+        scope = price_scope(a, b)
+        independent = [
+            (x, y) for x, y in price_anchors
+            if x.id != a.id and y.id != b.id and comparable(x, y) and price_scope(x, y) == scope
+        ]
+        category = (section_keys[id(a)][0], section_keys[id(b)][0])
+        local = [(x, y) for x, y in independent if (section_keys[id(x)][0], section_keys[id(y)][0]) == category]
         model = fit_price(local,4) if all(category) else None
         level = 'category'
         if model is None:
@@ -261,9 +281,11 @@ def match_menus(left: list[Item], right: list[Item], judge: Callable | None = No
         if p['anchor'] and not p.get('price_conflict') and p['score']-other>=.08:
             p['status']='accepted';p['method']='unique_identity'
     calls=0
-    trusted_pairs=[(left_by[p['left_id']],right_by[p['right_id']]) for p in pairs
-                   if p['anchor'] and p['status']=='accepted']
     if judge:
+        reference_ids = section_price_pairs | {
+            (p['left_id'], p['right_id']) for p in pairs if p['anchor'] and p['status'] == 'accepted'
+        }
+        reference_pairs = [(a, b) for a, b in price_anchors if (a.id, b.id) in reference_ids]
         # Batch all candidate questions for one item into a single Jev request.
         prioritized=sorted(left,key=lambda a:(-max([p['score'] for p in pairs if p['left_id']==a.id and p['status']=='review'],default=0),a.id))
         for a in prioritized:
@@ -276,7 +298,7 @@ def match_menus(left: list[Item], right: list[Item], judge: Callable | None = No
             try:
                 rights=[right_by[p['right_id']] for p in candidates]
                 if hasattr(judge,'judge_with_price_reference'):
-                    reference=price_reference(a,rights,trusted_pairs)
+                    reference=price_reference(a,rights,reference_pairs)
                     for p in candidates:p['jev_price_reference']=reference
                     result=judge.judge_with_price_reference(a,rights,reference)
                 else:
@@ -310,7 +332,8 @@ def match_menus(left: list[Item], right: list[Item], judge: Callable | None = No
     accepted=[p for p in pairs if p['status']=='accepted']
     return dict(version=VERSION,restaurant_id=restaurant_id,
                 sources=sources,popularity_observations=popularity,
-                price_models=dict(global_model=fit_price(anchors,6),categories=[dict(categories=list(k),model=fit_price(v,4)) for k,v in cats.items()]),
+                price_models=dict(global_model=fit_price(price_anchors,6),categories=[dict(categories=list(k),model=fit_price(v,4)) for k,v in cats.items()]),
+                price_anchors=[[a.id,b.id] for a,b in price_anchors],
                 anchors=[[a.id,b.id] for a,b in anchors],judgment_requests=calls,
                 matches=accepted,candidates=pairs,
                 unmatched_left=[a.id for a in left if not any(p['left_id']==a.id for p in accepted)],

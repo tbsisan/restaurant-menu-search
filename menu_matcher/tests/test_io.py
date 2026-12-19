@@ -22,6 +22,27 @@ class IOTests(unittest.TestCase):
                 r=match_menus([Item('a','r','pos','Fries')],items)
                 self.assertEqual(len(r['matches']),1)
                 self.assertEqual(len(r['popularity_observations']),1)
+
+    def test_combined_section_memberships_keep_one_regular_item_and_shelf_evidence(self):
+        for primary in ('Most Ordered', 'Pizza'):
+            with self.subTest(primary=primary), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'menu.json'
+                path.write_text(json.dumps({'items': [{
+                    'item_id': '1', 'name': 'Margherita Pizza', 'card_price': '$12.00',
+                    'section': primary, 'sections': ['Most Ordered', 'Pizza'],
+                }]}))
+                menu = load_menu(path, 'restaurant', 'doordash')
+                self.assertEqual([(item.id, item.category) for item in menu],
+                                 [('1', 'Pizza'), ('1', 'Most Ordered')])
+                report = match_menus([Item('a', 'restaurant', 'pos', 'Margherita Pizza')], menu)
+                self.assertEqual([row['right_id'] for row in report['matches']], ['1'])
+                self.assertEqual([row['linked_item_ids'] for row in report['popularity_observations']], [['1']])
+                other_listing = Item('2', 'restaurant', 'doordash', 'Margherita Pizza',
+                                     category='Other Pizzas', price_cents=1200)
+                report = match_menus([Item('a', 'restaurant', 'pos', 'Margherita Pizza')],
+                                     [*menu, other_listing])
+                self.assertEqual([row['linked_item_ids'] for row in report['popularity_observations']], [['1']])
+
     def test_import_preserves_duplicates_without_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/'menu.json';p.write_text(json.dumps([{'name':'Fries','price':'$2.50+'}]*2))

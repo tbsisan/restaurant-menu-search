@@ -94,6 +94,47 @@ class MatcherTests(unittest.TestCase):
         r=match_menus(a,b)
         self.assertIsNone(r['price_models']['global_model'])
         self.assertEqual([x['model']['factor'] for x in r['price_models']['categories']],[1,1.3])
+
+    def test_same_category_names_train_markup_despite_duplicates_in_another_category(self):
+        names = ['Alfredo', 'Hawaiian', 'Margherita', 'Pepperoni', 'Veggie', 'Meat Lover']
+        left = [item(i, name, 1000 + i * 100, category='Medium Pizza') for i, name in enumerate(names)]
+        right = [
+            item(i, entry.name, entry.price_cents * 117 // 100, source='dd', category='medium pizza')
+            for i, entry in enumerate(left)
+        ]
+        duplicates = [
+            replace(entry, id='other-' + entry.id, category='Pizza', price_cents=entry.price_cents + 200)
+            for entry in right
+        ]
+
+        class Judge:
+            def judge_with_price_reference(self, left, rights, reference):
+                self.left_id = left.id
+                self.references = dict(zip((right.id for right in rights), reference['comparisons']))
+                return {}
+
+        judge = Judge()
+        report = match_menus(left, right + duplicates, judge, max_judgments=1)
+        self.assertEqual(report['anchors'], [])
+        self.assertEqual(report['matches'], [])
+        self.assertEqual(report['price_anchors'], [[entry.id, entry.id] for entry in left])
+        self.assertAlmostEqual(report['price_models']['global_model']['factor'], 1.17)
+        candidate = next(pair for pair in report['candidates'] if pair['left_id'] == pair['right_id'] == '0')
+        self.assertEqual(candidate['status'], 'review')
+        self.assertEqual(candidate['price']['level'], 'category')
+        self.assertEqual(candidate['price']['expected_cents'], 1170)
+        self.assertEqual(candidate['price']['anchor_pairs'], [[entry.id, entry.id] for entry in left[1:]])
+        category_reference = judge.references[judge.left_id]['category_pair']
+        self.assertEqual(category_reference['anchor_count'], 5)
+        self.assertAlmostEqual(category_reference['mean_price_ratio'], 1.17)
+
+    def test_same_category_price_anchors_exclude_in_section_ambiguity_and_variant_conflicts(self):
+        a = item(1, 'Alfredo', category='Pizza', attributes={'inches': '12'})
+        b = replace(a, source='dd')
+        for right in ([b, replace(b, id='2')], [replace(b, attributes={'inches': '16'})]):
+            with self.subTest(right=right):
+                self.assertEqual(match_menus([a], right)['price_anchors'], [])
+
     def test_irregular_price_disabled(self):
         a,b=menus([.8,1,1.2,1.4,1.6,1.8,2,2.2]);r=match_menus(a,b)
         self.assertIsNone(r['price_models']['global_model'])

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 from .engine import Item, norm
 
@@ -66,14 +67,26 @@ def load_menu(path, restaurant_id, source, mode='unknown'):
         source_id=row.get('id',row.get('item_id',row.get('source_item_id',row.get('platform_item_id',header.get('id')))))
         ident=str(source_id) if source_id is not None else f'{digest[:16]}:row:{i}'
         category=row.get('category',row.get('section','')) or ''
-        is_popularity=norm(category)=='most ordered'
-        if ident in items and not is_popularity:
+        memberships = row.get('sections')
+        sections = (
+            [section for section in memberships if isinstance(section, str) and section.strip()]
+            if isinstance(memberships, list) else []
+        )
+        shelf = next((section for section in [category, *sections] if norm(section) == 'most ordered'), None)
+        if not category or norm(category) == 'most ordered':
+            category = next(
+                (section for section in sections if norm(section) != 'most ordered'),
+                category or shelf or '',
+            )
+        shelf_only = norm(category) == 'most ordered'
+        if ident in items and not shelf_only:
             # Only repeated source IDs can be deduplicated. Different names/prices are ambiguous.
             old=items[ident]
             candidate_price=row.get('price_cents',row.get('price_minor_units',header.get('unitAmount')))
             if candidate_price is None:candidate_price=cents(row.get('price',row.get('card_price')))
             if old.name != name or old.price_cents != candidate_price:raise ValueError(f'Conflicting duplicate ID {ident}')
-            continue
+            if shelf is None:
+                continue
         price=row.get('price_cents',row.get('price_minor_units',header.get('unitAmount')))
         if price is None:price=cents(row.get('price',row.get('card_price')))
         if price is not None and (not isinstance(price,int) or isinstance(price,bool) or price<0):raise ValueError('price_cents must be a nonnegative integer')
@@ -95,6 +108,8 @@ def load_menu(path, restaurant_id, source, mode='unknown'):
                          promotion=bool(row.get('promotion',row.get('on_promotion',False))),
                          attributes=row.get('attributes',{}),
                          provenance=dict(path=str(path),sha256=digest,row=i,id_scope='source' if source_id is not None else 'snapshot'))
-        if is_popularity:popularity.append(item)
-        else:items[ident]=item
+        if shelf is not None:
+            popularity.append(replace(item, category=shelf))
+        if not shelf_only:
+            items.setdefault(ident, item)
     return list(items.values())+popularity
