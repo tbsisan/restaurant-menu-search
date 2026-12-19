@@ -467,3 +467,34 @@ def test_conflicting_doordash_id_cannot_replace_known_branch():
             "doordash", venue=venue, channel_info=info, cohort_idx={}, cohort_dd_idx={},
             supp_idx={}, maps_idx={"g": {"doordash": [other]}}, pds_idx={}, ev_idx={}, allow_derived=True)
         assert planner.extract_doordash_store_id(candidate["url"]) == "238480"
+
+
+def test_toast_url_normalization_strips_item_deep_links_and_rejects_truncated_ellipses():
+    # 1. Strip /item-... deep links down to the storefront root (e.g. Yoshi Southwest)
+    deep = (
+        "https://order.toasttab.com/online/yoshi-hibachi-southwest-2709-s-fort-st/"
+        "item-salmon-full_3b801024-be08-4592-94ac-4ff3440a2ca9?diningOption=takeout"
+    )
+    url, tag, err = planner.normalize_provider_url("toast", deep, venue_name="Yoshi Hibachi Grille Southwest", venue_city="Detroit")
+    assert err is None
+    assert tag == "normalized_toast_deep_link"
+    assert url == "https://order.toasttab.com/online/yoshi-hibachi-southwest-2709-s-fort-st?diningOption=takeout"
+
+    # 2. Reject truncated snippet ellipsis URLs (e.g. capitolbistro...)
+    url, tag, err = planner.normalize_provider_url("toast", "https://order.toasttab.com/online/capitolbistro...")
+    assert url is None and err == "truncated_url_ellipsis"
+
+    # 3. Preserve legitimate rebrand/former-tenant Toast slugs (e.g. Yoshi Inkster reusing bbq-central slug)
+    for raw, name, city, expected_slug in [
+        ("https://toast.app/r/bbq-central-inkster-location-1549-middlebelt-road", "Yoshi Hibachi Grille - Inkster", "Inkster", "bbq-central-inkster-location-1549-middlebelt-road"),
+        ("https://toast.app/r/bigmoeskitchen-dearborn", "Big Moe's Kitchen - Dearborn", "Dearborn", "bigmoeskitchen-dearborn"),
+        ("https://toast.app/r/krum-1977-1035-mason-street", "KRÜM 1977 Pizza Club", "Dearborn", "krum-1977-1035-mason-street"),
+        ("https://order.toasttab.com/online/west-dearborn", "Paradise Street Eats & Biryani", "Dearborn", "west-dearborn"),
+    ]:
+        u, _, e = planner.normalize_provider_url("toast", raw, venue_name=name, venue_city=city, allow_derived=True)
+        assert e is None and u == f"https://order.toasttab.com/online/{expected_slug}?diningOption=takeout"
+
+    # Advisory helper still flags zero-token-overlap slugs for human glance without blocking rebrands
+    assert not planner._toast_app_slug_matches_venue("bbq-central-inkster-location-1549-middlebelt-road", "Yoshi Hibachi Grille - Inkster", "Inkster")
+    assert planner._toast_app_slug_matches_venue("krum-1977-1035-mason-street", "KRÜM 1977 Pizza Club", "Dearborn")
+

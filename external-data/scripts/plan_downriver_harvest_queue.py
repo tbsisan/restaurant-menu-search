@@ -34,6 +34,7 @@ import json
 import math
 from pathlib import Path
 import re
+import unicodedata
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import uuid
@@ -368,6 +369,34 @@ def extract_grubhub_store_id(url: str | None) -> str | None:
     return match.group(1) if match else None
 
 
+_TOAST_SLUG_GENERIC_TOKENS = frozenset({
+    "the", "and", "for", "with", "bar", "grill", "grille", "restaurant",
+    "cafe", "kitchen", "pizza", "pizzeria", "deli", "bakery", "express",
+    "food", "eats", "house", "location", "online", "inc", "llc", "co", "mi",
+})
+
+
+def _fold_ascii(text: str) -> str:
+    return unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode("ascii").casefold()
+
+
+def _toast_app_slug_matches_venue(slug: str, venue_name: str, venue_city: str = "") -> bool:
+    """Guard against co-located wrong-tenant ``toast.app`` derivations (e.g. BBQ Central at Yoshi's address)."""
+    folded_slug = _fold_ascii(slug)
+    if re.match(r"^\d+-", folded_slug):
+        # Address-named Toast storefronts (e.g. 5006-s-wayne-rd-wayne-mi-48184) are valid.
+        return True
+    slug_compact = re.sub(r"[^a-z0-9]", "", folded_slug)
+    city_tokens = set(re.findall(r"[a-z0-9]{3,}", _fold_ascii(venue_city)))
+    name_tokens = [
+        tok for tok in re.findall(r"[a-z0-9]{3,}", _fold_ascii(venue_name))
+        if tok not in _TOAST_SLUG_GENERIC_TOKENS and tok not in city_tokens
+    ]
+    if not name_tokens:
+        return True
+    return any(tok in slug_compact for tok in name_tokens)
+
+
 def extract_toast_slug(url: str | None) -> str | None:
     if not isinstance(url, str):
         return None
@@ -435,6 +464,8 @@ def normalize_provider_url(
     raw = (url or "").strip()
     if raw.startswith("http://"):
         raw = "https://" + raw[len("http://"):]
+    if "..." in raw:
+        return None, None, "truncated_url_ellipsis"
 
     if provider == "doordash":
         sid = extract_doordash_store_id(raw) or (str(store_id) if store_id and str(store_id).isdigit() else None)
@@ -470,9 +501,13 @@ def normalize_provider_url(
             return None, None, "missing_toast_url"
         parts = urlsplit(raw)
         host = (parts.hostname or "").casefold()
-        if host == "order.toasttab.com" and re.match(r"^/online/[^/]+", parts.path):
-            clean = urlunsplit(("https", "order.toasttab.com", parts.path.rstrip("/"), parts.query, ""))
-            return _ensure_query_param(clean, "diningOption", "takeout"), None, None
+        if host == "order.toasttab.com":
+            segs = [s for s in parts.path.split("/") if s]
+            if len(segs) >= 2 and segs[0] == "online" and segs[1]:
+                base_path = f"/online/{segs[1]}"
+                clean = urlunsplit(("https", "order.toasttab.com", base_path, parts.query if len(segs) == 2 else "", ""))
+                tag = None if len(segs) == 2 else "normalized_toast_deep_link"
+                return _ensure_query_param(clean, "diningOption", "takeout"), tag, None
         slug = extract_toast_slug(raw)
         if slug:
             if host in ("www.toasttab.com", "toasttab.com"):
