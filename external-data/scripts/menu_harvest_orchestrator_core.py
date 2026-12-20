@@ -322,6 +322,8 @@ def reap_jobs(state: dict[str, Any], *, ema_alpha: float, max_unproductive_attem
                     "attempts": attempts,
                     "reason": "repeated_unproductive_harvests",
                 }
+        elif job["status"] == "finished":
+            state["unproductive_attempts"].pop(work_key(job_target_key(job), str(job["mode"])), None)
         state["history"].append(job)
         del state["jobs"][job_id]
         messages.append(f"reaped {job_target_name(job)} ({job['mode']}): {job['status']}")
@@ -743,20 +745,41 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
     # The notice describes current availability. Skip repeats in this dispatch
     # without creating a persistent work block or tying up a profile.
     unavailable = set()
+    scan_cache: dict[str, tuple[float, set[tuple[str, str]], dict[tuple[str, str], dict[str, Any]]]] = {}
+    scan_cache_ttl = 60.0 if (not args.once and args.poll_seconds >= 1.0) else 0.0
 
     while True:
+        jobs_before = {
+            jid: (j.get('provider') or job_target_key(j).split(':', 1)[0])
+            for jid, j in state['jobs'].items()
+        }
         for message in reap_jobs(state,ema_alpha=args.duration_ema_alpha,
                                  max_unproductive_attempts=args.max_unproductive_attempts, unavailable=unavailable):
             print(message)
+        reaped_providers = {prov for jid, prov in jobs_before.items() if jid not in state['jobs']}
         completed, recent = set(), set()
         if jitter:
             # The last checkpoint write can be later than launch. Use the same
             # duration for both clocks, even when a fresh process checks them.
             last_start = {job_target_key(j): j.get('started_at')
                           for j in [*state['history'], *state['jobs'].values()]}
+        now_mono = time.monotonic()
         for provider in providers:
             source = raw_targets[provider.name]
-            completed.update((key(provider,k),m) for k,m in provider.completed(source))
+            cached = scan_cache.get(provider.name)
+            if (
+                scan_cache_ttl > 0.0
+                and cached is not None
+                and provider.name not in reaped_providers
+                and (now_mono - cached[0]) < scan_cache_ttl
+            ):
+                prov_completed, prov_blocked = cached[1], cached[2]
+            else:
+                prov_completed = set(provider.completed(source))
+                prov_blocked = dict(provider.blocked(source)) if provider.blocked else {}
+                if scan_cache_ttl > 0.0:
+                    scan_cache[provider.name] = (now_mono, prov_completed, prov_blocked)
+            completed.update((key(provider,k),m) for k,m in prov_completed)
             if jitter:
                 for target in source:
                     tk = key(provider, target.key)
@@ -765,8 +788,8 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
                         recent.add(tk)
             else:
                 recent.update(key(provider,k) for k in provider.recent(source,cooldown))
-            if provider.blocked:
-                for (raw_key,mode), detail in provider.blocked(source).items():
+            if prov_blocked:
+                for (raw_key,mode), detail in prov_blocked.items():
                     work = work_key(key(provider,raw_key),mode)
                     if work not in state['blocked_work']:
                         state['blocked_work'][work] = {'blocked_at':iso(),**detail}

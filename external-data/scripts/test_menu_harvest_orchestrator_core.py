@@ -159,3 +159,28 @@ def test_split_restaurant_and_profile_cooldowns_allow_different_proxy_after_shor
         now=now,
     )
     assert blocked_same_prof is None
+
+
+def test_reap_jobs_resets_unproductive_attempts_after_productive_finish(tmp_path: Path) -> None:
+    done = tmp_path / "ok.done.json"
+    done.write_text(json.dumps({
+        "finished_at": "2026-12-19T23:00:00Z",
+        "exit_code": 0,
+        "unproductive": False,
+        "metrics": {"new_successful": 12},
+    }), encoding="utf-8")
+    state = core.default_state()
+    state["unproductive_attempts"]["toast:modern-greek|takeout"] = 1
+    state["jobs"]["j1"] = {
+        "job_id": "j1",
+        "provider": "toast",
+        "target_key": "toast:modern-greek",
+        "target_name": "Modern Greek",
+        "mode": "takeout",
+        "profile_id": "p1",
+        "started_at": "2026-12-19T22:58:00Z",
+        "done_file": str(done),
+    }
+    core.reap_jobs(state, ema_alpha=0.25, max_unproductive_attempts=2)
+    assert "toast:modern-greek|takeout" not in state["unproductive_attempts"]
+    assert not state["blocked_work"]

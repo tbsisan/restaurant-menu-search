@@ -20,7 +20,7 @@ from beyondmenu_catalog import restaurant_id
 from beyondmenu_capture_storage import (checkpoint_path,read_main,
     read_work,reusable,task_key,validate_capture,validate_inventory,capture_time,detail_time)
 from beyondmenu_fulfillment import MODES
-from beyondmenu_observation_history import read_capture,current_observation
+from beyondmenu_observation_history import history_path,read_capture,current_observation
 from beyondmenu_capture_control import OPTIONS_REQUEST_DELAY
 from menu_capture_storage import CheckpointError,atomic_json,load_checkpoint
 from menu_harvest_orchestrator_core import HarvestProvider,iso,run_dispatch,sampling_cli_flags,worker_profile_id,worker_is_unproductive
@@ -255,8 +255,28 @@ def provider_adapter(args):
                 else:result.append(target);known[target.key]=target
         if not result:raise ValueError('No saved BeyondMenu restaurant URLs found')
         return result
+    metrics_cache={}
+    def _stat_sig(p):
+        try:
+            s=p.stat()
+            return (s.st_ino,s.st_mtime_ns,s.st_size)
+        except OSError:
+            return None
+    def _cached_metrics(target,mode):
+        path=batch_path(args.output_dir,target,mode)
+        raw_dir=path.with_name(path.stem+'-raw')
+        sig=(_stat_sig(path),_stat_sig(checkpoint_path(path)),_stat_sig(history_path(path)),
+             _stat_sig(Path(str(path)+'.attempts.json')),_stat_sig(raw_dir))
+        key=(target.key,mode,str(path))
+        now_m=time.monotonic()
+        entry=metrics_cache.get(key)
+        if entry is not None and entry[0]==sig and (now_m-entry[1])<60.0:
+            return path,entry[2]
+        metrics=harvest_metrics(path,target,mode=mode,max_age_hours=args.beyondmenu_max_age_hours)
+        metrics_cache[key]=(sig,now_m,metrics)
+        return path,metrics
     def complete(targets):
-        return {(t.key,m) for t in targets for m in modes if harvest_metrics(batch_path(args.output_dir,t,m),t,mode=m,max_age_hours=args.beyondmenu_max_age_hours)['artifact_complete']}
+        return {(t.key,m) for t in targets for m in modes if _cached_metrics(t,m)[1]['artifact_complete']}
     def recent(targets,cooldown):
         cutoff=time.time()-cooldown.total_seconds()
         return {t.key for t in targets if any(p.exists() and p.stat().st_mtime>=cutoff for m in MODES
@@ -265,7 +285,7 @@ def provider_adapter(args):
         result={}
         for target in targets:
             for mode in modes:
-                path=batch_path(args.output_dir,target,mode);metrics=harvest_metrics(path,target,mode=mode,max_age_hours=args.beyondmenu_max_age_hours)
+                path,metrics=_cached_metrics(target,mode)
                 if metrics['artifact_complete']:continue
                 if metrics['checkpoint_error']:result[(target.key,mode)]={'reason':metrics['checkpoint_error'],'artifact':str(path)}
                 elif not args.clear_blocked_work:

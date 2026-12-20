@@ -386,3 +386,52 @@ def test_ordering_unavailable_skips_only_this_dispatch(setup, tmp_path):
     assert not state['paused_profiles'] and not state['unproductive_attempts']
     assert core.run_dispatch(setup, adapters, namespaced=True) == 0
     assert len(core.read_state(setup.state)['jobs']) == 1
+
+
+def test_dispatch_loop_caches_provider_scans_until_reap_or_ttl(setup, tmp_path, monkeypatch):
+    setup.once = False
+    setup.poll_seconds = 1.0
+    setup.max_concurrency = 2
+    setup.average_concurrency = 2
+    setup.min_concurrency = 2
+    calls = {'doordash': 0, 'toast': 0}
+    done = {'doordash': False, 'toast': False}
+
+    def make_counting_provider(name):
+        base = provider(tmp_path, name)
+        def completed(targets):
+            calls[name] += 1
+            return {('same-source-key', base.modes[0])} if done[name] else set()
+        return core.HarvestProvider(
+            name=base.name, modes=base.modes, load_targets=base.load_targets,
+            completed=completed, recent=base.recent, output_path=base.output_path,
+            launch=base.launch, blocked=base.blocked,
+        )
+
+    adapters = [make_counting_provider('doordash'), make_counting_provider('toast')]
+    sleeps = {'n': 0}
+
+    def fake_sleep(_seconds):
+        sleeps['n'] += 1
+        state = core.read_state(setup.state)
+        if sleeps['n'] == 2:
+            # Finish ONLY the first job (leaving the other provider untouched)
+            first_job = next(iter(state['jobs'].values()))
+            done[first_job['provider']] = True
+            Path(first_job['done_file']).write_text(json.dumps({
+                'finished_at': core.iso(), 'exit_code': 0, 'unproductive': False, 'metrics': {'new_successful': 1},
+            }))
+        elif sleeps['n'] == 3:
+            # Finish the remaining job so dispatch exits cleanly
+            for job in state['jobs'].values():
+                done[job['provider']] = True
+                Path(job['done_file']).write_text(json.dumps({
+                    'finished_at': core.iso(), 'exit_code': 0, 'unproductive': False, 'metrics': {'new_successful': 1},
+                }))
+        elif sleeps['n'] > 6:
+            raise RuntimeError('loop did not terminate')
+
+    monkeypatch.setattr(core.time, 'sleep', fake_sleep)
+    assert core.run_dispatch(setup, adapters, namespaced=True) == 0
+    # 4 loop iterations occurred, but each provider only re-scanned on init + after its own job reaped (= 2 scans each, not 4).
+    assert calls == {'doordash': 2, 'toast': 2}

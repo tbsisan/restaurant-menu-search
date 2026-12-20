@@ -35,7 +35,7 @@ import requests
 
 from camoufox_rest_health import is_official_backend
 from menu_capture_storage import atomic_json, CheckpointError
-from toast_capture_storage import read_toast_checkpoint, STORAGE_ERROR_EXIT_CODE
+from toast_capture_storage import read_toast_checkpoint, same_toast_source, STORAGE_ERROR_EXIT_CODE
 from toast_harvest_state import checkpoint_progress
 
 from menu_harvest_orchestrator_core import (
@@ -122,15 +122,31 @@ def profile_ids(profile_map_path: Path, explicit: list[str] | None) -> list[str]
     return core_profile_ids(profile_map_path, explicit, prefix="doordash-warmup-")
 
 
+_ARTIFACT_SOURCE_CACHE: dict[Path, tuple[tuple[int, int, int], str | None, bool]] = {}
+
+
 def compatible_artifacts(output_dir: Path, target: ToastTarget) -> list[Path]:
     """Find raw checkpoints for exactly this Toast order URL, regardless of filename."""
     matches: list[Path] = []
     for path in output_dir.glob("*.json"):
         try:
-            document = read_toast_checkpoint(path, source_url=target.ordering_url)
-        except CheckpointError:
+            st = path.stat()
+        except OSError:
             continue
-        if document is not None:
+        sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        cached = _ARTIFACT_SOURCE_CACHE.get(path)
+        if cached is not None and cached[0] == sig:
+            saved_url, is_valid = cached[1], cached[2]
+        else:
+            try:
+                document = read_toast_checkpoint(path)
+            except CheckpointError:
+                _ARTIFACT_SOURCE_CACHE[path] = (sig, None, False)
+                continue
+            saved_url = document.get("source_url") if document is not None else None
+            is_valid = document is not None
+            _ARTIFACT_SOURCE_CACHE[path] = (sig, saved_url, is_valid)
+        if is_valid and same_toast_source(saved_url, target.ordering_url):
             matches.append(path)
     return matches
 
