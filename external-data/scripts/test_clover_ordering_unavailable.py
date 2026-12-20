@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from clover_catalog import CatalogError
-from clover_fulfillment import OrderingUnavailable, STATE_JS, verify
+from clover_fulfillment import OrderingUnavailable, STATE_JS, listed_service_hours, verify
 from clover_observation_history import history_path
 import orchestrate_clover_harvests as fleet
 import scrape_clover_menu as scraper
@@ -104,3 +104,16 @@ def test_banner_overrides_stale_verified_cart_and_retains_last_frame(tmp_path):
         scraper.wait_for_catalog(client, 't', SOURCE, output=output, mode='pickup')
     progress = json.loads(Path(str(output)+'.discovery.json').read_text())
     assert progress['observations'][-1]['reason'] == BANNER
+
+
+def test_listed_service_hours_handles_three_digit_morning_clock():
+    def morning_hours(merchant):
+        for service in merchant['services']:
+            if service['type'] == 'PICKUP':
+                service['hours'] = {'monday': [{'start': '700', 'end': '2100'}],
+                                    'sunday': [{'start': '1100', 'end': '1700'}]}
+    snapshot = tiny_snapshot(merchant_change=morning_hours)
+    assert listed_service_hours(snapshot, 'pickup') == [
+        {'dayOfWeek': 'Monday', 'opens': '07:00', 'closes': '21:00'},
+        {'dayOfWeek': 'Sunday', 'opens': '11:00', 'closes': '17:00'},
+    ]

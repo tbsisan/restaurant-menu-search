@@ -35,7 +35,10 @@ def listed_service_hours(snapshot, mode):
     if len(matching) != 1 or not isinstance(matching[0], dict):
         return []
     def clock(value):
-        return value[:2]+':'+value[2:] if isinstance(value, str) and re.fullmatch(r'\d{4}', value) else None
+        if isinstance(value, str) and re.fullmatch(r'\d{3,4}', value):
+            padded = value.zfill(4)
+            return padded[:2] + ':' + padded[2:]
+        return None
     return [{'dayOfWeek':day.title(), 'opens':clock(span.get('start')), 'closes':clock(span.get('end'))}
             for day, spans in matching[0].items() if isinstance(spans, list)
             for span in spans if isinstance(span, dict)]

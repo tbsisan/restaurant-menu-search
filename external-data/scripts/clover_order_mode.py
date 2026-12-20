@@ -89,9 +89,13 @@ def select_order_mode(client,tab,mode,source_url,output,*,label,pacing,delivery_
         def geometry():
             return client.evaluate(tab,r'''(() => {
               const e=document.querySelector(__SELECTOR__);if(!e)return {found:false};
-              const r=e.getBoundingClientRect(),margin=160;
-              return {found:true,visible:r.top>=margin&&r.bottom<=innerHeight-30,
-                direction:r.top<margin?'up':'down',amount:Math.max(1,Math.abs(r.top-innerHeight/2))};
+              const r=e.getBoundingClientRect();
+              const main=e.closest('main')?.getBoundingClientRect();
+              const topBound=Math.max(160,main?Math.ceil(main.top)+20:0);
+              const bottomBound=Math.min(innerHeight-30,main?Math.floor(main.bottom)-20:innerHeight-30);
+              const targetY=topBound+Math.max(0,(bottomBound-topBound-r.height)/2);
+              return {found:true,visible:r.top>=topBound&&r.bottom<=bottomBound,
+                direction:r.top<topBound?'up':'down',amount:Math.max(1,Math.abs(r.top-targetY))};
             })()'''.replace('__SELECTOR__',json.dumps(selector)))
         scroll_into_view(client,tab,geometry)
         client.click(tab,selector)

@@ -82,3 +82,49 @@ def test_only_verified_pickup_skips_order_type_clicks(
                           f'[data-testid="order-type-option-{requested_mode.upper()}"]'] if needs_selector else [])
     if requested_mode == 'delivery':
         client._post.assert_called_once_with('/tabs/tab/type', {'selector': '#delivery_address1_input', 'text': query})
+
+
+def test_geometry_probe_respects_main_scroll_container_bounds(tmp_path, monkeypatch):
+    url = 'https://fixture.cloveronline.com/menu/all'
+    merchant = {'id': 'merchant1', 'slug': 'fixture', 'services': [
+        {'type': 'PICKUP', 'enabled': True, 'id': 'pk', 'orderType': {'id': 'pk-type'}},
+    ]}
+    payload = 'af:' + json.dumps({'merchant': merchant}) + '\n'
+    snapshot = {'url': url, 'flight_scripts': ['self.__next_f.push(' + json.dumps([1, payload]) + ');']}
+    item = {'available': True, 'price_cents': 1300, 'option_groups': [], 'name': 'Panini',
+            'item_id': 'item23', 'section_id': 'food'}
+    document = {'merchant': merchant, 'items': [item]}
+    monkeypatch.setattr(scrape_clover_menu, 'wait_for_catalog', lambda *a, **kw: (document, snapshot))
+
+    geometry_scripts = []
+    state = {'url': url, 'cart_items': [], 'cart_open': False,
+             'labels': ['Order type In-store pickup'], 'scheduled': {'orderType': 'PICKUP'}}
+    client = Mock()
+
+    def evaluate(tab, js):
+        if js == STATE_JS:
+            return dict(state)
+        if js == BLOCKER_PROBE_JS:
+            return None
+        geometry_scripts.append(js)
+        return {'found': True, 'visible': True}
+
+    def click(tab, selector):
+        if selector == '#item-card-item23-food':
+            state.update(item_title='Panini')
+        elif selector == '[data-testid="restaurant-modal-add-to-cart-button"]':
+            state.update(item_title=None, cart_items=[{'id': 'item23', 'quantity': 1}])
+        elif selector == '[data-testid="cart-icon"]':
+            state.update(cart_open=True)
+        elif selector == 'button[aria-label="Remove Panini from order"]':
+            state.update(cart_items=[])
+        elif selector == 'button[aria-label="Close cart"]':
+            state.update(cart_open=False)
+
+    client.evaluate.side_effect = evaluate
+    client.click.side_effect = click
+    with select_order_mode(client, 'tab', 'pickup', url, tmp_path / 'raw.json', label='fixture', pacing=None):
+        pass
+    assert len(geometry_scripts) == 1
+    assert "closest('main')" in geometry_scripts[0]
+    assert 'topBound' in geometry_scripts[0] and 'bottomBound' in geometry_scripts[0]

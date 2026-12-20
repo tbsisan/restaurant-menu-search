@@ -43,7 +43,7 @@ def classify(error):
     elif isinstance(error, FulfillmentError):
         result.update(kind='fulfillment_unverified',reason=str(error))
     elif isinstance(error, InteractionError):
-        result['kind'] = 'browser_interaction_error'
+        result.update(kind='browser_interaction_error', reason=str(error))
     elif isinstance(error, requests.RequestException):
         result['kind'] = 'browser_transport_error'
         if isinstance(error, requests.HTTPError):
