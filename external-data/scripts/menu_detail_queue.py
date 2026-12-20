@@ -84,6 +84,9 @@ def poisson_count(rng, mean, cap=None):
     return count - 1
 
 
+DEFAULT_FINISH_TAIL = 5
+
+
 def sample_categories(
     categories,
     successful_keys=(),
@@ -93,6 +96,7 @@ def sample_categories(
     fraction=None,
     max_per_section=None,
     jitter=0,
+    finish_tail=None,
     rng=None,
 ):
     """Sample eligible keys per category, then deduplicate overlapping memberships.
@@ -104,8 +108,13 @@ def sample_categories(
       (in ``(0, 1]``) so small and large sections finish in ~``1 / fraction`` runs
 
     Optional ``max_per_section`` caps drawn items per section (useful with
-    ``fraction`` on very large sections). Adapters retain responsibility for
-    final fetch/menu ordering.
+    ``fraction`` on very large sections). ``finish_tail`` defaults to ``5``
+    for ``fraction`` mode (and ``0`` for legacy ``mean``/``count`` callers
+    unless explicitly supplied): when ``<= finish_tail`` unsampled items remain
+    across the menu—either before sampling or left over after sampling—those
+    final tail items are absorbed into the batch, overriding other per-section
+    limits so a near-done menu finishes cleanly instead of spawning a tiny
+    straggler pass. Adapters retain responsibility for final fetch/menu ordering.
     """
     modes = sum(v is not None for v in (mean, count, fraction))
     if modes != 1:
@@ -120,16 +129,28 @@ def sample_categories(
         raise ValueError('max_per_section must be a positive integer')
     if type(jitter) is not int or jitter < 0:
         raise ValueError('jitter must be a non-negative integer')
+    if finish_tail is not None and (type(finish_tail) is not int or finish_tail < 0):
+        raise ValueError('finish_tail must be a non-negative integer')
+    eff_tail = DEFAULT_FINISH_TAIL if (finish_tail is None and fraction is not None) else (finish_tail or 0)
     rng = rng if rng is not None else random.Random()
     successful = set(successful_keys)
-    selected = []
-    section_count = 0
+    all_remaining = []
+    per_section = []
     for keys in categories.values():
         unique_keys = list(dict.fromkeys(keys))
         candidates = [key for key in unique_keys if key not in successful]
         if not candidates:
             continue
-        section_count += 1
+        per_section.append((unique_keys, candidates))
+        all_remaining.extend(candidates)
+    all_remaining = list(dict.fromkeys(all_remaining))
+    section_count = len(per_section)
+    if not all_remaining:
+        return [], 0
+    if eff_tail > 0 and len(all_remaining) <= eff_tail:
+        return all_remaining, section_count
+    selected = []
+    for unique_keys, candidates in per_section:
         cap = len(candidates) if max_per_section is None else min(len(candidates), max_per_section)
         if mean is not None:
             amount = poisson_count(rng, mean, cap)
@@ -138,7 +159,13 @@ def sample_categories(
         else:
             amount = min(rng.randint(max(1, count - jitter), count + jitter), cap)
         selected.extend(rng.sample(candidates, amount))
-    return list(dict.fromkeys(selected)), section_count
+    deduped = list(dict.fromkeys(selected))
+    if eff_tail > 0:
+        selected_set = set(deduped)
+        leftover = [key for key in all_remaining if key not in selected_set]
+        if 0 < len(leftover) <= eff_tail:
+            deduped.extend(leftover)
+    return deduped, section_count
 
 
 DEFAULT_OVERLAP_PRIORITY_SECTIONS = (

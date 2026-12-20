@@ -153,10 +153,28 @@ def test_fractional_sampling_scales_with_section_size_and_respects_max_per_secti
 
     # Invalid fraction / max_per_section fail before touching rng
     mock_rng = Mock()
-    for bad in ({'fraction': 0}, {'fraction': 1.2}, {'fraction': True}, {'mean': 1, 'fraction': 0.25}, {'fraction': 0.25, 'max_per_section': 0}):
+    for bad in ({'fraction': 0}, {'fraction': 1.2}, {'fraction': True}, {'mean': 1, 'fraction': 0.25}, {'fraction': 0.25, 'max_per_section': 0}, {'fraction': 0.25, 'finish_tail': -1}):
         with pytest.raises(ValueError):
             sample_categories(groups, rng=mock_rng, **bad)
     assert not mock_rng.mock_calls
+
+
+def test_finish_tail_absorbs_final_five_or_fewer_items_overriding_limits():
+    # Pre-sample tail: 5 remaining items across two sections with tiny fraction and max_per_section=1
+    groups = {'A': ['a1', 'a2', 'a3', 'done1'], 'B': ['b1', 'b2', 'done2']}
+    chosen, sections = sample_categories(
+        groups, ['done1', 'done2'], fraction=0.05, max_per_section=1, rng=random.Random(1)
+    )
+    assert set(chosen) == {'a1', 'a2', 'a3', 'b1', 'b2'} and sections == 2
+
+    # Post-sample tail: 9 remaining with max_per_section=6 leaves 3 <= 5, so all 9 are absorbed
+    big = {'Only': [f'i{i}' for i in range(9)]}
+    chosen_all, _ = sample_categories(big, fraction=0.95, max_per_section=6, rng=random.Random(2))
+    assert len(chosen_all) == 9
+
+    # Explicit finish_tail=0 disables tail override
+    chosen_capped, _ = sample_categories(big, fraction=0.95, max_per_section=6, finish_tail=0, rng=random.Random(2))
+    assert len(chosen_capped) <= 6
 
 
 def test_sample_overlap_keys_biases_toward_popular_sections_and_skips_empty_states():
