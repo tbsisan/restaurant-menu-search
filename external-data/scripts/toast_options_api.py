@@ -340,9 +340,13 @@ def normalize_options(response, target):
             if not isinstance(value, dict):
                 raise ValueError('modifier_reference_invalid')
             guid = _guid(value.get('guid'))
-            if guid in result and result[guid] != value:
-                raise ValueError('modifier_reference_ambiguous')
-            result[guid] = value
+            if guid in result:
+                prev = {k: v for k, v in result[guid].items() if k != 'referenceId'}
+                curr = {k: v for k, v in value.items() if k != 'referenceId'}
+                if prev != curr:
+                    raise ValueError('modifier_reference_ambiguous')
+            else:
+                result[guid] = value
         return result
 
     group_refs = indexed(references['modifierGroupReferences'])
@@ -401,7 +405,7 @@ def normalize_options(response, target):
         return result
 
     normalized = groups(details.get('modifierGroups'))
-    if not normalized and (group_refs or option_refs or references['preModifierGroupReferences']):
+    if not normalized and (option_refs or references['preModifierGroupReferences']):
         raise ValueError('empty_tree_with_modifier_references')
     return {'option_groups': normalized, 'option_capture_method': METHOD,
             'options_schema_version': SCHEMA_VERSION, 'option_tree_complete': True,

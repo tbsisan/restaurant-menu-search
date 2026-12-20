@@ -102,3 +102,45 @@ def test_branded_page_can_start_loading_before_toast_assets_arrive():
     result = toast.verify_or_wait_branded_target(Client(), 'tab', source, poll_s=.001)
     assert result['redirect'] == 'verified_toast_branded_domain'
     assert result['url'] == branded
+
+
+def test_omitted_h3_group_uses_section_id_and_parent_h2(browser):
+    client, tab = browser
+    bev_id = '4fbc756b-09e9-44ff-9b0d-6917326e137f'
+    scr_id = '82bbf1d6-49b3-4165-9b6e-062090f0d8dd'
+    html = f'''<body>
+      <h3>Offers &amp; Savings</h3>
+      <div id="menu-1ed0ac1f-bdfc-4c47-9a61-d36081270945">
+        <div class="menu"><h2>Beverages</h2>
+          <section id="menuGroup-{bev_id}">
+            <ul><li data-testid="menu-item-card">
+              <h3><span class="headerText">Coffee</span></h3>
+              <span class="price">$3.50</span>
+              <button data-testid="add-to-cart-coffee-1" aria-haspopup="dialog">Details</button>
+            </li></ul>
+          </section>
+        </div>
+      </div>
+      <div id="menu-ede15655-f57c-4496-902f-09dcc907f6ea">
+        <div class="menu"><h2>Breakfast</h2>
+          <section id="menuGroup-{scr_id}">
+            <h3 id="menuGroup-{scr_id}-heading">Scrambles</h3>
+            <ul><li data-testid="menu-item-card">
+              <h3><span class="headerText">Country Breakfast</span></h3>
+              <span class="price">$12.00</span>
+              <button data-testid="add-to-cart-scram-1" aria-haspopup="dialog">Details</button>
+            </li></ul>
+          </section>
+        </div>
+      </div></body>'''
+    client.evaluate(tab, f'document.documentElement.innerHTML = {json.dumps(html)};')
+    inv = client.evaluate(tab, toast.MENU_INVENTORY_JS)
+    assert inv['headings'] == [
+        {'name': 'Offers & Savings', 'section_id': None},
+        {'name': 'Beverages', 'section_id': bev_id},
+        {'name': 'Scrambles', 'section_id': scr_id},
+    ]
+    assert [(c['item_id'], c['section'], c['section_id']) for c in inv['cards']] == [
+        ('coffee-1', 'Beverages', bev_id),
+        ('scram-1', 'Scrambles', scr_id),
+    ]

@@ -167,6 +167,23 @@ def test_conflicting_references_do_not_silently_pick_one_price_policy():
     with pytest.raises(ValueError,match='reference_ambiguous'):api.normalize_options(response,target(response))
 
 
+def test_duplicate_references_differing_only_by_reference_id_are_accepted():
+    response=fixture('caesar-wrap');refs=response['body'][1]['data']['doMenus_findMenuItem']['menuResponse']['modifierGroupReferences']
+    refs.append({**refs[0],'referenceId':int(refs[0].get('referenceId') or 0)+999})
+    result=api.normalize_options(response,target(response))
+    assert result['option_tree_complete'] and result['option_groups']
+
+
+def test_empty_tree_with_optionless_stub_group_references_is_accepted():
+    response=fixture('caesar-wrap')
+    response['body'][0]['data']['menuItemDetails']['modifierGroups']=[]
+    refs=response['body'][1]['data']['doMenus_findMenuItem']['menuResponse']
+    refs['modifierOptionReferences']=[];refs['preModifierGroupReferences']=[]
+    assert refs['modifierGroupReferences']
+    result=api.normalize_options(response,target(response))
+    assert result['option_groups']==[] and result['option_tree_complete']
+
+
 def test_context_binds_ordering_slug_and_does_not_print_session():
     value=api.parse_context(snapshot())
     assert value.restaurant_guid==RESTAURANT and len(value.item_groups)==1

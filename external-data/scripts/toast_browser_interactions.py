@@ -25,11 +25,26 @@ ITEM_CONTROL_SELECTOR = (
 
 # Walk in document order so the inventory and native dialog picker always
 # agree on section ownership, even when Featured Items repeats a regular item.
+# When Toast omits a redundant h3 for a sole child named like its parent menu,
+# the group's <section id="menuGroup-<uuid>"> still carries the exact UUID and
+# sits inside the parent <div id="menu-..."> carrying the visible <h2> title.
 MENU_DOM_JS = r"""
 (() => {
   const items = [], headings = [];
   let heading = null;
-  for (const node of document.querySelectorAll('h3, ' + __CONTROLS__)) {
+  for (const node of document.querySelectorAll('h3, section[id^="menuGroup-"], ' + __CONTROLS__)) {
+    if (node.matches('section[id^="menuGroup-"]')) {
+      const m = node.id.match(/^menuGroup-([a-f0-9-]+)$/i);
+      if (!m || node.querySelector('h3[id^="menuGroup-"][id$="-heading"]')) continue;
+      const menuWrap = node.closest('[id^="menu-"]');
+      const h2 = menuWrap?.querySelector('h2');
+      const name = h2?.textContent.trim() || null;
+      if (name) {
+        heading = { name, section_id: m[1] };
+        headings.push(heading);
+      }
+      continue;
+    }
     if (node.matches('h3')) {
       if (node.closest('a[data-testid^="add-to-cart-"], [data-testid="menu-item-card"]')) continue;
       heading = {
