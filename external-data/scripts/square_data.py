@@ -19,6 +19,9 @@ from square_contract import (CAPTURE_SCHEMA_VERSION, SOURCE_SCHEMA, IDENTITY_KEY
                              validate_identity, _ready_at)
 
 
+CURRENT_PARSER_REVISION = 3
+
+
 class SquareDataError(SquareContractError):
     """Stable error codes; never embed source bodies or credentials in errors."""
 
@@ -379,18 +382,37 @@ _GROUP_KEYS = set('id square_id owner_id site_id site_product_id site_product_mo
 _CHOICE_KEYS = set('id square_id owner_id site_id site_product_id site_modifier_set_id site_modifier_set_choice_id site_product_modifier_choice_id modifier_set_choice_id name label price display_name display_order hidden selected_by_default created_at updated_at image sold_out'.split())
 
 
-def _group(row, product, identity, parser_revision=2):
+def _group(row, product, identity, parser_revision=CURRENT_PARSER_REVISION):
     _fields(row, _GROUP_KEYS, _GROUP_KEYS)
     ident = _same_id(row)
     _owner(row, identity)
     if (row['site_product_id'] != product['site_product_id'] or row['site_modifier_set_id'] != ident
             or row['modifier_set_id'] != ident or row['site_product_modifier_id'] != ident):
         raise SquareDataError('modifier_parent_mismatch')
-    if row['type'] != 'choice':
+    group_type = row['type']
+    quantities = _flag(row['allow_quantities'])
+    conversational = _flag(row['is_conversational'])
+    if group_type == 'text':
+        if parser_revision < 3:
+            raise SquareDataError('unsupported_modifier_type')
+        if quantities or row['max_quantity'] is not None or conversational or row['location_overrides'] != [] or _list(row['choices']):
+            raise SquareDataError('unsupported_modifier_behavior')
+        minimum, maximum = _integer(row['min_selected']), _integer(row['max_selected'])
+        if maximum and minimum > maximum:
+            raise SquareDataError('inconsistent_selection_rules')
+        return {'group_key': f"product:{product['id']}/group:{ident}", 'platform_group_id': ident,
+                'name': _text(row['name']), 'type': 'text', 'required': minimum > 0,
+                'display_order': _integer(row['display_order']),
+                'min_choices': 0, 'max_choices': 0, 'max_length': maximum or None,
+                'maximum_semantics': 'text_character_limit' if maximum else 'source_zero_sentinel_unresolved',
+                'source_rules': {k: _integer(row[k], minimum=-1) for k in ('min_selected', 'max_selected', 'min_selected_modifiers', 'max_selected_modifiers')},
+                'hidden': _flag(row['hidden_from_customer']),
+                'location_scope': {'available_at_all_locations': _flag(row['modifier_set_available_at_all_locations']),
+                                   'overrides': deepcopy(row['location_overrides'])}, 'choices': []}
+    if group_type != 'choice':
         raise SquareDataError('unsupported_modifier_type')
-    quantities=_flag(row['allow_quantities'])
-    if ((quantities and parser_revision<2) or row['max_quantity'] is not None
-            or _flag(row['is_conversational']) or row['location_overrides'] != []):
+    if ((quantities and parser_revision < 2) or row['max_quantity'] is not None
+            or (conversational and (parser_revision < 3 or quantities)) or row['location_overrides'] != []):
         raise SquareDataError('unsupported_modifier_behavior')
     minimum, maximum = _integer(row['min_selected']), _integer(row['max_selected'])
     if maximum and minimum > maximum:
@@ -424,6 +446,8 @@ def _group(row, product, identity, parser_revision=2):
             'hidden': _flag(row['hidden_from_customer']),
             'location_scope': {'available_at_all_locations': _flag(row['modifier_set_available_at_all_locations']),
                                'overrides': deepcopy(row['location_overrides'])}, 'choices': choices}
+    if conversational:
+        result['source_conversational'] = True
     if quantities:
         result.update(min_choices=1 if minimum else 0,max_choices=min(maximum,len(choices)),
             quantity_rules={'model':'option_quantities','minimum_total':minimum,'maximum_total':maximum,
@@ -448,7 +472,7 @@ def _definitions(payload):
     return result
 
 
-def _product(row, identity, categories, parser_revision=2):
+def _product(row, identity, categories, parser_revision=CURRENT_PARSER_REVISION):
     required = {'id', 'square_id', 'site_product_id', 'owner_id', 'site_id', 'merchant_id', 'name',
                 'short_description', 'product_type', 'variation_type', 'price', 'inventory',
                 'categoryIds', 'category', 'categories', 'skus', 'options', 'modifiers',
@@ -577,10 +601,10 @@ def _product(row, identity, categories, parser_revision=2):
     return result
 
 
-def parse_products(payload, identity, categories,*,parser_revision=2):
+def parse_products(payload, identity, categories,*,parser_revision=CURRENT_PARSER_REVISION):
     """Parse one expanded page, including all returned SKU/modifier relations."""
     validate_identity(identity, identity['source_url'])
-    if type(parser_revision) is not int or parser_revision not in (1,2):raise SquareDataError('unsupported_parser_revision')
+    if type(parser_revision) is not int or parser_revision not in (1,2,3):raise SquareDataError('unsupported_parser_revision')
     if any(identity[k] != categories['context'][k] for k in IDENTITY_KEYS):
         raise SquareDataError('identity_mismatch')
     source = _envelope(payload)

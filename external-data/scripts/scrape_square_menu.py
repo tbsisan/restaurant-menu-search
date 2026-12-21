@@ -18,7 +18,7 @@ from menu_capture_storage import atomic_json,atomic_write,capture_lock,Checkpoin
 from scrape_network_policy import require_capture_proxy
 from square_contract import SquareContractError,canonical_url,native_id,require_supported,bulk_task
 from square_browser import SquareBrowser,SquareBrowserError,SquareRequestError
-from square_data import parse_categories,parse_products,parse_item_availability,assemble_catalog
+from square_data import CURRENT_PARSER_REVISION,parse_categories,parse_products,parse_item_availability,assemble_catalog
 from square_capture_storage import (artifact,now,load_work,validate_setup,validate_packet,
                                     descriptor,validate_capture,parse_catalog_unit,validate_bound_response)
 from square_catalog_details import needs_detail,detail_url
@@ -166,11 +166,11 @@ def scrape(args,client=None,*,browser_class=SquareBrowser):
                             details.append({'item_id':item,'product':product_ref,'skus':sku_refs})
                     def parse():
                         if task['kind']=='categories':return parse_categories(packet['body'],context,effective_ready_at=proof['effective_ready_at'])
-                        if task['kind']=='catalog_page':return parse_catalog_unit({'details':details,'parser_revision':2},packet,proof,run_id,discovery['categories'])
+                        if task['kind']=='catalog_page':return parse_catalog_unit({'details':details,'parser_revision':CURRENT_PARSER_REVISION},packet,proof,run_id,discovery['categories'])
                         return parse_item_availability(packet['body'],context,effective_ready_at=proof['effective_ready_at'],product_ids=task['product_ids'])
                     parsed=stage(label+'_'+task['kind']+'_parse',parse)
                     receipt,complete=descriptor(task,packet,packet_ref,parsed,run_id)
-                    ref=save(label+'-unit',{'task':task,'packet':packet_ref,'descriptor':receipt,'coverage_complete':complete,'details':details,'parser_revision':2})
+                    ref=save(label+'-unit',{'task':task,'packet':packet_ref,'descriptor':receipt,'coverage_complete':complete,'details':details,'parser_revision':CURRENT_PARSER_REVISION})
                     refs.append(ref);tasks.append(task)
                     if complete:successful.append(task['key'])
                     work['units'][label+':'+task['key']]={'run_id':run_id,'status':'success' if complete else 'partial','receipt':ref}

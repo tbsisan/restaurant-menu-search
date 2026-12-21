@@ -56,7 +56,6 @@ def add_options(p,*,mixed=False):
 
 
 def validate_settings(args):
-    if args.run and not args.status and not args.once:raise ValueError('Square development dispatch requires --once')
     for key,low,high in (('catalog_page',1,None),('page_size',1,200),('availability_batch_size',1,100),('max_request_attempts',1,None)):
         value=getattr(args,'square_'+key)
         if type(value) is not int or value<low or high is not None and value>high:raise ValueError('Invalid Square '+key)

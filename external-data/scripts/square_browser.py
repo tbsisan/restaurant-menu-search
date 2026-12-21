@@ -41,8 +41,12 @@ STATE = r'''(() => {
  const buttons=dialogs.flatMap(d=>[...d.querySelectorAll('button')].filter(visible).map(b=>({text:b.innerText.trim().replace(/\s+/g,' '),aria:b.getAttribute('aria-label'),disabled:b.disabled})));
  const radios=dialogs.flatMap(d=>[...d.querySelectorAll('input[type="radio"]')].map(e=>({name:e.name,value:e.value,checked:e.checked,label:e.closest('label')?.innerText.trim().replace(/\s+/g,' ')})));
  const api=performance.getEntriesByType('resource').map(e=>e.name).filter(u=>u.startsWith('https://cdn5.editmysite.com/app/store/api/v28/editor/')&&!/[?&](?:key|token|authorization)=/i.test(u));
+ const order_links=[...document.querySelectorAll('a[href]')].filter(e=>{
+  if(!visible(e))return false;
+  try{const u=new URL(e.href,location.href);return u.origin===location.origin&&/^\/s\/order\/?$/.test(u.pathname);}catch(_){return false;}
+ }).map(e=>({href:e.getAttribute('href'),text:(e.innerText||'').trim().replace(/\s+/g,' ')}));
  return {url:location.href,observed_at:new Date().toISOString(),bootstrap:boot,header:lines,
-  dialogs:dialogs.map(e=>e.innerText.slice(0,10000)),buttons,radios,api_urls:[...new Set([...api].reverse())].reverse().slice(-80),
+  dialogs:dialogs.map(e=>e.innerText.slice(0,10000)),buttons,radios,api_urls:[...new Set([...api].reverse())].reverse().slice(-80),order_links,
   location_dialog:dialogs.some(e=>e.querySelector('input[name="select-location"]')),
   fulfillment_dialog:dialogs.some(e=>{const labels=[...e.querySelectorAll('button')].filter(visible).map(b=>b.innerText.trim());
    return labels.includes('Pickup')&&labels.some(x=>x==='Delivery'||x==='Shipping')&&labels.some(x=>['View menu','Update changes','Confirm location'].includes(x));}),
@@ -309,8 +313,22 @@ class SquareBrowser:
         self.identity=identity_from_sources(state,locations['body'],self.source_url,
             expected_location_id=self.expected_location_id,expected_identity=self.expected_identity)
         location=parse_location_settings(locations['body'],self.identity,requested_url=self.source_url)
-        state=self.wait(lambda s:s['location_dialog'] or s.get('fulfillment_dialog') or (not s['dialogs'] and len(s['header'])==2),
-                        'pickup_controls_not_ready')
+        ready_controls=lambda s:s['location_dialog'] or s.get('fulfillment_dialog') or (not s['dialogs'] and len(s['header'])==2)
+        if not ready_controls(state) and urlsplit(state['url']).path in ('','/'):
+            probe=poll_until(self.state,ready=lambda s:ready_controls(s) or (not s['dialogs'] and not s['header'] and bool(s.get('order_links'))),timeout_s=6,poll_s=.4,max_attempts=16)
+            state=probe.value
+            if state.get('challenge'):raise SquareBrowserError('browser_access_blocked')
+            if not ready_controls(state) and not state['dialogs'] and not state['header'] and state.get('order_links'):
+                brief=poll_until(self.state,ready=lambda s:ready_controls(s) or bool(s['dialogs']) or bool(s['header']),timeout_s=3,poll_s=.4,max_attempts=8)
+                state=brief.value
+                if state.get('challenge'):raise SquareBrowserError('browser_access_blocked')
+                if not ready_controls(state) and not state['dialogs'] and not state['header'] and state.get('order_links'):
+                    link=next((x for x in state['order_links'] if 'order' in x.get('text','').casefold()),state['order_links'][0])
+                    self.click('a[href='+json.dumps(link['href'])+']:visible >> nth=0')
+                    self.wait(lambda s:s['bootstrap'] is not None and (urlsplit(s['url']).path.rstrip('/')=='/s/order' or ready_controls(s)),
+                              'pickup_controls_not_ready')
+                    self.blockers()
+        state=self.wait(ready_controls,'pickup_controls_not_ready')
         if state['location_dialog'] or state.get('fulfillment_dialog'):
             if any(b['text']=='Pickup' for b in state['buttons']):
                 self.click('[role="dialog"] button:visible:has-text("Pickup")')
@@ -329,7 +347,7 @@ class SquareBrowser:
             self.wait(lambda s:not s['dialogs'] and len(s['header'])==2,'pickup_header_not_ready')
         except SquareBrowserError as error:
             state=self.state()
-            unscheduled=(location['scheduling']['schedule_pickup_enabled'] is False and location['scheduling']['order_prep_time']==0)
+            unscheduled=location['scheduling']['schedule_pickup_enabled'] is False
             unqualified=any('/'+self.identity['location_id']+'/categories' in u and 'ready_at=' not in u for u in state['api_urls'])
             if (error.code=='pickup_header_not_ready' and not state['dialogs'] and len(state['header'])==1
                     and state['header'][0].casefold().startswith('pickup from ') and unscheduled and unqualified):

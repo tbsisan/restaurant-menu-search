@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from menu_capture_storage import read_artifact
 from menu_detail_queue import plan_batch
 from square_contract import SquareContractError,bulk_task,completion_summary
-from square_data import decode_source,parse_categories,parse_item_availability,assemble_catalog
+from square_data import CURRENT_PARSER_REVISION,decode_source,parse_categories,parse_item_availability,assemble_catalog
 from square_capture_storage import read,validate_runtime,validate_packet,descriptor,parse_catalog_unit
 import square_observation_history as observations
 
@@ -105,9 +105,9 @@ def current_projection(inv):
     for value in inv['units'].values():
         if value['task']['kind']!='catalog_page':continue
         unit=read(value['receipt'],inv['run_id'])
-        if unit.get('parser_revision',1)>=2:continue
+        if unit.get('parser_revision',1)>=CURRENT_PARSER_REVISION:continue
         try:
-            current=parse_catalog_unit({**unit,'parser_revision':2},value['packet'],inv['proof'],inv['run_id'],inv['categories'])
+            current=parse_catalog_unit({**unit,'parser_revision':CURRENT_PARSER_REVISION},value['packet'],inv['proof'],inv['run_id'],inv['categories'])
         except ERRORS:return False
         if observations.digest(current)!=observations.digest(value['parsed']):return False
     return True
