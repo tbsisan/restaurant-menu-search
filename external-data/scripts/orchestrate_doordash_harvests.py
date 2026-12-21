@@ -300,6 +300,8 @@ def worker(args: argparse.Namespace) -> int:
             "--url", url,
             "--pacing", args.pacing,
             "--order-mode", mode,
+            "--restaurant-slug", slugify(f"{restaurant.name}-{restaurant.city}"),
+            "--menu-scraping-root", str(ROOT / "external-data/menu-scraping"),
         ]
         if getattr(args, "target_fraction", None) is not None:
             harvest_cmd += ["--incremental-target-fraction", str(args.target_fraction)]

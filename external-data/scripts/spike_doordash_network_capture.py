@@ -72,7 +72,13 @@ from menu_capture_storage import (
     validate_object, CheckpointError, CaptureLockedError,
 )
 from menu_options_storage import compact_doordash_harvest, expand_doordash_harvest
-from menu_daypart_merge import infer_live_window_slice, publish_merged_slice
+from menu_daypart_merge import (
+    infer_live_window_slice, ledger_path, publish_merged_slice, read_ledger,
+)
+from menu_daypart_policy import (
+    DEFAULT_POLICY, assess_doordash_dayparting, collect_paired_daypart_assessments,
+    format_utc, plan_doordash_daypart_probes,
+)
 from menu_observation_history import (
     new_history, make_observation, record_observation, read_history,
 )
@@ -967,6 +973,12 @@ def read_store_feed(client, tab_id, url, initial_page):
         evidence.update(menu_id=feed["menu_id"], groups=len(feed["groups"]),
                         placements=sum(len(g["items"]) for g in feed["groups"]),
                         unique_items=len(items))
+        if isinstance(feed.get("menu_list"), list):
+            evidence["menu_list"] = feed["menu_list"]
+        if feed.get("display_open_hours") is not None:
+            evidence["display_open_hours"] = feed["display_open_hours"]
+        if feed.get("menu_name"):
+            evidence["menu_name"] = feed["menu_name"]
         return items, evidence
     except StopDiscovery:
         raise
@@ -2498,6 +2510,9 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
         explicit_sid = getattr(args, "daypart_slice_id", None)
         explicit_kind = getattr(args, "daypart_slice_kind", None)
         explicit_label = getattr(args, "daypart_slice_label", None)
+        structured_info = discovery.get("structured") if isinstance(discovery.get("structured"), dict) else {}
+        menu_list_info = structured_info.get("menu_list") if isinstance(structured_info.get("menu_list"), list) else []
+        active_mid = str(structured_info.get("menu_id") or "")
         if explicit_sid:
             slice_id = explicit_sid
             slice_kind = explicit_kind or ("window" if sched_min else "live")
@@ -2506,6 +2521,10 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
             slice_id = f"window:{sched_min}"
             slice_kind = "window"
             slice_label = explicit_label or f"Scheduled ({sched_min})"
+        elif len(menu_list_info) > 1 and active_mid:
+            slice_id = f"menu:{active_mid}"
+            slice_kind = "menu"
+            slice_label = explicit_label or structured_info.get("menu_name") or f"Menu {active_mid}"
         else:
             slice_id, slice_kind, slice_label = infer_live_window_slice(
                 observed_at, timezone_name=args.timezone
@@ -2547,10 +2566,322 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
             menu_ids=[menu_id_from_url] if menu_id_from_url else [],
             writer=write_json_checkpoint,
         )
+        if getattr(args, "sweep_dayparts", False):
+            sweep_doordash_dayparts(
+                client=client,
+                tab_id=tab_id,
+                output_path=args.output,
+                store_url=store_url,
+                live_url=live_url,
+                store_id=store_id,
+                fulfillment_type=fulfillment_type,
+                discovery=discovery,
+                results_by_id=results_by_id,
+                query=query,
+                pacer=pacer,
+                timezone_name=args.timezone,
+                restaurant_slug=getattr(args, "restaurant_slug", None),
+                menu_scraping_root=getattr(args, "menu_scraping_root", None),
+            )
     print(
         f"\nWrote {args.output} ({len(results)} items, {failures} failures; "
         f"{harvest['state']}: {', '.join(harvest['reasons']) or 'all checks passed'})"
     )
+
+
+def _doordash_menu_url(store_url: str, menu_id: str, fulfillment_type: str) -> str:
+    """Build a DoorDash same-store menu URL ``/store/<slug-id>/<menu_id>/?pickup=true``."""
+    parsed = urlsplit(store_url)
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) >= 2 and parts[0] == "store":
+        path = f"/store/{parts[1]}/{menu_id}/"
+    else:
+        path = parsed.path.rstrip("/") + f"/{menu_id}/"
+    query = "pickup=true" if fulfillment_type.lower() == "pickup" else ""
+    return urlunsplit((parsed.scheme or "https", parsed.netloc or "www.doordash.com", path, query, ""))
+
+
+def _navigate_and_read_doordash_feed(
+    client: CamoufoxRestClient, tab_id: str, target_url: str, store_id: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Navigate inside the verified proxied tab and read DoorDash's SSR Flight feed."""
+    if client.route_verified is not True:
+        raise RuntimeError("DoorDash daypart navigation requires a verified proxy route")
+    client._post(f"/tabs/{tab_id}/navigate", {"url": target_url})
+    initial_page, initial_wait = wait_for_initial_menu_render(client, tab_id)
+    if initial_wait.get("outcome") == "challenge_timeout":
+        return [], {"error": "challenge_timeout"}
+    live = initial_page.get("url") or ""
+    if store_id_from_url(live) != str(store_id):
+        return [], {"error": "store_id_mismatch", "url": live}
+    items, evidence = read_store_feed(client, tab_id, live, initial_page)
+    return items, evidence
+
+
+def _infer_slug_from_doordash_output(output_path: Path, explicit_slug: str | None) -> str | None:
+    if explicit_slug and explicit_slug.strip():
+        return explicit_slug.strip()
+    stem = output_path.stem
+    for suffix in (
+        "-pickup-poisson-incremental-harvest",
+        "-delivery-poisson-incremental-harvest",
+        "-poisson-incremental-harvest",
+        "-pickup-harvest",
+        "-delivery-harvest",
+        "-harvest",
+    ):
+        if stem.endswith(suffix):
+            return stem[: -len(suffix)]
+    return stem or None
+
+
+def sweep_doordash_dayparts(
+    *,
+    client: CamoufoxRestClient,
+    tab_id: str,
+    output_path: Path,
+    store_url: str,
+    live_url: str,
+    store_id: str,
+    fulfillment_type: str,
+    discovery: dict[str, Any],
+    results_by_id: dict[str, dict[str, Any]],
+    query: str,
+    pacer: Pacer,
+    timezone_name: str = "America/Detroit",
+    restaurant_slug: str | None = None,
+    menu_scraping_root: Path | None = None,
+    policy=DEFAULT_POLICY,
+) -> dict[str, Any]:
+    """Traverse extra DoorDash menuList menus and run canonical scheduled-window probes.
+
+    Policy:
+    - Always traverses every extra ``menu_id`` in ``menuBook.menuList`` (e.g. Dinner Schedule).
+    - Runs canonical scheduled-window Flight probes by default, skipping ONLY when
+      a fresh Tier-A paired provider (Uber Eats, Grubhub full-catalog, Square, Slice)
+      proves ``no_dayparting`` with zero positive signals, or when DoorDash's own cached
+      probe is within its recheck TTL.
+    - Fetches ``itemPage`` options ONLY for newly discovered or price-differing items,
+      reusing existing receipts for all shared items, and merges each slice cleanly via
+      ``publish_merged_slice``.
+    """
+    scope = {"provider": "doordash", "restaurant_id": str(store_id), "order_mode": fulfillment_type.lower()}
+    structured = discovery.get("structured") if isinstance(discovery.get("structured"), dict) else {}
+    menu_list = structured.get("menu_list") if isinstance(structured.get("menu_list"), list) else []
+    display_open_hours = structured.get("display_open_hours")
+    active_menu_id = str(structured.get("menu_id") or "")
+
+    hist = read_discovery_history(discovery_history_path(output_path))
+    obs_sections = list((discovery.get("observed_sections") or {}).keys())
+    dd_assessment = assess_doordash_dayparting(
+        menu_list=menu_list,
+        section_names=obs_sections,
+        history=hist,
+        observed_at=utc_timestamp(),
+    )
+
+    root = Path(menu_scraping_root) if menu_scraping_root else Path(__file__).resolve().parents[1] / "menu-scraping"
+    slug = _infer_slug_from_doordash_output(output_path, restaurant_slug)
+    paired = collect_paired_daypart_assessments(slug, menu_scraping_root=root, order_mode=fulfillment_type.lower()) if slug else []
+
+    lpath = ledger_path(output_path)
+    existing_ledger = read_ledger(lpath, scope=scope)
+    cached_probe = (existing_ledger or {}).get("probe_state") or None
+    existing_slices = (existing_ledger or {}).get("slices") or {}
+
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    plan = plan_doordash_daypart_probes(
+        base_url=canonical_store_url(store_url),
+        reference_now=now_utc,
+        doordash_assessment=dd_assessment,
+        paired_assessments=paired,
+        menu_list=menu_list,
+        display_open_hours=display_open_hours,
+        cached_probe_state=cached_probe,
+        timezone_name=timezone_name,
+        policy=policy,
+    )
+    print(f"DoorDash daypart plan: action={plan['action']} ({plan['reason']})")
+
+    # Index already-captured (item_id, name, card_price) so we never re-fetch unchanged items!
+    seen_signatures: set[tuple[str, str, str | None]] = set()
+    for iid, entry in results_by_id.items():
+        if isinstance(entry.get("item_page"), dict):
+            seen_signatures.add((str(iid), str(entry.get("name") or ""), entry.get("card_price")))
+
+    def _capture_slice_delta(slice_items: list[dict[str, Any]], *, slice_id: str, kind: str,
+                             label: str, scheduled_for: dict[str, Any] | None, menu_ids: list[str]) -> tuple[bool, int]:
+        slice_results: list[dict[str, Any]] = []
+        new_fetched = 0
+        all_ok = True
+        for pos, item in enumerate(slice_items, 1):
+            iid = str(item["item_id"])
+            sig = (iid, str(item.get("name") or ""), item.get("card_price"))
+            prior = results_by_id.get(iid)
+            if sig in seen_signatures and prior and isinstance(prior.get("item_page"), dict):
+                reused = merge_checkpoint_item(prior, {**item, "menu_position": pos})
+                slice_results.append(reused)
+                continue
+            pacer.wait()
+            cap_res = run_capture(
+                lambda target_id=iid: fetch_item_page(
+                    client, tab_id, str(store_id), target_id, query, fulfillment_type=fulfillment_type,
+                ),
+                lambda c: {**c["diagnostic"], "recovery_required": False},
+                lambda c, a: None,
+                max_attempts=MAX_ITEM_PAGE_CAPTURE_ATTEMPTS,
+                pacing=pacer,
+            )
+            cap = cap_res.value
+            if cap.get("ok") and isinstance(cap.get("item_page"), dict):
+                entry = {
+                    **item,
+                    "menu_position": pos,
+                    "item_page": cap["item_page"],
+                    "item_page_capture": cap_res.attempts[-1],
+                    "item_page_capture_attempts": cap_res.attempts,
+                }
+                slice_results.append(entry)
+                seen_signatures.add(sig)
+                if iid not in results_by_id:
+                    upsert_capture_result(results_by_id, entry)
+                new_fetched += 1
+            else:
+                all_ok = False
+        if all_ok and slice_results:
+            slice_harvest = {
+                "schema_version": 2,
+                "state": "complete",
+                "reasons": [],
+                "selection": {"source": "live_discovery", "fulfillment_type": fulfillment_type},
+                "counts": {
+                    "selected_items": len(slice_results),
+                    "successful_item_pages": len(slice_results),
+                    "failed_item_pages": 0,
+                    "pending_item_pages": 0,
+                },
+            }
+            slice_doc = {
+                "source_url": store_url,
+                "store_id": str(store_id),
+                "complete": True,
+                "harvest": slice_harvest,
+                "items": slice_results,
+            }
+            publish_merged_slice(
+                output_path,
+                scope=scope,
+                slice_id=slice_id,
+                kind=kind,
+                label=label,
+                document=slice_doc,
+                observed_at=utc_timestamp(),
+                complete=True,
+                slices_dir=output_path.parent / f"{output_path.stem}-daypart-slices",
+                scheduled_for=scheduled_for,
+                menu_ids=menu_ids,
+                authoritative_menu_ids=[m["menu_id"] for m in plan["menu_targets"]] if plan["menu_targets"] else None,
+                policy=policy,
+                writer=write_json_checkpoint,
+            )
+        return all_ok, new_fetched
+
+    menus_captured: list[str] = []
+    windows_probed: list[str] = list((cached_probe or {}).get("probed_window_ids") or []) if plan["action"] == "probe_deferred_horizon_windows" else []
+    windows_with_delta: list[str] = list((cached_probe or {}).get("windows_with_delta") or []) if plan["action"] == "probe_deferred_horizon_windows" else []
+    errors: list[dict[str, Any]] = []
+
+    # Phase A: Traverse every extra menu_id advertised in menuBook.menuList
+    for target in plan["menu_targets"]:
+        mid = target["menu_id"]
+        if mid == active_menu_id:
+            continue
+        sid = target["slice_id"]
+        prev = existing_slices.get(sid)
+        if prev and prev.get("complete") and prev.get("status") == "active" and not prev.get("needs_recheck"):
+            continue
+        menu_url = _doordash_menu_url(store_url, mid, fulfillment_type)
+        try:
+            m_items, m_ev = _navigate_and_read_doordash_feed(client, tab_id, menu_url, store_id)
+            if not m_items:
+                errors.append({"slice_id": sid, "reason": m_ev.get("error") or "empty_menu"})
+                continue
+            ok, n_new = _capture_slice_delta(
+                m_items, slice_id=sid, kind="menu", label=target["name"],
+                scheduled_for=None, menu_ids=[mid],
+            )
+            if ok:
+                menus_captured.append(sid)
+                print(f"  DoorDash extra menu {sid} ({target['name']}): {len(m_items)} items ({n_new} new itemPages)")
+            else:
+                errors.append({"slice_id": sid, "reason": "incomplete_item_pages"})
+        except (requests.RequestException, RuntimeError, ValueError) as exc:
+            errors.append({"slice_id": sid, "reason": f"{type(exc).__name__}: {exc}"})
+
+    # Phase B: Canonical scheduled-window probes (when not exempted or cached)
+    if plan["action"] in ("probe_canonical_windows", "probe_deferred_horizon_windows"):
+        for win in plan["canonical_windows"]["runnable"]:
+            wid = win["window_id"]
+            sid = win["slice_id"]
+            try:
+                w_items, w_ev = _navigate_and_read_doordash_feed(client, tab_id, win["url"], store_id)
+                if not w_items:
+                    errors.append({"window_id": wid, "reason": w_ev.get("error") or "empty_window"})
+                    continue
+                if wid not in windows_probed:
+                    windows_probed.append(wid)
+                delta = [
+                    it for it in w_items
+                    if (str(it["item_id"]), str(it.get("name") or ""), it.get("card_price")) not in seen_signatures
+                ]
+                if delta:
+                    ok, n_new = _capture_slice_delta(
+                        w_items, slice_id=sid, kind="window", label=win["label"],
+                        scheduled_for={
+                            "scheduled_min_time_utc": win["scheduled_min_time_utc"],
+                            "scheduled_max_time_utc": win["scheduled_max_time_utc"],
+                            "local_date": win["local_date"],
+                            "local_start": win["local_start"],
+                            "timezone": timezone_name,
+                        },
+                        menu_ids=[str(w_ev.get("menu_id"))] if w_ev.get("menu_id") else [],
+                    )
+                    if ok and wid not in windows_with_delta:
+                        windows_with_delta.append(wid)
+                    print(f"  DoorDash canonical window {wid}: +{len(delta)} delta items ({n_new} fetched, ok={ok})")
+                else:
+                    print(f"  DoorDash canonical window {wid}: 0 delta items ({len(w_items)} matched existing)")
+            except (requests.RequestException, RuntimeError, ValueError) as exc:
+                errors.append({"window_id": wid, "reason": f"{type(exc).__name__}: {exc}"})
+
+    # Persist probe_state into <output>.dayparts.json for recheck TTL tracking
+    has_dayparting = bool(
+        len(plan["menu_targets"]) > 1
+        or windows_with_delta
+        or dd_assessment.verdict == "confirmed_dayparting"
+        or any(a.verdict == "confirmed_dayparting" for a in paired)
+    )
+    recheck_days = policy.dayparting_recheck_days if has_dayparting else policy.no_dayparting_recheck_days
+    probe_state = {
+        "last_probed_at": format_utc(now_utc) if plan["action"] != "fresh_probe_cached" else (cached_probe or {}).get("last_probed_at", format_utc(now_utc)),
+        "last_evaluated_at": format_utc(now_utc),
+        "action": plan["action"],
+        "reason": plan["reason"],
+        "has_dayparting": has_dayparting,
+        "menus_captured": menus_captured,
+        "probed_window_ids": sorted(set(windows_probed)),
+        "windows_with_delta": sorted(set(windows_with_delta)),
+        "deferred_horizon": plan["canonical_windows"]["deferred_horizon"],
+        "next_recheck_at": format_utc(now_utc + dt.timedelta(days=recheck_days)),
+        "paired_summary": [{"provider": a.provider, "tier": a.tier, "verdict": a.verdict, "observed_at": a.observed_at} for a in paired],
+        "errors": errors,
+    }
+    with capture_lock(Path(str(lpath) + ".lock")):
+        ledger = read_ledger(lpath, scope=scope)
+        if ledger is not None:
+            ledger["probe_state"] = probe_state
+            write_json_checkpoint(lpath, ledger)
+    return probe_state
 
 
 def cmd_close(client: CamoufoxRestClient, args: argparse.Namespace) -> None:
@@ -2627,6 +2958,12 @@ def main() -> None:
                            help="Optional explicit daypart slice kind for the shared daypart ledger")
     p_harvest.add_argument("--daypart-slice-label", default=None,
                            help="Optional human label for this daypart slice")
+    p_harvest.add_argument("--sweep-dayparts", action=argparse.BooleanOptionalAction, default=True,
+                           help="Traverse menuBook.menuList and run canonical scheduled-window probes unless exempted by a fresh Tier-A paired provider (default: on)")
+    p_harvest.add_argument("--restaurant-slug", default=None,
+                           help="Optional restaurant slug for looking up paired-provider daypart assessments")
+    p_harvest.add_argument("--menu-scraping-root", type=Path, default=None,
+                           help="Root directory of saved menu-scraping artifacts for paired daypart checks")
     p_harvest.set_defaults(func=cmd_harvest)
 
     sub.add_parser("close").set_defaults(func=cmd_close)

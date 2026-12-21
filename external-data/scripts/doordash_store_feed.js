@@ -50,7 +50,14 @@
       });
       return {section, category_id:String(category.id), shelf, items};
     });
-    return {store_id:String(storeHeader.id), menu_id:String(menuBook.id), mode:fulfillmentType, groups};
+    const menu_list = (menuBook.menuList || []).filter(m => m && m.id != null).map(m => ({
+      id: String(m.id),
+      name: text(m.name),
+      display_open_hours: decode(m.displayOpenHours) || null,
+    }));
+    const display_open_hours = decode(menuBook.displayOpenHours) || null;
+    return {store_id:String(storeHeader.id), menu_id:String(menuBook.id), menu_name:text(menuBook.name),
+            display_open_hours, menu_list, mode:fulfillmentType, groups};
   }
 
   function mosaic(query) {
@@ -119,7 +126,17 @@
       check(item && item.name === clean(title.textContent) && item.card_price === price, 'rendered_card_mismatch');
     }
     const mode = {FULFILLMENT_METHOD_PICKUP:'Pickup', FULFILLMENT_METHOD_DELIVERY:'Delivery'}[method];
-    return {store_id:store, menu_id:menu, mode, groups, rendered_cards:rendered.length};
+    const rawMenuList = Array.isArray(meta.menus) ? meta.menus : (Array.isArray(meta.menu_list) ? meta.menu_list : []);
+    const menu_list = rawMenuList.filter(m => m && m.id != null).map(m => ({
+      id: String(m.id),
+      name: text(m.name || m.title || ''),
+      display_open_hours: decode(m.displayOpenHours || m.display_open_hours) || null,
+    }));
+    if (!menu_list.length && menu) {
+      menu_list.push({id: menu, name: text(meta.selected_menu_name || ''), display_open_hours: null});
+    }
+    const display_open_hours = decode(meta.display_open_hours || meta.displayOpenHours) || null;
+    return {store_id:store, menu_id:menu, display_open_hours, menu_list, mode, groups, rendered_cards:rendered.length};
   }
 
   try {

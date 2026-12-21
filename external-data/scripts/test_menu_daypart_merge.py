@@ -679,3 +679,313 @@ def test_ubereats_harvest_metrics_accepts_verified_merged_menu_and_rejects_tampe
     metrics_bad = ue_state.harvest_metrics(state_path, mode="pickup")
     assert metrics_bad["artifact_complete"] is False
 
+
+# ---------------------------------------------------------------------------
+# 5. End-to-end active daypart capture wiring (Grubhub, Uber Eats, DoorDash)
+# ---------------------------------------------------------------------------
+
+def test_grubhub_full_catalog_supplement_captures_hidden_dayparts_and_publishes_full_catalog(tmp_path: Path, monkeypatch):
+    import argparse
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "gh_v2_daypart",
+        ROOT / ".agents/skills/grubhub-menu-scraper-v2/scripts/scrape_grubhub_menu.py",
+    )
+    gh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gh)
+
+    rest_id = "10216288"
+    url = f"https://www.grubhub.com/restaurant/lucky-wok/{rest_id}"
+    full_catalog_payload = {
+        "restaurant": {
+            "menu_category_list": [
+                {
+                    "id": "cat-din", "name": "Family Dinner", "available": True,
+                    "menu_item_list": [{"id": "101", "name": "Dinner Combo", "description": "Dinner", "price": {"amount": 1595, "styled_text": {"text": "$15.95"}}, "available": True}],
+                },
+                {
+                    "id": "cat-lun", "name": "Lunch Specials", "available": False,
+                    "menu_item_list": [{"id": "202", "name": "Lunch General Tso", "description": "Lunch", "price": {"amount": 1095, "styled_text": {"text": "$10.95"}}, "available": False}],
+                },
+            ]
+        }
+    }
+
+    class FakeClient:
+        proxy = {"host": "proxy.test", "port": 8000, "username": "u", "password": "p"}
+        route_verified = True
+        def __init__(self, *a, **kw):
+            self.step = 0
+            self.fc_called = False
+        def health(self): return True
+        def open_tab(self, *a, **kw): return "tab-1"
+        def wait(self, *a, **kw): pass
+        def dismiss_modal(self, *a, **kw): pass
+        def screenshot(self, *a, **kw): return b""
+        def scroll(self, *a, **kw): self.step += 1
+        def close_tab(self, *a, **kw): pass
+        def close_session(self, *a, **kw): pass
+        def evaluate(self, tab, js):
+            if js == gh.CATEGORY_TABS_JS:
+                return ["Family Dinner"]
+            if js == gh.SCROLL_STATE_JS:
+                return {"y": 1000, "height": 1000, "total": 2000, "max_y": 1000}
+            if js == gh.EXTRACT_JS:
+                return [{"id": "101", "name": "Dinner Combo", "category_id": "cat-din", "category_name": "Family Dinner", "price": "$15.95"}]
+            if "hideUnavailableMenuItems" in js and "/restaurants/" in js:
+                self.fc_called = True
+                return {"available": True, "status": 200, "url": f"https://api-gtm.grubhub.com/restaurants/{rest_id}?hideUnavailableMenuItems=false", "body": json.dumps(full_catalog_payload)}
+            raise AssertionError(f"Unexpected JS: {js[:120]}")
+
+    captured_ids = []
+    def fake_capture_options(client, tab, item, raw_dir=None, expected_mode=None):
+        captured_ids.append((item["id"], bool(item.get("daypart_unavailable_now"))))
+        return {
+            "status": "captured", "method": "menu_item_api", "scope": "all_returned_configurations",
+            "option_tree_complete": True,
+            "option_groups": [{"group": "Rice", "options": [{"name": "Fried Rice"}]}],
+            "request_context": {"locationMode": "PICKUP", "hideUnavailableMenuItems": "false" if item.get("daypart_unavailable_now") else "true"},
+        }
+
+    monkeypatch.setattr(gh, "CamoufoxRestClient", FakeClient)
+    monkeypatch.setattr(gh, "capture_options", fake_capture_options)
+    monkeypatch.setattr(gh, "select_order_mode", lambda *a, **kw: {"mode": "pickup"})
+    monkeypatch.setattr(gh, "ROOT", tmp_path)
+    monkeypatch.setattr(gh.time, "sleep", lambda _: None)
+
+    args = argparse.Namespace(
+        url=url, sources_file=None, restaurant_slug="lucky_wok", restaurant_name="Lucky Wok",
+        latitude=42.2, longitude=-83.3, timezone="America/Detroit", address="",
+        server="http://service", user="u", max_stalls=1, max_scrolls=5,
+        no_options=False, max_option_items=0, no_resume=False, order_mode="pickup",
+        include_unavailable_dayparts=True, pacing="fast",
+    )
+    gh.scrape(args)
+
+    # Both visible dinner item (101) AND hidden lunch item (202, flagged daypart_unavailable_now=True) were captured!
+    assert ("101", False) in captured_ids
+    assert ("202", True) in captured_ids
+    out = tmp_path / "external-data/menu-scraping/lucky_wok/pickup/menus/grubhub-menu-lucky_wok.json"
+    doc = json.loads(out.read_text())
+    assert doc["daypart_coverage"]["slices"][0]["kind"] == "full_catalog"
+    fc_file = tmp_path / "external-data/menu-scraping/lucky_wok/pickup/menus/raw/grubhub-full-catalog.json"
+    assert fc_file.exists()
+    fc_meta = json.loads(fc_file.read_text())
+    assert len(fc_meta["categories"]) == 2
+    loaded = load_menu(out, "lucky-wok", "grubhub", "pickup")
+    assert {it.id for it in loaded} == {"101", "202"}
+
+
+def test_ubereats_scheduled_daypart_sweep_unlocks_and_merges_hidden_menus(tmp_path: Path, monkeypatch):
+    import scrape_ubereats_menu as ue_scraper
+    import ubereats_capture as ue_cap
+    from menu_capture_control import Pacing
+
+    store_uuid = "1e7a6209-a410-5fc1-8cbc-63e633e272f6"
+    url = f"https://www.ubereats.com/store/la-jali/{store_uuid}"
+    req_body = {"storeUuid": store_uuid, "diningMode": "PICKUP", "time": {"asap": True}, "cbType": "EATER_ENDORSED"}
+    context = {"order_mode": "pickup", "store_uuid": store_uuid, "request_body": req_body, "query_key": ["getStoreV1", req_body, {"diningMode": "PICKUP"}]}
+
+    primary_store = {
+        "uuid": store_uuid, "title": "La Jali", "currencyCode": "USD",
+        "shouldRenderAllItems": True, "catalogSectionPagingInfo": {},
+        "sections": [{"uuid": "m-all", "title": "Menu", "subtitle": "10:00 AM - 8:45 PM", "subsectionUuids": ["s-tacos"]}],
+        "hours": [
+            {"dayRange": "Monday", "sectionHours": [{"startTime": 600, "endTime": 1245, "sectionTitle": "Menu"}]},
+            {"dayRange": "Tuesday", "sectionHours": [
+                {"startTime": 600, "endTime": 1245, "sectionTitle": "Menu"},
+                {"startTime": 660, "endTime": 1080, "sectionTitle": "Taco Tuesday Specials"},
+            ]},
+        ],
+        "catalogSectionsMap": {
+            "m-all": [{"catalogSectionUUID": "s-tacos", "payload": {"type": "standardItemsPayload", "standardItemsPayload": {
+                "title": {"text": "Tacos"}, "sectionUUID": "m-all", "paginationEnabled": False,
+                "catalogItems": [{"uuid": "it-1", "title": "Corn Taco", "price": 300, "sectionUuid": "m-all", "subsectionUuid": "s-tacos", "hasCustomizations": False, "isAvailable": True, "isSoldOut": False}],
+            }}}]
+        },
+    }
+    tue_store = {
+        **primary_store,
+        "sections": [
+            *primary_store["sections"],
+            {"uuid": "m-tue", "title": "Taco Tuesday Specials", "subtitle": "11:00 AM - 6:00 PM", "subsectionUuids": ["s-tue"]},
+        ],
+        "catalogSectionsMap": {
+            **primary_store["catalogSectionsMap"],
+            "m-tue": [{"catalogSectionUUID": "s-tue", "payload": {"type": "standardItemsPayload", "standardItemsPayload": {
+                "title": {"text": "Taco Tuesday"}, "sectionUUID": "m-tue", "paginationEnabled": False,
+                "catalogItems": [{"uuid": "it-tt", "title": "$2 Street Taco", "price": 200, "sectionUuid": "m-tue", "subsectionUuid": "s-tue", "hasCustomizations": False, "isAvailable": True, "isSoldOut": False}],
+            }}}],
+        },
+    }
+
+    posted_bodies = []
+    def fake_post_read(client, tab, endpoint, body):
+        posted_bodies.append((endpoint, body))
+        if endpoint == "getStoreV1":
+            assert body["time"].get("scheduled") is True and "asap" not in body["time"]
+            return {"endpoint": "getStoreV1", "request_body": body, "response": {"http_status": 200, "body": {"status": "success", "data": tue_store}}}
+        if endpoint == "getMenuItemV1":
+            return {"endpoint": "getMenuItemV1", "request_body": body, "response": {"http_status": 200, "body": {"status": "success", "data": {
+                "uuid": body["menuItemUuid"], "title": "$2 Street Taco", "price": 200,
+                "sectionUuid": body["sectionUuid"], "subsectionUuid": body["subsectionUuid"],
+                "hasCustomizations": False, "customizationsList": [],
+            }}}}
+        raise AssertionError(endpoint)
+
+    monkeypatch.setattr(ue_cap, "post_read", fake_post_read)
+
+    menu_path = tmp_path / "ubereats-menu.json"
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    primary_sections, _ = ue_cap.inventory(primary_store, "pickup")
+    primary_sections[0]["items"][0].update(option_tree_complete=True, options_capture_status="captured", options=[])
+    primary_doc = {
+        "source": "ubereats", "order_mode": "pickup", "order_mode_verified": True,
+        "restaurant": {"name": "La Jali", "platform_restaurant_id": store_uuid, "url": url},
+        "request_context": context, "menu": {"sections": primary_sections},
+        "extraction_notes": {"complete": True},
+    }
+    publish_merged_slice(
+        menu_path, scope={"provider": "ubereats", "restaurant_id": store_uuid, "order_mode": "pickup"},
+        slice_id="live:afternoon", kind="live", label="Live Afternoon", document=primary_doc,
+        observed_at="2026-12-21T21:00:00Z", complete=True, slices_dir=tmp_path / "daypart-slices",
+    )
+
+    state = {"entries": {}}
+    notes = {"capture_id": "cap-1", "captured_at": "2026-12-21T21:00:00Z"}
+    summary = ue_scraper.sweep_scheduled_dayparts(
+        object(), "tab-1", primary_store, context, "pickup", menu_path, state, raw_dir,
+        Pacing({"item": 0, "retry": 0}), "America/Detroit", notes, url,
+    )
+
+    assert summary["missing_menus_planned"] == 1
+    assert len(summary["captured_slices"]) == 1
+    assert summary["captured_slices"][0]["new_items_captured"] == 1
+    # Never re-fetched the already-captured all-day Corn Taco (it-1); only fetched Taco Tuesday item (it-tt)!
+    item_calls = [b["menuItemUuid"] for ep, b in posted_bodies if ep == "getMenuItemV1"]
+    assert item_calls == ["it-tt"]
+    loaded = load_menu(menu_path, "la-jali", "ubereats", "pickup")
+    assert {it.id for it in loaded} == {"it-1", "it-tt"}
+
+
+def test_doordash_sweep_respects_tier_a_short_circuit_and_runs_multimenu_and_canonical_probes(tmp_path: Path, monkeypatch):
+    import spike_doordash_network_capture as dd
+    from menu_capture_control import Pacing
+
+    # 1. Setup a fake menu-scraping root with a fresh Tier-A Uber Eats "no_dayparting" assessment -> DD MUST SKIP!
+    scraping_root = tmp_path / "menu-scraping"
+    ue_dir = scraping_root / "plain_burger_taylor/menus/pickup"
+    ue_dir.mkdir(parents=True)
+    (ue_dir / "ubereats-daypart-assessment.json").write_text(json.dumps({
+        "provider": "ubereats", "verdict": "no_dayparting", "tier": "A",
+        "observed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "reasons": ["ubereats_single_menu_in_weekly_hours"],
+    }))
+
+    out_skip = tmp_path / "plain-burger-taylor-pickup-poisson-incremental-harvest.json"
+    base_item = _dd_item("1", "Burger", 1000, "Burgers")
+    publish_merged_slice(
+        out_skip, scope={"provider": "doordash", "restaurant_id": "555", "order_mode": "pickup"},
+        slice_id="live:lunch", kind="live", label="Live Lunch",
+        document=_dd_doc("555", [base_item]), observed_at="2026-12-21T17:00:00Z", complete=True,
+        slices_dir=tmp_path / "skip-slices",
+    )
+
+    nav_urls = []
+    def fail_if_navigated(*a, **kw):
+        nav_urls.append(a)
+        raise AssertionError("Should not navigate when exempted by fresh Tier-A no_dayparting")
+    monkeypatch.setattr(dd, "_navigate_and_read_doordash_feed", fail_if_navigated)
+
+    probe_skip = dd.sweep_doordash_dayparts(
+        client=type("C", (), {"route_verified": True})(), tab_id="t1",
+        output_path=out_skip, store_url="https://www.doordash.com/store/plain-burger-555/99/?pickup=true",
+        live_url="https://www.doordash.com/store/plain-burger-555/99/?pickup=true",
+        store_id="555", fulfillment_type="Pickup",
+        discovery={"observed_sections": {"Burgers": 1}, "structured": {"menu_id": "99", "menu_list": [{"id": "99", "name": "Full Menu"}], "display_open_hours": "11:00 AM - 9:00 PM"}},
+        results_by_id={"1": base_item}, query="q", pacer=Pacing({}),
+        restaurant_slug="plain-burger-taylor", menu_scraping_root=scraping_root,
+    )
+    assert probe_skip["action"] == "skip_proven_no_dayparting"
+    assert nav_urls == []
+
+    # 2. Multi-menu + canonical probe test (Eve's Sushi / La Jali style): no Tier-A exemption -> traverses extra menu AND canonical windows, fetching itemPage ONLY for delta items!
+    out_multi = tmp_path / "eves-sushi-pickup-poisson-incremental-harvest.json"
+    lunch_item = _dd_item("10", "Edamame", 650, "Appetizers")
+    publish_merged_slice(
+        out_multi, scope={"provider": "doordash", "restaurant_id": "25157501", "order_mode": "pickup"},
+        slice_id="menu:109680146", kind="menu", label="Lunch Schedule",
+        document=_dd_doc("25157501", [lunch_item]), observed_at="2026-12-21T17:00:00Z", complete=True,
+        slices_dir=tmp_path / "multi-slices", menu_ids=["109680146"],
+    )
+
+    probed_urls = []
+    def fake_nav(client, tab_id, target_url, store_id):
+        probed_urls.append(target_url)
+        if "/109549231/" in target_url:
+            return [
+                {"item_id": "10", "name": "Edamame", "card_price": "$6.50", "section": "Appetizers", "sections": ["Appetizers"]},
+                {"item_id": "20", "name": "Steak Hibachi Dinner", "card_price": "$27.95", "section": "Hibachi", "sections": ["Hibachi"]},
+            ], {"menu_id": "109549231"}
+        # Canonical window returns only already-seen items (0 delta -> 0 itemPage calls!)
+        return [
+            {"item_id": "10", "name": "Edamame", "card_price": "$6.50", "section": "Appetizers", "sections": ["Appetizers"]},
+        ], {"menu_id": "109680146"}
+
+    fetched_item_pages = []
+    def fake_fetch_item(client, tab_id, store_id, item_id, query, fulfillment_type="Pickup"):
+        fetched_item_pages.append(item_id)
+        return {
+            "ok": True,
+            "item_page": _dd_item(item_id, "Steak Hibachi Dinner", 2795, "Hibachi")["item_page"],
+            "diagnostic": {"outcome": "success", "retryable": False},
+        }
+
+    monkeypatch.setattr(dd, "_navigate_and_read_doordash_feed", fake_nav)
+    monkeypatch.setattr(dd, "fetch_item_page", fake_fetch_item)
+
+    probe_multi = dd.sweep_doordash_dayparts(
+        client=type("C", (), {"route_verified": True})(), tab_id="t1",
+        output_path=out_multi, store_url="https://www.doordash.com/store/eves-sushi-25157501/109680146/?pickup=true",
+        live_url="https://www.doordash.com/store/eves-sushi-25157501/109680146/?pickup=true",
+        store_id="25157501", fulfillment_type="Pickup",
+        discovery={
+            "observed_sections": {"Appetizers": 1},
+            "structured": {
+                "menu_id": "109680146",
+                "menu_name": "Lunch Schedule",
+                "display_open_hours": "12:00 PM - 8:30 PM",
+                "menu_list": [
+                    {"id": "109680146", "name": "Lunch Schedule"},
+                    {"id": "109549231", "name": "Dinner Schedule"},
+                ],
+            },
+        },
+        results_by_id={"10": lunch_item}, query="q", pacer=dd.Pacer("fast"),
+        restaurant_slug="eves-sushi-woodhaven", menu_scraping_root=scraping_root,
+    )
+
+    assert "menu:109549231" in probe_multi["menus_captured"]
+    assert any("/109549231/" in u for u in probed_urls)
+    assert any("scheduled_min_time_utc=" in u for u in probed_urls)
+    # Reused Edamame ("10") from results_by_id -> ONLY fetched itemPage for new Dinner item ("20")!
+    assert fetched_item_pages == ["20"]
+    assert probe_multi["has_dayparting"] is True
+    loaded_dd = load_menu(out_multi, "eves", "doordash", "pickup")
+    assert {it.id for it in loaded_dd} == {"10", "20"}
+
+
+def test_collect_paired_daypart_assessments_reads_real_sprint32_directory():
+    from menu_daypart_policy import collect_paired_daypart_assessments
+    scraping_root = ROOT / "external-data/menu-scraping"
+    if not (scraping_root / "lucky_wok_garden_city").exists():
+        pytest.skip("Local Sprint-32 artifacts not present")
+    assessments = collect_paired_daypart_assessments("lucky_wok_garden_city", menu_scraping_root=scraping_root, order_mode="pickup")
+    by_prov = {a.provider: a for a in assessments}
+    assert "ubereats" in by_prov
+    assert by_prov["ubereats"].verdict == "confirmed_dayparting"
+    assert by_prov["ubereats"].tier == "A"
+    assert "Lunch Menu" in by_prov["ubereats"].menu_names
+
+

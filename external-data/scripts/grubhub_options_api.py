@@ -125,23 +125,44 @@ def normalize_api_options(data, item_id, restaurant_id):
     }
 
 
-def fetch_expression(item_id, templates=None, expected_mode=None, since=0):
+def fetch_expression(item_id, templates=None, expected_mode=None, since=0, *, include_unavailable=False):
     if not str(item_id).isdigit():
         raise ApiCaptureError('Non-numeric Grubhub item ID')
     return r'''(async()=>{
       const match=location.hostname.match(/(^|\.)grubhub\.com$/)&&location.pathname.match(/\/restaurant\/[^/]+\/(\d+)/);
       if(!match)return {error:'Not on a Grubhub restaurant page'};
-      const restaurant=match[1],item=ITEM_ID,cached=TEMPLATES,wanted=EXPECTED_MODE,since=SINCE;
-      const observed=performance.getEntriesByType('resource').filter(e=>!since||e.startTime>=since).map(e=>e.name).filter(s=>{
+      const restaurant=match[1],item=ITEM_ID,cached=TEMPLATES,wanted=EXPECTED_MODE,since=SINCE,includeUnavail=INCLUDE_UNAVAIL;
+      const entries=performance.getEntriesByType('resource').filter(e=>!since||e.startTime>=since).map(e=>e.name);
+      const observed=entries.filter(s=>{
         try{const u=new URL(s);return u.hostname==='api-gtm.grubhub.com'&&new RegExp('^/restaurants/'+restaurant+'/menu_items/\\d+$').test(u.pathname)&&u.searchParams.has('version')&&(!wanted||(u.searchParams.get('locationMode')||'').toLowerCase()===wanted);}catch{return false;}
       });
       const old=cached[restaurant];
       const validOld=old&&(!wanted||(new URL(old).searchParams.get('locationMode')||'').toLowerCase()===wanted)?old:null;
-      const template=observed.at(-1)||validOld;
+      let template=observed.at(-1)||validOld;
+      let derivedFromRest=false;
+      if(!template&&includeUnavail){
+        const restObs=entries.filter(s=>{
+          try{const u=new URL(s);return u.hostname==='api-gtm.grubhub.com'&&u.pathname==='/restaurants/'+restaurant&&u.searchParams.has('version')&&(!wanted||(u.searchParams.get('locationMode')||'').toLowerCase()===wanted);}catch{return false;}
+        });
+        if(restObs.length){template=restObs.at(-1);derivedFromRest=true;}
+      }
       if(!template)return {error:'No observed menu-item request template',needs_template:true};
       const url=new URL(template);
-      if(url.hostname!=='api-gtm.grubhub.com'||!new RegExp('^/restaurants/'+restaurant+'/menu_items/\\d+$').test(url.pathname))return {error:'Invalid request template'};
+      const validPath=new RegExp('^/restaurants/'+restaurant+'/menu_items/\\d+$').test(url.pathname)||(derivedFromRest&&url.pathname==='/restaurants/'+restaurant);
+      if(url.hostname!=='api-gtm.grubhub.com'||!validPath)return {error:'Invalid request template'};
       url.pathname='/restaurants/'+restaurant+'/menu_items/'+item;
+      if(derivedFromRest){
+        url.searchParams.delete('hideChoiceCategories');
+        url.searchParams.delete('hideMenuItems');
+        url.searchParams.delete('variationId');
+        url.searchParams.delete('isFutureOrder');
+        url.searchParams.delete('time');
+      }
+      if(includeUnavail){
+        url.searchParams.set('hideUnavailableMenuItems','false');
+        url.searchParams.delete('isFutureOrder');
+        url.searchParams.delete('time');
+      }
       const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);
       try {
         const r=await fetch(url.href,{credentials:'include',signal:controller.signal});
@@ -152,7 +173,110 @@ def fetch_expression(item_id, templates=None, expected_mode=None, since=0):
         return {status:r.status,restaurant_id:restaurant,body:await r.text(),template:url.href,request_context:context};
       } catch(e){return {error:e.name==='AbortError'?'Menu-item request timed out':'Menu-item browser request failed',error_kind:'menu_item_network_error',retryable:true};}
       finally{clearTimeout(timer);}
-    })()'''.replace('ITEM_ID', json.dumps(str(item_id))).replace('TEMPLATES', json.dumps(templates or {})).replace('EXPECTED_MODE',json.dumps(expected_mode)).replace('SINCE',json.dumps(since))
+    })()'''.replace('ITEM_ID', json.dumps(str(item_id))).replace('TEMPLATES', json.dumps(templates or {})).replace('EXPECTED_MODE',json.dumps(expected_mode)).replace('SINCE',json.dumps(since)).replace('INCLUDE_UNAVAIL',json.dumps(bool(include_unavailable)))
+
+
+def fetch_full_catalog_expression(restaurant_id, expected_mode=None):
+    """Fetch Grubhub's full restaurant menu with hideUnavailableMenuItems=false inside the verified tab."""
+    if not str(restaurant_id).isdigit():
+        raise ApiCaptureError('Non-numeric Grubhub restaurant ID')
+    return r'''(async()=>{
+      const restaurant=REST_ID, wanted=EXPECTED_MODE;
+      const entries=performance.getEntriesByType('resource').map(e=>e.name);
+      const hits=entries.filter(s=>{
+        try{
+          const u=new URL(s);
+          return u.hostname==='api-gtm.grubhub.com'&&u.pathname==='/restaurants/'+restaurant
+            &&u.searchParams.has('version')
+            &&(!wanted||(u.searchParams.get('locationMode')||'').toLowerCase()===wanted);
+        }catch{return false;}
+      });
+      if(!hits.length)return {available:false,reason:'no_restaurant_api_template'};
+      const u=new URL(hits.at(-1));
+      u.searchParams.delete('isFutureOrder');
+      u.searchParams.delete('time');
+      u.searchParams.set('hideUnavailableMenuItems','false');
+      u.searchParams.set('hideMenuItems','false');
+      const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),20000);
+      try{
+        const r=await fetch(u.href,{credentials:'include',signal:controller.signal});
+        if(!r.ok)return {available:false,status:r.status,reason:'http_'+r.status};
+        return {available:true,status:r.status,url:u.href,body:await r.text()};
+      }catch(e){return {available:false,reason:e.name==='AbortError'?'timeout':'fetch_error'};}
+      finally{clearTimeout(timer);}
+    })()'''.replace('REST_ID', json.dumps(str(restaurant_id))).replace('EXPECTED_MODE', json.dumps(expected_mode))
+
+
+def normalize_full_catalog_payload(payload, restaurant_id):
+    """Project Grubhub's /restaurants/<id>?hideUnavailableMenuItems=false response into card items + categories."""
+    if not isinstance(payload, dict):
+        raise ValueError('Full-catalog payload is not a JSON object')
+    rest = payload.get('restaurant') if isinstance(payload.get('restaurant'), dict) else payload
+    raw_cats = rest.get('menu_category_list')
+    if not isinstance(raw_cats, list):
+        raise ValueError('Full-catalog payload missing menu_category_list')
+    categories = []
+    items = []
+    for cat in raw_cats:
+        if not isinstance(cat, dict):
+            continue
+        cat_id = str(cat.get('id') or cat.get('menu_category_id') or '').strip()
+        cat_name = str(cat.get('name') or '').strip()
+        cat_avail = cat.get('available')
+        raw_items = cat.get('menu_item_list') or []
+        categories.append({
+            'id': cat_id,
+            'name': cat_name,
+            'available': cat_avail,
+            'item_count': len(raw_items),
+        })
+        for raw_item in raw_items:
+            if not isinstance(raw_item, dict) or raw_item.get('id') is None:
+                continue
+            price_obj = raw_item.get('pickup_price') or raw_item.get('price') or {}
+            price_text = ''
+            if isinstance(price_obj, dict):
+                styled = price_obj.get('styled_text')
+                if isinstance(styled, dict) and styled.get('text'):
+                    price_text = str(styled['text']).strip()
+                elif isinstance(price_obj.get('amount'), int):
+                    price_text = f"${price_obj['amount'] / 100:.2f}"
+            items.append({
+                'id': str(raw_item['id']),
+                'name': str(raw_item.get('name') or '').strip(),
+                'description': str(raw_item.get('description') or '').strip(),
+                'price': price_text,
+                'category_id': cat_id or cat_name,
+                'category_name': cat_name or cat_id,
+                'button_text': '',
+                'available': raw_item.get('available'),
+                'category_available': cat_avail,
+            })
+    return {'restaurant_id': str(restaurant_id), 'categories': categories, 'items': items}
+
+
+def fetch_full_catalog(client, tab, restaurant_id, expected_mode=None):
+    """Best-effort read of Grubhub's full catalog (all dayparts) inside the verified tab."""
+    if not restaurant_id or not str(restaurant_id).isdigit():
+        return {'available': False, 'reason': 'invalid_restaurant_id'}
+    try:
+        res = client.evaluate(tab, fetch_full_catalog_expression(restaurant_id, expected_mode))
+    except requests.RequestException:
+        return {'available': False, 'reason': 'browser_transport_error'}
+    if not isinstance(res, dict) or not res.get('available') or not isinstance(res.get('body'), str):
+        return {'available': False, 'reason': (res.get('reason') if isinstance(res, dict) else 'invalid_response')}
+    try:
+        parsed = json.loads(res['body'])
+        normalized = normalize_full_catalog_payload(parsed, restaurant_id)
+    except (ValueError, TypeError) as exc:
+        return {'available': False, 'reason': f'malformed_full_catalog:{exc}'}
+    return {
+        'available': True,
+        'url': res.get('url'),
+        'restaurant_id': normalized['restaurant_id'],
+        'categories': normalized['categories'],
+        'items': normalized['items'],
+    }
 
 
 def _ensure_seed_visible(client, tab, selector):
@@ -234,7 +358,13 @@ def _mount_seed_item(client,tab,item,css):
 
 def _read_response(client, tab, item):
     templates = getattr(client, '_grubhub_api_templates', {})
-    expression = fetch_expression(item['id'], templates,getattr(client,'_grubhub_order_mode',None),getattr(client,'_grubhub_request_since',0))
+    expression = fetch_expression(
+        item['id'],
+        templates,
+        getattr(client, '_grubhub_order_mode', None),
+        getattr(client, '_grubhub_request_since', 0),
+        include_unavailable=bool(item.get('daypart_unavailable_now')),
+    )
     response = client.evaluate(tab, expression)
     if isinstance(response, dict) and response.get('needs_template'):
         # Native humanized opening once seeds the site's actual request context.

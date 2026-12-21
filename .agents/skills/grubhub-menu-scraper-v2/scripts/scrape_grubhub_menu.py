@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / "external-data/scripts"))
 from scrape_network_policy import require_capture_proxy
 from camoufox_rest_client import CamoufoxRestClient as BaseCamoufoxRestClient, run_capture_cli
 from grubhub_options import capture_options, capture_key, read_checkpoint, write_checkpoint, complete_capture
+from grubhub_options_api import fetch_full_catalog
 from grubhub_order_mode import output_directory, select_order_mode, PickupUnavailable, OrderControlsTimeout
 from grubhub_harvest_batch import read_batch, select_batch, progress as batch_progress, record_discovery
 from grubhub_observation_history import prepare_history, history_path, missing_category_tabs
@@ -405,12 +406,54 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             recovery_settle=lambda:pacing.pause('overlap_recovery'),
             settle=lambda:pacing.pause('scroll'),browser_errors=(requests.RequestException,))
         if traversal.error is not None:raise traversal.error
-        discovered_items=traversal.items
+        discovered_items=list(traversal.items)
         stop=traversal.progress['frames']
         bottom_stable=traversal.progress['stop_reason']=='bottom_stable'
         missing_tabs=missing_category_tabs(category_tabs, discovered_items)
         if missing_tabs:
             print(f"  warning: category tabs with no extracted items: {missing_tabs}",file=sys.stderr)
+
+        # Supplement live DOM scroll with Grubhub's hideUnavailableMenuItems=false
+        # full catalog so hidden dayparts (Lunch Specials, Breakfast, Tuesday Special,
+        # Dinner Schedule) are captured and merged in the same pass!
+        full_catalog_verified = False
+        full_catalog_added_items: list[dict[str, Any]] = []
+        rest_id_for_catalog = restaurant_identity(url)
+        if getattr(args, 'include_unavailable_dayparts', False) and rest_id_for_catalog:
+            fc = fetch_full_catalog(client, tab_id, rest_id_for_catalog, expected_mode)
+            if fc.get('available') and fc.get('items'):
+                full_catalog_verified = True
+                atomic_json(raw_dir / 'grubhub-full-catalog.json', {
+                    'schema_version': 1,
+                    'source_url': url,
+                    'restaurant_id': fc['restaurant_id'],
+                    'order_mode': expected_mode or 'delivery',
+                    'observed_at': datetime.now(timezone.utc).isoformat(),
+                    'categories': fc['categories'],
+                    'item_count': len(fc['items']),
+                })
+                existing_pairs = {dedupe_key(it) for it in discovered_items}
+                existing_ids = {str(it.get('id')) for it in discovered_items if it.get('id') is not None}
+                for fc_item in fc['items']:
+                    pair = dedupe_key(fc_item)
+                    if pair in existing_pairs:
+                        continue
+                    item_copy = dict(fc_item)
+                    if str(fc_item.get('id')) not in existing_ids or fc_item.get('category_available') is False or fc_item.get('available') is False:
+                        item_copy['daypart_unavailable_now'] = True
+                    discovered_items.append(item_copy)
+                    full_catalog_added_items.append(item_copy)
+                    existing_pairs.add(pair)
+                if full_catalog_added_items:
+                    print(f"  full-catalog (hideUnavailableMenuItems=false): +{len(full_catalog_added_items)} daypart-hidden item placements")
+                    if bottom_stable and not missing_tabs:
+                        discovery_evidence = record_discovery(
+                            observation_state, raw_dir, discovered_items, category_tabs, True,
+                            traversal=traversal.progress, started_at=discovery_started_at,
+                            timezone=args.timezone, mode_context=mode_context, run_id=f"{run_id}:full_catalog",
+                        )
+                    if collect_options and not batch_mode:
+                        capture_mounted(full_catalog_added_items)
 
         if batch_mode:
             discovered=list(discovered_items)
@@ -429,6 +472,9 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 work_queue=[(selected, False) for selected in active['selected']] + [(selected, True) for selected in revisits]
                 if revisits:
                     batch_rng.shuffle(work_queue)
+                # Ensure a currently visible DOM card runs first to seed the native
+                # menu_items request template before any daypart-hidden item fetches.
+                work_queue.sort(key=lambda pair: bool(pair[0]['item'].get('daypart_unavailable_now')))
                 for selected, is_revisit in work_queue:
                     key,item=selected['key'],selected['item']
                     if key in active['deferred_keys'] or (not is_revisit and complete_capture(option_entries.get(key,{}))):
@@ -563,6 +609,10 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             slice_id = explicit_sid
             slice_kind = explicit_kind or "window"
             slice_label = explicit_label or explicit_sid
+        elif full_catalog_verified:
+            slice_id = "full_catalog"
+            slice_kind = "full_catalog"
+            slice_label = explicit_label or "Full Catalog (All Dayparts)"
         else:
             slice_id, slice_kind, slice_label = infer_live_window_slice(
                 output["captured_at"], timezone_name=getattr(args, "timezone", "America/Detroit")
@@ -605,6 +655,8 @@ def main() -> None:
     parser.add_argument('--daypart-slice-id',default=None,help='Optional explicit daypart slice ID')
     parser.add_argument('--daypart-slice-kind',choices=('menu','window','full_catalog','live'),default=None)
     parser.add_argument('--daypart-slice-label',default=None,help='Optional human label for this daypart slice')
+    parser.add_argument('--include-unavailable-dayparts',action=argparse.BooleanOptionalAction,default=True,
+                        help='Supplement live scroll with hideUnavailableMenuItems=false full-catalog items (default: on)')
     parser.add_argument('--run-id',help=argparse.SUPPRESS)
     parser.add_argument("--url", default="", help="Grubhub restaurant URL. Falls back to sources.json if omitted.")
     parser.add_argument("--sources-file", type=Path, default=None)

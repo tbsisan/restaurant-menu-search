@@ -35,6 +35,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 import json
+from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl
@@ -928,3 +929,140 @@ def plan_doordash_daypart_probes(
         "next_recheck_at": format_utc(now_utc + timedelta(days=recheck_days)),
         "policy": policy.to_dict(),
     }
+
+
+# ---------------------------------------------------------------------------
+# On-disk cross-provider daypart evidence collector
+# ---------------------------------------------------------------------------
+
+def _load_json_safe(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def collect_paired_daypart_assessments(
+    restaurant_slug: str,
+    *,
+    menu_scraping_root: str | Path,
+    order_mode: str = "pickup",
+) -> list[DaypartAssessment]:
+    """Scan saved paired-provider artifacts for one restaurant and return structured assessments.
+
+    Reads only existing local artifacts (zero network):
+    - Uber Eats: ``<slug>/menus/<mode>/ubereats-daypart-assessment.json``, latest
+      ``store-start.json`` (authoritative ``hours``), ``ubereats-menu.json``, and
+      ``ubereats-discovery-history.json``.
+    - Grubhub: ``<slug>/<mode>/menus/raw/grubhub-full-catalog.json`` (Tier-A
+      ``hideUnavailableMenuItems=false``), ``grubhub-menu-<slug>.json``, and
+      ``grubhub-discovery-history.json``.
+    - Direct POS: Square, Slice (Tier-A), and Toast / Clover / BeyondMenu (Tier-B)
+      artifacts matching ``restaurant_slug`` (hyphen or underscore variants).
+    """
+    root = Path(menu_scraping_root)
+    slug_us = restaurant_slug.replace("-", "_")
+    slug_hy = restaurant_slug.replace("_", "-")
+    assessments: list[DaypartAssessment] = []
+
+    # 1. Uber Eats (Tier A)
+    ue_dir = root / slug_us / "menus" / order_mode
+    if not ue_dir.exists() and (root / slug_hy / "menus" / order_mode).exists():
+        ue_dir = root / slug_hy / "menus" / order_mode
+    if ue_dir.exists():
+        cached_ue = _load_json_safe(ue_dir / "ubereats-daypart-assessment.json")
+        if isinstance(cached_ue, dict) and cached_ue.get("provider") == "ubereats" and cached_ue.get("verdict"):
+            assessments.append(DaypartAssessment(
+                provider="ubereats",
+                verdict=str(cached_ue["verdict"]),
+                tier=str(cached_ue.get("tier") or "A"),
+                observed_at=cached_ue.get("observed_at"),
+                reasons=list(cached_ue.get("reasons") or []),
+                menu_names=list(cached_ue.get("menu_names") or []),
+                daypart_categories=list(cached_ue.get("daypart_categories") or []),
+                windows_hint=list(cached_ue.get("windows_hint") or []),
+            ))
+        else:
+            store_files = sorted((ue_dir / "raw").glob("*/store-start.json"))
+            store_data = None
+            obs_at = None
+            if store_files:
+                raw_store = _load_json_safe(store_files[-1])
+                if isinstance(raw_store, dict):
+                    resp = raw_store.get("response") or {}
+                    body = resp.get("body")
+                    if isinstance(body, str):
+                        try:
+                            body = json.loads(body)
+                        except ValueError:
+                            body = None
+                    if isinstance(body, dict):
+                        store_data = body.get("data")
+                try:
+                    ts_name = store_files[-1].parent.name
+                    obs_at = datetime.strptime(ts_name, "%Y%m%dT%H%M%S%fZ").replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+                except ValueError:
+                    pass
+            ue_menu = _load_json_safe(ue_dir / "ubereats-menu.json")
+            ue_hist = _load_json_safe(ue_dir / "ubereats-discovery-history.json")
+            if store_data is not None or ue_menu is not None or ue_hist is not None:
+                assessments.append(assess_ubereats_dayparting(
+                    store_data=store_data, menu_doc=ue_menu, history=ue_hist, observed_at=obs_at,
+                ))
+
+    # 2. Grubhub (Tier A if full-catalog checked, else Tier B)
+    gh_base = root / slug_us / (order_mode if order_mode == "pickup" else "") / "menus"
+    if not gh_base.exists():
+        gh_base = root / slug_hy / (order_mode if order_mode == "pickup" else "") / "menus"
+    if gh_base.exists():
+        fc_doc = _load_json_safe(gh_base / "raw" / "grubhub-full-catalog.json")
+        gh_menu = _load_json_safe(gh_base / f"grubhub-menu-{slug_us}.json") or _load_json_safe(gh_base / f"grubhub-menu-{slug_hy}.json")
+        gh_hist = _load_json_safe(gh_base / "raw" / "grubhub-discovery-history.json")
+        if fc_doc is not None or gh_menu is not None or gh_hist is not None:
+            assessments.append(assess_grubhub_dayparting(
+                full_catalog_categories=(fc_doc.get("categories") if isinstance(fc_doc, dict) else None),
+                menu_doc=gh_menu,
+                history=gh_hist,
+                observed_at=(fc_doc.get("observed_at") if isinstance(fc_doc, dict) else None),
+            ))
+
+    # 3. Direct POS Tier-A (Square, Slice) & Tier-B (Toast, Clover, BeyondMenu)
+    for prov, glob_pattern in (
+        ("square", f"square_spike/{order_mode}/{slug_hy}*.json"),
+        ("slice", f"slice_spike/{order_mode}/{slug_hy}*.json"),
+        ("toast", f"toast_spike/{slug_hy}*.json"),
+        ("clover", f"clover_spike/{order_mode}/{slug_hy}*.json"),
+        ("beyondmenu", f"beyondmenu_spike/{order_mode}/{slug_hy}*.json"),
+    ):
+        matches = [
+            p for p in sorted(root.glob(glob_pattern))
+            if not p.name.endswith((".parsed.json", ".attempts.json", ".checkpoint.json", ".discovery.json", ".discovery-history.json", ".fulfillment.json", ".options.json", ".catalog.json", ".option-requests.json", ".dayparts.json"))
+        ]
+        if not matches:
+            continue
+        doc = _load_json_safe(matches[-1])
+        if not isinstance(doc, dict):
+            continue
+        if prov == "square":
+            assessments.append(assess_square_dayparting(doc))
+        elif prov == "slice":
+            assessments.append(assess_slice_dayparting(doc))
+        else:
+            secs = []
+            for s in (doc.get("sections") or (doc.get("menu") or {}).get("sections") or []):
+                if isinstance(s, dict):
+                    n = s.get("name") or s.get("section") or s.get("title")
+                    if isinstance(n, str) and n.strip():
+                        secs.append(n.strip())
+            if isinstance(doc.get("result"), list):
+                for it in doc["result"]:
+                    if isinstance(it, dict) and isinstance(it.get("category"), str):
+                        secs.append(it["category"])
+            hist_path = matches[-1].with_name(matches[-1].stem + ".discovery-history.json")
+            hist = _load_json_safe(hist_path) if hist_path.exists() else None
+            assessments.append(assess_generic_pos_dayparting(
+                prov, section_names=secs, history=hist, observed_at=doc.get("captured_at"),
+            ))
+
+    return assessments
+

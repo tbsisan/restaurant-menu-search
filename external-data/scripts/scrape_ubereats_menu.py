@@ -28,7 +28,8 @@ import requests
 from camoufox_rest_client import BrowserProfileError, CamoufoxRestClient, run_capture_cli
 from menu_capture_storage import atomic_write
 from menu_options_storage import compact_ubereats_menu
-from menu_daypart_merge import infer_live_window_slice, publish_merged_slice
+from menu_daypart_merge import infer_live_window_slice, ledger_path, publish_merged_slice, read_ledger
+from menu_daypart_policy import assess_ubereats_dayparting, ubereats_missing_menu_windows
 from urllib.parse import parse_qs, urlsplit
 from menu_browser_interactions import dismiss_blockers, poll_until, InteractionError
 from menu_capture_control import Pacing, run_capture
@@ -384,6 +385,11 @@ def _scrape_locked(args, client):
         notes.update(order_mode_verified=True, request_context=context)
         store_artifact = capture.save_json(raw_dir / 'store-start.json', store_raw)
         store = store_raw['response']['body']['data']
+        # Record authoritative Tier-A daypart assessment from weekly store.hours
+        # so paired DoorDash captures can short-circuit canonical probes when no dayparting exists.
+        ue_assessment = assess_ubereats_dayparting(store_data=store, observed_at=notes['captured_at'])
+        notes['daypart_assessment'] = ue_assessment.to_dict()
+        capture.save_json(menu_path.parent / 'ubereats-daypart-assessment.json', notes['daypart_assessment'])
         notice = capture.ordering_notice(store, mode, datetime.now(ZoneInfo(args.timezone)),
                                          banner=store_raw.get('ordering_banner'))
         if notice:
@@ -668,6 +674,13 @@ def _scrape_locked(args, client):
             )
             state['accepted_menu'] = merged_receipt
             state['complete'] = True
+            if getattr(args, 'capture_scheduled_dayparts', False):
+                sweep_summary = sweep_scheduled_dayparts(
+                    client, tab_id, store, context, mode, menu_path, state, raw_dir,
+                    pacing, args.timezone, notes, args.url,
+                )
+                if sweep_summary:
+                    notes['scheduled_daypart_sweep'] = sweep_summary
         elif no_options:
             capture.save_json(menu_path.with_name(menu_path.stem + '-inventory.json'), compact_menu)
         else:
@@ -701,6 +714,190 @@ def _scrape_locked(args, client):
             if tab_id is not None:client.close_tab(tab_id)
 
 
+def sweep_scheduled_dayparts(client, tab_id, store, context, mode, menu_path, state, raw_dir,
+                             pacing, timezone_name, notes, source_url):
+    """Fetch any menus advertised in store.hours that were inactive during the live pass.
+
+    Uses Uber Eats' verified ``{"scheduled": true, "date": ..., "startTime": ..., "endTime": ...}``
+    payload directly on ``getStoreV1`` / ``getMenuItemV1`` inside the same verified tab,
+    capturing options ONLY for newly unlocked menus and merging them cleanly via
+    ``publish_merged_slice``.
+    """
+    hours = store.get('hours')
+    if not isinstance(hours, list) or not hours:
+        return None
+    active_sections = store.get('sections') or []
+    active_titles = {str(s.get('title')).strip() for s in active_sections if isinstance(s, dict) and s.get('title')}
+    captured_menu_uuids = {str(s.get('uuid')) for s in active_sections if isinstance(s, dict) and s.get('uuid')}
+    captured_titles_norm = {' '.join(t.lower().split()) for t in active_titles}
+
+    missing = ubereats_missing_menu_windows(
+        hours, active_titles, reference_now=datetime.now(timezone.utc), timezone_name=timezone_name,
+    )
+    if not missing:
+        return {'missing_menus_planned': 0, 'captured_slices': []}
+
+    scope = {'provider': 'ubereats', 'restaurant_id': store['uuid'], 'order_mode': mode}
+    existing_ledger = read_ledger(ledger_path(menu_path), scope=scope)
+    existing_slices = (existing_ledger or {}).get('slices') or {}
+
+    captured_slices = []
+    skipped_fresh = []
+    errors = []
+
+    for window in missing:
+        title_norm = ' '.join(window['menu_title'].lower().split())
+        if title_norm in captured_titles_norm:
+            continue
+        slice_id = f"window:{window['date']}_{window['start_min']}"
+        prev = existing_slices.get(slice_id)
+        if prev and prev.get('complete') and prev.get('status') == 'active' and not prev.get('needs_recheck'):
+            skipped_fresh.append(slice_id)
+            captured_titles_norm.add(title_norm)
+            continue
+
+        sched_time = {
+            'scheduled': True,
+            'date': window['date'],
+            'startTime': int(window['start_min']),
+            'endTime': int(window['end_min']),
+        }
+        sched_req_body = {**context['request_body'], 'time': sched_time}
+        sched_context = {
+            **context,
+            'request_body': sched_req_body,
+            'query_key': [
+                context['query_key'][0],
+                sched_req_body,
+                {**(context['query_key'][2] if isinstance(context['query_key'][2], dict) else {}), 'deliveryTime': sched_time},
+            ],
+        }
+        try:
+            pacing.pause('item')
+            sched_raw = capture.post_read(client, tab_id, 'getStoreV1', sched_req_body)
+            sched_store = sched_raw['response']['body']['data']
+            if sched_store.get('uuid') != store['uuid']:
+                raise RuntimeError('Scheduled store response identity mismatch')
+            sched_sections, sched_checks = capture.inventory(sched_store, mode)
+            new_sections = [s for s in sched_sections if str(s.get('menu_uuid')) not in captured_menu_uuids]
+            if not new_sections:
+                continue
+            capture.save_json(raw_dir / f"store-scheduled-{window['date']}-{window['start_min']}.json", sched_raw)
+            allowed = {}
+            for sec in new_sections:
+                for it in sec['items']:
+                    allowed.setdefault(it['platform_item_id'], set()).add((it['section_uuid'], it['subsection_uuid']))
+            reusable = checkpoints.valid_entries(state, sched_context, new_sections)
+            all_ok = True
+            new_captured = 0
+            for sec in new_sections:
+                for it in sec['items']:
+                    key = checkpoints.item_key(sched_context, it)
+                    if key in reusable:
+                        it.update(reusable[key])
+                        continue
+                    pacing.pause('item')
+                    item_res = run_capture(
+                        lambda item=it: capture_attempt(
+                            lambda: capture.capture_options(
+                                client, tab_id, sched_context, item, allowed[item['platform_item_id']]
+                            )
+                        ),
+                        describe_attempt,
+                        lambda outcome, attempts: None,
+                        max_attempts=2,
+                        pacing=pacing,
+                    )
+                    outcome = item_res.value
+                    if outcome.get('ok'):
+                        raw_item = outcome['result']
+                        art = capture.save_json(
+                            raw_dir / 'items' / f"{it['platform_item_id']}-{key[:12]}.json",
+                            raw_item,
+                        )
+                        meta = checkpoints.metadata(raw_item, outcome['groups'], art)
+                        it.update(meta)
+                        state['entries'][key] = {
+                            'key': key, 'status': 'captured', 'raw_artifact': art,
+                            'item_id': it['platform_item_id'], 'captured_at': checkpoints.now(),
+                        }
+                        new_captured += 1
+                    else:
+                        it.update(options_capture_status='failed', option_tree_complete=False,
+                                  options_error=outcome.get('error'))
+                        all_ok = False
+            if all_ok:
+                sched_menu = {
+                    'source': 'ubereats',
+                    'capture_id': notes.get('capture_id'),
+                    'captured_at': checkpoints.now(),
+                    'restaurant': {
+                        'name': sched_store.get('title') or store['title'],
+                        'platform_restaurant_id': store['uuid'],
+                        'url': source_url,
+                        'location': sched_store.get('location') or store.get('location'),
+                        'currency': sched_store.get('currencyCode') or store.get('currencyCode'),
+                    },
+                    'order_mode': mode,
+                    'order_mode_verified': True,
+                    'request_context': sched_context,
+                    'menu': {'sections': new_sections},
+                    'extraction_notes': {
+                        **notes,
+                        'complete': True,
+                        'options_complete': True,
+                        'scheduled_daypart': window,
+                    },
+                }
+                unlocked_uuids = sorted({str(s.get('menu_uuid')) for s in new_sections if s.get('menu_uuid')})
+                unlocked_titles = [
+                    str(m.get('title')).strip()
+                    for m in (sched_store.get('sections') or [])
+                    if isinstance(m, dict) and str(m.get('uuid')) in unlocked_uuids and m.get('title')
+                ]
+                _, merged_receipt, _ = publish_merged_slice(
+                    menu_path,
+                    scope=scope,
+                    slice_id=slice_id,
+                    kind='window',
+                    label=' + '.join(unlocked_titles) if unlocked_titles else window['menu_title'],
+                    document=compact_ubereats_menu(sched_menu),
+                    observed_at=checkpoints.now(),
+                    complete=True,
+                    slices_dir=menu_path.parent / 'daypart-slices',
+                    scheduled_for=window,
+                    menu_ids=unlocked_uuids,
+                    writer=capture.save_json,
+                )
+                state['accepted_menu'] = merged_receipt
+                captured_menu_uuids.update(unlocked_uuids)
+                captured_titles_norm.add(title_norm)
+                for ut in unlocked_titles:
+                    captured_titles_norm.add(' '.join(ut.lower().split()))
+                captured_slices.append({
+                    'slice_id': slice_id,
+                    'menus': unlocked_titles or [window['menu_title']],
+                    'new_items_captured': new_captured,
+                    'section_count': len(new_sections),
+                })
+                print(
+                    f"  scheduled daypart {slice_id} ({', '.join(unlocked_titles) or window['menu_title']}): "
+                    f"{len(new_sections)} sections, {new_captured} new item options captured",
+                    flush=True,
+                )
+            else:
+                errors.append({'slice_id': slice_id, 'reason': 'incomplete_scheduled_options'})
+        except (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            errors.append({'slice_id': slice_id, 'reason': f'{type(exc).__name__}: {exc}'})
+
+    return {
+        'missing_menus_planned': len(missing),
+        'captured_slices': captured_slices,
+        'skipped_fresh': skipped_fresh,
+        'errors': errors,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("url", help="Uber Eats restaurant page, e.g. https://www.ubereats.com/store/<slug>/<uuid>")
@@ -727,6 +924,8 @@ def main() -> None:
     parser.add_argument('--daypart-slice-id', default=None, help='Optional explicit daypart slice ID')
     parser.add_argument('--daypart-slice-kind', choices=('menu','window','full_catalog','live'), default=None)
     parser.add_argument('--daypart-slice-label', default=None, help='Optional human label for this daypart slice')
+    parser.add_argument('--capture-scheduled-dayparts', action=argparse.BooleanOptionalAction, default=True,
+                        help='Automatically capture inactive menus advertised in store.hours using scheduled getStoreV1 (default: on)')
     args = parser.parse_args()
     checkpoints.install_interrupt_handler()
     try:
