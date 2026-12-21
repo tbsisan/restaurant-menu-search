@@ -498,3 +498,22 @@ def test_toast_url_normalization_strips_item_deep_links_and_rejects_truncated_el
     assert not planner._toast_app_slug_matches_venue("bbq-central-inkster-location-1549-middlebelt-road", "Yoshi Hibachi Grille - Inkster", "Inkster")
     assert planner._toast_app_slug_matches_venue("krum-1977-1035-mason-street", "KRÜM 1977 Pizza Club", "Dearborn")
 
+
+def test_square_url_prefers_location_qualified_discovery_over_bare_host():
+    bare = "https://pink-garlic-indian-cuisine.square.site"
+    qualified = (
+        "https://pink-garlic-indian-cuisine.square.site/"
+        "?owg-fulfillment=pickup&fulfillment=PICKUP&location=11eed80a1c57ff8d941e3cecef6dbac6&location_id=L5CT4TPKS4CKA"
+    )
+    info = {"store_url": bare, "discovered_via": "maps_provider_fleet"}
+    venue = _make_venue("v", "Pink Garlic Indian Cuisine-Allen Park", "Allen Park", {"square": info}, google_id="g")
+    nc = (planner.norm_text("Pink Garlic Indian Cuisine-Allen Park"), planner.norm_text("Allen Park"))
+    candidate = planner._pick_best_url_for_channel(
+        "square", venue=venue, channel_info=info, cohort_idx={}, cohort_dd_idx={},
+        supp_idx={}, maps_idx={"g": {"square": [bare]}},
+        pds_idx={nc: {"square": [qualified]}}, ev_idx={}, allow_derived=True,
+    )
+    assert candidate["url_provenance"] == "provider_discovery_state"
+    assert "location_id=L5CT4TPKS4CKA" in candidate["url"]
+    assert "location=11eed80a1c57ff8d941e3cecef6dbac6" in candidate["url"]
+

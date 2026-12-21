@@ -1105,19 +1105,40 @@ def _pick_best_url_for_channel(
     if provider in supp_idx.get(nc, {}):
         u, src = supp_idx[nc][provider]
         candidates.append((15, u, src))
+    def _square_has_location(url: str) -> bool:
+        low = url.lower()
+        return "location_id=" in low or "location=" in low
+
     for gid in gids:
         for u in maps_idx.get(gid, {}).get(provider, []):
-            # Prefer order.toasttab.com over www.toasttab.com or toast.app
-            prio = 20 if (provider != "toast" or "order.toasttab.com" in u) else 25
+            # Prefer order.toasttab.com over www.toasttab.com or toast.app, and
+            # location-qualified Square URLs over bare multi-location Square hosts.
+            if provider == "toast":
+                prio = 20 if "order.toasttab.com" in u else 25
+            elif provider == "square":
+                prio = 18 if _square_has_location(u) else 25
+            else:
+                prio = 20
             candidates.append((prio, u, "maps_fleet_ordering_sources"))
     for u in pds_idx.get(nc, {}).get(provider, []):
-        prio = 30 if (provider != "toast" or "order.toasttab.com" in u) else 35
+        if provider == "toast":
+            prio = 30 if "order.toasttab.com" in u else 35
+        elif provider == "square":
+            prio = 19 if _square_has_location(u) else 35
+        else:
+            prio = 30
         candidates.append((prio, u, "provider_discovery_state"))
     for u in ev_idx.get(nc, {}).get(provider, []):
         candidates.append((40, u, "artifacts_evidence"))
     if reg_url:
         # Put direct registry URL ahead of weak candidates unless Toast needs toast.app upgrade
-        prio = 45 if (provider == "toast" and "toast.app" in reg_url) else 22
+        # or Square has a bare host while another source carries location_id.
+        if provider == "toast" and "toast.app" in reg_url:
+            prio = 45
+        elif provider == "square" and not _square_has_location(reg_url):
+            prio = 26
+        else:
+            prio = 22
         candidates.append((prio, reg_url, f"registry:{channel_info.get('discovered_via') or 'unknown'}"))
     elif store_id and provider in ("doordash", "activemenus"):
         candidates.append((50, "", f"registry_store_id:{channel_info.get('discovered_via') or 'unknown'}"))
