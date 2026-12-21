@@ -25,7 +25,7 @@ def receipt(*,source,url,ctx,run_id,phase,roster_signature,max_age_hours,observa
             'source':deepcopy(source),'category_url':url,'context':deepcopy(ctx),'run_id':run_id,'phase':phase,'roster_signature':roster_signature,
             'max_age_hours':max_age_hours,'observation_id':observation_id,'runtime_evidence':deepcopy(runtime_evidence)}
 
-def validate(row,*,url,ctx,roster_signature,max_age_hours,clock=None,require_runtime=False):
+def validate(row,*,url,ctx,roster_signature,max_age_hours,clock=None,require_runtime=False,require_headed=False):
     if (row.get('schema_version')!=1 or row.get('platform')!='hungerrush'or row.get('kind')!='category_fragment'
             or row.get('source_schema')!=SOURCE_SCHEMA or row.get('parser_version')!=PARSER_VERSION):raise HungerRushError('category_receipt_incompatible')
     if row.get('category_url')!=url or row.get('context')!=ctx or row.get('roster_signature')!=roster_signature:raise HungerRushError('category_receipt_context_mismatch')
@@ -35,7 +35,10 @@ def validate(row,*,url,ctx,roster_signature,max_age_hours,clock=None,require_run
     if require_runtime and not runtime:raise HungerRushError('category_runtime_missing')
     if runtime:
         backend=storage.read(runtime['backend'],row['run_id']);egress=storage.read(runtime['egress'],row['run_id']);proof=storage.read(runtime['setup'],row['run_id'])
-        if backend.get('backend')!='official-camoufox'or backend.get('headless')is not False or egress.get('verified')is not True or egress.get('browser_sha256')==egress.get('direct_sha256')or proof.get('context')!=ctx or storage.instant(egress['verified_at'])>storage.instant(packet['started_at']):raise HungerRushError('category_runtime_invalid')
+        if (backend.get('backend')!='official-camoufox'
+                or (require_headed and backend.get('headless')is not False)
+                or egress.get('verified')is not True or egress.get('browser_sha256')==egress.get('direct_sha256')
+                or proof.get('context')!=ctx or storage.instant(egress['verified_at'])>storage.instant(packet['started_at'])):raise HungerRushError('category_runtime_invalid')
     parsed=parse_category(packet,ctx['identity'],url)
     return packet,parsed
 

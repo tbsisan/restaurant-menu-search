@@ -25,7 +25,13 @@ def canonical_url(value):
                 or p.username or p.password or p.port not in (None,443) or p.fragment
                 or not re.fullmatch(r'/(?:Order/(?:Menu/\d+|OrderType))?/?', p.path or '/', re.I) or p.query):
             raise ValueError()
-        return urlunsplit(('https', p.hostname, p.path.rstrip('/') or '/', '', ''))
+        path = p.path.rstrip('/') or '/'
+        m_menu = re.fullmatch(r'/order/menu/(\d+)', path, re.I)
+        if m_menu:
+            path = f'/Order/Menu/{m_menu.group(1)}'
+        elif path.lower() == '/order/ordertype':
+            path = '/Order/OrderType'
+        return urlunsplit(('https', p.hostname, path, '', ''))
     except (TypeError, ValueError):
         raise HungerRushError('unsupported_storefront_url') from None
 

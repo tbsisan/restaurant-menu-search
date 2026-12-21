@@ -22,7 +22,12 @@ class HungerRushTarget:
   if p.scheme=='http'and re.fullmatch(r'[a-z0-9-]+\.hungerrush\.com',p.hostname or'')and p.port in (None,80):url=urlunsplit(('https',p.netloc.removesuffix(':80'),p.path,p.query,p.fragment))
   object.__setattr__(self,'ordering_url',canonical_url(url))
   if self.identity_evidence:
-   native=json.loads(read_artifact(self.identity_evidence));identity=parse_shell(native['html'],native['url'])['identity']
+   ev = dict(self.identity_evidence)
+   if isinstance(ev.get('path'), str) and not Path(ev['path']).exists():
+    alt = Path(__file__).resolve().parents[2] / ev['path']
+    if alt.exists():
+     ev['path'] = str(alt)
+   native=json.loads(read_artifact(ev));identity=parse_shell(native['html'],native['url'])['identity']
    if identity['source_url']!=self.ordering_url or self.city.lower()not in identity['native_location']['city_state_postal'].lower():raise ValueError('Saved store identity mismatch')
    for key in ('site_id','business_id','store_id'):
     expected=getattr(self,'expected_'+key)
@@ -42,7 +47,12 @@ def discover_targets(paths):
    if isinstance(d,dict):
     for entry in d.get('unresolved_entries',[]):
      if entry.get('reason')=='store_selection_required':
-      native=json.loads(read_artifact(entry['evidence']));soup=__import__('bs4').BeautifulSoup(native['html'],'html.parser')
+      ev = dict(entry['evidence'])
+      if isinstance(ev.get('path'), str) and not Path(ev['path']).exists():
+       alt = Path(__file__).resolve().parents[2] / ev['path']
+       if alt.exists():
+        ev['path'] = str(alt)
+      native=json.loads(read_artifact(ev));soup=__import__('bs4').BeautifulSoup(native['html'],'html.parser')
       if urlsplit(native['url']).hostname!=urlsplit(entry['ordering_url']).hostname or not soup.select_one('#Zip')or not soup.select_one('#findStore')or soup.select_one('#carryout').get('data-url')!='':raise ValueError('Invalid unresolved store gate evidence')
       unresolved.add(canonical_url(entry['ordering_url']))
   else:
@@ -65,7 +75,15 @@ def discover_targets(paths):
     try:HungerRushTarget(row.get('name'),row.get('city'),u)
     except ValueError:continue
     t=HungerRushTarget(row.get('name'),row.get('city'),u,**{k:row.get(k)for k in ('expected_site_id','expected_business_id','expected_store_id','identity_evidence')})
-    if t.key in result and result[t.key]!=t:raise ValueError('Conflicting HungerRush targets')
+    if t.key in result and result[t.key]!=t:
+     existing=result[t.key]
+     if existing.city.casefold()!=t.city.casefold():raise ValueError('Conflicting HungerRush targets')
+     merged={}
+     for field in ('expected_site_id','expected_business_id','expected_store_id','identity_evidence'):
+      a,b=getattr(existing,field),getattr(t,field)
+      if a is not None and b is not None and a!=b:raise ValueError('Conflicting HungerRush targets')
+      merged[field]=a if a is not None else b
+     t=HungerRushTarget(existing.name,existing.city,existing.ordering_url,**merged)
     result[t.key]=t
  return [t for key,t in result.items()if key not in unresolved]
 
