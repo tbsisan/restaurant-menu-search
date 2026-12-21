@@ -86,7 +86,7 @@ def group_definition(source, choices):
         reject('required group has no choices')
     limit_status = 'explicit'
     if maximum is None:
-        limit_status = 'no_announced_maximum' if minimum == 0 else 'null_unverified'
+        limit_status = 'no_announced_maximum'
     return {'group_id': source['id'], 'name': text(source.get('name'), 'group name'),
             'choice_ids': ids, 'minimum': minimum, 'maximum': maximum,
             'default_choice_ids': [key for key in ids if choices[key]['is_default']],
