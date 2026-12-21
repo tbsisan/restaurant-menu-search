@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from clover_catalog import METHOD
 from clover_capture_storage import capture_time, read_clover_capture, capture_complete
-from clover_fulfillment import MODES
+from clover_fulfillment import ALL_MODES, CATALOG_ONLY_MODE, MODES
 from clover_observation_history import source_identity,current_observation
 from menu_capture_storage import CheckpointError, atomic_json, load_checkpoint
 from menu_harvest_orchestrator_core import HarvestProvider, iso, run_dispatch, worker_profile_id
@@ -82,7 +82,7 @@ def matches_target(document, target):
 
 
 def batch_path(output_dir, target, mode='pickup'):
-    if mode not in MODES:raise ValueError('Clover requires pickup or delivery')
+    if mode not in ALL_MODES:raise ValueError('Clover requires pickup, delivery, or catalog_only')
     root = Path(output_dir)/mode
     canonical = root/f'{slugify(target.name)}-{slugify(target.city)}-{target.key}-clover-{mode}.json'
     if canonical.exists():return canonical  # Surface damage; do not silently bypass it.
@@ -90,9 +90,10 @@ def batch_path(output_dir, target, mode='pickup'):
     for path in root.glob('*.json'):
         try:document = load_checkpoint(path)
         except CheckpointError:continue
+        doc_mode = (document.get('capture_run') or {}).get('order_mode') if mode == CATALOG_ONLY_MODE else (document.get('fulfillment',{}).get('mode') if document else None)
         if (document and isinstance(document.get('items'),list) and
                 (document.get('capture_method') == METHOD or 'schema_version' not in document) and
-                matches_target(document,target) and document.get('fulfillment',{}).get('mode')==mode):
+                matches_target(document,target) and doc_mode==mode):
             compatible.append(path)
     return max(compatible,key=lambda p:p.stat().st_mtime) if compatible else canonical
 
@@ -151,7 +152,7 @@ def worker(args):
     target = CloverTarget(**json.loads(args.target_json))
     profile = worker_profile_id(args.profile_id)
     output, run_id, exit_code = Path(args.output), uuid.uuid4().hex, 1
-    mode=args.mode or (args.order_mode if args.order_mode in MODES else 'pickup')
+    mode=args.mode or (args.order_mode if args.order_mode in ALL_MODES else 'pickup')
     before = harvest_metrics(output,target,mode=mode,max_age_hours=args.clover_max_age_hours)
     source_url = before['source_url'] or target.ordering_url
     kind = None
@@ -238,7 +239,7 @@ def provider_adapter(args):
 
     requested=getattr(args,'clover_order_mode',None) or args.order_mode
     modes=MODES if requested=='both' else (requested,)
-    if any(m not in MODES for m in modes):raise ValueError('Clover requires pickup or delivery')
+    if any(m not in ALL_MODES for m in modes):raise ValueError('Clover requires pickup, delivery, or catalog_only')
 
     def recent(targets,cooldown):
         cutoff = time.time()-cooldown.total_seconds()

@@ -6,6 +6,7 @@ import datetime as dt
 from pathlib import Path
 
 from clover_catalog import CatalogError, METHOD, SCHEMA_VERSION, prepare_capture
+from clover_fulfillment import CATALOG_ONLY_MODE, MODES, ordering_availability
 from menu_capture_storage import (CheckpointError, atomic_write, load_checkpoint,
                                   read_artifact, validate_object)
 
@@ -26,13 +27,23 @@ def capture_time(value):
     return timestamp
 
 
-def seal_runtime_capture(document, output, run_id):
+def seal_runtime_capture(document, output, run_id, *, order_mode=None):
     """Bind the successful worker run and capture time to immutable evidence."""
-    if document.get('schema_version',0)>=3 and (document.get('fulfillment',{}).get('verified') is not True or
-            document['fulfillment'].get('mode') not in ('pickup','delivery')):
-        raise ValueError('A live Clover capture requires verified pickup or delivery')
-    context = {'run_id':run_id, 'captured_at':dt.datetime.now(dt.timezone.utc).isoformat(),
-               'backend':'official-camoufox', 'proxy_verified':True}
+    fulfillment = document.get('fulfillment') or {}
+    if order_mode == CATALOG_ONLY_MODE:
+        if fulfillment.get('verified') is True:
+            raise ValueError('A catalog_only Clover capture must remain fulfillment_verified=False')
+        if not isinstance(document.get('ordering_availability'), dict):
+            raise ValueError('A catalog_only Clover capture requires ordering_availability evidence')
+        context = {'run_id':run_id, 'captured_at':dt.datetime.now(dt.timezone.utc).isoformat(),
+                   'backend':'official-camoufox', 'proxy_verified':True,
+                   'order_mode':CATALOG_ONLY_MODE, 'fulfillment_verified':False}
+    else:
+        if document.get('schema_version',0)>=3 and (fulfillment.get('verified') is not True or
+                fulfillment.get('mode') not in MODES):
+            raise ValueError('A live Clover capture requires verified pickup or delivery')
+        context = {'run_id':run_id, 'captured_at':dt.datetime.now(dt.timezone.utc).isoformat(),
+                   'backend':'official-camoufox', 'proxy_verified':True}
     proof = read_json_artifact(document['completion']['artifact'])
     proof['capture_run'] = context
     document['capture_run'] = context
@@ -83,6 +94,10 @@ def validate_payload(document, *, source_url=None):
     for key in CAPTURE_FIELDS:
         if key not in document or fingerprint(document[key]) != fingerprint(expected[key]):
             raise ValueError('Clover capture differs from source payload: '+key)
+    if 'ordering_availability' in document:
+        expected_avail = ordering_availability(snapshot, expected['merchant']['id'])
+        if fingerprint(document['ordering_availability']) != fingerprint(expected_avail):
+            raise ValueError('Clover capture differs from source payload: ordering_availability')
     return expected
 
 
@@ -154,8 +169,15 @@ def capture_complete(document, *, source_url=None, mode=None):
         from clover_observation_history import current_observation
         if not current_observation(document,mode=mode):return False
         fulfillment=document.get('fulfillment') or {}
+        if mode == CATALOG_ONLY_MODE:
+            context = document.get('capture_run') or {}
+            return (document.get('complete') is True and document['options_captured'] is True and
+                isinstance(document.get('ordering_availability'), dict) and
+                context.get('order_mode') == CATALOG_ONLY_MODE and
+                context.get('fulfillment_verified') is False and
+                fulfillment.get('verified') is False)
         return (document.get('complete') is True and document['options_captured'] is True and
-            (mode is None or mode in ('pickup','delivery') and fulfillment.get('verified') is True and fulfillment.get('mode')==mode))
+            (mode is None or mode in MODES and fulfillment.get('verified') is True and fulfillment.get('mode')==mode))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return False
 

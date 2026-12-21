@@ -117,3 +117,80 @@ def test_listed_service_hours_handles_three_digit_morning_clock():
         {'dayOfWeek': 'Monday', 'opens': '07:00', 'closes': '21:00'},
         {'dayOfWeek': 'Sunday', 'opens': '11:00', 'closes': '17:00'},
     ]
+
+
+def test_catalog_only_captures_disabled_storefront_without_polluting_pickup(tmp_path, monkeypatch):
+    import clover_capture_storage as storage
+    import parse_clover_menu as parser
+    from menu_capture_storage import CheckpointError
+    from test_clover_camoufox_client import args as make_args
+
+    def disabled(merchant):
+        for service in merchant['services']:
+            service.update(enabled=False)
+            if service['type'] == 'PICKUP':
+                service['hours'] = {'monday': [{'start': '1100', 'end': '2000'}]}
+
+    snapshot = tiny_snapshot(merchant_change=disabled)
+    snapshot['fulfillment_state'].update(ordering_banner=BANNER, cart_open=False, labels=[])
+    client = Mock(proxy=PROXY, route_verified=True)
+    client.health.return_value = True
+    client.open_tab.return_value = 'owned'
+    client.evaluate.return_value = snapshot
+    monkeypatch.setattr(scraper, 'CamoufoxRestClient', lambda *a: client)
+
+    output = tmp_path / 'catalog_only' / 'fixture-clover-catalog_only.json'
+    output.parent.mkdir(parents=True, exist_ok=True)
+    run_args = make_args(tmp_path, output=output, order_mode='catalog_only', run_id='run-cat-1')
+    scraper.scrape(run_args)
+
+    client.click.assert_not_called()
+    doc = storage.read_clover_capture(output, source_url=SOURCE)
+    assert doc is not None
+    assert doc['complete'] is True and doc['options_captured'] is True
+    assert doc['fulfillment'] == {'mode': 'unknown', 'verified': False}
+    assert doc['capture_run']['order_mode'] == 'catalog_only'
+    assert doc['capture_run']['fulfillment_verified'] is False
+    avail = doc['ordering_availability']
+    assert avail['status'] == 'not_accepting_orders'
+    assert avail['banner'] == BANNER
+    assert avail['any_service_enabled'] is False
+    assert avail['services']['PICKUP'] is False
+    assert avail['listed_pickup_hours'] == [{'dayOfWeek': 'Monday', 'opens': '11:00', 'closes': '20:00'}]
+
+    # Strictly passes catalog_only completion and strictly fails pickup/delivery completion.
+    assert storage.capture_complete(doc, source_url=SOURCE, mode='catalog_only') is True
+    assert storage.capture_complete(doc, source_url=SOURCE, mode='pickup') is False
+    assert storage.capture_complete(doc, source_url=SOURCE, mode='delivery') is False
+
+    # Observation history records availability context & explicit warnings for flux tracking.
+    hist = json.loads(history_path(output).read_text())
+    assert hist['scope']['order_mode'] == 'catalog_only'
+    row = hist['snapshots'][-1]
+    assert row['complete'] is True
+    assert row['context']['fulfillment_verified'] is False
+    assert row['context']['ordering_availability'] == avail
+    assert 'fulfillment_unverified' in row['warnings']
+    assert 'ordering_unavailable' in row['warnings']
+
+    # Parser preserves unverified fulfillment and ordering_availability provenance.
+    parsed = parser.parse_structured_capture(doc)
+    assert parsed['source']['fulfillment'] == {'mode': 'unknown', 'verified': False}
+    assert parsed['source']['ordering_availability'] == avail
+
+    # Orchestrator metrics agree on catalog_only and reject pickup.
+    cat_metrics = fleet.harvest_metrics(output, target(), mode='catalog_only')
+    pk_metrics = fleet.harvest_metrics(output, target(), mode='pickup')
+    assert cat_metrics['artifact_complete'] is True
+    assert pk_metrics['artifact_complete'] is False
+
+    # Cannot mix pickup into the same output path as catalog_only.
+    with pytest.raises(ValueError, match='separate output paths'):
+        scraper.scrape(make_args(tmp_path, output=output, order_mode='pickup', run_id='run-pk-1'))
+
+    # Tampering with ordering_availability fails strict validation.
+    tampered = json.loads(output.read_text())
+    tampered['ordering_availability']['any_service_enabled'] = True
+    output.write_text(json.dumps(tampered))
+    with pytest.raises(CheckpointError, match='ordering_availability'):
+        storage.read_clover_capture(output, source_url=SOURCE)

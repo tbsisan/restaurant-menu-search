@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from clover_catalog import GIFT_CATEGORY,GIFT_ITEM,CatalogError,extract_catalog,normalize_catalog
-from clover_fulfillment import verify
+from clover_fulfillment import ALL_MODES,CATALOG_ONLY_MODE,FulfillmentError,ordering_availability,verify
 from menu_capture_storage import atomic_json,atomic_write,capture_lock,load_checkpoint,CheckpointError
 from menu_observation_history import new_history,read_history,record_observation,normalize_inventory,inventory_for,digest
 
@@ -31,7 +31,7 @@ def source_identity(url):
 
 
 def scope(url,mode):
-    if mode not in ('pickup','delivery'):raise ValueError('Clover observations require an explicit mode')
+    if mode not in ALL_MODES:raise ValueError('Clover observations require an explicit mode')
     return {'provider':'clover','restaurant_id':json.dumps(source_identity(url),separators=(',',':')),
             'source_url':url,'order_mode':mode}
 
@@ -102,8 +102,14 @@ def observer(output,url,mode,timezone,*,run_id,label):
                 reason='catalog_projection_unavailable'
         fulfillment=(capture or {}).get('fulfillment') or {'verified':False,'mode':'unknown'}
         merchant_id=(capture or {}).get('merchant',{}).get('id')
+        avail=(capture or {}).get('ordering_availability')
+        if avail is None and isinstance(snapshot,dict) and merchant_id is not None:
+            try:avail=ordering_availability(snapshot,merchant_id)
+            except (CatalogError,FulfillmentError,ValueError,TypeError,KeyError,AttributeError):avail=None
         verified=fulfillment.get('verified') is True and fulfillment.get('mode')==mode
         if not verified:warnings.append('fulfillment_unverified')
+        if isinstance(avail,dict) and avail.get('status')=='not_accepting_orders':
+            warnings.append('ordering_unavailable')
         if not complete:warnings.append('discovery_incomplete')
         if reason:warnings.append(reason)
         # A verified different service must not become a pickup/delivery price
@@ -118,9 +124,12 @@ def observer(output,url,mode,timezone,*,run_id,label):
             'delivery_address_sha256':digest(fulfillment['delivery_address']) if fulfillment.get('delivery_address') else None,
             'resolved_source_url':snapshot.get('url') if isinstance(snapshot,dict) else None,
             'timezone_evidence':'configured'}
+        if avail is not None:
+            context['ordering_availability']=copy.deepcopy(avail)
+        row_complete=bool(complete and fulfillment.get('verified') is False) if mode==CATALOG_ONLY_MODE else bool(complete and verified)
         history=record_observation(history_path(output),scope=scope(url,mode),items=items,categories=categories,
             started_at=started,finished_at=datetime.now(utc_timezone.utc).isoformat(),timezone=timezone,
-            context=context,complete=bool(complete and verified),stop_reason=progress.get('stop_reason') or 'unknown',
+            context=context,complete=row_complete,stop_reason=progress.get('stop_reason') or 'unknown',
             warnings=warnings,observation_id=observation_id,
             diagnostics={'run_id':run_id,'attempt_label':label,'source_artifact':source_artifact})
         row=next(row for row in history['snapshots'] if row['observation_id']==observation_id)
@@ -141,13 +150,17 @@ def current_observation(document,*,output=None,mode=None):
             if output is None:return True
             history=read_history(history_path(output),scope=scope(document['source_url'],mode or document['fulfillment']['mode']))
             return not history['snapshots']
-        expected=scope(document['source_url'],mode or document['fulfillment']['mode'])
+        expected=scope(document['source_url'],mode or (document.get('capture_run') or {}).get('order_mode') or document['fulfillment']['mode'])
         history=read_history(pointer['history_path'],scope=expected);row=history['snapshots'][-1]
         if row['observation_id']!=pointer['observation_id'] or row['inventory_id']!=pointer['inventory_id'] or not row['complete']:
             return False
         if row['diagnostics']['source_artifact']!=document['raw_artifact']:return False
         if document.get('capture_run') and row['diagnostics']['run_id']!=document['capture_run']['run_id']:return False
-        if not row['context']['fulfillment_verified'] or row['context']['observed_mode']!=expected['order_mode']:return False
+        if expected['order_mode']==CATALOG_ONLY_MODE:
+            if row['context']['fulfillment_verified'] or (document.get('capture_run') or {}).get('order_mode')!=CATALOG_ONLY_MODE:
+                return False
+        elif not row['context']['fulfillment_verified'] or row['context']['observed_mode']!=expected['order_mode']:
+            return False
         items,categories=project_inventory(document)
         return normalize_inventory(items,categories)==inventory_for(history,row)
     except (OSError,ValueError,KeyError,TypeError,AttributeError,IndexError):

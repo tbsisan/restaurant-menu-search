@@ -8,7 +8,8 @@ import time
 import requests
 
 from clover_catalog import CatalogError, CatalogNotReady, extract_catalog
-from clover_fulfillment import FulfillmentError, OrderingUnavailable, ordering_banner
+from clover_fulfillment import (CATALOG_ONLY_MODE, FulfillmentError, OrderingUnavailable,
+                                ordering_availability, ordering_banner)
 from clover_browser_interactions import dismiss_known_blockers
 from clover_capture_control import BrowserResponseError
 from clover_capture_storage import DISCOVERY_METHOD, archive, fingerprint, rebuild
@@ -59,9 +60,11 @@ def verify_legacy_menu(legacy, capture):
 def discover_menu(client, tab, expression, output, source_url, *, include_options=True,
                   pacing, label, policy=None, mode=None,on_observation=None):
     policy = {**POLICY, **(policy or {})}
-    # Only the pre-cart bootstrap can spend time on the legacy redirect and
-    # empty page. An explicit shorter timeout or a mode check gets no extension.
-    bootstrap = mode is None and policy['timeout_s'] == POLICY['timeout_s']
+    # Pre-cart bootstrap and standalone catalog_only runs can spend time on the
+    # legacy redirect and empty page. An explicit shorter timeout or a mode check
+    # gets no extension.
+    bootstrap = mode in (None, CATALOG_ONLY_MODE) and policy['timeout_s'] == POLICY['timeout_s']
+    allow_unavailable = mode == CATALOG_ONLY_MODE
     recorded_policy = {**policy, 'settle_s':SETTLE_S}
     if bootstrap:
         recorded_policy.update(initial_payload_timeout_s=INITIAL_PAYLOAD_TIMEOUT_S,
@@ -142,7 +145,7 @@ def discover_menu(client, tab, expression, output, source_url, *, include_option
             return Observation([],{'ready':False,'reason':'recognized_blocker_cleared'})
         try:
             banner = ordering_banner(snapshot) if isinstance(snapshot, dict) else None
-            if banner:
+            if banner and not allow_unavailable:
                 # Bind the notice to this merchant even if cards haven't rendered.
                 # A legacy handoff must still pass its full inventory comparison.
                 if legacy is None:
@@ -154,8 +157,11 @@ def discover_menu(client, tab, expression, output, source_url, *, include_option
                 raise StopDiscovery('ordering_unavailable')
             capture = rebuild(snapshot, source_url, include_options)
             if legacy is not None:verify_legacy_menu(legacy, capture)
-            if mode is not None and not (capture['fulfillment'].get('verified') is True and
-                                        capture['fulfillment'].get('mode')==mode):
+            if mode == CATALOG_ONLY_MODE:
+                if capture['fulfillment'].get('verified') is True:
+                    raise FulfillmentError('Clover catalog_only capture requires an unverified cart-free session')
+            elif mode is not None and not (capture['fulfillment'].get('verified') is True and
+                                           capture['fulfillment'].get('mode')==mode):
                 raise FulfillmentError('Clover fulfillment changed or could not be verified as '+mode)
         except CatalogNotReady as error:
             observation.update(status='not_ready', reason=str(error))
@@ -191,6 +197,8 @@ def discover_menu(client, tab, expression, output, source_url, *, include_option
         'options_captured':include_options, 'policy':recorded_policy,
         'traversal':result.progress, 'observations':observations}
     capture = latest['capture']
+    if mode == CATALOG_ONLY_MODE:
+        capture['ordering_availability'] = ordering_availability(latest['snapshot'], capture['merchant']['id'])
     capture['raw_artifact']=latest['artifact']
     if on_observation is not None:
         pointer=on_observation(capture,latest['snapshot'],latest['artifact'],result.progress,True)

@@ -165,12 +165,15 @@ def parse_structured_capture(capture):
                         unit_name=entry['unit_name'], unit_price_cents=entry['unit_price_cents'])
         if flags:item['review_flags'] = flags
         sections.setdefault(entry['section'], []).append(item)
-    return {'source':{'url':capture['menu_url'], 'requested_url':capture['source_url'],
+    source = {'url':capture['menu_url'], 'requested_url':capture['source_url'],
         'merchant':merchant, 'capture_method':METHOD,
         'capture_schema_version':capture['schema_version'], 'normalization_schema_version':SCHEMA_VERSION,
         'options_captured':include_options, 'options_scope':'flat_catalog',
         'raw_artifact':capture.get('raw_artifact'),
-        'fulfillment':capture.get('fulfillment', {'mode':'unknown', 'verified':False})},
+        'fulfillment':capture.get('fulfillment', {'mode':'unknown', 'verified':False})}
+    if isinstance(capture.get('ordering_availability'), dict):
+        source['ordering_availability'] = capture['ordering_availability']
+    return {'source':source,
         'menu_sections':[{'section':name, 'items':items} for name,items in sections.items()]}
 
 

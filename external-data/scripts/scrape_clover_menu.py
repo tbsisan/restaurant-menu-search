@@ -29,7 +29,7 @@ import requests
 from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
 from clover_catalog import CatalogError, UnsupportedCatalogError
 from clover_browser_interactions import BLOCKER_PROBE_JS
-from clover_fulfillment import STATE_JS, MODES, FulfillmentError, OrderingUnavailable, listed_service_hours
+from clover_fulfillment import ALL_MODES, CATALOG_ONLY_MODE, STATE_JS, MODES, FulfillmentError, OrderingUnavailable, listed_service_hours
 from restaurant_ordering_availability import hours_observation, mark_temporary_closure
 from clover_order_mode import select_order_mode
 from clover_capture_control import BackendError, BrowserResponseError, MAX_ATTEMPTS, classify, pacer
@@ -95,7 +95,7 @@ def scrape(args: argparse.Namespace) -> None:
     client = CamoufoxRestClient(args.server, args.user)
     require_capture_proxy(client.proxy, 'Clover full capture')
     mode=getattr(args,'order_mode','pickup')
-    if mode not in MODES:raise ValueError('Clover capture requires pickup or delivery')
+    if mode not in ALL_MODES:raise ValueError('Clover capture requires pickup, delivery, or catalog_only')
     output = Path(args.output)
     report_path = Path(str(output)+'.attempts.json')
     progress_path = Path(str(output)+'.discovery.json')
@@ -129,14 +129,19 @@ def scrape(args: argparse.Namespace) -> None:
             if client.route_verified is not True:
                 raise ProxyVerificationError('Clover browser proxy egress was not verified')
             discovery_started = True
-            with select_order_mode(client,tab_id,mode,args.url,output,label=label,pacing=pacing,
-                                   delivery_address=getattr(args,'delivery_address',None),
-                                   on_observation=observer(label+'-bootstrap')):
+            if mode == CATALOG_ONLY_MODE:
                 capture, _ = wait_for_catalog(client, tab_id, args.url, output=output,
-                    include_options=not args.no_options, pacing=pacing, label=label,mode=mode,
+                    include_options=not args.no_options, pacing=pacing, label=label, mode=mode,
                     on_observation=observer(label))
+            else:
+                with select_order_mode(client,tab_id,mode,args.url,output,label=label,pacing=pacing,
+                                       delivery_address=getattr(args,'delivery_address',None),
+                                       on_observation=observer(label+'-bootstrap')):
+                    capture, _ = wait_for_catalog(client, tab_id, args.url, output=output,
+                        include_options=not args.no_options, pacing=pacing, label=label,mode=mode,
+                        on_observation=observer(label))
             capture.update(capture_backend='official-camoufox', proxy_verified=True)
-            seal_runtime_capture(capture, output, run_id)
+            seal_runtime_capture(capture, output, run_id, order_mode=mode if mode == CATALOG_ONLY_MODE else None)
             validate_inventory_proof(capture, source_url=args.url)
             value = {'document':capture, 'diagnostic':{'outcome':'success',
                 'kind':'validated_catalog', 'retryable':False, 'catalog_complete':True,
@@ -183,8 +188,11 @@ def scrape(args: argparse.Namespace) -> None:
 
     with capture_lock(Path(str(output)+'.lock')):
         previous=read_clover_capture(output, source_url=args.url)
-        if previous and previous.get('fulfillment',{}).get('verified') is True and previous['fulfillment']['mode']!=mode:
-            raise ValueError('Existing Clover capture has another mode; use separate output paths')
+        if previous:
+            prev_mode = ((previous.get('capture_run') or {}).get('order_mode')
+                         or (previous['fulfillment']['mode'] if previous.get('fulfillment',{}).get('verified') is True else None))
+            if prev_mode and prev_mode != mode:
+                raise ValueError('Existing Clover capture has another mode; use separate output paths')
         ZoneInfo(args.timezone)
         observations.prepare_history(output,args.url,mode,previous)
         try:
@@ -204,9 +212,16 @@ def scrape(args: argparse.Namespace) -> None:
             raise
         finally:close_owned()
     counts = capture['coverage']
-    print(f"Wrote {args.output} ({counts['unique_items']} unique items, "
-          f"{counts['card_occurrences']} category occurrences, {counts['groups']} modifier groups, "
-          f"{counts['choices']} choices; mode={mode}, verified=True; options_captured={capture['options_captured']})")
+    if mode == CATALOG_ONLY_MODE:
+        avail = (capture.get('ordering_availability') or {}).get('status', 'unknown')
+        print(f"Wrote {args.output} ({counts['unique_items']} unique items, "
+              f"{counts['card_occurrences']} category occurrences, {counts['groups']} modifier groups, "
+              f"{counts['choices']} choices; mode={mode}, verified=False, availability={avail}; "
+              f"options_captured={capture['options_captured']})")
+    else:
+        print(f"Wrote {args.output} ({counts['unique_items']} unique items, "
+              f"{counts['card_occurrences']} category occurrences, {counts['groups']} modifier groups, "
+              f"{counts['choices']} choices; mode={mode}, verified=True; options_captured={capture['options_captured']})")
 
 
 def main() -> None:
@@ -219,7 +234,7 @@ def main() -> None:
     parser.add_argument('--server', default='http://localhost:9377', help='official Camoufox REST service URL')
     parser.add_argument('--user', default='clover-camoufox', help='fresh Camoufox REST profile id')
     parser.add_argument('--run-id', help='worker correlation ID; generated when omitted')
-    parser.add_argument('--order-mode',choices=MODES,default='pickup',help='verified fulfillment mode (default: pickup)')
+    parser.add_argument('--order-mode',choices=ALL_MODES,default='pickup',help='verified fulfillment mode (pickup/delivery) or explicit catalog_only (default: pickup)')
     parser.add_argument('--delivery-address',help='optional delivery address override; otherwise use a nearby public restaurant address')
     parser.add_argument('--no-options', action='store_true',
                         help='omit normalized option groups; embedded raw catalog remains saved; still requires a proxy')

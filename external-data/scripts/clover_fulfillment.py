@@ -7,6 +7,8 @@ import re
 from menu_browser_interactions import InteractionError
 
 MODES=('pickup','delivery')
+CATALOG_ONLY_MODE='catalog_only'
+ALL_MODES=(*MODES,CATALOG_ONLY_MODE)
 ROOT=Path(__file__).resolve().parents[2]
 ADDRESS_DATA=ROOT/'external-data/derived/downriver-restaurants.jsonl'
 
@@ -88,6 +90,24 @@ def ordering_banner(snapshot):
         if isinstance(text, str) and text.strip():
             return text.strip()
     return None
+
+
+def ordering_availability(snapshot, merchant_id=None):
+    """Structured availability snapshot from one Clover observation, for flux tracking."""
+    banner = ordering_banner(snapshot)
+    merchant = source_merchant(snapshot, merchant_id)
+    services = {
+        service['type']: bool(service.get('enabled'))
+        for service in (merchant.get('services') or [])
+        if isinstance(service, dict) and isinstance(service.get('type'), str)
+    }
+    return {
+        'status': 'not_accepting_orders' if banner else 'accepting_orders',
+        'banner': banner,
+        'services': services,
+        'any_service_enabled': any(services.values()),
+        'listed_pickup_hours': listed_service_hours(snapshot, 'pickup'),
+    }
 
 
 def verify(snapshot, merchant_id):
