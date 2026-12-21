@@ -84,15 +84,19 @@ def capture(args, *, client_class=CamoufoxRestClient, browser_class=CashAppBrows
         try:
             phase = 'backend'; persist()
             # This worker supports the observed US English fulfillment controls.
-            # GeoIP can choose es-US on a US exit; request the restaurant market
-            # context explicitly while retaining the datacenter proxy/egress guard.
-            client = client_class(args.server, args.user, geo_mode='explicit-wins')
+            # GeoIP can choose es-US on a US exit; use session-location so the
+            # restaurant market context applies cleanly on warmed proxy-locked
+            # fleet profiles while retaining the datacenter proxy/egress guard.
+            client = client_class(args.server, args.user, geo_mode='session-location')
             require_capture_proxy(client.proxy, 'Cash App full bulk capture')
             if args.proxy_kind not in ('static', 'datacenter'): raise CashAppError('datacenter_proxy_required')
             health = requests.get(args.server.rstrip('/') + '/health', timeout=10).json() if client_class is CamoufoxRestClient else client.health_info
-            if health.get('backend') != 'official-camoufox' or health.get('headless') is not False: raise CashAppError('official_headed_backend_required')
+            if health.get('backend') != 'official-camoufox' or type(health.get('headless')) is not bool:
+                raise CashAppError('official_backend_required')
+            if getattr(args, 'require_headed', False) and health.get('headless') is not False:
+                raise CashAppError('official_headed_backend_required')
             backend_ref = save('backend', {**{k:health[k] for k in ('backend','headless')},
-                'requested_context':{'geo_mode':'explicit-wins','locale':'en-US','timezone':args.timezone,
+                'requested_context':{'geo_mode':'session-location','locale':'en-US','timezone':args.timezone,
                     'geolocation':{'latitude':args.latitude,'longitude':args.longitude}}})
             phase = 'browser_open'; persist()
             tab = client.open_tab(args.url, args.latitude, args.longitude, args.timezone)
@@ -172,7 +176,7 @@ def capture(args, *, client_class=CamoufoxRestClient, browser_class=CashAppBrows
                 'completion':summary,'fulfillment':before,'cleanup_verified':True,'published_at':now(),
                 'coverage':parsed['counts'],'menu_sections':parsed['menu_sections'],
                 'limits':['delivery','scheduled_pickup','pagination_beyond_observed_first_page','checkout_arithmetic','quantity_enforcement']}
-            phase = 'validation';persist();checked_capture(result,max_age_hours=args.max_age_hours)
+            phase = 'validation';persist();checked_capture(result,max_age_hours=args.max_age_hours,require_headed=getattr(args,'require_headed',False))
             candidate_ref=save('capture',result)
             work['pending_publication']={'reference':candidate_ref,'run_id':run_id,'stage':'validated'}
             acquisition['stage']='validated';persist()
@@ -208,6 +212,7 @@ def parser():
     p.add_argument('--request-delay',type=float,nargs=2,default=(1.,2.));p.add_argument('--retry-delay',type=float,nargs=2,default=(3.,6.))
     p.add_argument('--latitude',type=float,default=42.20);p.add_argument('--longitude',type=float,default=-83.20)
     p.add_argument('--timezone',default='America/Detroit');p.add_argument('--proxy-kind',default=os.environ.get('CAMOUFOX_PROXY_KIND',os.environ.get('CAMOFOX_PROXY_KIND')))
+    p.add_argument('--require-headed',action='store_true')
     return p
 
 

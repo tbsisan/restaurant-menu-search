@@ -39,7 +39,7 @@ def read_object(ref):
     return value
 
 
-def useful_acquisitions(work, *, max_age_hours=DEFAULT_MAX_AGE_HOURS, clock=None):
+def useful_acquisitions(work, *, max_age_hours=DEFAULT_MAX_AGE_HOURS, clock=None, require_headed=False):
     """Count authenticated saved bulk fragments without calling them complete.
 
     Older evidence remains inspectable, while useful progress expires by the
@@ -52,7 +52,8 @@ def useful_acquisitions(work, *, max_age_hours=DEFAULT_MAX_AGE_HOURS, clock=None
             ident=acquisition['identity'];ctx=acquisition['context']
             if runtime:=acquisition.get('runtime'):
                 backend=read_object(runtime['backend']);egress=read_object(runtime['egress'])
-                if backend.get('backend')!='official-camoufox' or backend.get('headless') is not False or not egress.get('verified'):
+                if (backend.get('backend')!='official-camoufox' or type(backend.get('headless')) is not bool
+                        or (require_headed and backend.get('headless') is not False) or not egress.get('verified')):
                     raise CashAppError('runtime_unverified')
             elif acquisition.get('stage') in ('acquired','extracted'):raise CashAppError('runtime_unverified')
             if context(ident)!=ctx or ident!=work.get('identity'):raise CashAppError('identity_mismatch')
@@ -104,7 +105,7 @@ def replay_pending(output, *, max_age_hours=DEFAULT_MAX_AGE_HOURS):
         return capture
 
 
-def checked_capture(capture, *, max_age_hours=DEFAULT_MAX_AGE_HOURS, clock=None, expected_url=None):
+def checked_capture(capture, *, max_age_hours=DEFAULT_MAX_AGE_HOURS, clock=None, expected_url=None, require_headed=False):
     if not isinstance(max_age_hours, (float, int)) or isinstance(max_age_hours, bool) or not 0 < max_age_hours < float('inf'):
         raise CashAppError('invalid_freshness_policy')
     if not isinstance(capture, dict) or capture.get('platform') != 'cashapp' or capture.get('schema_version') != 1:
@@ -146,10 +147,11 @@ def checked_capture(capture, *, max_age_hours=DEFAULT_MAX_AGE_HOURS, clock=None,
     if not instant(before['observed_at']) <= start <= finish <= instant(after['observed_at']): raise CashAppError('context_window_mismatch')
     backend = read_object(proof['backend']); egress = read_object(proof['egress'])
     if proof.get('screenshot'):read_artifact(proof['screenshot'])
-    if backend.get('backend') != 'official-camoufox' or backend.get('headless') is not False or not egress.get('verified'):
+    if (backend.get('backend') != 'official-camoufox' or type(backend.get('headless')) is not bool
+            or (require_headed and backend.get('headless') is not False) or not egress.get('verified')):
         raise CashAppError('runtime_unverified')
     if requested:=backend.get('requested_context'):
-        if requested.get('geo_mode')!='explicit-wins' or requested.get('locale')!='en-US':raise CashAppError('unsupported_native_market_context')
+        if requested.get('geo_mode') not in ('explicit-wins','session-location') or requested.get('locale')!='en-US':raise CashAppError('unsupported_native_market_context')
         for observed in (native['before'],native['after']):
             if (observed.get('language','').lower()!='en-us' or observed.get('browser_language','').lower()!='en-us'
                     or observed.get('browser_timezone')!=requested.get('timezone')):
@@ -176,7 +178,7 @@ def record_history(output, ident, ctx, parsed, packet, run_id, complete):
         diagnostics={'run_id': run_id, 'graph_signature': parsed['graph_signature']}, observation_id=run_id)
 
 
-def metrics(output, source_url=None, *, max_age_hours=DEFAULT_MAX_AGE_HOURS, expected_location_id=None):
+def metrics(output, source_url=None, *, max_age_hours=DEFAULT_MAX_AGE_HOURS, expected_location_id=None, require_headed=False):
     base = {'successful': 0, 'menu_complete': False, 'runtime_verified': False, 'state': 'missing',
         'latest_attempt': None, 'failure_kind': None, 'failure_effect': None, 'context': None}
     try:
@@ -189,12 +191,12 @@ def metrics(output, source_url=None, *, max_age_hours=DEFAULT_MAX_AGE_HOURS, exp
             if report.get('platform') != 'cashapp' or source_url and canonical_url(report['source_url']) != canonical_url(source_url): raise CashAppError('identity_mismatch')
             base['latest_attempt'] = report
         capture = load_checkpoint(output)
-        useful,rejected=useful_acquisitions(work,max_age_hours=max_age_hours)
+        useful,rejected=useful_acquisitions(work,max_age_hours=max_age_hours,require_headed=require_headed)
         base.update(successful=useful,useful_rejections=rejected)
         if not capture:
             if useful:base['state']='partial'
             return base
-        result = checked_capture(capture, max_age_hours=max_age_hours, expected_url=source_url)
+        result = checked_capture(capture, max_age_hours=max_age_hours, expected_url=source_url, require_headed=require_headed)
         if expected_location_id and capture['identity']['location_token']!=expected_location_id:raise CashAppError('identity_mismatch')
         latest = bool(report and report.get('run_id') == capture['run_id'] and report.get('status') in ('complete','partial'))
         base.update(successful=result['parsed']['counts']['items'], runtime_verified=True,

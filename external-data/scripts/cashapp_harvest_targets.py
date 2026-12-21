@@ -46,7 +46,7 @@ def discover_targets(paths):
                 cells=[x.strip() for x in line.strip().strip('|').split('|')]
                 if not line.startswith('|') or len(cells)<3:continue
                 if cells[0].isdigit():cells=cells[1:]
-                for url in re.findall(r'https://cash\.app/[^\s<>\[\]\(\)`]+',line):rows.append({'name':cells[0],'city':cells[1],'cashapp_url':url})
+                for url in re.findall(r'https://cash\.app/[^\s<>\[\]\(\)`|]+',line):rows.append({'name':cells[0],'city':cells[1],'cashapp_url':url})
         if not isinstance(rows,list):raise ValueError('Invalid saved Cash App targets')
         for index,row in enumerate(rows):
             if not isinstance(row,dict):raise ValueError('Invalid Cash App target')

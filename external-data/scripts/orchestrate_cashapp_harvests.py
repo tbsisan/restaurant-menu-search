@@ -41,10 +41,10 @@ def add_options(p,*,mixed=False):
     p.add_argument('--cashapp-retry-delay',type=float,nargs=2,default=(3.,6.))
     p.add_argument('--cashapp-latitude',type=float,default=42.20);p.add_argument('--cashapp-longitude',type=float,default=-83.20)
     p.add_argument('--cashapp-timezone',default='America/Detroit')
+    p.add_argument('--cashapp-require-headed',action='store_true')
 
 
 def validate_settings(args):
-    if args.run and not args.status and not args.once:raise ValueError('Cash App development dispatch requires --once')
     for key in ('page_size','location_page_size','max_request_attempts'):
         value=getattr(args,'cashapp_'+key)
         if type(value) is not int or value<1:raise ValueError('Invalid Cash App '+key)
@@ -59,17 +59,18 @@ def forward(args,prefix=''):
     command=[]
     for key in SCALARS:command+=['--'+prefix+key,str(getattr(args,'cashapp_'+key.replace('-','_')))]
     for key in ('request-delay','retry-delay'):command+=['--'+prefix+key,*map(str,getattr(args,'cashapp_'+key.replace('-','_')))]
+    if getattr(args,'cashapp_require_headed',False):command+=['--'+prefix+'require-headed']
     return command
 
 
 def failure_effect(kind):
     if kind=='interrupted':return None
-    if kind in ('browser_transport','browser_egress_unverified','route_configuration_error','official_headed_backend_required'):return 'profile'
+    if kind in ('browser_transport','browser_egress_unverified','route_configuration_error','official_backend_required','official_headed_backend_required'):return 'profile'
     return 'target' if kind else None
 
 
-def assess_attempt(output,target,run_id,exit_code,*,max_age_hours=DEFAULT_MAX_AGE_HOURS):
-    result=metrics(output,target.ordering_url,max_age_hours=max_age_hours,expected_location_id=target.expected_location_id);report=result['latest_attempt'] or {}
+def assess_attempt(output,target,run_id,exit_code,*,max_age_hours=DEFAULT_MAX_AGE_HOURS,require_headed=False):
+    result=metrics(output,target.ordering_url,max_age_hours=max_age_hours,expected_location_id=target.expected_location_id,require_headed=require_headed);report=result['latest_attempt'] or {}
     accepted=bool(exit_code==0 and report.get('run_id')==run_id and result.get('capture_run_id')==run_id
         and result.get('latest_attempt_valid') and report.get('status') in ('complete','partial') and result['runtime_verified'])
     kind=None if accepted else (report.get('worker_diagnostic') or report.get('diagnostic') or {}).get('kind') or result['failure_kind'] or 'current_run_not_verified'
@@ -101,7 +102,8 @@ def record_failure(output,target,run_id,started,kind):
 def worker(args):
     target=CashAppTarget(**json.loads(args.target_json));profile=worker_profile_id(args.profile_id)
     output=Path(args.output);run_id=args.run_id or uuid.uuid4().hex;started=now();code=1;kind=None
-    before=metrics(output,target.ordering_url,max_age_hours=args.cashapp_max_age_hours,expected_location_id=target.expected_location_id)
+    require_headed=getattr(args,'cashapp_require_headed',False)
+    before=metrics(output,target.ordering_url,max_age_hours=args.cashapp_max_age_hours,expected_location_id=target.expected_location_id,require_headed=require_headed)
     try:
         values=resolve_profile(json.loads(Path(args.pool).read_text()),json.loads(Path(args.profile_map).read_text()),profile,load_export_file(Path(args.secrets)))
         require_resolved_route(values,'Cash App worker')
@@ -117,13 +119,13 @@ def worker(args):
             try:child.wait(timeout=30)
             except subprocess.TimeoutExpired:child.kill();child.wait(timeout=5)
             raise
-        report=metrics(output,target.ordering_url,max_age_hours=args.cashapp_max_age_hours,expected_location_id=target.expected_location_id)['latest_attempt'] or {}
+        report=metrics(output,target.ordering_url,max_age_hours=args.cashapp_max_age_hours,expected_location_id=target.expected_location_id,require_headed=require_headed)['latest_attempt'] or {}
         if code and (report.get('run_id')!=run_id or report.get('status')=='running'):kind='interrupted' if code in (130,-2,-15) else 'worker_process_failed'
     except KeyboardInterrupt:code=130;kind='interrupted'
     except (OSError,ValueError,RuntimeError):code=2;kind='route_configuration_error'
     finally:
         write_error=record_failure(output,target,run_id,started,kind) if kind else None
-        check=assess_attempt(output,target,run_id,code,max_age_hours=args.cashapp_max_age_hours)
+        check=assess_attempt(output,target,run_id,code,max_age_hours=args.cashapp_max_age_hours,require_headed=require_headed)
         check.update(successful_before=before['successful'],successful_after=check['successful'])
         atomic_json(args.done_file,{'finished_at':now(),'exit_code':code,'metrics':check,'unproductive':check['unproductive'],
             'target_failure':check['target_failure'],'attempt_report_write_error':write_error})
@@ -150,7 +152,7 @@ def provider_adapter(args):
         values=discover_targets([args.restaurants] if args.cashapp_cohort_only else [args.restaurants,args.cashapp_discovery_state,args.cashapp_supplements])
         if not values:raise ValueError('No saved Cash App storefront URLs')
         return values
-    def m(t):return metrics(batch_path(args.output_dir,t),t.ordering_url,max_age_hours=args.cashapp_max_age_hours,expected_location_id=t.expected_location_id)
+    def m(t):return metrics(batch_path(args.output_dir,t),t.ordering_url,max_age_hours=args.cashapp_max_age_hours,expected_location_id=t.expected_location_id,require_headed=getattr(args,'cashapp_require_headed',False))
     def completed(values):return {(t.key,'pickup') for t in values if m(t)['menu_complete']}
     def recent(values,cooldown):
         clock=datetime.now(timezone.utc)
