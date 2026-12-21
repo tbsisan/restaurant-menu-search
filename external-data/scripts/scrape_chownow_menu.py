@@ -260,7 +260,7 @@ def capture(args, *, client=None, after_stage=None):
                     report['replayed'] = True
             if receipt is None:
                 client = client or CamoufoxRestClient(args.server, args.profile or 'chownow-' + run_id,
-                                                      geo_mode='explicit-wins')
+                                                      geo_mode='session-location')
                 report['headless'] = preflight(client, args)
                 receipt, error = run_capture(attempt, diagnose, checkpoint, max_attempts=2,
                                              pacing=Pacing({'retry': 1}), recover=recover).value
@@ -269,7 +269,7 @@ def capture(args, *, client=None, after_stage=None):
             elif args.require_headed:
                 # Validate the newly assigned scheduler route without revisiting the merchant.
                 client = client or CamoufoxRestClient(args.server, args.profile or 'chownow-' + run_id,
-                                                      geo_mode='explicit-wins')
+                                                      geo_mode='session-location')
                 report['headless'] = preflight(client, args)
                 tab = client.open_tab('about:blank', args.latitude, args.longitude, args.timezone)
                 if client.route_verified is not True:

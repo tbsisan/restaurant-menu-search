@@ -70,8 +70,9 @@ def discover(path):
         if not all(isinstance(v, str) and v.strip() for v in (street, row.get('name'), row.get('city'))):
             continue
         target = Target(row['name'], row['city'], street, scope['url'],
-                        row.get('timezone', 'America/Detroit'), row.get('latitude', 42.25),
-                        row.get('longitude', -83.11))
+                        row.get('timezone') or 'America/Detroit',
+                        42.25 if row.get('latitude') is None else row['latitude'],
+                        -83.11 if row.get('longitude') is None else row['longitude'])
         targets.setdefault(target.key, target)
     return list(targets.values())
 
@@ -138,7 +139,7 @@ def add_options(parser):
     parser.add_argument('--chownow-targets', type=Path, default=DEFAULT_TARGETS)
     parser.add_argument('--chownow-pickup-at')
     parser.add_argument('--chownow-max-age-hours', type=float, default=DEFAULT_MAX_AGE)
-    parser.add_argument('--chownow-limit-items', type=int, default=1)
+    parser.add_argument('--chownow-limit-items', type=int, default=0)
     parser.add_argument('--chownow-require-headed', action='store_true')
 
 
@@ -172,8 +173,10 @@ def worker(args):
             if value is not None:
                 cmd.extend(['--' + flag, str(value)])
         configured = capture_parser().parse_args(cmd)
-        # ChowNow renders relative pickup dates using the browser clock's timezone.
-        client = CamoufoxRestClient(configured.server, args.profile, proxy, geo_mode='explicit-wins')
+        # ChowNow renders relative pickup dates using the browser clock's timezone;
+        # session-location applies the restaurant's timezone/location without conflicting
+        # with warmed proxy-locked fleet profiles.
+        client = CamoufoxRestClient(configured.server, args.profile, proxy, geo_mode='session-location')
         try:
             code = capture(configured, client=client)
         except KeyboardInterrupt:
@@ -216,8 +219,6 @@ def launch(profile, target, mode, _mean, state, args):
 
 
 def provider_adapter(args):
-    if args.run and not args.status and not args.once:
-        raise ChowNowError('development_requires_once')
     if args.chownow_pickup_at not in (None, 'asap'):
         aware(args.chownow_pickup_at)
     if args.chownow_limit_items < 0 or not math.isfinite(args.chownow_max_age_hours) or args.chownow_max_age_hours <= 0:
