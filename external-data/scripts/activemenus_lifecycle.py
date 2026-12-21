@@ -2,11 +2,27 @@
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import random
 
 from activemenus_browser import instant, prove_context, source_route
 from activemenus_contract import SCHEMA, SourceError, match_merchant
-from menu_capture_storage import read_artifact
-from parse_activemenus_menu import parse_catalog, parse_detail, parse_restaurant, source_body
+from menu_capture_storage import load_checkpoint, read_artifact
+from parse_activemenus_menu import (
+    compact_activemenus_document,
+    expand_activemenus_document,
+    parse_catalog,
+    parse_detail,
+    parse_restaurant,
+    source_body,
+)
+
+
+def load_activemenus_checkpoint(path, *, schema_version=None, fields=None):
+    """Load an ActiveMenus checkpoint and transparently expand option_groups_table."""
+    doc = load_checkpoint(path, schema_version=schema_version, fields=fields)
+    if doc is None:
+        return None
+    return expand_activemenus_document(doc)
 
 
 def fresh(value, hours, clock=None):
@@ -78,6 +94,7 @@ def prove_detail(receipt, target, context, catalog, requested, hours, clock=None
 
 
 def validate_publication(value, target, *, requested=None, age=24, clock=None, merchant=None):
+    value = expand_activemenus_document(value)
     if (value.get("schema") != SCHEMA or value.get("provider") != "activemenus"
             or value.get("source_url") != target.url or value.get("requested_pickup_at") != requested
             or not value.get("runtime_verified") or not value.get("egress", {}).get("verified")):
@@ -135,8 +152,81 @@ def select_batch(eligible, accepted, previous, sampler):
     if not selected["selected_keys"] and previous.get("selected_keys"):
         completed = resume_batch(previous["selected_keys"], eligible, accepted, previous.get("deferred_keys", ()))
         if completed["active_batch_items"] and not completed["pending_keys"]:
-            return completed
+            return {**completed, "resumed": False}
     return selected
+
+
+def plan_detail_pass(
+    catalog,
+    eligible,
+    accepted,
+    previous=None,
+    *,
+    explicit=(),
+    mean=None,
+    target_fraction=None,
+    max_per_section=None,
+    overlap_rate=0.0,
+    detail_limit=0,
+    failure_counts=None,
+    seed="default",
+):
+    """Plan one ActiveMenus detail pass with proportional sampling, finish_tail=5, and overlap."""
+    from menu_detail_queue import sample_categories, sample_overlap_keys
+    previous = previous or {}
+    failure_counts = failure_counts or {}
+    explicit = list(dict.fromkeys(explicit))
+    if not previous and set(explicit) - set(eligible):
+        raise SourceError("selected_item_unavailable")
+    categories = {
+        cid: [key for key in cat["items"] if key in eligible]
+        for cid, cat in catalog["contextual_categories"].items()
+    }
+
+    def sample():
+        if explicit:
+            return [key for key in explicit if key in eligible]
+        if target_fraction is not None:
+            policy = {"fraction": target_fraction}
+        elif mean is not None:
+            policy = {"mean": mean}
+        else:
+            policy = {"count": 1}
+        if max_per_section is not None:
+            policy["max_per_section"] = max_per_section
+        return sample_categories(categories, accepted, rng=random.Random(seed), **policy)[0]
+
+    selection = select_batch(eligible, accepted, previous, sample)
+    pending = sorted(selection["pending_keys"], key=lambda key: failure_counts.get(key, 0))
+    if detail_limit:
+        pending = pending[:detail_limit]
+    revisit_keys = []
+    if not selection.get("resumed") and overlap_rate and overlap_rate > 0 and pending and accepted and not explicit:
+        named_categories = {}
+        for cid, cat in catalog["contextual_categories"].items():
+            cat_items = [key for key in cat["items"] if key in eligible]
+            if cat_items:
+                named_categories[f"{cat['name']} [{cid}]"] = cat_items
+        pop_keys = [key for key in catalog.get("popularity") or () if key in eligible]
+        if pop_keys:
+            named_categories["Most Popular"] = pop_keys
+        revisit_keys = sample_overlap_keys(
+            named_categories,
+            accepted,
+            len(pending),
+            overlap_rate=overlap_rate,
+            rng=random.Random(f"{seed}:overlap"),
+        )
+    pending_set = set(pending)
+    visit_order = list(pending) + [k for k in revisit_keys if k not in pending_set]
+    if revisit_keys:
+        random.Random(f"{seed}:order").shuffle(visit_order)
+    return {
+        "selection": selection,
+        "pending_keys": pending,
+        "revisit_keys": revisit_keys,
+        "visit_order": visit_order,
+    }
 
 
 def batch_progress(selection, eligible, accepted, failed=()):

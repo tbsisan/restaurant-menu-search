@@ -13,9 +13,16 @@ import uuid
 
 from activemenus_browser import instant
 from activemenus_contract import SourceError, match_merchant, require_supported, storefront
-from activemenus_lifecycle import context_is_current, fresh, prove_bookend, reusable, validate_publication
+from activemenus_lifecycle import (
+    context_is_current,
+    fresh,
+    load_activemenus_checkpoint,
+    prove_bookend,
+    reusable,
+    validate_publication,
+)
 from menu_capture_storage import atomic_json, capture_lock, load_checkpoint, read_artifact
-from menu_harvest_orchestrator_core import HarvestProvider, iso
+from menu_harvest_orchestrator_core import HarvestProvider, iso, sampling_cli_flags
 from menu_observation_history import digest
 from resolve_proxy_env import load_export_file, resolve_profile
 from scrape_activemenus_menu import PROVIDER, capture, now, parser as capture_parser, paths
@@ -63,7 +70,7 @@ def discover(saved_targets, evidence_root):
             rows = document["targets"]
         for row in rows:
             if row.get("result") not in ("permanently_closed", "temporarily_closed", "resolution_failed"):
-                add(row, row.get("ordering_url") or row.get("pos_url"))
+                add(row, row.get("ordering_url") or row.get("pos_url") or row.get("url"))
     else:
         for file in sorted(Path(evidence_root).glob("provider-discovery-*/**/evidence.json")):
             try:
@@ -98,7 +105,7 @@ def metrics(output, target, *, age=24, requested=None, run_id=None):
         result.update(latest_attempt=attempt, state=attempt["status"])
         source = storefront(target.ordering_url)
         if attempt.get("requested_pickup_at") == requested:
-            work = load_checkpoint(checkpoint)
+            work = load_activemenus_checkpoint(checkpoint)
             if work and work.get("active_scope"):
                 if work.get("source_url") != target.ordering_url:
                     raise SourceError("checkpoint_identity_mismatch")
@@ -131,7 +138,15 @@ def metrics(output, target, *, age=24, requested=None, run_id=None):
         else:
             result.update(state="damaged", failure_kind="evidence_invalid")
     kind = result["failure_kind"]
-    result["unproductive"] = kind in {"proxy_verification_error", "browser_transport_error", "route_configuration_error"}
+    profile_kinds = {
+        "proxy_verification_error",
+        "route_configuration_error",
+        "official_backend_required",
+        "official_headed_backend_required",
+    }
+    result["unproductive"] = kind in (profile_kinds | {"browser_transport_error"})
+    if kind in profile_kinds:
+        result["failure_effect"] = "profile"
     if kind in {"source_auth_error", "source_data_rejected", "unsupported_source", "evidence_invalid"}:
         result["target_failure"] = {"reason":kind}
     return result
@@ -141,10 +156,14 @@ def add_options(parser, *, mixed=False):
     parser.add_argument("--activemenus-targets", type=Path)
     parser.add_argument("--activemenus-evidence-root", type=Path, default=DEFAULT_EVIDENCE_ROOT)
     parser.add_argument("--activemenus-item-key", action="append")
-    parser.add_argument("--activemenus-max-option-items", type=int, default=1)
+    parser.add_argument("--activemenus-max-option-items", type=int, default=0,
+                        help="maximum new detail items per run (0 means full sampled batch)")
     parser.add_argument("--activemenus-pickup-at")
     parser.add_argument("--activemenus-max-age-hours", type=float, default=24)
-    parser.add_argument("--activemenus-max-source-requests", type=int, default=10)
+    parser.add_argument("--activemenus-max-source-requests", type=int, default=0,
+                        help="maximum source API requests per run (0 auto-sizes for the scheduled batch)")
+    parser.add_argument("--activemenus-require-headed", action="store_true",
+                        help="require a headed official Camoufox REST backend instead of accepting headless")
 
 
 def worker_failure(output, target, run_id, kind):
@@ -168,16 +187,32 @@ def worker(args):
         if route.get("CAMOFOX_PROXY_KIND", route.get("CAMOUFOX_PROXY_KIND")) not in {"static", "datacenter"}:
             raise SourceError("datacenter_proxy_required")
         for key in tuple(os.environ):
-            if key.startswith(("CAMOFOX_PROXY_", "CAMOUFOX_PROXY_")):
+            if key.startswith(("CAMOFOX_PROXY_", "CAMOUFOX_PROXY_")) or key in ("CAMOFOX_USER_ID", "CAMOUFOX_USER_ID"):
                 del os.environ[key]
         os.environ.update({key.replace("CAMOFOX_", "CAMOUFOX_", 1):value for key, value in route.items()})
     except (OSError, ValueError, KeyError, RuntimeError):
         worker_failure(output, target, args.run_id, "route_configuration_error")
     else:
+        mean = getattr(args, "mean_per_section", None)
+        if mean is None:
+            mean = getattr(args, "mean", None)
+        target_fraction = getattr(args, "target_fraction", None)
+        max_per_section = getattr(args, "max_per_section", None)
+        overlap_rate = getattr(args, "overlap_rate", 0.0) or 0.0
         cli = [target.ordering_url, "--output", str(output), "--user", args.profile, "--run-id", args.run_id,
                "--max-source-requests", str(args.request_limit), "--max-age-hours", str(args.age),
-               "--detail-limit", str(args.detail_limit), "--mean", str(args.mean),
+               "--detail-limit", str(args.detail_limit),
                "--expected-name", target.name, "--expected-city", target.city, "--expected-street", target.street]
+        if target_fraction is not None:
+            cli.extend(["--target-fraction", str(target_fraction)])
+        elif mean is not None:
+            cli.extend(["--mean", str(mean)])
+        if max_per_section is not None:
+            cli.extend(["--max-per-section", str(max_per_section)])
+        if overlap_rate > 0:
+            cli.extend(["--overlap-rate", str(overlap_rate)])
+        if getattr(args, "require_headed", False):
+            cli.append("--require-headed")
         if args.pickup_at:
             cli.extend(["--pickup-at", args.pickup_at])
         for key in args.item_key or ():
@@ -198,7 +233,7 @@ def worker(args):
     return code
 
 
-def launch(profile, target, mode, mean, state, args):
+def launch_worker(profile, target, mode, mean, state, args):
     run_id = uuid.uuid4().hex
     job_id = run_id[:12]
     output = batch_path(args.output_dir, target, args.activemenus_pickup_at)
@@ -207,11 +242,14 @@ def launch(profile, target, mode, mean, state, args):
     flags = {"profile":profile, "target-json":json.dumps(asdict(target)), "output":output, "done-file":done,
              "run-id":run_id, "pool":args.pool, "profile-map":args.profile_map, "secrets":args.secrets,
              "request-limit":args.activemenus_max_source_requests, "age":args.activemenus_max_age_hours,
-             "pickup-at":args.activemenus_pickup_at, "mean":mean, "detail-limit":args.activemenus_max_option_items}
+             "pickup-at":args.activemenus_pickup_at, "detail-limit":args.activemenus_max_option_items}
     command = [sys.executable, str(Path(__file__).resolve())]
     for key, value in flags.items():
         if value is not None:
             command.extend(["--" + key, str(value)])
+    command.extend(sampling_cli_flags(state, args, mean))
+    if getattr(args, "activemenus_require_headed", False):
+        command.append("--require-headed")
     for key in args.activemenus_item_key or ():
         command.extend(["--item-key", key])
     with log.open("w") as handle:
@@ -223,21 +261,37 @@ def launch(profile, target, mode, mean, state, args):
     return job
 
 
+launch = launch_worker
+
+
 def provider_adapter(args):
-    if args.run and not args.status and not args.once:
-        raise SourceError("development_requires_once")
     require_supported(pickup_at=args.activemenus_pickup_at)
     fresh(now(), args.activemenus_max_age_hours)
-    if args.activemenus_max_option_items < 1 or args.activemenus_max_source_requests < 6 + args.activemenus_max_option_items:
+    if (args.activemenus_max_option_items < 0
+            or args.activemenus_max_source_requests < 0
+            or (args.activemenus_max_source_requests > 0
+                and args.activemenus_max_source_requests < 6 + args.activemenus_max_option_items)):
         raise SourceError("invalid_capture_limits")
 
     def get_metrics(target):
         return metrics(batch_path(args.output_dir, target, args.activemenus_pickup_at), target,
                        age=args.activemenus_max_age_hours, requested=args.activemenus_pickup_at)
 
+    def latest_attempt(target):
+        output = batch_path(args.output_dir, target, args.activemenus_pickup_at)
+        _, attempt_path = paths(output)
+        try:
+            attempt = load_checkpoint(attempt_path)
+            if not attempt or attempt.get("source_url") != target.ordering_url:
+                return None
+            return attempt
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
     def recent(targets, cooldown):
         clock = datetime.now(timezone.utc)
-        return {target.key for target in targets if (attempt := get_metrics(target)["latest_attempt"])
+        return {target.key for target in targets if (attempt := latest_attempt(target))
+                and attempt.get("started_at")
                 and clock - cooldown <= instant(attempt["started_at"]) <= clock}
 
     def blocked(targets):
@@ -250,7 +304,7 @@ def provider_adapter(args):
         lambda: discover(args.activemenus_targets, args.activemenus_evidence_root),
         lambda targets: {(target.key, "pickup") for target in targets if get_metrics(target)["menu_complete"]},
         recent, lambda target, mode: batch_path(args.output_dir, target, args.activemenus_pickup_at),
-        lambda profile, target, mode, mean, state: launch(profile, target, mode, mean, state, args),
+        lambda profile, target, mode, mean, state: launch_worker(profile, target, mode, mean, state, args),
         blocked)
 
 
@@ -267,7 +321,11 @@ def main():
     cli.add_argument("--pickup-at")
     cli.add_argument("--item-key", action="append")
     cli.add_argument("--detail-limit", type=int, required=True)
-    cli.add_argument("--mean", type=float, required=True)
+    cli.add_argument("--mean", "--mean-per-section", dest="mean_per_section", type=float, default=None)
+    cli.add_argument("--target-fraction", type=float, default=None)
+    cli.add_argument("--max-per-section", type=int, default=None)
+    cli.add_argument("--overlap-rate", type=float, default=0.0)
+    cli.add_argument("--require-headed", action="store_true")
     return worker(cli.parse_args())
 
 
