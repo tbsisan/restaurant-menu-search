@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+"""Daypart discovery policy, DoorDash canonical windows, cross-provider short-circuit, and recheck TTLs.
+
+Policy overview (all numeric defaults are configurable and recorded in
+``external-data/menu-scraping/scraper-policy-review.md`` as pending review):
+
+1. DoorDash canonical probing:
+   - DoorDash exposes multi-menu stores via ``menuBook.menuList`` (every ``menu_id``
+     is always traversed), *and* hides timed categories inside single-menu stores
+     without exposing category-level hours.
+   - Default policy for single-menu DoorDash stores is to probe a comprehensive
+     grid of 8 canonical windows (6 time-of-day weekday slots + Tuesday special +
+     weekend brunch, auto-pruned to store operating hours and DoorDash's observed
+     4-day advance schedule horizon).
+   - Short-circuit: Skip DoorDash canonical probing ONLY when DoorDash itself has
+     a single menu, zero providers/histories report positive dayparting, and at
+     least one fresh Tier-A paired provider (Uber Eats ``store.hours``, Grubhub
+     ``hideUnavailableMenuItems=false``, Square category hours, or Slice
+     ``daypart_rules_present``) demonstrates ``no_dayparting``.
+
+2. Recheck policy:
+   - Stores classified ``no_dayparting`` recheck every ``no_dayparting_recheck_days``
+     (default 30d), or immediately if any paired provider / history shows drift.
+   - Stores classified ``confirmed_dayparting`` re-probe canonical windows every
+     ``dayparting_recheck_days`` (default 14d) to detect new specials or shifted
+     cutoffs.
+   - Individual daypart slices remain fresh for ``slice_freshness_days`` (7d),
+     become stale/queued for refresh after ``slice_recheck_days`` (14d), and
+     retire from the active merged menu after ``slice_expire_days`` (30d) unless
+     re-confirmed (or earlier after ``authoritative_absence_retire_count`` = 2
+     authoritative schedule checks omit that menu).
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime, time as dt_time, timedelta, timezone
+import json
+import re
+from typing import Any
+from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl
+from zoneinfo import ZoneInfo
+
+
+DAYPART_NAME_RE = re.compile(
+    r"\b("
+    r"breakfast|brunch|lunch|dinner|happy\s*hour|late\s*night|early\s*bird|"
+    r"taco\s*tuesday|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"weekday|weekend|daily\s+special|lunch\s+special|dinner\s+special|"
+    r"lunch\s+schedule|dinner\s+schedule|all\s+day\s+menu"
+    r")\b",
+    re.IGNORECASE,
+)
+
+SHELF_NAMES = frozenset({
+    "most ordered",
+    "picked for you",
+    "best sellers",
+    "popular items",
+    "featured items",
+    "featured",
+})
+
+WEEKDAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+DAY_NAME_TO_INDEX = {name.lower(): idx for idx, name in enumerate(WEEKDAY_NAMES)}
+DAY_ABBREV_TO_INDEX = {
+    "mon": 0, "tue": 1, "tues": 1, "wed": 2, "thu": 3, "thur": 3, "thurs": 3,
+    "fri": 4, "sat": 5, "sun": 6,
+}
+
+TIER_A_PROVIDERS = frozenset({"ubereats", "grubhub", "square", "slice"})
+TIER_B_PROVIDERS = frozenset({"toast", "clover", "beyondmenu", "chownow", "skytab", "cashapp", "activemenus", "hungerrush"})
+
+
+@dataclass(frozen=True)
+class RecheckPolicy:
+    """Configurable daypart discovery, slice freshness, and recheck bounds."""
+
+    no_dayparting_recheck_days: int = 30
+    dayparting_recheck_days: int = 14
+    slice_freshness_days: int = 7
+    slice_recheck_days: int = 14
+    slice_expire_days: int = 30
+    same_cycle_variant_hours: float = 48.0
+    authoritative_absence_retire_count: int = 2
+    doordash_horizon_days: int = 4
+    ubereats_horizon_days: int = 7
+    min_lead_minutes: int = 30
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> "RecheckPolicy":
+        if not isinstance(raw, dict):
+            return cls()
+        known = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
+        return cls(**known)
+
+
+DEFAULT_POLICY = RecheckPolicy()
+
+
+@dataclass(frozen=True)
+class CanonicalWindowSpec:
+    """One canonical local-time probe window for DoorDash daypart discovery."""
+
+    window_id: str
+    label: str
+    weekdays: tuple[int, ...]  # 0=Mon .. 6=Sun
+    start_minute: int          # local minutes since midnight (e.g. 510 = 08:30)
+    duration_minutes: int = 20
+    fallback_start_minute: int | None = None  # e.g., evening fallback for Tue special if closed at lunch
+    optional_hours_gated: bool = True         # prune if clearly outside known store open hours
+
+
+# 8 canonical windows: 6 daily time-of-day anchors + Tuesday special + Weekend brunch.
+# Auto-pruned to store operating hours so typical 11am-9pm stores only run 4-5 cheap Flight checks.
+CANONICAL_DOORDASH_WINDOWS: tuple[CanonicalWindowSpec, ...] = (
+    CanonicalWindowSpec("weekday_early_breakfast", "Weekday Early Breakfast (08:30)", (0, 1, 2, 3, 4), 8 * 60 + 30),
+    CanonicalWindowSpec("weekday_late_breakfast", "Weekday Late Breakfast (10:30)", (0, 1, 2, 3, 4), 10 * 60 + 30),
+    CanonicalWindowSpec("weekday_lunch", "Weekday Lunch (12:45)", (0, 1, 2, 3, 4), 12 * 60 + 45),
+    CanonicalWindowSpec("weekday_afternoon", "Weekday Afternoon / Happy Hour (15:45)", (0, 1, 2, 3, 4), 15 * 60 + 45),
+    CanonicalWindowSpec("weekday_dinner", "Weekday Dinner (18:30)", (0, 1, 2, 3, 4), 18 * 60 + 30),
+    CanonicalWindowSpec("weekday_late_night", "Weekday Late Night (21:30)", (0, 1, 2, 3, 4), 21 * 60 + 30),
+    CanonicalWindowSpec(
+        "tuesday_special",
+        "Tuesday Special (12:45 / 17:30)",
+        (1,),
+        12 * 60 + 45,
+        fallback_start_minute=17 * 60 + 30,
+    ),
+    CanonicalWindowSpec("weekend_brunch", "Weekend Brunch (Sat/Sun 11:30)", (5, 6), 11 * 60 + 30),
+)
+
+
+@dataclass
+class DaypartAssessment:
+    """Structured dayparting evidence from one provider for one restaurant."""
+
+    provider: str
+    verdict: str  # "confirmed_dayparting" | "no_dayparting" | "unknown"
+    tier: str     # "A" (authoritative schedule/full-catalog proof) | "B" (supporting/positive-only)
+    observed_at: str | None = None
+    reasons: list[str] = field(default_factory=list)
+    menu_names: list[str] = field(default_factory=list)
+    daypart_categories: list[str] = field(default_factory=list)
+    windows_hint: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def parse_utc(value: str | datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def format_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def format_doordash_utc(dt: datetime) -> str:
+    """DoorDash's exact ISO-8601 millisecond UTC query format (e.g. 2026-12-21T23:00:00.000Z)."""
+    utc = dt.astimezone(timezone.utc).replace(microsecond=0)
+    return utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def is_daypart_label(label: str | None) -> bool:
+    if not isinstance(label, str) or not label.strip():
+        return False
+    norm = " ".join(label.strip().lower().split())
+    if norm in SHELF_NAMES:
+        return False
+    return bool(DAYPART_NAME_RE.search(norm))
+
+
+def parse_time_to_minutes(text: str) -> int | None:
+    """Parse '10:30 AM', '8:25 PM', '14:00', or '12:00 PM' into minutes since midnight."""
+    m = re.match(r"^\s*(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?\s*$", text or "", re.IGNORECASE)
+    if not m:
+        return None
+    hour = int(m.group(1))
+    minute = int(m.group(2) or 0)
+    ampm = (m.group(3) or "").upper()
+    if minute < 0 or minute >= 60:
+        return None
+    if ampm:
+        if hour < 1 or hour > 12:
+            return None
+        if ampm == "AM":
+            hour = 0 if hour == 12 else hour
+        else:
+            hour = 12 if hour == 12 else hour + 12
+    elif hour < 0 or hour > 24:
+        return None
+    return hour * 60 + minute
+
+
+def parse_open_hours_span(display_hours: str | None) -> tuple[int, int] | None:
+    """Parse a DoorDash displayOpenHours string like '10:00 AM - 8:25 PM' into (start_min, end_min)."""
+    if not isinstance(display_hours, str) or not display_hours.strip():
+        return None
+    m = re.search(
+        r"(\d{1,2}(?::\d{2})?\s*(?:AM|PM))\s*[-–—]\s*(\d{1,2}(?::\d{2})?\s*(?:AM|PM))",
+        display_hours,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    start = parse_time_to_minutes(m.group(1))
+    end = parse_time_to_minutes(m.group(2))
+    if start is None or end is None:
+        return None
+    if end <= start:
+        # Overnight closing (e.g., 11:00 AM - 2:00 AM)
+        end += 24 * 60
+    return (start, end)
+
+
+def _minute_in_span(minute: int, span: tuple[int, int] | None) -> bool:
+    if span is None:
+        return True
+    start, end = span
+    if start <= minute <= end - 20:
+        return True
+    if end > 24 * 60 and start <= minute + 24 * 60 <= end - 20:
+        return True
+    return False
+
+
+def build_doordash_scheduled_url(base_url: str, min_utc: datetime, max_utc: datetime) -> str:
+    """Attach DoorDash's verified pickup + scheduled_min/max_time_utc query parameters."""
+    parsed = urlsplit(base_url)
+    params = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k not in ("scheduled_min_time_utc", "scheduled_max_time_utc", "pickup")
+    ]
+    params.append(("pickup", "true"))
+    params.append(("scheduled_min_time_utc", format_doordash_utc(min_utc)))
+    params.append(("scheduled_max_time_utc", format_doordash_utc(max_utc)))
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(params), ""))
+
+
+def build_ubereats_scheduled_url(base_url: str, local_date: str, start_min: int, end_min: int, *, mode: str = "pickup") -> str:
+    """Attach Uber Eats' verified ?diningMode=PICKUP&d=YYYY-MM-DD&st=<min>&et=<min>&ps=1 params."""
+    parsed = urlsplit(base_url)
+    params = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k not in ("diningMode", "d", "st", "et", "ps")
+    ]
+    params.extend([
+        ("diningMode", mode.upper()),
+        ("d", local_date),
+        ("st", str(int(start_min))),
+        ("et", str(int(end_min))),
+        ("ps", "1"),
+    ])
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(params), ""))
+
+
+def _parse_day_range(day_range: str) -> list[int]:
+    """Expand 'Tuesday - Saturday', 'Monday', 'Sunday', 'Daily', 'Every day' into weekday indices."""
+    text = (day_range or "").strip()
+    if not text:
+        return []
+    low = text.lower()
+    if low in ("daily", "every day", "everyday", "all week"):
+        return list(range(7))
+    parts = re.split(r"\s*[-–—]\s*", low)
+    if len(parts) == 1:
+        key = parts[0].strip()
+        idx = DAY_NAME_TO_INDEX.get(key)
+        if idx is None:
+            idx = DAY_ABBREV_TO_INDEX.get(key[:3])
+        return [idx] if idx is not None else []
+    if len(parts) == 2:
+        s_key, e_key = parts[0].strip(), parts[1].strip()
+        start = DAY_NAME_TO_INDEX.get(s_key, DAY_ABBREV_TO_INDEX.get(s_key[:3]))
+        end = DAY_NAME_TO_INDEX.get(e_key, DAY_ABBREV_TO_INDEX.get(e_key[:3]))
+        if start is None or end is None:
+            return []
+        days = []
+        cur = start
+        for _ in range(7):
+            days.append(cur)
+            if cur == end:
+                break
+            cur = (cur + 1) % 7
+        return days
+    return []
+
+
+def ubereats_missing_menu_windows(
+    hours: list[dict[str, Any]] | None,
+    active_menu_titles: set[str] | list[str],
+    *,
+    reference_now: datetime,
+    timezone_name: str = "America/Detroit",
+    horizon_days: int = 7,
+) -> list[dict[str, Any]]:
+    """Compute minimal upcoming (date, st, et) slots needed to unlock UE menus missing from active sections."""
+    if not isinstance(hours, list):
+        return []
+    active_norm = {" ".join(str(t).lower().split()) for t in active_menu_titles if t}
+    # Map normalized menu title -> list of (weekday_idx, start_min, end_min, raw_title)
+    by_menu: dict[str, list[tuple[int, int, int, str]]] = {}
+    for entry in hours:
+        if not isinstance(entry, dict):
+            continue
+        days = _parse_day_range(str(entry.get("dayRange") or ""))
+        for sh in entry.get("sectionHours") or []:
+            if not isinstance(sh, dict):
+                continue
+            title = str(sh.get("sectionTitle") or "").strip()
+            st = sh.get("startTime")
+            et = sh.get("endTime")
+            if not title or not isinstance(st, int) or not isinstance(et, int) or et <= st:
+                continue
+            norm = " ".join(title.lower().split())
+            if norm in active_norm:
+                continue
+            for wd in days:
+                by_menu.setdefault(norm, []).append((wd, st, et, title))
+
+    if not by_menu:
+        return []
+
+    tz = ZoneInfo(timezone_name)
+    now_local = reference_now.astimezone(tz)
+    min_start_dt = now_local + timedelta(minutes=45)
+    plan: list[dict[str, Any]] = []
+    for norm, slots in sorted(by_menu.items()):
+        chosen = None
+        for offset in range(0, horizon_days + 1):
+            candidate_date: date = (now_local + timedelta(days=offset)).date()
+            wd = candidate_date.weekday()
+            matching = [s for s in slots if s[0] == wd]
+            if not matching:
+                continue
+            _, st, et, raw_title = matching[0]
+            # Pick a 30-min slot comfortably inside [st, et] (e.g. midpoint or st+30)
+            target_st = min(st + 30, max(st, (st + et) // 2 - 15))
+            # Round to 15-min boundary matching UE's picker
+            target_st = (target_st // 15) * 15
+            if target_st < st:
+                target_st = st
+            target_et = min(et, target_st + 30)
+            if target_et <= target_st:
+                target_et = target_st + 30
+            slot_dt = datetime.combine(candidate_date, dt_time(target_st // 60, target_st % 60), tzinfo=tz)
+            if slot_dt < min_start_dt:
+                continue
+            chosen = {
+                "menu_title": raw_title,
+                "date": candidate_date.isoformat(),
+                "weekday": WEEKDAY_NAMES[wd],
+                "start_min": target_st,
+                "end_min": target_et,
+                "window_start_min": st,
+                "window_end_min": et,
+                "timezone": timezone_name,
+            }
+            break
+        if chosen is not None:
+            plan.append(chosen)
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Cross-provider Daypart Evidence Assessors
+# ---------------------------------------------------------------------------
+
+def _history_non_shelf_drift(history: dict[str, Any] | None) -> list[str]:
+    """Return sorted non-shelf category names that appeared in some snapshots and vanished in others."""
+    if not isinstance(history, dict):
+        return []
+    invs = history.get("inventories")
+    if not isinstance(invs, dict) or len(invs) < 2:
+        return []
+    cat_sets: list[set[str]] = []
+    for inv in invs.values():
+        if not isinstance(inv, dict):
+            continue
+        cats = inv.get("categories")
+        if isinstance(cats, dict):
+            names = {
+                str(v).strip()
+                for v in cats.values()
+                if isinstance(v, str) and v.strip() and " ".join(v.lower().split()) not in SHELF_NAMES
+            }
+        else:
+            names = set()
+        if names:
+            cat_sets.append(names)
+    if len(cat_sets) < 2:
+        return []
+    union = set().union(*cat_sets)
+    inter = set.intersection(*cat_sets)
+    return sorted(union - inter)
+
+
+def assess_ubereats_dayparting(
+    *,
+    store_data: dict[str, Any] | None = None,
+    menu_doc: dict[str, Any] | None = None,
+    history: dict[str, Any] | None = None,
+    observed_at: str | None = None,
+) -> DaypartAssessment:
+    """Tier-A assessor using Uber Eats' authoritative weekly ``store.hours`` schedule."""
+    reasons: list[str] = []
+    menu_names: list[str] = []
+    daypart_cats: list[str] = []
+    windows_hint: list[dict[str, Any]] = []
+
+    hours = (store_data or {}).get("hours")
+    if isinstance(hours, list) and hours:
+        seen_titles: set[str] = set()
+        per_day_spans: dict[str, list[tuple[int, int]]] = {}
+        for day_entry in hours:
+            if not isinstance(day_entry, dict):
+                continue
+            day_range = str(day_entry.get("dayRange") or "")
+            for sh in day_entry.get("sectionHours") or []:
+                if not isinstance(sh, dict):
+                    continue
+                title = str(sh.get("sectionTitle") or "").strip()
+                st, et = sh.get("startTime"), sh.get("endTime")
+                if title:
+                    seen_titles.add(title)
+                    if isinstance(st, int) and isinstance(et, int):
+                        per_day_spans.setdefault(title, []).append((st, et))
+                        windows_hint.append({
+                            "day_range": day_range,
+                            "menu_title": title,
+                            "start_min": st,
+                            "end_min": et,
+                        })
+        menu_names = sorted(seen_titles)
+        if len(menu_names) > 1:
+            reasons.append(f"ubereats_multiple_scheduled_menus:{len(menu_names)}")
+
+    sections = []
+    if isinstance(menu_doc, dict):
+        sections = (menu_doc.get("menu") or {}).get("sections") or []
+        observed_at = observed_at or menu_doc.get("captured_at")
+    elif isinstance(store_data, dict):
+        sections = store_data.get("sections") or []
+
+    for sec in sections:
+        if not isinstance(sec, dict):
+            continue
+        name = str(sec.get("name") or sec.get("title") or "").strip()
+        if is_daypart_label(name) and name not in daypart_cats:
+            daypart_cats.append(name)
+
+    drift = _history_non_shelf_drift(history)
+    daypart_drift = [c for c in drift if is_daypart_label(c)]
+    if daypart_drift:
+        reasons.append(f"ubereats_history_daypart_drift:{','.join(daypart_drift[:5])}")
+
+    if daypart_cats:
+        reasons.append(f"ubereats_daypart_section_names:{','.join(daypart_cats[:5])}")
+
+    if reasons:
+        return DaypartAssessment(
+            provider="ubereats",
+            verdict="confirmed_dayparting",
+            tier="A",
+            observed_at=observed_at,
+            reasons=reasons,
+            menu_names=menu_names,
+            daypart_categories=sorted(set(daypart_cats + daypart_drift)),
+            windows_hint=windows_hint,
+        )
+
+    if isinstance(hours, list) and hours and len(menu_names) == 1:
+        return DaypartAssessment(
+            provider="ubereats",
+            verdict="no_dayparting",
+            tier="A",
+            observed_at=observed_at,
+            reasons=["ubereats_single_menu_in_weekly_hours"],
+            menu_names=menu_names,
+            windows_hint=windows_hint,
+        )
+
+    return DaypartAssessment(
+        provider="ubereats",
+        verdict="unknown",
+        tier="A",
+        observed_at=observed_at,
+        reasons=["ubereats_weekly_hours_unavailable"],
+        menu_names=menu_names,
+    )
+
+
+def assess_grubhub_dayparting(
+    *,
+    full_catalog_categories: list[dict[str, Any]] | None = None,
+    menu_doc: dict[str, Any] | None = None,
+    history: dict[str, Any] | None = None,
+    observed_at: str | None = None,
+    store_open_during_check: bool = True,
+) -> DaypartAssessment:
+    """Tier-A when ``hideUnavailableMenuItems=false`` categories were inspected; Tier-B otherwise."""
+    reasons: list[str] = []
+    daypart_cats: list[str] = []
+    tier = "A" if full_catalog_categories is not None else "B"
+
+    if isinstance(menu_doc, dict):
+        observed_at = observed_at or menu_doc.get("captured_at")
+
+    if full_catalog_categories is not None:
+        unavail = [
+            str(c.get("name") or "").strip()
+            for c in full_catalog_categories
+            if isinstance(c, dict) and c.get("available") is False
+        ]
+        if unavail and store_open_during_check:
+            reasons.append(f"grubhub_unavailable_categories_when_open:{len(unavail)}")
+        for c in full_catalog_categories:
+            if not isinstance(c, dict):
+                continue
+            name = str(c.get("name") or "").strip()
+            if is_daypart_label(name) and name not in daypart_cats:
+                daypart_cats.append(name)
+
+    if isinstance(menu_doc, dict):
+        for sec in (menu_doc.get("menu") or {}).get("sections") or []:
+            if not isinstance(sec, dict):
+                continue
+            name = str(sec.get("name") or "").strip()
+            if is_daypart_label(name) and name not in daypart_cats:
+                daypart_cats.append(name)
+
+    drift = _history_non_shelf_drift(history)
+    daypart_drift = [c for c in drift if is_daypart_label(c)]
+    if daypart_drift:
+        reasons.append(f"grubhub_history_daypart_drift:{','.join(daypart_drift[:5])}")
+    if daypart_cats:
+        reasons.append(f"grubhub_daypart_category_names:{','.join(daypart_cats[:5])}")
+
+    if reasons:
+        return DaypartAssessment(
+            provider="grubhub",
+            verdict="confirmed_dayparting",
+            tier=tier,
+            observed_at=observed_at,
+            reasons=reasons,
+            daypart_categories=sorted(set(daypart_cats + daypart_drift)),
+        )
+
+    if full_catalog_categories is not None and store_open_during_check and len(full_catalog_categories) > 0:
+        return DaypartAssessment(
+            provider="grubhub",
+            verdict="no_dayparting",
+            tier="A",
+            observed_at=observed_at,
+            reasons=["grubhub_hide_unavailable_false_all_available_no_daypart_names"],
+        )
+
+    return DaypartAssessment(
+        provider="grubhub",
+        verdict="unknown",
+        tier=tier,
+        observed_at=observed_at,
+        reasons=["grubhub_full_catalog_not_checked"],
+    )
+
+
+def assess_square_dayparting(menu_doc: dict[str, Any] | None, *, observed_at: str | None = None) -> DaypartAssessment:
+    """Tier-A assessor using Square category-level weekly pickup availability rules."""
+    if not isinstance(menu_doc, dict):
+        return DaypartAssessment("square", "unknown", "A", observed_at=observed_at, reasons=["missing_square_doc"])
+    observed_at = observed_at or menu_doc.get("captured_at") or (menu_doc.get("capture") or {}).get("captured_at")
+    sections = menu_doc.get("sections") or menu_doc.get("categories") or []
+    if not isinstance(sections, list) or not sections:
+        return DaypartAssessment("square", "unknown", "A", observed_at=observed_at, reasons=["no_square_sections"])
+
+    hour_signatures: set[str] = set()
+    daypart_cats: list[str] = []
+    saw_hours = False
+    for sec in sections:
+        if not isinstance(sec, dict):
+            continue
+        name = str(sec.get("name") or sec.get("section") or "").strip()
+        if is_daypart_label(name):
+            daypart_cats.append(name)
+        avail = sec.get("availability") or sec.get("hours")
+        if avail is not None:
+            saw_hours = True
+            hour_signatures.add(json.dumps(avail, sort_keys=True, separators=(",", ":")))
+
+    reasons: list[str] = []
+    if len(hour_signatures) > 1:
+        reasons.append(f"square_distinct_category_schedules:{len(hour_signatures)}")
+    if daypart_cats:
+        reasons.append(f"square_daypart_category_names:{','.join(daypart_cats[:5])}")
+    if reasons:
+        return DaypartAssessment("square", "confirmed_dayparting", "A", observed_at=observed_at, reasons=reasons, daypart_categories=sorted(set(daypart_cats)))
+    if saw_hours:
+        return DaypartAssessment("square", "no_dayparting", "A", observed_at=observed_at, reasons=["square_uniform_category_availability"])
+    return DaypartAssessment("square", "unknown", "A", observed_at=observed_at, reasons=["square_category_hours_absent"])
+
+
+def assess_slice_dayparting(menu_doc: dict[str, Any] | None, *, observed_at: str | None = None) -> DaypartAssessment:
+    """Tier-A assessor using Slice's explicit ``inventory.daypart_rules_present`` flag."""
+    if not isinstance(menu_doc, dict):
+        return DaypartAssessment("slice", "unknown", "A", observed_at=observed_at, reasons=["missing_slice_doc"])
+    observed_at = observed_at or menu_doc.get("captured_at")
+    inv = menu_doc.get("inventory") or {}
+    sections = menu_doc.get("sections") or []
+    daypart_cats = [
+        str(s.get("section") or s.get("name") or "").strip()
+        for s in sections
+        if isinstance(s, dict) and is_daypart_label(s.get("section") or s.get("name"))
+    ]
+    reasons: list[str] = []
+    if inv.get("daypart_rules_present") is True:
+        reasons.append("slice_daypart_rules_present")
+    if daypart_cats:
+        reasons.append(f"slice_daypart_section_names:{','.join(daypart_cats[:5])}")
+    if reasons:
+        return DaypartAssessment("slice", "confirmed_dayparting", "A", observed_at=observed_at, reasons=reasons, daypart_categories=sorted(set(daypart_cats)))
+    if inv.get("daypart_rules_present") is False:
+        return DaypartAssessment("slice", "no_dayparting", "A", observed_at=observed_at, reasons=["slice_no_daypart_rules"])
+    return DaypartAssessment("slice", "unknown", "A", observed_at=observed_at, reasons=["slice_daypart_flag_absent"])
+
+
+def assess_generic_pos_dayparting(
+    provider: str,
+    *,
+    section_names: list[str] | None = None,
+    history: dict[str, Any] | None = None,
+    observed_at: str | None = None,
+) -> DaypartAssessment:
+    """Tier-B supporting assessor (Toast/Clover/BeyondMenu): signals positive dayparting only."""
+    daypart_cats = sorted({
+        str(n).strip() for n in (section_names or []) if isinstance(n, str) and is_daypart_label(n)
+    })
+    drift = [c for c in _history_non_shelf_drift(history) if is_daypart_label(c)]
+    reasons: list[str] = []
+    if daypart_cats:
+        reasons.append(f"{provider}_daypart_section_names:{','.join(daypart_cats[:5])}")
+    if drift:
+        reasons.append(f"{provider}_history_daypart_drift:{','.join(drift[:5])}")
+    if reasons:
+        return DaypartAssessment(
+            provider=provider,
+            verdict="confirmed_dayparting",
+            tier="B",
+            observed_at=observed_at,
+            reasons=reasons,
+            daypart_categories=sorted(set(daypart_cats + drift)),
+        )
+    return DaypartAssessment(
+        provider=provider,
+        verdict="unknown",
+        tier="B",
+        observed_at=observed_at,
+        reasons=[f"{provider}_no_positive_daypart_signal"],
+    )
+
+
+def assess_doordash_dayparting(
+    *,
+    menu_list: list[dict[str, Any]] | None = None,
+    section_names: list[str] | None = None,
+    history: dict[str, Any] | None = None,
+    observed_at: str | None = None,
+) -> DaypartAssessment:
+    """Assess DoorDash's own menuList, section names, and discovery-history drift."""
+    reasons: list[str] = []
+    menu_names = [
+        str(m.get("name") or m.get("id") or "").strip()
+        for m in (menu_list or [])
+        if isinstance(m, dict) and (m.get("name") or m.get("id"))
+    ]
+    if isinstance(menu_list, list) and len(menu_list) > 1:
+        reasons.append(f"doordash_multiple_menus_in_menuList:{len(menu_list)}")
+    daypart_cats = sorted({
+        str(n).strip() for n in (section_names or []) if isinstance(n, str) and is_daypart_label(n)
+    })
+    if daypart_cats:
+        reasons.append(f"doordash_daypart_section_names:{','.join(daypart_cats[:5])}")
+    drift = [c for c in _history_non_shelf_drift(history) if is_daypart_label(c)]
+    if drift:
+        reasons.append(f"doordash_history_daypart_drift:{','.join(drift[:5])}")
+
+    if reasons:
+        return DaypartAssessment(
+            provider="doordash",
+            verdict="confirmed_dayparting",
+            tier="B",
+            observed_at=observed_at,
+            reasons=reasons,
+            menu_names=menu_names,
+            daypart_categories=sorted(set(daypart_cats + drift)),
+        )
+    return DaypartAssessment(
+        provider="doordash",
+        verdict="unknown",
+        tier="B",
+        observed_at=observed_at,
+        reasons=["doordash_single_menu_no_known_category_hours"],
+        menu_names=menu_names,
+    )
+
+
+# ---------------------------------------------------------------------------
+# DoorDash Canonical Window Planner + Cross-Provider Short-Circuit + Recheck
+# ---------------------------------------------------------------------------
+
+def resolve_canonical_doordash_windows(
+    *,
+    base_url: str,
+    reference_now: datetime,
+    timezone_name: str = "America/Detroit",
+    display_open_hours: str | None = None,
+    windows: tuple[CanonicalWindowSpec, ...] = CANONICAL_DOORDASH_WINDOWS,
+    policy: RecheckPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    """Resolve DoorDash's canonical windows into runnable URLs, pruned slots, and horizon-deferred slots."""
+    tz = ZoneInfo(timezone_name)
+    now_local = reference_now.astimezone(tz)
+    earliest_local = now_local + timedelta(minutes=policy.min_lead_minutes)
+    open_span = parse_open_hours_span(display_open_hours)
+
+    runnable: list[dict[str, Any]] = []
+    pruned_closed: list[dict[str, Any]] = []
+    deferred_horizon: list[dict[str, Any]] = []
+
+    for spec in windows:
+        chosen_minute = spec.start_minute
+        if spec.optional_hours_gated and open_span is not None and not _minute_in_span(chosen_minute, open_span):
+            if spec.fallback_start_minute is not None and _minute_in_span(spec.fallback_start_minute, open_span):
+                chosen_minute = spec.fallback_start_minute
+            else:
+                pruned_closed.append({
+                    "window_id": spec.window_id,
+                    "label": spec.label,
+                    "reason": "outside_store_open_hours",
+                    "display_open_hours": display_open_hours,
+                })
+                continue
+
+        # Find nearest date within [0 .. doordash_horizon_days] matching spec.weekdays
+        found_dt = None
+        for offset in range(0, policy.doordash_horizon_days + 1):
+            cand_date = (now_local + timedelta(days=offset)).date()
+            if cand_date.weekday() not in spec.weekdays:
+                continue
+            cand_dt = datetime.combine(cand_date, dt_time(chosen_minute // 60, chosen_minute % 60), tzinfo=tz)
+            if cand_dt >= earliest_local:
+                found_dt = cand_dt
+                break
+
+        if found_dt is not None:
+            end_dt = found_dt + timedelta(minutes=spec.duration_minutes)
+            min_utc = found_dt.astimezone(timezone.utc)
+            max_utc = end_dt.astimezone(timezone.utc)
+            runnable.append({
+                "window_id": spec.window_id,
+                "slice_id": f"window:{spec.window_id}",
+                "label": spec.label,
+                "local_date": found_dt.date().isoformat(),
+                "weekday": WEEKDAY_NAMES[found_dt.weekday()],
+                "local_start": found_dt.strftime("%H:%M"),
+                "timezone": timezone_name,
+                "scheduled_min_time_utc": format_doordash_utc(min_utc),
+                "scheduled_max_time_utc": format_doordash_utc(max_utc),
+                "url": build_doordash_scheduled_url(base_url, min_utc, max_utc),
+            })
+        else:
+            # Find next date outside the 4-day horizon when this weekday becomes schedulable
+            next_date = None
+            for offset in range(policy.doordash_horizon_days + 1, 14):
+                cand_date = (now_local + timedelta(days=offset)).date()
+                if cand_date.weekday() in spec.weekdays:
+                    next_date = cand_date
+                    break
+            eligible_date = (next_date - timedelta(days=policy.doordash_horizon_days)) if next_date else None
+            deferred_horizon.append({
+                "window_id": spec.window_id,
+                "slice_id": f"window:{spec.window_id}",
+                "label": spec.label,
+                "reason": "beyond_doordash_schedule_horizon",
+                "target_date": next_date.isoformat() if next_date else None,
+                "next_eligible_date": eligible_date.isoformat() if eligible_date else None,
+            })
+
+    return {
+        "runnable": runnable,
+        "pruned_closed": pruned_closed,
+        "deferred_horizon": deferred_horizon,
+    }
+
+
+def plan_doordash_daypart_probes(
+    *,
+    base_url: str,
+    reference_now: datetime,
+    doordash_assessment: DaypartAssessment,
+    paired_assessments: list[DaypartAssessment] | None = None,
+    menu_list: list[dict[str, Any]] | None = None,
+    display_open_hours: str | None = None,
+    cached_probe_state: dict[str, Any] | None = None,
+    timezone_name: str = "America/Detroit",
+    policy: RecheckPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    """Decide exact DoorDash menu_id traversals + canonical scheduled probes + next recheck time."""
+    now_utc = parse_utc(reference_now) or datetime.now(timezone.utc)
+    paired = list(paired_assessments or [])
+    all_assessments = [doordash_assessment, *paired]
+
+    # 1. Always traverse every advertised menu_id in menuBook.menuList
+    menu_targets: list[dict[str, Any]] = []
+    for entry in menu_list or []:
+        if isinstance(entry, dict) and entry.get("id"):
+            menu_targets.append({
+                "menu_id": str(entry["id"]),
+                "slice_id": f"menu:{entry['id']}",
+                "name": str(entry.get("name") or entry["id"]),
+                "display_open_hours": entry.get("displayOpenHours"),
+            })
+
+    # 2. Check positive daypart signals across ALL providers (Tier A or B)
+    positive = [a for a in all_assessments if a.verdict == "confirmed_dayparting"]
+
+    # 3. Check fresh Tier-A paired proofs of NO dayparting
+    fresh_tier_a_no_daypart: list[DaypartAssessment] = []
+    stale_tier_a_no_daypart: list[DaypartAssessment] = []
+    for a in paired:
+        if a.tier == "A" and a.verdict == "no_dayparting":
+            obs = parse_utc(a.observed_at)
+            if obs is not None and (now_utc - obs) <= timedelta(days=policy.no_dayparting_recheck_days):
+                fresh_tier_a_no_daypart.append(a)
+            else:
+                stale_tier_a_no_daypart.append(a)
+
+    # Short-circuit ONLY when single-menu DD + zero positive signals + >=1 fresh Tier-A no_dayparting proof
+    if len(menu_targets) <= 1 and not positive and fresh_tier_a_no_daypart:
+        newest_proof = max(
+            (parse_utc(a.observed_at) for a in fresh_tier_a_no_daypart if parse_utc(a.observed_at)),
+            default=now_utc,
+        )
+        next_recheck = newest_proof + timedelta(days=policy.no_dayparting_recheck_days)
+        return {
+            "action": "skip_proven_no_dayparting",
+            "reason": "paired_tier_a_demonstrates_no_dayparting",
+            "proof_providers": [a.provider for a in fresh_tier_a_no_daypart],
+            "menu_targets": menu_targets,
+            "canonical_windows": {"runnable": [], "pruned_closed": [], "deferred_horizon": []},
+            "next_recheck_at": format_utc(next_recheck),
+            "policy": policy.to_dict(),
+        }
+
+    # Check if cached DoorDash canonical probe verdict is still fresh (and not invalidated by new positive drift)
+    resolved = resolve_canonical_doordash_windows(
+        base_url=base_url,
+        reference_now=now_utc,
+        timezone_name=timezone_name,
+        display_open_hours=display_open_hours,
+        policy=policy,
+    )
+
+    if isinstance(cached_probe_state, dict):
+        last_probed = parse_utc(cached_probe_state.get("last_probed_at"))
+        cached_has_dp = bool(cached_probe_state.get("has_dayparting"))
+        recheck_days = policy.dayparting_recheck_days if (cached_has_dp or positive) else policy.no_dayparting_recheck_days
+        probed_ids = set(cached_probe_state.get("probed_window_ids") or [])
+        newly_eligible = [w for w in resolved["runnable"] if w["window_id"] not in probed_ids]
+        # Invalidate cache if a paired provider discovered dayparting AFTER last_probed
+        newer_positive = any(
+            (parse_utc(a.observed_at) or now_utc) > last_probed
+            for a in positive
+            if last_probed is not None
+        ) if not cached_has_dp else False
+
+        if last_probed is not None and not newer_positive and (now_utc - last_probed) < timedelta(days=recheck_days):
+            if not newly_eligible:
+                return {
+                    "action": "fresh_probe_cached",
+                    "reason": "canonical_windows_within_recheck_ttl",
+                    "menu_targets": menu_targets,
+                    "canonical_windows": {"runnable": [], "pruned_closed": resolved["pruned_closed"], "deferred_horizon": resolved["deferred_horizon"]},
+                    "next_recheck_at": format_utc(last_probed + timedelta(days=recheck_days)),
+                    "policy": policy.to_dict(),
+                }
+            # Only run the newly horizon-eligible deferred windows (e.g. Tuesday entered 4-day horizon!)
+            return {
+                "action": "probe_deferred_horizon_windows",
+                "reason": "previously_deferred_windows_now_within_horizon",
+                "menu_targets": menu_targets,
+                "canonical_windows": {
+                    "runnable": newly_eligible,
+                    "pruned_closed": resolved["pruned_closed"],
+                    "deferred_horizon": resolved["deferred_horizon"],
+                },
+                "next_recheck_at": format_utc(last_probed + timedelta(days=recheck_days)),
+                "policy": policy.to_dict(),
+            }
+
+    recheck_days = policy.dayparting_recheck_days if positive else policy.no_dayparting_recheck_days
+    reason_bits = []
+    if positive:
+        reason_bits.append("positive_daypart_signal:" + ",".join(sorted({a.provider for a in positive})))
+    elif stale_tier_a_no_daypart:
+        reason_bits.append("paired_no_dayparting_proof_expired")
+    else:
+        reason_bits.append("default_canonical_probe_no_tier_a_exemption")
+
+    return {
+        "action": "probe_canonical_windows",
+        "reason": ";".join(reason_bits),
+        "menu_targets": menu_targets,
+        "canonical_windows": resolved,
+        "next_recheck_at": format_utc(now_utc + timedelta(days=recheck_days)),
+        "policy": policy.to_dict(),
+    }

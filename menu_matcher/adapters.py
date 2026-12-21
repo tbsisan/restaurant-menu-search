@@ -99,6 +99,10 @@ def load_menu(path, restaurant_id, source, mode='unknown'):
             raw_options = (row.get('item_page') or {}).get('optionLists', [])
         if option_table is not None and raw_options:
             raw_options = _resolve_option_ref(raw_options, option_table)
+        attrs = dict(row.get('attributes') or {})
+        for dp_key in ('dayparts', 'observed_slices', 'daypart_variant', 'canonical_source_item_id'):
+            if row.get(dp_key) is not None and dp_key not in attrs:
+                attrs[dp_key] = row[dp_key]
         item=Item(id=ident,restaurant_id=restaurant_id,source=source,name=name,
                          category=category,
                          description=row.get('description',row.get('ingredients_or_description',header.get('description',''))) or '',
@@ -106,7 +110,7 @@ def load_menu(path, restaurant_id, source, mode='unknown'):
                          price_cents=price,currency=row.get('currency',header.get('currency','USD')),
                          price_basis=row.get('price_basis','base'),fulfillment=row.get('fulfillment',mode),
                          promotion=bool(row.get('promotion',row.get('on_promotion',False))),
-                         attributes=row.get('attributes',{}),
+                         attributes=attrs,
                          provenance=dict(path=str(path),sha256=digest,row=i,id_scope='source' if source_id is not None else 'snapshot'))
         if shelf is not None:
             popularity.append(replace(item, category=shelf))

@@ -268,6 +268,14 @@ def parse_item(entry: dict[str, Any]) -> dict[str, Any] | None:
     }
     if entry.get("item_id") is not None:
         item["source_item_id"] = str(entry["item_id"])
+    if entry.get("canonical_source_item_id") is not None:
+        item["canonical_source_item_id"] = str(entry["canonical_source_item_id"])
+    if entry.get("daypart_variant") is True:
+        item["daypart_variant"] = True
+    if isinstance(entry.get("dayparts"), list) and entry["dayparts"]:
+        item["dayparts"] = list(entry["dayparts"])
+    if isinstance(entry.get("observed_slices"), list) and entry["observed_slices"]:
+        item["observed_slices"] = list(entry["observed_slices"])
     if entry.get("shelf_positions"):
         item["shelf_positions"] = entry["shelf_positions"]
     if cross_sell:
@@ -386,6 +394,8 @@ def main() -> None:
     }
     if args.restaurant_ratings:
         output["restaurant"] = json.loads(args.restaurant_ratings.read_text(encoding="utf-8"))
+    if isinstance(payload.get("daypart_coverage"), dict):
+        output["daypart_coverage"] = payload["daypart_coverage"]
 
     placement_count = sum(len(s["items"]) for s in output["menu_sections"])
     unique_item_count = len({

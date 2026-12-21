@@ -72,6 +72,7 @@ from menu_capture_storage import (
     validate_object, CheckpointError, CaptureLockedError,
 )
 from menu_options_storage import compact_doordash_harvest, expand_doordash_harvest
+from menu_daypart_merge import infer_live_window_slice, publish_merged_slice
 from menu_observation_history import (
     new_history, make_observation, record_observation, read_history,
 )
@@ -1562,7 +1563,7 @@ def load_incremental_checkpoint(
     results: dict[str, dict[str, Any]] = {}
     for previous in doc.get("items") or []:
         item_id = previous.get("item_id")
-        if item_id is None:
+        if item_id is None or previous.get("daypart_variant") is True:
             continue
         key = str(item_id)
         # Keep historical successful data even if an item was removed from the
@@ -2489,6 +2490,63 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
         args.output, store_url, store_id, results,
         selected_items=status_items, discovery=discovery, selection=selection, finished=True,
     )
+    if harvest["state"] == "complete" and not args.items_file:
+        observed_at = utc_timestamp()
+        parsed_q = parse_qs(urlsplit(live_url).query)
+        sched_min = (parsed_q.get("scheduled_min_time_utc") or [None])[-1]
+        sched_max = (parsed_q.get("scheduled_max_time_utc") or [None])[-1]
+        explicit_sid = getattr(args, "daypart_slice_id", None)
+        explicit_kind = getattr(args, "daypart_slice_kind", None)
+        explicit_label = getattr(args, "daypart_slice_label", None)
+        if explicit_sid:
+            slice_id = explicit_sid
+            slice_kind = explicit_kind or ("window" if sched_min else "live")
+            slice_label = explicit_label or explicit_sid
+        elif sched_min:
+            slice_id = f"window:{sched_min}"
+            slice_kind = "window"
+            slice_label = explicit_label or f"Scheduled ({sched_min})"
+        else:
+            slice_id, slice_kind, slice_label = infer_live_window_slice(
+                observed_at, timezone_name=args.timezone
+            )
+            if explicit_label:
+                slice_label = explicit_label
+        status_ids = {str(it["item_id"]) for it in status_items if it.get("item_id") is not None}
+        slice_items = [r for r in results if str(r.get("item_id")) in status_ids]
+        slice_doc = {
+            "source_url": store_url,
+            "store_id": store_id,
+            "complete": True,
+            "harvest": harvest,
+            "items": slice_items,
+        }
+        scheduled_for = (
+            {"scheduled_min_time_utc": sched_min, "scheduled_max_time_utc": sched_max}
+            if sched_min else None
+        )
+        menu_id_from_url = None
+        url_parts = [p for p in urlsplit(live_url).path.split("/") if p]
+        if len(url_parts) >= 3 and url_parts[0] == "store" and url_parts[2].isdigit():
+            menu_id_from_url = url_parts[2]
+        publish_merged_slice(
+            args.output,
+            scope={
+                "provider": "doordash",
+                "restaurant_id": store_id,
+                "order_mode": fulfillment_type.lower(),
+            },
+            slice_id=slice_id,
+            kind=slice_kind,
+            label=slice_label,
+            document=slice_doc,
+            observed_at=observed_at,
+            complete=True,
+            slices_dir=args.output.parent / f"{args.output.stem}-daypart-slices",
+            scheduled_for=scheduled_for,
+            menu_ids=[menu_id_from_url] if menu_id_from_url else [],
+            writer=write_json_checkpoint,
+        )
     print(
         f"\nWrote {args.output} ({len(results)} items, {failures} failures; "
         f"{harvest['state']}: {', '.join(harvest['reasons']) or 'all checks passed'})"
@@ -2563,6 +2621,12 @@ def main() -> None:
     p_harvest.add_argument("--timezone", default="America/Detroit")
     p_harvest.add_argument("--pacing", choices=("human", "human-breaks", "fast"), default="human",
                            help="human = short varied pauses; human-breaks = adds 12-130s breaks; fast = short flat gaps")
+    p_harvest.add_argument("--daypart-slice-id", default=None,
+                           help="Optional explicit daypart slice ID (e.g. menu:109549231 or window:weekday_lunch)")
+    p_harvest.add_argument("--daypart-slice-kind", choices=("menu", "window", "full_catalog", "live"), default=None,
+                           help="Optional explicit daypart slice kind for the shared daypart ledger")
+    p_harvest.add_argument("--daypart-slice-label", default=None,
+                           help="Optional human label for this daypart slice")
     p_harvest.set_defaults(func=cmd_harvest)
 
     sub.add_parser("close").set_defaults(func=cmd_close)

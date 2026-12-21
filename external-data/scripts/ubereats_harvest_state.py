@@ -278,8 +278,18 @@ def harvest_metrics(path,target=None,mode='delivery'):
             menu=read_artifact(state['accepted_menu'])
             validate_object(menu,fields={'restaurant':dict,'menu':dict,'extraction_notes':dict,'request_context':dict})
             published=canonical_items(context,menu['menu']['sections'])
-            if set(published)!=set(visible):return result
-            if any(not i.get('option_tree_complete') or i.get('options_raw_artifact')!=state['entries'][k].get('raw_artifact') for k,i in published.items()):return result
+            coverage = menu.get('daypart_coverage')
+            is_merged = isinstance(coverage, dict) and coverage.get('merged') is True
+            if is_merged:
+                if not set(visible).issubset(set(published)):return result
+                if not coverage.get('all_slices_complete') or not isinstance(coverage.get('slices'), list) or not coverage['slices']:return result
+                for sl in coverage['slices']:
+                    if not sl.get('complete') or not isinstance(sl.get('receipt'), dict):return result
+                    read_artifact(sl['receipt'])
+                if any(not published[k].get('option_tree_complete') or published[k].get('options_raw_artifact')!=state['entries'][k].get('raw_artifact') for k in visible):return result
+            else:
+                if set(published)!=set(visible):return result
+                if any(not i.get('option_tree_complete') or i.get('options_raw_artifact')!=state['entries'][k].get('raw_artifact') for k,i in published.items()):return result
             if evidence.get('schema_version')==2 and menu.get('extraction_notes',{}).get('observation')!=evidence['observation']:return result
             result['artifact_complete']=(menu.get('source')=='ubereats' and menu.get('order_mode')==mode
                 and menu.get('order_mode_verified') is True and menu.get('extraction_notes',{}).get('complete') is True

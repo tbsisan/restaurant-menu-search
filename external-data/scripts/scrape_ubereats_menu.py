@@ -28,6 +28,8 @@ import requests
 from camoufox_rest_client import BrowserProfileError, CamoufoxRestClient, run_capture_cli
 from menu_capture_storage import atomic_write
 from menu_options_storage import compact_ubereats_menu
+from menu_daypart_merge import infer_live_window_slice, publish_merged_slice
+from urllib.parse import parse_qs, urlsplit
 from menu_browser_interactions import dismiss_blockers, poll_until, InteractionError
 from menu_capture_control import Pacing, run_capture
 from ubereats_capture_control import capture_attempt, describe_attempt, recover_detail_context
@@ -624,7 +626,47 @@ def _scrape_locked(args, client):
                                   reused=len(initially_valid), status=notes['status'], finished_at=checkpoints.now())
         compact_menu = compact_ubereats_menu(menu)
         if options_complete:
-            state['accepted_menu'] = capture.save_json(menu_path, compact_menu)
+            parsed_q = parse_qs(urlsplit(args.url).query)
+            sched_d = (parsed_q.get('d') or [None])[-1]
+            sched_st = (parsed_q.get('st') or [None])[-1]
+            sched_et = (parsed_q.get('et') or [None])[-1]
+            explicit_sid = getattr(args, 'daypart_slice_id', None)
+            explicit_kind = getattr(args, 'daypart_slice_kind', None)
+            explicit_label = getattr(args, 'daypart_slice_label', None)
+            if explicit_sid:
+                slice_id = explicit_sid
+                slice_kind = explicit_kind or ('window' if sched_d else 'live')
+                slice_label = explicit_label or explicit_sid
+            elif sched_d and sched_st:
+                slice_id = f'window:{sched_d}_{sched_st}'
+                slice_kind = 'window'
+                slice_label = explicit_label or f'Scheduled ({sched_d} min {sched_st})'
+            else:
+                slice_id, slice_kind, slice_label = infer_live_window_slice(
+                    notes['captured_at'], timezone_name=getattr(args, 'timezone', 'America/Detroit')
+                )
+                if explicit_label:
+                    slice_label = explicit_label
+            scheduled_for = (
+                {'date': sched_d, 'start_min': int(sched_st), 'end_min': int(sched_et) if sched_et else None}
+                if sched_d and sched_st and sched_st.isdigit() else None
+            )
+            menu_uuids = sorted({str(s.get('menu_uuid')) for s in sections if s.get('menu_uuid')})
+            _, merged_receipt, _ = publish_merged_slice(
+                menu_path,
+                scope={'provider': 'ubereats', 'restaurant_id': store['uuid'], 'order_mode': mode},
+                slice_id=slice_id,
+                kind=slice_kind,
+                label=slice_label,
+                document=compact_menu,
+                observed_at=notes['captured_at'],
+                complete=True,
+                slices_dir=menu_path.parent / 'daypart-slices',
+                scheduled_for=scheduled_for,
+                menu_ids=menu_uuids,
+                writer=capture.save_json,
+            )
+            state['accepted_menu'] = merged_receipt
             state['complete'] = True
         elif no_options:
             capture.save_json(menu_path.with_name(menu_path.stem + '-inventory.json'), compact_menu)
@@ -682,6 +724,9 @@ def main() -> None:
     parser.add_argument('--incremental-overlap-rate', type=float, default=0.0, help='Optional fraction in [0, 1] of batch size to revisit from already-captured items on run 2+')
     parser.add_argument('--run-id', help=argparse.SUPPRESS)
     parser.add_argument('--pacing', choices=('human','fast'), default='human')
+    parser.add_argument('--daypart-slice-id', default=None, help='Optional explicit daypart slice ID')
+    parser.add_argument('--daypart-slice-kind', choices=('menu','window','full_catalog','live'), default=None)
+    parser.add_argument('--daypart-slice-label', default=None, help='Optional human label for this daypart slice')
     args = parser.parse_args()
     checkpoints.install_interrupt_handler()
     try:

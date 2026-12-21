@@ -35,6 +35,7 @@ from grubhub_order_mode import output_directory, select_order_mode, PickupUnavai
 from grubhub_harvest_batch import read_batch, select_batch, progress as batch_progress, record_discovery
 from grubhub_observation_history import prepare_history, history_path, missing_category_tabs
 from menu_capture_storage import atomic_json, capture_lock, CheckpointError, CaptureLockedError
+from menu_daypart_merge import infer_live_window_slice, publish_merged_slice
 from menu_browser_interactions import dismiss_blockers, InteractionError, poll_until
 from menu_capture_control import Pacing, run_capture
 from grubhub_capture_control import capture_attempt, describe_attempt, recover_detail_context, restaurant_identity
@@ -553,7 +554,36 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
     out_path = out_dir / "menus" / f"grubhub-menu-{args.restaurant_slug}.json"
     if not menu_complete:
         out_path=raw_dir/f"grubhub-candidate-{run_id}-menu.json"
-    atomic_json(out_path,output)
+        atomic_json(out_path,output)
+    elif complete:
+        explicit_sid = getattr(args, "daypart_slice_id", None)
+        explicit_kind = getattr(args, "daypart_slice_kind", None)
+        explicit_label = getattr(args, "daypart_slice_label", None)
+        if explicit_sid:
+            slice_id = explicit_sid
+            slice_kind = explicit_kind or "window"
+            slice_label = explicit_label or explicit_sid
+        else:
+            slice_id, slice_kind, slice_label = infer_live_window_slice(
+                output["captured_at"], timezone_name=getattr(args, "timezone", "America/Detroit")
+            )
+            if explicit_label:
+                slice_label = explicit_label
+        rest_id = restaurant_identity(url) or args.restaurant_slug
+        publish_merged_slice(
+            out_path,
+            scope={"provider": "grubhub", "restaurant_id": str(rest_id), "order_mode": expected_mode or "delivery"},
+            slice_id=slice_id,
+            kind=slice_kind,
+            label=slice_label,
+            document=output,
+            observed_at=output["captured_at"],
+            complete=True,
+            slices_dir=raw_dir / "daypart-slices",
+            writer=atomic_json,
+        )
+    else:
+        atomic_json(out_path,output)
 
     item_count = sum(len(s["items"]) for s in output["menu"]["sections"])
     print(f"Wrote {artifact_name(out_path)} — {len(output['menu']['sections'])} sections, {item_count} items")
@@ -572,6 +602,9 @@ def main() -> None:
     parser.add_argument('--incremental-overlap-rate',type=float,default=0.0,help='Optional fraction in [0, 1] of batch size to revisit from already-captured items on run 2+')
     parser.add_argument('--random-seed',type=int)
     parser.add_argument('--pacing',choices=('human','fast'),default='human')
+    parser.add_argument('--daypart-slice-id',default=None,help='Optional explicit daypart slice ID')
+    parser.add_argument('--daypart-slice-kind',choices=('menu','window','full_catalog','live'),default=None)
+    parser.add_argument('--daypart-slice-label',default=None,help='Optional human label for this daypart slice')
     parser.add_argument('--run-id',help=argparse.SUPPRESS)
     parser.add_argument("--url", default="", help="Grubhub restaurant URL. Falls back to sources.json if omitted.")
     parser.add_argument("--sources-file", type=Path, default=None)

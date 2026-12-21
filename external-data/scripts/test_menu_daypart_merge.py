@@ -1,0 +1,681 @@
+"""Offline tests for shared daypart slice merging, DoorDash canonical probes, and recheck policies."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parent
+ROOT = SCRIPTS.parents[1]
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from menu_daypart_merge import (
+    infer_live_window_slice,
+    ledger_path,
+    load_active_slice_documents,
+    merge_doordash_slices,
+    merge_sectioned_slices,
+    publish_merged_slice,
+    read_ledger,
+    reconcile_slices,
+    upsert_slice,
+)
+from menu_daypart_policy import (
+    CANONICAL_DOORDASH_WINDOWS,
+    DEFAULT_POLICY,
+    DaypartAssessment,
+    RecheckPolicy,
+    assess_doordash_dayparting,
+    assess_generic_pos_dayparting,
+    assess_grubhub_dayparting,
+    assess_slice_dayparting,
+    assess_square_dayparting,
+    assess_ubereats_dayparting,
+    build_doordash_scheduled_url,
+    build_ubereats_scheduled_url,
+    parse_open_hours_span,
+    plan_doordash_daypart_probes,
+    resolve_canonical_doordash_windows,
+    ubereats_missing_menu_windows,
+)
+from menu_options_storage import expand_doordash_harvest, expand_ubereats_menu
+from menu_matcher.adapters import load_menu
+
+
+def _dd_item(item_id: str, name: str, cents: int, section: str, *, group_name: str = "Choice of Side") -> dict:
+    return {
+        "item_id": item_id,
+        "name": name,
+        "section": section,
+        "sections": [section],
+        "card_price": f"${cents / 100:.2f}",
+        "menu_position": 1,
+        "item_page": {
+            "itemHeader": {
+                "id": item_id,
+                "name": name,
+                "description": f"{name} desc",
+                "unitAmount": cents,
+                "currency": "USD",
+            },
+            "optionLists": [
+                {
+                    "name": group_name,
+                    "type": "extra_option",
+                    "isOptional": False,
+                    "minNumOptions": 1,
+                    "maxNumOptions": 1,
+                    "options": [
+                        {"name": "Rice", "unitAmount": 0, "displayString": ""},
+                        {"name": "Salad", "unitAmount": 150, "displayString": "+$1.50"},
+                    ],
+                }
+            ],
+        },
+    }
+
+
+def _dd_doc(store_id: str, items: list[dict], *, url: str | None = None) -> dict:
+    return {
+        "source_url": url or f"https://www.doordash.com/store/test-{store_id}/?pickup=true",
+        "store_id": store_id,
+        "complete": True,
+        "harvest": {
+            "schema_version": 2,
+            "state": "complete",
+            "reasons": [],
+            "selection": {"source": "live_discovery", "fulfillment_type": "Pickup"},
+            "counts": {
+                "selected_items": len(items),
+                "successful_item_pages": len(items),
+                "failed_item_pages": 0,
+                "pending_item_pages": 0,
+            },
+        },
+        "items": items,
+    }
+
+
+def _ue_doc(store_uuid: str, sections: list[dict], *, captured_at: str) -> dict:
+    return {
+        "source": "ubereats",
+        "capture_id": "cap-1",
+        "captured_at": captured_at,
+        "restaurant": {
+            "name": "Test Kitchen",
+            "platform_restaurant_id": store_uuid,
+            "url": f"https://www.ubereats.com/store/test/{store_uuid}",
+            "currency": "USD",
+        },
+        "order_mode": "pickup",
+        "order_mode_verified": True,
+        "request_context": {"store_uuid": store_uuid, "order_mode": "pickup", "request_body": {"storeUuid": store_uuid, "diningMode": "PICKUP", "time": {"asap": True}}, "query_key": ["getStoreV1", {}, {"diningMode": "PICKUP"}]},
+        "menu": {"sections": sections},
+        "extraction_notes": {"complete": True, "options_complete": True},
+        "raw_artifacts": [],
+    }
+
+
+def _gh_doc(rest_id: str, sections: list[dict], *, captured_at: str) -> dict:
+    return {
+        "source": "grubhub",
+        "captured_at": captured_at,
+        "restaurant": {
+            "name": "Test Wok",
+            "slug": "test_wok",
+            "url": f"https://www.grubhub.com/restaurant/test-wok/{rest_id}",
+        },
+        "menu": {"sections": sections},
+        "raw_artifacts": [],
+        "extraction_notes": {"complete": True, "menu_complete": True, "options_complete": True},
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. Non-destructive cross-slice merging & anti-zombie replacement
+# ---------------------------------------------------------------------------
+
+def test_doordash_lunch_and_dinner_merge_preserves_both_and_dedups_shared(tmp_path: Path):
+    out = tmp_path / "eves-sushi-pickup.json"
+    slices_dir = tmp_path / "slices"
+    scope = {"provider": "doordash", "restaurant_id": "25157501", "order_mode": "pickup"}
+
+    lunch_doc = _dd_doc("25157501", [
+        _dd_item("100", "Edamame", 650, "Appetizers"),
+        _dd_item("200", "Chicken Hibachi (Lunch)", 1695, "Hibachi (Lunch)"),
+    ])
+    dinner_doc = _dd_doc("25157501", [
+        _dd_item("100", "Edamame", 650, "Appetizers"),
+        _dd_item("300", "Steak Hibachi", 2795, "Hibachi"),
+    ])
+
+    publish_merged_slice(
+        out, scope=scope, slice_id="menu:109680146", kind="menu", label="Lunch Schedule",
+        document=lunch_doc, observed_at="2026-12-21T17:30:00Z", complete=True,
+        slices_dir=slices_dir, menu_ids=["109680146"],
+    )
+    merged, _, ledger = publish_merged_slice(
+        out, scope=scope, slice_id="menu:109549231", kind="menu", label="Dinner Schedule",
+        document=dinner_doc, observed_at="2026-12-21T22:00:00Z", complete=True,
+        slices_dir=slices_dir, menu_ids=["109549231"],
+    )
+
+    assert merged["complete"] is True
+    assert merged["daypart_coverage"]["merged"] is True
+    assert merged["daypart_coverage"]["slice_count"] == 2
+    assert "option_groups_table" in merged
+    assert len(merged["option_groups_table"]) == 1  # Identical modifier group deduped across slices!
+
+    expanded = expand_doordash_harvest(merged)
+    by_id = {it["item_id"]: it for it in expanded["items"]}
+    assert set(by_id) == {"100", "200", "300"}
+    assert set(by_id["100"]["observed_slices"]) == {"menu:109680146", "menu:109549231"}
+    assert set(by_id["100"]["dayparts"]) == {"Lunch Schedule", "Dinner Schedule"}
+    assert by_id["200"]["dayparts"] == ["Lunch Schedule"]
+    assert by_id["300"]["dayparts"] == ["Dinner Schedule"]
+
+    # Works cleanly through parse_doordash_itempage.py AND menu_matcher.adapters.load_menu!
+    parsed_path = tmp_path / "eves-sushi-pickup.parsed.json"
+    subprocess.run(
+        [sys.executable, str(SCRIPTS / "parse_doordash_itempage.py"), str(out), str(parsed_path)],
+        check=True, capture_output=True, text=True,
+    )
+    parsed = json.loads(parsed_path.read_text())
+    assert parsed["daypart_coverage"]["slice_count"] == 2
+    loaded = load_menu(parsed_path, "eves", "doordash", "pickup")
+    assert {it.id for it in loaded} == {"100", "200", "300"}
+    assert any("Lunch Schedule" in (it.attributes.get("dayparts") or []) for it in loaded if it.id == "200")
+
+
+def test_rescrape_same_slice_removes_discontinued_zombie_items(tmp_path: Path):
+    out = tmp_path / "la-jali-pickup.json"
+    slices_dir = tmp_path / "slices"
+    scope = {"provider": "doordash", "restaurant_id": "34456753", "order_mode": "pickup"}
+
+    breakfast_v1 = _dd_doc("34456753", [
+        _dd_item("1", "Chilaquiles", 1300, "Breakfast"),
+        _dd_item("2", "Discontinued Omelet", 1200, "Breakfast"),
+        _dd_item("10", "Corn Taco", 300, "Tacos"),
+    ])
+    dinner_v1 = _dd_doc("34456753", [
+        _dd_item("10", "Corn Taco", 300, "Tacos"),
+        _dd_item("20", "Fajitas Dinner", 1800, "Fajitas"),
+    ])
+    breakfast_v2 = _dd_doc("34456753", [
+        _dd_item("1", "Chilaquiles", 1300, "Breakfast"),
+        _dd_item("10", "Corn Taco", 300, "Tacos"),
+    ])
+
+    publish_merged_slice(
+        out, scope=scope, slice_id="window:weekday_late_breakfast", kind="window", label="Breakfast",
+        document=breakfast_v1, observed_at="2026-12-21T15:30:00Z", complete=True, slices_dir=slices_dir,
+    )
+    publish_merged_slice(
+        out, scope=scope, slice_id="window:weekday_dinner", kind="window", label="Dinner",
+        document=dinner_v1, observed_at="2026-12-21T23:30:00Z", complete=True, slices_dir=slices_dir,
+    )
+    merged, _, _ = publish_merged_slice(
+        out, scope=scope, slice_id="window:weekday_late_breakfast", kind="window", label="Breakfast",
+        document=breakfast_v2, observed_at="2026-12-22T15:30:00Z", complete=True, slices_dir=slices_dir,
+    )
+
+    ids = {it["item_id"] for it in merged["items"]}
+    assert ids == {"1", "10", "20"}  # Discontinued Omelet (2) is GONE; Dinner Fajitas (20) SURVIVED!
+
+
+def test_same_item_different_daypart_prices_emit_safe_menu_matcher_variants(tmp_path: Path):
+    out = tmp_path / "variants-dd.json"
+    slices_dir = tmp_path / "slices"
+    scope = {"provider": "doordash", "restaurant_id": "999", "order_mode": "pickup"}
+
+    lunch = _dd_doc("999", [_dd_item("50", "Pad Thai", 1299, "Lunch Noodles")])
+    dinner = _dd_doc("999", [_dd_item("50", "Pad Thai", 1599, "Dinner Noodles")])
+
+    publish_merged_slice(
+        out, scope=scope, slice_id="menu:lunch", kind="menu", label="Lunch",
+        document=lunch, observed_at="2026-12-21T17:00:00Z", complete=True, slices_dir=slices_dir,
+    )
+    merged, _, _ = publish_merged_slice(
+        out, scope=scope, slice_id="menu:dinner", kind="menu", label="Dinner",
+        document=dinner, observed_at="2026-12-21T22:00:00Z", complete=True, slices_dir=slices_dir,
+    )
+
+    assert len(merged["daypart_coverage"]["price_variants"]) == 1
+    assert {it["item_id"] for it in merged["items"]} == {"50", "50@menu:lunch"}
+    # Crucially: menu_matcher loads BOTH prices without raising Conflicting duplicate ID!
+    loaded = load_menu(out, "thai-place", "doordash", "pickup")
+    prices = {it.id: it.price_cents for it in loaded}
+    assert prices == {"50": 1599, "50@menu:lunch": 1299}
+    variant = next(it for it in loaded if it.id == "50@menu:lunch")
+    assert variant.attributes["daypart_variant"] is True
+    assert variant.attributes["canonical_source_item_id"] == "50"
+
+
+def test_cross_cycle_price_drift_prefers_fresher_price_and_flags_older_slice(tmp_path: Path):
+    out = tmp_path / "drift-dd.json"
+    slices_dir = tmp_path / "slices"
+    scope = {"provider": "doordash", "restaurant_id": "888", "order_mode": "pickup"}
+
+    old_lunch = _dd_doc("888", [_dd_item("50", "Burger", 1000, "Burgers")])
+    new_dinner = _dd_doc("888", [_dd_item("50", "Burger", 1150, "Burgers")])
+
+    publish_merged_slice(
+        out, scope=scope, slice_id="window:weekday_lunch", kind="window", label="Lunch",
+        document=old_lunch, observed_at="2026-12-01T17:00:00Z", complete=True, slices_dir=slices_dir,
+    )
+    merged, _, _ = publish_merged_slice(
+        out, scope=scope, slice_id="window:weekday_dinner", kind="window", label="Dinner",
+        document=new_dinner, observed_at="2026-12-10T23:00:00Z", complete=True, slices_dir=slices_dir,
+    )
+    assert merged["daypart_coverage"]["price_variants"] == []
+    assert merged["daypart_coverage"]["price_drift_slices"] == ["window:weekday_lunch"]
+    loaded = load_menu(out, "burger", "doordash", "pickup")
+    assert [(it.id, it.price_cents) for it in loaded] == [("50", 1150)]
+
+
+def test_ubereats_and_grubhub_sectioned_merge_and_full_catalog_supersedes_live(tmp_path: Path):
+    # Uber Eats: Monday Menu+Breakfast + Tuesday Taco Tuesday Specials + Sunday Brunch
+    ue_out = tmp_path / "ubereats-menu.json"
+    ue_slices = tmp_path / "ue-slices"
+    ue_scope = {"provider": "ubereats", "restaurant_id": "1e7a6209-a410-5fc1-8cbc-63e633e272f6", "order_mode": "pickup"}
+
+    shared_opts = [{"title": "Salsa", "min_permitted": 0, "max_permitted": 1, "options": [{"title": "Mild", "price_minor_units": 0}]}]
+    mon_doc = _ue_doc(
+        ue_scope["restaurant_id"],
+        [
+            {"menu_uuid": "m-all", "platform_section_id": "s-tacos", "name": "Tacos", "items": [
+                {"platform_item_id": "t1", "name": "Corn Taco", "price_minor_units": 300, "option_tree_complete": True, "options": shared_opts},
+            ]},
+            {"menu_uuid": "m-bk", "platform_section_id": "s-bk", "name": "Breakfast", "items": [
+                {"platform_item_id": "b1", "name": "Huevos", "price_minor_units": 1200, "option_tree_complete": True, "options": shared_opts},
+            ]},
+        ],
+        captured_at="2026-12-21T17:00:00Z",
+    )
+    tue_doc = _ue_doc(
+        ue_scope["restaurant_id"],
+        [
+            {"menu_uuid": "m-all", "platform_section_id": "s-tacos", "name": "Tacos", "items": [
+                {"platform_item_id": "t1", "name": "Corn Taco", "price_minor_units": 300, "option_tree_complete": True, "options": shared_opts},
+            ]},
+            {"menu_uuid": "m-tue", "platform_section_id": "s-tue", "name": "Taco Tuesday Specials", "items": [
+                {"platform_item_id": "tt1", "name": "$2 Street Taco", "price_minor_units": 200, "option_tree_complete": True, "options": shared_opts},
+            ]},
+        ],
+        captured_at="2026-12-21T17:05:00Z",
+    )
+
+    publish_merged_slice(
+        ue_out, scope=ue_scope, slice_id="live:lunch", kind="live", label="Monday Midday",
+        document=mon_doc, observed_at="2026-12-21T17:00:00Z", complete=True, slices_dir=ue_slices,
+    )
+    ue_merged, _, _ = publish_merged_slice(
+        ue_out, scope=ue_scope, slice_id="window:2026-12-22_750", kind="window", label="Taco Tuesday",
+        document=tue_doc, observed_at="2026-12-21T17:05:00Z", complete=True, slices_dir=ue_slices,
+    )
+    assert ue_merged["daypart_coverage"]["slice_count"] == 2
+    assert "option_groups_table" in ue_merged
+    ue_loaded = load_menu(ue_out, "la-jali", "ubereats", "pickup")
+    assert {it.id for it in ue_loaded} == {"t1", "b1", "tt1"}
+
+    # Grubhub: partial live Lunch + Dinner, then full_catalog (hideUnavailableMenuItems=false) supersedes live slices!
+    gh_out = tmp_path / "grubhub-menu.json"
+    gh_slices = tmp_path / "gh-slices"
+    gh_scope = {"provider": "grubhub", "restaurant_id": "10216288", "order_mode": "pickup"}
+    gh_lunch = _gh_doc("10216288", [{"platform_section_id": "c-lunch", "name": "Lunch Specials", "items": [
+        {"platform_item_id": "l1", "name": "Lunch General Tso", "price_text": "$10.50", "options_capture_status": "captured", "options": [{"group": "Rice", "options": [{"name": "Fried Rice"}]}]},
+    ]}], captured_at="2026-12-21T18:00:00Z")
+    gh_dinner = _gh_doc("10216288", [{"platform_section_id": "c-din", "name": "Family Dinner", "items": [
+        {"platform_item_id": "d1", "name": "Dinner Combo", "price_text": "$15.50", "options_capture_status": "captured", "options": [{"group": "Rice", "options": [{"name": "Fried Rice"}]}]},
+    ]}], captured_at="2026-12-21T23:00:00Z")
+    gh_full = _gh_doc("10216288", [
+        gh_lunch["menu"]["sections"][0],
+        gh_dinner["menu"]["sections"][0],
+    ], captured_at="2026-12-22T01:00:00Z")
+
+    publish_merged_slice(gh_out, scope=gh_scope, slice_id="live:lunch", kind="live", label="Lunch", document=gh_lunch, observed_at="2026-12-21T18:00:00Z", complete=True, slices_dir=gh_slices)
+    merged_2, _, _ = publish_merged_slice(gh_out, scope=gh_scope, slice_id="live:dinner", kind="live", label="Dinner", document=gh_dinner, observed_at="2026-12-21T23:00:00Z", complete=True, slices_dir=gh_slices)
+    assert merged_2["daypart_coverage"]["slice_count"] == 2
+    assert {it.id for it in load_menu(gh_out, "lucky-wok", "grubhub", "pickup")} == {"l1", "d1"}
+
+    merged_full, _, gh_ledger = publish_merged_slice(
+        gh_out, scope=gh_scope, slice_id="full_catalog", kind="full_catalog", label="Full Catalog",
+        document=gh_full, observed_at="2026-12-22T01:00:00Z", complete=True, slices_dir=gh_slices,
+    )
+    assert merged_full["daypart_coverage"]["slice_count"] == 1
+    assert len(gh_ledger["retired_slices"]) == 2
+    assert all(r["retired_reason"] == "superseded_by_full_catalog" for r in gh_ledger["retired_slices"])
+
+
+# ---------------------------------------------------------------------------
+# 2. Slice TTL expiration & authoritative schedule removal
+# ---------------------------------------------------------------------------
+
+def test_slice_recheck_stale_and_expiration_and_authoritative_removal(tmp_path: Path):
+    out = tmp_path / "ttl-dd.json"
+    slices_dir = tmp_path / "slices"
+    scope = {"provider": "doordash", "restaurant_id": "111", "order_mode": "pickup"}
+    pol = RecheckPolicy(slice_recheck_days=14, slice_expire_days=30, authoritative_absence_retire_count=2)
+
+    t0 = datetime(2026, 11, 1, 17, 0, tzinfo=timezone.utc)
+    upsert_slice(
+        out, scope=scope, slice_id="menu:lunch", kind="menu", label="Lunch",
+        document=_dd_doc("111", [_dd_item("1", "Soup", 500, "Lunch")]),
+        observed_at=t0, complete=True, slices_dir=slices_dir, menu_ids=["lunch"], policy=pol,
+    )
+    ledger = read_ledger(ledger_path(out), scope=scope)
+    assert ledger["slices"]["menu:lunch"]["status"] == "active"
+
+    # Day 20 -> stale (still retained for union, flagged needs_recheck)
+    reconcile_slices(ledger, now=t0 + timedelta(days=20), policy=pol)
+    assert ledger["slices"]["menu:lunch"]["status"] == "stale"
+    assert ledger["slices"]["menu:lunch"]["needs_recheck"] is True
+
+    # Authoritative schedule check #1 missing "lunch" -> tolerated once
+    reconcile_slices(ledger, now=t0 + timedelta(days=21), authoritative_menu_ids={"dinner"}, policy=pol)
+    assert "menu:lunch" in ledger["slices"]
+    assert ledger["slices"]["menu:lunch"]["missing_from_schedule_count"] == 1
+
+    # Authoritative schedule check #2 missing "lunch" -> retired early!
+    reconcile_slices(ledger, now=t0 + timedelta(days=22), authoritative_menu_ids={"dinner"}, policy=pol)
+    assert "menu:lunch" not in ledger["slices"]
+    assert ledger["retired_slices"][-1]["retired_reason"] == "removed_from_authoritative_schedule"
+
+    # Separate slice expires past 30d hard TTL
+    upsert_slice(
+        out, scope=scope, slice_id="window:old", kind="window", label="Old",
+        document=_dd_doc("111", [_dd_item("2", "Taco", 400, "Tacos")]),
+        observed_at=t0, complete=True, slices_dir=slices_dir, policy=pol,
+    )
+    ledger2 = read_ledger(ledger_path(out), scope=scope)
+    reconcile_slices(ledger2, now=t0 + timedelta(days=31), policy=pol)
+    assert "window:old" not in ledger2["slices"]
+    assert ledger2["retired_slices"][-1]["retired_reason"] == "expired_ttl"
+
+
+# ---------------------------------------------------------------------------
+# 3. DoorDash canonical window grid, horizon handling, short-circuit & recheck policy
+# ---------------------------------------------------------------------------
+
+def test_canonical_doordash_windows_prune_hours_and_defer_outside_4day_horizon():
+    # Wednesday 2026-12-23 at 10:00 AM EST: 4-day horizon covers Wed..Sun (so Weekend Brunch IS runnable,
+    # while Tuesday Dec 29 is 6 days away -> deferred_until_horizon!)
+    now = datetime(2026, 12, 23, 15, 0, tzinfo=timezone.utc)  # 10:00 AM EST
+    res = resolve_canonical_doordash_windows(
+        base_url="https://www.doordash.com/store/test-123/456/?pickup=true",
+        reference_now=now,
+        timezone_name="America/Detroit",
+        display_open_hours="11:00 AM - 9:00 PM",
+    )
+    runnable_ids = [w["window_id"] for w in res["runnable"]]
+    pruned_ids = [w["window_id"] for w in res["pruned_closed"]]
+    deferred_ids = [w["window_id"] for w in res["deferred_horizon"]]
+
+    assert "weekday_early_breakfast" in pruned_ids
+    assert "weekday_late_breakfast" in pruned_ids
+    assert "weekday_late_night" in pruned_ids
+    assert {"weekday_lunch", "weekday_afternoon", "weekday_dinner", "weekend_brunch"}.issubset(set(runnable_ids))
+    assert deferred_ids == ["tuesday_special"]
+    assert res["deferred_horizon"][0]["target_date"] == "2026-12-29"
+    assert res["deferred_horizon"][0]["next_eligible_date"] == "2026-12-25"
+    # Verify exact DoorDash UTC query format
+    lunch_w = next(w for w in res["runnable"] if w["window_id"] == "weekday_lunch")
+    assert "scheduled_min_time_utc=2026-12-23T17%3A45%3A00.000Z" in lunch_w["url"]
+    assert "scheduled_max_time_utc=2026-12-23T18%3A05%3A00.000Z" in lunch_w["url"]
+
+
+def test_doordash_policy_runs_canonical_by_default_and_short_circuits_only_on_fresh_tier_a_proof():
+    now = datetime(2026, 12, 21, 19, 30, tzinfo=timezone.utc)  # Mon 2:30 PM EST
+    dd_unknown = assess_doordash_dayparting(
+        menu_list=[{"id": "1", "name": "Full Menu"}], section_names=["Appetizers", "Burgers"],
+    )
+    base_url = "https://www.doordash.com/store/test-1/1/?pickup=true"
+
+    # Case 1: No paired providers -> MUST run canonical windows
+    plan_default = plan_doordash_daypart_probes(
+        base_url=base_url, reference_now=now, doordash_assessment=dd_unknown,
+        paired_assessments=[], menu_list=[{"id": "1", "name": "Full Menu"}],
+    )
+    assert plan_default["action"] == "probe_canonical_windows"
+    assert len(plan_default["canonical_windows"]["runnable"]) >= 5
+
+    # Case 2: Tier-B only (Clover/Toast) with no positive signal -> STILL probes canonical windows!
+    clover_unknown = assess_generic_pos_dayparting("clover", section_names=["Appetizers", "Burgers"], observed_at="2026-12-21T18:00:00Z")
+    plan_tier_b = plan_doordash_daypart_probes(
+        base_url=base_url, reference_now=now, doordash_assessment=dd_unknown,
+        paired_assessments=[clover_unknown], menu_list=[{"id": "1", "name": "Full Menu"}],
+    )
+    assert plan_tier_b["action"] == "probe_canonical_windows"
+
+    # Case 3: Fresh Tier-A (Uber Eats single-menu weekly hours) proves no_dayparting -> SHORT-CIRCUITS!
+    ue_no_dp = assess_ubereats_dayparting(
+        store_data={"hours": [{"dayRange": "Monday - Sunday", "sectionHours": [{"startTime": 660, "endTime": 1260, "sectionTitle": "Menu"}]}]},
+        observed_at="2026-12-20T18:00:00Z",
+    )
+    assert ue_no_dp.verdict == "no_dayparting" and ue_no_dp.tier == "A"
+    plan_skip = plan_doordash_daypart_probes(
+        base_url=base_url, reference_now=now, doordash_assessment=dd_unknown,
+        paired_assessments=[ue_no_dp], menu_list=[{"id": "1", "name": "Full Menu"}],
+    )
+    assert plan_skip["action"] == "skip_proven_no_dayparting"
+    assert plan_skip["proof_providers"] == ["ubereats"]
+
+    # Case 4: Same Tier-A proof is EXPIRED (>30d old) -> MUST recheck canonical windows!
+    ue_stale = assess_ubereats_dayparting(
+        store_data={"hours": [{"dayRange": "Monday - Sunday", "sectionHours": [{"startTime": 660, "endTime": 1260, "sectionTitle": "Menu"}]}]},
+        observed_at="2026-11-01T18:00:00Z",
+    )
+    plan_expired = plan_doordash_daypart_probes(
+        base_url=base_url, reference_now=now, doordash_assessment=dd_unknown,
+        paired_assessments=[ue_stale], menu_list=[{"id": "1", "name": "Full Menu"}],
+    )
+    assert plan_expired["action"] == "probe_canonical_windows"
+    assert "expired" in plan_expired["reason"]
+
+    # Case 5: Tier-A says no_dayparting BUT Tier-B POS (BeyondMenu) has "Lunch Specials" -> positive signal WINS!
+    bm_pos = assess_generic_pos_dayparting("beyondmenu", section_names=["Appetizers", "Lunch Specials"], observed_at="2026-12-21T18:00:00Z")
+    plan_conflict = plan_doordash_daypart_probes(
+        base_url=base_url, reference_now=now, doordash_assessment=dd_unknown,
+        paired_assessments=[ue_no_dp, bm_pos], menu_list=[{"id": "1", "name": "Full Menu"}],
+    )
+    assert plan_conflict["action"] == "probe_canonical_windows"
+    assert "beyondmenu" in plan_conflict["reason"]
+
+    # Case 6: Cached DD canonical probe within recheck TTL -> skips unless deferred window entered horizon!
+    cached = {
+        "last_probed_at": "2026-12-19T18:00:00Z",
+        "has_dayparting": False,
+        "probed_window_ids": [w.window_id for w in CANONICAL_DOORDASH_WINDOWS],
+    }
+    plan_cached = plan_doordash_daypart_probes(
+        base_url=base_url, reference_now=now, doordash_assessment=dd_unknown,
+        paired_assessments=[], menu_list=[{"id": "1", "name": "Full Menu"}],
+        cached_probe_state=cached,
+    )
+    assert plan_cached["action"] == "fresh_probe_cached"
+
+    # Case 7: Cached probe missed `tuesday_special` (previously deferred), and now on Mon Dec 21 Tue IS in horizon!
+    cached_partial = {
+        "last_probed_at": "2026-12-18T18:00:00Z",
+        "has_dayparting": False,
+        "probed_window_ids": [w.window_id for w in CANONICAL_DOORDASH_WINDOWS if w.window_id != "tuesday_special"],
+    }
+    plan_deferred = plan_doordash_daypart_probes(
+        base_url=base_url, reference_now=now, doordash_assessment=dd_unknown,
+        paired_assessments=[], menu_list=[{"id": "1", "name": "Full Menu"}],
+        cached_probe_state=cached_partial,
+    )
+    assert plan_deferred["action"] == "probe_deferred_horizon_windows"
+    assert [w["window_id"] for w in plan_deferred["canonical_windows"]["runnable"]] == ["tuesday_special"]
+
+
+def test_ubereats_missing_menu_windows_computes_taco_tuesday_and_brunch():
+    hours = [
+        {"dayRange": "Monday", "sectionHours": [{"startTime": 600, "endTime": 900, "sectionTitle": "Breakfast"}, {"startTime": 600, "endTime": 1245, "sectionTitle": "Menu"}]},
+        {"dayRange": "Tuesday", "sectionHours": [{"startTime": 660, "endTime": 1080, "sectionTitle": "Taco Tuesday Specials"}, {"startTime": 600, "endTime": 1245, "sectionTitle": "Menu"}]},
+        {"dayRange": "Sunday", "sectionHours": [{"startTime": 660, "endTime": 900, "sectionTitle": "Brunch"}, {"startTime": 600, "endTime": 1245, "sectionTitle": "Menu"}]},
+    ]
+    now = datetime(2026, 12, 21, 19, 30, tzinfo=timezone.utc)  # Mon 2:30 PM EST
+    missing = ubereats_missing_menu_windows(hours, active_menu_titles={"Menu", "Breakfast"}, reference_now=now)
+    by_title = {m["menu_title"]: m for m in missing}
+    assert set(by_title) == {"Taco Tuesday Specials", "Brunch"}
+    assert by_title["Taco Tuesday Specials"]["date"] == "2026-12-22"
+    assert by_title["Brunch"]["date"] == "2026-12-27"
+    url = build_ubereats_scheduled_url(
+        "https://www.ubereats.com/store/la-jalisciense-taylor/HnpiCaQQX8GMvGPmM-Jy9g",
+        by_title["Taco Tuesday Specials"]["date"],
+        by_title["Taco Tuesday Specials"]["start_min"],
+        by_title["Taco Tuesday Specials"]["end_min"],
+    )
+    assert "diningMode=PICKUP" in url and "d=2026-12-22" in url and "ps=1" in url
+
+
+# ---------------------------------------------------------------------------
+# 4. Real Sprint-32 offline artifact replay check (when artifacts exist locally)
+# ---------------------------------------------------------------------------
+
+def test_real_sprint32_daypart_assessment_replay():
+    ue_lw_files = sorted((ROOT / "external-data/menu-scraping/lucky_wok_garden_city/menus/pickup/raw").glob("*/store-start.json"))
+    dd_lj_hist = ROOT / "external-data/menu-scraping/doordash_spike/la-jali-taylor-pickup-poisson-incremental-harvest.discovery-history.json"
+    if not ue_lw_files or not dd_lj_hist.exists():
+        pytest.skip("Local Sprint-32 artifacts not present")
+
+    raw = json.loads(ue_lw_files[0].read_text())
+    resp = raw.get("response") or {}
+    body = json.loads(resp["body"]) if isinstance(resp.get("body"), str) else resp.get("body")
+    lw_assessment = assess_ubereats_dayparting(store_data=(body or {}).get("data"))
+    assert lw_assessment.verdict == "confirmed_dayparting"
+    assert "Lunch Menu" in lw_assessment.menu_names
+
+    dd_lj = assess_doordash_dayparting(history=json.loads(dd_lj_hist.read_text()))
+    assert dd_lj.verdict == "confirmed_dayparting"
+    assert "Breakfast" in dd_lj.daypart_categories
+
+
+def test_ubereats_harvest_metrics_accepts_verified_merged_menu_and_rejects_tampered_slice(tmp_path: Path):
+    import ubereats_harvest_state as ue_state
+    from menu_capture_storage import atomic_json
+
+    store_uuid = "1e7a6209-a410-5fc1-8cbc-63e633e272f6"
+    url = f"https://www.ubereats.com/store/test/{store_uuid}"
+    req_body = {"storeUuid": store_uuid, "diningMode": "PICKUP", "time": {"asap": True}}
+    context = {
+        "order_mode": "pickup",
+        "store_uuid": store_uuid,
+        "request_body": req_body,
+        "query_key": ["getStoreV1", req_body, {"diningMode": "PICKUP", "deliveryTime": {"asap": True}}],
+    }
+
+    def _raw_store(menu_uuid: str, title: str, sec_uuid: str, sec_title: str, item_id: str, item_title: str, price: int) -> dict:
+        return {
+            "request_body": req_body,
+            "response": {
+                "body": {
+                    "status": "success",
+                    "data": {
+                        "uuid": store_uuid,
+                        "title": "Test Kitchen",
+                        "currencyCode": "USD",
+                        "shouldRenderAllItems": True,
+                        "catalogSectionPagingInfo": {},
+                        "sections": [{"uuid": menu_uuid, "title": title, "subtitle": "", "subsectionUuids": [sec_uuid]}],
+                        "catalogSectionsMap": {
+                            menu_uuid: [{
+                                "catalogSectionUUID": sec_uuid,
+                                "payload": {
+                                    "type": "standardItemsPayload",
+                                    "standardItemsPayload": {
+                                        "title": {"text": sec_title},
+                                        "sectionUUID": menu_uuid,
+                                        "paginationEnabled": False,
+                                        "catalogItems": [{
+                                            "uuid": item_id, "title": item_title, "price": price,
+                                            "sectionUuid": menu_uuid, "subsectionUuid": sec_uuid,
+                                            "hasCustomizations": False, "isAvailable": True, "isSoldOut": False,
+                                        }],
+                                    },
+                                },
+                            }]
+                        },
+                    },
+                }
+            },
+        }
+
+    # Build raw dinner store & option artifact for active dinner pass
+    import ubereats_capture as ue_cap
+    dinner_raw = _raw_store("m-din", "Dinner", "s-din", "Dinner Mains", "item-din", "Steak", 2200)
+    dinner_sections, _ = ue_cap.inventory(dinner_raw["response"]["body"]["data"], "pickup")
+    dinner_item = dinner_sections[0]["items"][0]
+
+    item_raw_artifact = atomic_json(
+        tmp_path / "item-din.json",
+        {
+            "endpoint": "getMenuItemV1",
+            "request_body": {
+                "storeUuid": store_uuid, "diningMode": "PICKUP", "time": {"asap": True},
+                "sectionUuid": "m-din", "subsectionUuid": "s-din", "menuItemUuid": "item-din",
+            },
+            "response": {
+                "http_status": 200,
+                "body": {"status": "success", "data": {"uuid": "item-din", "title": "Steak", "price": 2200, "sectionUuid": "m-din", "subsectionUuid": "s-din", "hasCustomizations": False, "customizationsList": []}},
+            },
+        },
+    )
+    dinner_item.update(option_tree_complete=True, options_capture_status="captured", options=[], options_raw_artifact=item_raw_artifact)
+
+    # Publish lunch slice first, then dinner slice via publish_merged_slice
+    menu_path = tmp_path / "ubereats-menu.json"
+    slices_dir = tmp_path / "daypart-slices"
+    lunch_raw = _raw_store("m-lun", "Lunch", "s-lun", "Lunch Specials", "item-lun", "Lunch Bowl", 1100)
+    lunch_sections, _ = ue_cap.inventory(lunch_raw["response"]["body"]["data"], "pickup")
+    lunch_sections[0]["items"][0].update(option_tree_complete=True, options_capture_status="captured", options=[], options_raw_artifact=item_raw_artifact)
+
+    lunch_doc = {
+        "source": "ubereats", "order_mode": "pickup", "order_mode_verified": True,
+        "restaurant": {"name": "Test Kitchen", "platform_restaurant_id": store_uuid, "url": url},
+        "request_context": context, "menu": {"sections": lunch_sections},
+        "extraction_notes": {"complete": True},
+    }
+    dinner_doc = {
+        "source": "ubereats", "order_mode": "pickup", "order_mode_verified": True,
+        "restaurant": {"name": "Test Kitchen", "platform_restaurant_id": store_uuid, "url": url},
+        "request_context": context, "menu": {"sections": dinner_sections},
+        "extraction_notes": {"complete": True},
+    }
+    scope = {"provider": "ubereats", "restaurant_id": store_uuid, "order_mode": "pickup"}
+    publish_merged_slice(menu_path, scope=scope, slice_id="live:lunch", kind="live", label="Lunch", document=lunch_doc, observed_at="2026-12-21T17:00:00Z", complete=True, slices_dir=slices_dir)
+    _, merged_receipt, _ = publish_merged_slice(menu_path, scope=scope, slice_id="live:dinner", kind="live", label="Dinner", document=dinner_doc, observed_at="2026-12-21T22:00:00Z", complete=True, slices_dir=slices_dir)
+
+    store_start = atomic_json(tmp_path / "store-start.json", dinner_raw)
+    store_end = atomic_json(tmp_path / "store-end.json", dinner_raw)
+    accepted_disc = atomic_json(tmp_path / "accepted-discovery.json", {
+        "complete": True, "context": context, "sections": dinner_sections,
+        "store_start": store_start, "store_end": store_end,
+    })
+    dkey = ue_state.item_key(context, dinner_item)
+    state_path = tmp_path / "ubereats-harvest-state.json"
+    atomic_json(state_path, {
+        "schema_version": 1, "scope": {"store_uuid": store_uuid, "order_mode": "pickup"},
+        "source_url": url, "complete": True, "active_batch": None, "history": [],
+        "entries": {dkey: {"key": dkey, "status": "captured", "raw_artifact": item_raw_artifact}},
+        "accepted_discovery": accepted_disc, "latest_discovery": accepted_disc,
+        "accepted_menu": merged_receipt,
+    })
+
+    metrics = ue_state.harvest_metrics(state_path, mode="pickup")
+    assert metrics["artifact_complete"] is True
+
+    # Tampering with a slice receipt breaks hash verification -> artifact_complete becomes False!
+    lunch_slice_file = Path(json.loads(menu_path.read_text())["daypart_coverage"]["slices"][0]["receipt"]["path"])
+    lunch_slice_file.write_text('{"tampered": true}\n')
+    metrics_bad = ue_state.harvest_metrics(state_path, mode="pickup")
+    assert metrics_bad["artifact_complete"] is False
+
