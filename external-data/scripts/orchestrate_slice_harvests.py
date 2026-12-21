@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 
 from menu_capture_control import Pacing
 from menu_capture_storage import atomic_json, capture_lock, load_checkpoint, read_artifact, CaptureLockedError
-from menu_harvest_orchestrator_core import HarvestProvider, iso, run_dispatch, worker_profile_id
+from menu_harvest_orchestrator_core import HarvestProvider, iso, run_dispatch, sampling_cli_flags, worker_profile_id
 from resolve_proxy_env import resolve_profile, load_export_file
 from scrape_network_policy import require_resolved_route
 from scrape_slice_menu import REQUEST_DELAY, RETRY_DELAY
@@ -195,8 +195,22 @@ def validate_settings(args):
     validate_age(args.slice_max_age_hours)
     if type(args.slice_max_option_items) is not int or args.slice_max_option_items < 0: raise ValueError('Slice detail cap must be nonnegative')
     if args.slice_item_id is not None: stable_id(args.slice_item_id)
-    if args._worker and not args.slice_item_id and (args.mean_per_section is None or not math.isfinite(args.mean_per_section) or args.mean_per_section <= 0):
-        raise ValueError('Slice sampled worker needs a positive category mean')
+    target_fraction = getattr(args, 'target_fraction', None)
+    max_per_section = getattr(args, 'max_per_section', None)
+    raw_overlap = getattr(args, 'overlap_rate', 0.0)
+    overlap_rate = 0.0 if raw_overlap is None else raw_overlap
+    if target_fraction is not None and (isinstance(target_fraction, bool) or not math.isfinite(target_fraction) or not (0 < target_fraction <= 1.0)):
+        raise ValueError('Slice target fraction must be in (0, 1]')
+    if max_per_section is not None and (type(max_per_section) is not int or max_per_section < 1):
+        raise ValueError('Slice max per section must be a positive integer')
+    if isinstance(overlap_rate, bool) or not math.isfinite(overlap_rate) or not (0.0 <= overlap_rate <= 1.0):
+        raise ValueError('Slice overlap rate must be in [0, 1]')
+    if args._worker and not args.slice_item_id:
+        if args.mean_per_section is not None and target_fraction is not None:
+            raise ValueError('Choose either category mean or target fraction for Slice worker')
+        if target_fraction is None and (args.mean_per_section is None or isinstance(args.mean_per_section, bool)
+                                        or not math.isfinite(args.mean_per_section) or args.mean_per_section <= 0):
+            raise ValueError('Slice sampled worker needs a positive category mean or target fraction')
     if type(args.slice_max_request_attempts) is not int or args.slice_max_request_attempts < 1:
         raise ValueError('Slice request attempts must be positive')
     pacing = Pacing({'request': args.slice_request_delay, 'retry': args.slice_retry_delay})
@@ -270,7 +284,14 @@ def worker(args):
                 if target.expected_shop_id: command += ['--expected-shop-id', target.expected_shop_id]
                 if args.slice_item_id: command += ['--item-id', args.slice_item_id]
                 else:
-                    command += ['--mean-per-category', str(args.mean_per_section)]
+                    if getattr(args, 'target_fraction', None) is not None:
+                        command += ['--target-fraction', str(args.target_fraction)]
+                    else:
+                        command += ['--mean-per-category', str(args.mean_per_section)]
+                    if getattr(args, 'max_per_section', None) is not None:
+                        command += ['--max-per-section', str(args.max_per_section)]
+                    if (getattr(args, 'overlap_rate', 0.0) or 0.0) > 0:
+                        command += ['--overlap-rate', str(args.overlap_rate)]
                     if args.slice_sample_seed is not None: command += ['--sample-seed', str(args.slice_sample_seed)]
                 command += ['--max-age-hours', str(args.slice_max_age_hours), '--detail-limit', str(args.slice_max_option_items)]
                 for option in ('max-request-attempts', 'latitude', 'longitude', 'timezone'):
@@ -309,9 +330,10 @@ def launch_worker(*, profile_id, target, mode, mean_per_section, args, state):
     job_id = run_id[:12]
     args.log_dir.mkdir(parents=True, exist_ok=True)
     log, done = args.log_dir/(job_id+'.log'), args.log_dir/(job_id+'.done.json')
+    sampling_flags = sampling_cli_flags(state, args, mean_per_section)
     command = [sys.executable, str(Path(__file__).resolve()), '--_worker', '--profile-id', profile_id,
         '--target-json', json.dumps(target.__dict__), '--output', str(output), '--done-file', str(done),
-        '--mode', mode, '--run-id', run_id, '--mean-per-section', str(mean_per_section),
+        '--mode', mode, '--run-id', run_id, *sampling_flags,
         '--pool', str(args.pool), '--profile-map', str(args.profile_map), '--secrets', str(args.secrets)]
     seed = args.slice_sample_seed if args.slice_sample_seed is not None else int(run_id[:16], 16)
     command += ['--slice-sample-seed', str(seed)]
@@ -322,10 +344,20 @@ def launch_worker(*, profile_id, target, mode, mean_per_section, args, state):
         command += ['--slice-'+option, *map(str, getattr(args, 'slice_'+option.replace('-', '_')))]
     with log.open('w') as handle:
         process = subprocess.Popen(command, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True)
+    ctx = (state or {}).get('_launch_sampling') if isinstance(state, dict) else None
+    eff_fraction = (ctx or {}).get('target_fraction', getattr(args, 'target_fraction', None))
+    eff_max_per_section = (ctx or {}).get('max_per_section', getattr(args, 'max_per_section', None))
+    eff_overlap_rate = (ctx or {}).get('overlap_rate', getattr(args, 'overlap_rate', 0.0) or 0.0)
     job = {'job_id': job_id, 'run_id': run_id, 'pid': process.pid, 'profile_id': profile_id,
         'target_key': target.key, 'target_name': target.name, 'city': target.city, 'mode': mode,
         'worker_scope': 'persistent_batch', 'mean_per_section': mean_per_section, 'sampling_applied': not bool(args.slice_item_id), 'sample_seed': seed,
         'started_at': iso(), 'output': str(output), 'log': str(log), 'done_file': str(done), 'status': 'running'}
+    if eff_fraction is not None:
+        job['target_fraction'] = eff_fraction
+    if eff_max_per_section is not None:
+        job['max_per_section'] = eff_max_per_section
+    if eff_overlap_rate and eff_overlap_rate > 0:
+        job['overlap_rate'] = eff_overlap_rate
     state['jobs'][job_id] = job
     return job
 

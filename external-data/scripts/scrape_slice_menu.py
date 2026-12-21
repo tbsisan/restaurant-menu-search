@@ -3,6 +3,7 @@
 import argparse
 import copy
 from pathlib import Path
+import random
 import re
 import signal
 import uuid
@@ -18,7 +19,7 @@ from menu_capture_storage import (atomic_json, atomic_write, capture_lock, Check
 from scrape_network_policy import require_capture_proxy
 from slice_browser import (SliceBrowser, SliceBrowserError, BrowserRequestError, observation,
                            options_url, validate_native_item, native_initial_selections)
-from slice_capture_storage import (artifact, now, load_work, validate_capture, validate_catalog_context,
+from slice_capture_storage import (artifact, compact_slice_capture, now, load_work, validate_capture, validate_catalog_context,
     scan_details, read_detail, validate_selection_proof, seal, DEFAULT_MAX_AGE_HOURS, validate_age, read)
 from slice_detail_queue import select_batch, progress, validate_sampling
 from slice_contract import canonical_url, stable_id, require_supported, detail_task, SliceContractError
@@ -68,7 +69,14 @@ def pickup_path(path):
 
 def scrape(args, client=None):
     require_supported(order_mode=args.order_mode)
-    validate_sampling(args.mean_per_category, args.per_category, args.sample_seed)
+    target_fraction = getattr(args, 'target_fraction', None)
+    max_per_section = getattr(args, 'max_per_section', None)
+    raw_overlap_rate = getattr(args, 'overlap_rate', 0.0)
+    overlap_rate = 0.0 if raw_overlap_rate is None else raw_overlap_rate
+    validate_sampling(
+        args.mean_per_category, args.per_category, args.sample_seed,
+        fraction=target_fraction, max_per_section=max_per_section, overlap_rate=overlap_rate,
+    )
     validate_age(args.max_age_hours)
     if type(args.detail_limit) is not int or args.detail_limit < 0: raise ValueError('Detail limit must be nonnegative')
     if (not math.isfinite(args.latitude) or not -90 <= args.latitude <= 90 or
@@ -205,18 +213,30 @@ def scrape(args, client=None):
             baseline = set(results)
             work['run_baseline_receipts'] = {k: v['receipt']['sha256'] for k, v in results.items()}
             plan = select_batch(work, tasks, catalog['sections'], results, requested=[args.item_id] if args.item_id else (),
-                mean=args.mean_per_category, count=args.per_category, seed=args.sample_seed, context=context,
-                inventory_reference=inventory_proof, max_age_hours=args.max_age_hours)
+                mean=args.mean_per_category, count=args.per_category, fraction=target_fraction,
+                max_per_section=max_per_section, overlap_rate=overlap_rate, detail_limit=args.detail_limit,
+                seed=args.sample_seed, context=context, inventory_reference=inventory_proof, max_age_hours=args.max_age_hours)
             stage('batch_validation', lambda: validate_selection_proof(work['selection'], strict_exclusions=not plan['resumed']))
             publish_progress = lambda: progress(work, tasks, results, inventory_validated=True,
                 initial_successful=baseline, publication_validated=False)
             pending = plan['pending_keys'][:args.detail_limit] if args.detail_limit else plan['pending_keys']
+            revisit_keys = [k for k in (plan.get('revisit_keys') or ()) if k in tasks and k not in set(pending)]
+            revisit_set = set(revisit_keys)
+            visit_order = list(pending) + revisit_keys
+            if revisit_keys:
+                visit_seed = (work['selection'].get('sample_seed') if work['selection'].get('sample_seed') is not None
+                              else int(work['selection']['batch_id'][:16], 16)) ^ 0x3C3C3C
+                random.Random(visit_seed).shuffle(visit_order)
             report.update(batch_id=work['selection']['batch_id'], resumed=plan['resumed'], run_selected_keys=pending)
+            if revisit_keys:
+                report['run_overlap_keys'] = revisit_keys
             persist()  # Committed selection is durable BEFORE the first option request.
-            for key in pending:
+            for key in visit_order:
                 product = tasks[key]; task = detail_task(product, context)
-                active = work['entries'].setdefault(key, {'product_id': product['item_id'], 'history': []})
-                active.update(status='capturing', run_id=run_id)
+                is_revisit = key in revisit_set
+                if not is_revisit:
+                    active = work['entries'].setdefault(key, {'product_id': product['item_id'], 'history': []})
+                    active.update(status='capturing', run_id=run_id)
                 report['current_product_id'] = product['item_id']
                 persist()
                 response, response_ref = stage('options_get', lambda: browser.get('options-response', options_url(context, product), api=True), retry=True)
@@ -227,9 +247,10 @@ def scrape(args, client=None):
                     'inventory': inventory_proof, 'response': response_ref, 'native': native_ref, 'normalized': detailed,
                     'native_initial_selections': native_initial_selections(native, detailed)})
                 value = stage('receipt_validation', lambda: read_detail(receipt_ref, product, context, max_age_hours=args.max_age_hours, cache=receipt_cache))
-                if active.get('receipt'): active['history'].append(active['receipt'])
-                active.pop('origin', None)
-                active.update(status='success', receipt=receipt_ref)
+                entry = work['entries'].setdefault(key, {'product_id': product['item_id'], 'history': []})
+                if entry.get('receipt'): entry['history'].append(entry['receipt'])
+                entry.pop('origin', None)
+                entry.update(status='success', run_id=run_id, receipt=receipt_ref)
                 results[key] = value
                 active = None
                 report.pop('current_product_id', None)
@@ -269,8 +290,9 @@ def scrape(args, client=None):
                 capture.update(selected_product_id=tasks[key]['item_id'], detail_receipt=value['receipt'], native_check=value['native_check'])
             seal(capture, output)
             stage('validate_capture', lambda: validate_capture(capture, run_id=run_id))
-            immutable = save('capture', capture)
-            atomic_json(output, capture)
+            compacted = compact_slice_capture(capture)
+            immutable = save('capture', compacted)
+            atomic_json(output, compacted)
             work['captures'].append(immutable)
             work['status'] = capture['status']
             report.update(status=capture['status'], stop_reason='menu_complete' if completion['menu_complete'] else
@@ -319,6 +341,12 @@ def parser():
     sampling = p.add_mutually_exclusive_group()
     sampling.add_argument('--mean-per-category', type=float)
     sampling.add_argument('--per-category', type=int)
+    sampling.add_argument('--target-fraction', type=float, default=None,
+                          help='proportional fraction in (0, 1] of items per category for a new batch (absorbs final <=5 tail items)')
+    p.add_argument('--max-per-section', type=int, default=None,
+                   help='optional per-section cap on sampled items for a new batch')
+    p.add_argument('--overlap-rate', type=float, default=0.0,
+                   help='optional fraction in [0, 1] of batch size to revisit from already-captured items on run 2+')
     p.add_argument('--sample-seed', type=int)
     p.add_argument('--detail-limit', type=int, default=0, help='cap requests this run, preserving the full committed selection; 0 means no cap')
     p.add_argument('--max-age-hours', type=float, default=DEFAULT_MAX_AGE_HOURS)

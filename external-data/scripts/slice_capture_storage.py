@@ -10,10 +10,120 @@ import math
 from zoneinfo import ZoneInfo
 
 from menu_capture_storage import atomic_json, atomic_write, read_artifact, load_checkpoint, CheckpointError
+from menu_options_storage import REF_PREFIX, STORAGE_VERSION, TABLE_KEY, VERSION_KEY
 from slice_contract import (require_supported, validate_identity, validate_context, detail_task, canonical_url, stable_id,
                             context_key, completion_summary, SliceContractError)
 from slice_browser import (observation, validate_packet, validate_native_item, options_url, native_initial_selections)
 from slice_data import parse_catalog, parse_options, rendered_snapshot, validate_rendered, strict_json
+
+_GROUP_REF_RE = re.compile('^' + re.escape(REF_PREFIX) + r'[0-9a-f]{10}$')
+
+
+def _group_ref_id(group):
+    encoded = json.dumps(group, sort_keys=True, separators=(',', ':'),
+                         ensure_ascii=False, allow_nan=False).encode('utf-8')
+    return REF_PREFIX + hashlib.sha256(encoded).hexdigest()[:10]
+
+
+def compact_slice_capture(doc):
+    """Losslessly deduplicate Slice variant option_groups into option_groups_table.
+
+    Elides only the derivable ``group_key == f"variant:{variant_id}/group:{platform_group_id}"``
+    so shared addon groups across products intern cleanly and expand back bit-for-bit.
+    """
+    if not isinstance(doc, dict) or not isinstance(doc.get('result'), list):
+        return copy.deepcopy(doc)
+    working = expand_slice_capture(doc) if (TABLE_KEY in doc or VERSION_KEY in doc) else doc
+    table = {}
+    out = {k: copy.deepcopy(v) for k, v in working.items() if k not in (TABLE_KEY, VERSION_KEY)}
+    for row in out['result']:
+        if not isinstance(row, dict) or not isinstance(row.get('variants'), list):
+            continue
+        for variant in row['variants']:
+            if not isinstance(variant, dict):
+                continue
+            groups = variant.get('option_groups')
+            if not isinstance(groups, list) or not groups:
+                continue
+            vid = variant.get('variant_id')
+            refs = []
+            for group in groups:
+                if not isinstance(group, dict):
+                    refs.append(group)
+                    continue
+                gc = copy.deepcopy(group)
+                pid = gc.get('platform_group_id')
+                if isinstance(vid, str) and isinstance(pid, str) and gc.get('group_key') == f'variant:{vid}/group:{pid}':
+                    gc.pop('group_key')
+                gid = _group_ref_id(gc)
+                if gid in table and table[gid] != gc:
+                    raise SliceContractError('option_groups_hash_collision')
+                table[gid] = gc
+                refs.append(gid)
+            variant['option_groups'] = refs
+    if table:
+        out[VERSION_KEY] = STORAGE_VERSION
+        out[TABLE_KEY] = table
+    return out
+
+
+def expand_slice_capture(doc):
+    """Transparently expand option_groups_table refs back to inline option_groups.
+
+    Legacy documents without ``option_groups_table`` are returned unchanged.
+    Malformed tables, wrong versions, mismatched content hashes, dangling refs,
+    and unreferenced table entries are rejected explicitly.
+    """
+    if not isinstance(doc, dict) or (TABLE_KEY not in doc and VERSION_KEY not in doc):
+        return doc
+    if type(doc.get(VERSION_KEY)) is not int or doc.get(VERSION_KEY) != STORAGE_VERSION:
+        raise SliceContractError('invalid_option_groups_table')
+    table = doc.get(TABLE_KEY)
+    if not isinstance(table, dict) or not table:
+        raise SliceContractError('invalid_option_groups_table')
+    for gid, entry in table.items():
+        if not isinstance(gid, str) or not _GROUP_REF_RE.fullmatch(gid) or not isinstance(entry, dict):
+            raise SliceContractError('invalid_option_groups_table')
+        if _group_ref_id(entry) != gid:
+            raise SliceContractError('invalid_option_groups_table')
+    out = {k: copy.deepcopy(v) for k, v in doc.items() if k not in (TABLE_KEY, VERSION_KEY)}
+    used = set()
+    rows = out.get('result')
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get('variants'), list):
+                continue
+            for variant in row['variants']:
+                if not isinstance(variant, dict):
+                    continue
+                groups = variant.get('option_groups')
+                if not isinstance(groups, list):
+                    continue
+                vid = variant.get('variant_id')
+                expanded = []
+                for item in groups:
+                    if isinstance(item, str):
+                        if item not in table:
+                            raise SliceContractError('invalid_option_groups_table')
+                        used.add(item)
+                        gc = copy.deepcopy(table[item])
+                        if 'group_key' not in gc and isinstance(vid, str) and isinstance(gc.get('platform_group_id'), str):
+                            gc['group_key'] = f'variant:{vid}/group:{gc["platform_group_id"]}'
+                        expanded.append(gc)
+                    elif isinstance(item, dict):
+                        expanded.append(item)
+                    else:
+                        raise SliceContractError('invalid_option_groups_table')
+                variant['option_groups'] = expanded
+    if used != set(table):
+        raise SliceContractError('invalid_option_groups_table')
+    return out
+
+
+def read_slice_capture(path):
+    """Read a Slice capture JSON file and transparently expand option_groups_table."""
+    raw = strict_json(Path(path).read_text(encoding='utf-8'))
+    return expand_slice_capture(raw)
 
 
 def now():
@@ -61,6 +171,7 @@ def load_work(output, source_url):
     published = load_checkpoint(output)
     if published is not None:
         try:
+            published = expand_slice_capture(published)
             require_supported(order_mode=published.get('order_mode'), source_schema=published.get('source_schema'),
                               schema_version=published.get('schema_version'))
         except SliceContractError:
@@ -266,6 +377,8 @@ def envelope(reference):
                 set(fields)-{'body', 'html'} or set(fields) & set(value['data'])):
             raise SliceContractError('invalid_artifact_body_binding')
         for key, reference in fields.items(): value['data'][key] = read_artifact(reference).decode()
+    if TABLE_KEY in value['data'] or VERSION_KEY in value['data']:
+        value['data'] = expand_slice_capture(value['data'])
     return value
 
 
@@ -415,24 +528,37 @@ def validate_selection_proof(selection, *, cache=None, clock=None, strict_exclus
     eligible = [k for k, p in tasks.items() if k not in selection['successful_at_selection'] and (not wanted or p['item_id'] in wanted)]
     if eligible != selection['eligible_keys']: raise SliceContractError('batch_eligibility_changed')
     by_id = {p['item_id']: k for k, p in tasks.items()}
-    groups = {s['section_id']: [by_id[i] for i in s['item_ids'] if by_id[i] in eligible] for s in catalog['sections']}
+    groups = {s['section_id']: [by_id[i] for i in s['item_ids'] if i in by_id and (not wanted or i in wanted)] for s in catalog['sections']}
     if selection['selection_mode'].endswith('_per_category'):
-        chosen, categories = sample_categories(groups, mean=selection['mean_per_category'], count=selection['per_category'],
-                                               rng=random.Random(selection['sample_seed']))
-    else: chosen, categories = eligible, sum(bool(g) for g in groups.values())
+        chosen, categories = sample_categories(
+            groups,
+            selection['successful_at_selection'],
+            mean=selection.get('mean_per_category'),
+            count=selection.get('per_category'),
+            fraction=selection.get('target_fraction'),
+            max_per_section=selection.get('max_per_section'),
+            finish_tail=selection.get('finish_tail'),
+            rng=random.Random(selection['sample_seed']),
+        )
+    else:
+        chosen = eligible
+        categories = sum(any(k not in selection['successful_at_selection'] for k in g) for g in groups.values())
     if selection['selected_keys'] != [k for k in tasks if k in chosen] or categories != selection['eligible_categories']:
         raise SliceContractError('batch_draw_changed')
     return issues
 
 
 def seal(capture, output):
-    capture['runtime_receipt'] = artifact(output, 'runtime', {'capture_sha256': digest(capture), 'run': capture['capture_run']},
-                                          capture['capture_run']['run_id'])
+    canonical = expand_slice_capture(capture)
+    payload = {k: v for k, v in canonical.items() if k != 'runtime_receipt'}
+    capture['runtime_receipt'] = artifact(output, 'runtime', {'capture_sha256': digest(payload), 'run': canonical['capture_run']},
+                                          canonical['capture_run']['run_id'])
 
 
 def publication_catalog(capture, *, run_id=None, clock=None, cache=None):
     """Validate a publication's catalog/runtime independently of detail expiry."""
     clock = clock or datetime.now(timezone.utc)
+    capture = expand_slice_capture(capture)
     if capture.get('workflow_version') is None:
         validate_legacy_capture(capture, run_id=run_id)
         return None  # Legacy import is handled through its immutable checkpoint reference.
@@ -482,6 +608,7 @@ def publication_catalog(capture, *, run_id=None, clock=None, cache=None):
 
 
 def validate_capture(capture, *, run_id=None, clock=None):
+    capture = expand_slice_capture(capture)
     if capture.get('workflow_version') is None: return validate_legacy_capture(capture, run_id=run_id)
     from slice_detail_queue import progress
     cache = {}; inventory = publication_catalog(capture, run_id=run_id, clock=clock, cache=cache)

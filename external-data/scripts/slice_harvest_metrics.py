@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from menu_capture_storage import load_checkpoint
-from slice_capture_storage import (load_work, envelope, read_inventory, publication_catalog, validate_capture,
+from slice_capture_storage import (load_work, envelope, expand_slice_capture, read_inventory, publication_catalog, validate_capture,
     scan_details, validate_selection_proof, fresh, instant, DEFAULT_MAX_AGE_HOURS, validate_age, ERRORS)
 from slice_contract import canonical_url, detail_task, context_key, SliceContractError
 from slice_detail_queue import progress
@@ -47,7 +47,9 @@ def harvest_metrics(output, target, *, max_age_hours=DEFAULT_MAX_AGE_HOURS, cloc
         value['evidence_issues'].append({'area': area, 'reason': getattr(error, 'code', type(error).__name__), 'blocking': blocking})
     try: work = load_work(output, source_url)
     except ERRORS as error: issue('checkpoint', error)
-    try: main = load_checkpoint(output)
+    try:
+        raw_main = load_checkpoint(output)
+        main = expand_slice_capture(raw_main) if raw_main is not None else None
     except ERRORS as error: issue('publication', error)
     for candidate in (work.get('last_attempt') if work else None,):
         if candidate:
