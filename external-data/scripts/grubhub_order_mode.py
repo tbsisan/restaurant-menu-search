@@ -93,6 +93,8 @@ ORDER_MODE_STATE_JS = r'''(() => {
    const lbl=document.querySelector('[data-testid="order-method-radio-option-'+CSS.escape(input.value)+'"]');
    return !!lbl && /\bclosed\b/i.test((lbl.innerText||'').trim());
  }).map(input=>input.value);
+ const orderSettings=document.querySelector('[data-testid="restaurant-order-settings"]');
+ const orderSettingsClosed=!!orderSettings&&!!orderSettings.getClientRects().length&&/^closed\b/i.test((orderSettings.innerText||'').trim());
  const menuUnavailableBanner=[...document.querySelectorAll('h1,h2,h3,h4,h5,h6,p,span,div')]
    .some(el=>!el.closest('[role="dialog"],[data-testid="modal-backdrop"]') && el.children.length===0 &&
      el.getClientRects().length && /this menu isn['’]t available right now/i.test((el.textContent||'').trim()));
@@ -124,6 +126,7 @@ ORDER_MODE_STATE_JS = r'''(() => {
    request_matches_restaurant:sameRestaurant,
    out_of_range:outOfRange, delivery_only:deliveryOnly,
    order_mode_closed:orderModeClosed, menu_unavailable_banner:menuUnavailableBanner,
+   order_settings_closed:orderSettingsClosed,
    schedule_apply_visible:scheduleApplyVisible, schedule_apply_text:scheduleApplyText,
    schedule_apply_rect:applyRect?[Math.round(applyRect.x),Math.round(applyRect.y),Math.round(applyRect.width),Math.round(applyRect.height)]:null,
    schedule_button_visible:scheduleBtnVisible,
@@ -178,6 +181,22 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
             and state.get('last_request_mode')=='DELIVERY'
         )
 
+    def verified_closed_no_preorder(state):
+        # Closed stores not taking preorders hide the order-method radios and
+        # show "Closed" in restaurant-order-settings while still rendering the
+        # menu. Accept only when restaurant-matched API mode matches wanted.
+        return bool(
+            allow_closed_preorder
+            and state.get('order_settings_closed')
+            and not state.get('offered')
+            and not state.get('pickup_prompt')
+            and not state.get('dialog_visible')
+            and not state.get('blocked')
+            and state.get('request_matches_restaurant')
+            and state.get('last_request_mode') == wanted
+            and state.get('menu_cards')
+        )
+
     def is_closed_for_wanted(state):
         return bool(
             wanted in (state.get('order_mode_closed') or [])
@@ -209,7 +228,7 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
     # Keep that read-only wait separate from the shorter transition budget.
     controls=poll_until(read_state, ready=lambda state: bool(
         state.get('offered') or state.get('out_of_range') or state.get('blocked') or verified_delivery_only(state)
-        or state.get('pickup_switch') or verified_pickup_only(state)
+        or state.get('pickup_switch') or verified_pickup_only(state) or verified_closed_no_preorder(state)
         or (allow_closed_preorder and (state.get('schedule_apply_visible') or state.get('schedule_button_visible')))),
         timeout_s=CONTROL_READY_TIMEOUT_S, poll_s=1)
     if not controls.ready:
@@ -308,8 +327,10 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
             selected_at=None;settled_at=None
             return state, False
         now=time.monotonic()
-        verified_single = verified_pickup_only(state) or (
-            mode=='delivery' and verified_delivery_only(state) and not state.get('dialog_visible')
+        verified_single = (
+            verified_pickup_only(state)
+            or (mode=='delivery' and verified_delivery_only(state) and not state.get('dialog_visible'))
+            or verified_closed_no_preorder(state)
         )
         preorder_request_refreshed = (
             preorder_requests_before is None
@@ -353,6 +374,8 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
         client._grubhub_request_since=client.evaluate(tab,'performance.now()')
         if preorder_applied:
             mode_evidence='closed_store_preorder'
+        elif verified_closed_no_preorder(state):
+            mode_evidence='closed_no_preorder_verified_request'
         elif verified_pickup_only(state):
             mode_evidence='pickup_only_header_and_request'
         elif mode=='delivery' and verified_delivery_only(state):

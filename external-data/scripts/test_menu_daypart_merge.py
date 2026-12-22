@@ -515,6 +515,22 @@ def test_doordash_policy_runs_canonical_by_default_and_short_circuits_only_on_fr
     assert plan_deferred["action"] == "probe_deferred_horizon_windows"
     assert [w["window_id"] for w in plan_deferred["canonical_windows"]["runnable"]] == ["tuesday_special"]
 
+    # Case 8: Already-probed windows (like tuesday_special on Tuesday afternoon) must NOT reappear in deferred_horizon
+    tue_afternoon = datetime(2026, 12, 22, 18, 0, tzinfo=timezone.utc)  # Tue 1:00 PM EST
+    cached_missing_weekend = {
+        "last_probed_at": "2026-12-22T04:30:00Z",
+        "has_dayparting": False,
+        "probed_window_ids": [w.window_id for w in CANONICAL_DOORDASH_WINDOWS if w.window_id != "weekend_brunch"],
+    }
+    plan_weekend = plan_doordash_daypart_probes(
+        base_url=base_url, reference_now=tue_afternoon, doordash_assessment=dd_unknown,
+        paired_assessments=[], menu_list=[{"id": "1", "name": "Full Menu"}],
+        cached_probe_state=cached_missing_weekend,
+    )
+    assert plan_weekend["action"] == "probe_deferred_horizon_windows"
+    assert [w["window_id"] for w in plan_weekend["canonical_windows"]["runnable"]] == ["weekend_brunch"]
+    assert plan_weekend["canonical_windows"]["deferred_horizon"] == []
+
 
 def test_ubereats_missing_menu_windows_computes_taco_tuesday_and_brunch():
     hours = [

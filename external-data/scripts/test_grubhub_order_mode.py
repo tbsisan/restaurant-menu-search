@@ -281,3 +281,41 @@ def test_radio_click_409_conflict_retries_cleanly(clock):
     result = modes.select_order_mode(client, 'tab', 'pickup')
     assert result['ui_verified']
     assert len(client.clicks) == 2
+
+
+def test_closed_no_preorder_accepts_only_matching_request_mode(clock):
+    class ClosedNoPreorderClient:
+        def __init__(self, last_mode):
+            self.last_mode = last_mode
+            self.clicks = []
+        def dismiss_modal(self, tab):
+            return False
+        def evaluate(self, tab, script):
+            if script == 'performance.now()':
+                return 42.0
+            return {
+                'document_state': 'complete', 'restaurant_id': '10480472',
+                'restaurant_requests': 1, 'menu_cards': 19, 'category_tabs': 9,
+                'dialog_visible': False, 'selected': None,
+                'last_request_mode': self.last_mode, 'offered': [], 'actionable': [],
+                'pickup_prompt': False, 'pickup_switch': False,
+                'pickup_header': False, 'delivery_header': False,
+                'request_matches_restaurant': True, 'out_of_range': False,
+                'delivery_only': False, 'order_mode_closed': [],
+                'menu_unavailable_banner': False, 'order_settings_closed': True,
+                'schedule_apply_visible': False, 'schedule_apply_text': None,
+                'schedule_apply_rect': None, 'schedule_button_visible': False,
+                'settings_whenfor_visible': False, 'settings_update_visible': False,
+                'settings_toggles': [], 'settings_selected': None, 'blocked': False,
+            }
+    ok_client = ClosedNoPreorderClient('PICKUP')
+    res = modes.select_order_mode(ok_client, 'tab', 'pickup', allow_closed_preorder=True)
+    assert res['selected_mode'] == 'pickup'
+    assert res['mode_evidence'] == 'closed_no_preorder_verified_request'
+
+    # Mismatched DELIVERY request or allow_closed_preorder=False must fail closed
+    wrong_mode = ClosedNoPreorderClient('DELIVERY')
+    with pytest.raises(modes.OrderControlsTimeout):
+        modes.select_order_mode(wrong_mode, 'tab', 'pickup', allow_closed_preorder=True)
+    with pytest.raises(modes.OrderControlsTimeout):
+        modes.select_order_mode(ClosedNoPreorderClient('PICKUP'), 'tab', 'pickup', allow_closed_preorder=False)

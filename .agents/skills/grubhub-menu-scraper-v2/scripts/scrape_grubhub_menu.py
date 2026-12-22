@@ -123,6 +123,7 @@ SCHEDULE_MODAL_VISIBLE_JS = r"""
   const geometry = [r.x, r.y, r.width, r.height];
   if (visible('[data-testid^="when-for-tab-"]')) return {view:'schedule',geometry};
   if (visible('[data-testid="whenfor-launcher"]')) return {view:'settings',geometry};
+  if (visible('[data-testid="apply-when-for"]') && /not taking preorders|ok,\s*got it/i.test(modal.innerText || '')) return {view:'notice',geometry};
   return 'loading';
 })()
 """.strip()
@@ -156,9 +157,9 @@ class CamoufoxRestClient(BaseCamoufoxRestClient):
             view = result.value.get('view') if isinstance(result.value, dict) else result.value
             if view is False:
                 return None
-            if view is not True and view not in ('schedule', 'settings'):
+            if view is not True and view not in ('schedule', 'settings', 'notice'):
                 raise InteractionError('Cannot inspect Grubhub scheduling popup')
-            kind = 'Order settings' if view == 'settings' else 'Scheduling popup'
+            kind = 'Order settings' if view in ('settings', 'notice') else 'Scheduling popup'
             return {'kind':kind, 'selector':'[data-testid="close-cart-edit-modal"]'}
         return bool(dismiss_blockers(self, tab_id, probe, max_actions=2, timeout_s=3, poll_s=.15))
 

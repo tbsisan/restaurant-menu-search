@@ -197,6 +197,23 @@ def test_unknown_scheduling_state_is_not_treated_as_dismissed(monkeypatch):
         client.dismiss_modal('tab')
 
 
+def test_not_taking_preorders_notice_modal_dismisses_cleanly(monkeypatch):
+    monkeypatch.setattr(transport,'read_proxy_environment',lambda:None)
+    monkeypatch.setattr(gh.time,'sleep',lambda _:None)
+    client=gh.CamoufoxRestClient('http://service','test')
+    notice={'view':'notice','geometry':[10,20,30,30]}
+    states=iter(['loading',notice,notice,False])
+    events=[]
+    def evaluate(*args):
+        events.append(next(states))
+        return events[-1]
+    monkeypatch.setattr(client,'evaluate',evaluate)
+    monkeypatch.setattr(client,'click',lambda tab,selector:events.append(selector))
+    assert client.dismiss_modal('tab')
+    assert events==['loading',notice,notice,'[data-testid="close-cart-edit-modal"]',False]
+    assert 'not taking preorders' in gh.SCHEDULE_MODAL_VISIBLE_JS
+
+
 def test_option_budget_resumes_and_featured_copies_share_capture(tmp_path,monkeypatch):
     taco={'id':'1','name':'Taco','category_id':'t','category_name':'Tacos','price':'$5'}
     items=[taco,{**taco,'category_id':'popularItems','category_name':'Best Sellers'},

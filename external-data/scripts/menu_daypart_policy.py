@@ -988,6 +988,7 @@ def plan_doordash_daypart_probes(
         recheck_days = policy.dayparting_recheck_days if (cached_has_dp or positive) else policy.no_dayparting_recheck_days
         probed_ids = set(cached_probe_state.get("probed_window_ids") or [])
         newly_eligible = [w for w in resolved["runnable"] if w["window_id"] not in probed_ids]
+        remaining_deferred = [d for d in resolved["deferred_horizon"] if d["window_id"] not in probed_ids]
         # Invalidate cache if a paired provider discovered dayparting AFTER last_probed
         newer_positive = any(
             (parse_utc(a.observed_at) or now_utc) > last_probed
@@ -1001,11 +1002,11 @@ def plan_doordash_daypart_probes(
                     "action": "fresh_probe_cached",
                     "reason": "canonical_windows_within_recheck_ttl",
                     "menu_targets": menu_targets,
-                    "canonical_windows": {"runnable": [], "pruned_closed": resolved["pruned_closed"], "deferred_horizon": resolved["deferred_horizon"]},
+                    "canonical_windows": {"runnable": [], "pruned_closed": resolved["pruned_closed"], "deferred_horizon": remaining_deferred},
                     "next_recheck_at": format_utc(last_probed + timedelta(days=recheck_days)),
                     "policy": policy.to_dict(),
                 }
-            # Only run the newly horizon-eligible deferred windows (e.g. Tuesday entered 4-day horizon!)
+            # Only run the newly horizon-eligible deferred windows (e.g. Tuesday/weekend entered 4-day horizon!)
             return {
                 "action": "probe_deferred_horizon_windows",
                 "reason": "previously_deferred_windows_now_within_horizon",
@@ -1013,7 +1014,7 @@ def plan_doordash_daypart_probes(
                 "canonical_windows": {
                     "runnable": newly_eligible,
                     "pruned_closed": resolved["pruned_closed"],
-                    "deferred_horizon": resolved["deferred_horizon"],
+                    "deferred_horizon": remaining_deferred,
                 },
                 "next_recheck_at": format_utc(last_probed + timedelta(days=recheck_days)),
                 "policy": policy.to_dict(),
