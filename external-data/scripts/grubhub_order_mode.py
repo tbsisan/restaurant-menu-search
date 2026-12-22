@@ -1,6 +1,7 @@
 """Select and verify Grubhub fulfillment through native browser input."""
 import time
 from pathlib import Path
+import requests
 from menu_browser_interactions import poll_until, close_dialog
 
 ITEM_DIALOG_OPEN_JS = '!!document.querySelector(\'[data-testid="emi-container"]\')'
@@ -214,6 +215,16 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
     if not controls.ready:
         raise OrderControlsTimeout(controls)
 
+    def safe_modal_click(selector):
+        """Native clicks on animating scheduler modals can return HTTP 409 if the target re-renders."""
+        try:
+            client.click(tab, selector)
+            return True
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 409:
+                return False
+            raise
+
     def inspect():
         nonlocal clicked, range_clicked, selected_at, settled_at, switched_after
         nonlocal radio_ready_at, preorder_applied, preorder_opened, preorder_requests_before
@@ -230,8 +241,8 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
                         rect=pre_state.get('schedule_apply_rect')
                         if rect is None or rect==apply_rect_prev:
                             preorder_requests_before=pre_state.get('restaurant_requests', 0)
-                            client.click(tab, SCHEDULE_APPLY_SELECTOR)
-                            preorder_applied=True
+                            if safe_modal_click(SCHEDULE_APPLY_SELECTOR):
+                                preorder_applied=True
                             apply_rect_prev=None
                             selected_at=settled_at=radio_ready_at=None
                             return pre_state, False
@@ -239,37 +250,37 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
                         return pre_state, False
                     apply_rect_prev=None
                     if not wrong_mode_schedule_closed:
-                        client.click(tab, CLOSE_MODAL_SELECTOR)
-                        wrong_mode_schedule_closed=True
+                        if safe_modal_click(CLOSE_MODAL_SELECTOR):
+                            wrong_mode_schedule_closed=True
                         selected_at=settled_at=radio_ready_at=None
                         return pre_state, False
                 else:
                     apply_rect_prev=None
                 if pre_state.get('settings_update_visible') and preorder_applied and not settings_update_clicked:
-                    client.click(tab, SETTINGS_UPDATE_SELECTOR)
-                    settings_update_clicked=True
+                    if safe_modal_click(SETTINGS_UPDATE_SELECTOR):
+                        settings_update_clicked=True
                     selected_at=settled_at=radio_ready_at=None
                     return pre_state, False
                 if (pre_state.get('settings_whenfor_visible') or pre_state.get('settings_toggles')) and not preorder_applied:
                     toggles=pre_state.get('settings_toggles') or []
                     if wanted in toggles and pre_state.get('settings_selected')!=wanted and not settings_toggle_clicked:
-                        client.click(tab, SETTINGS_TOGGLE_SELECTORS[wanted])
-                        settings_toggle_clicked=True
+                        if safe_modal_click(SETTINGS_TOGGLE_SELECTORS[wanted]):
+                            settings_toggle_clicked=True
                         selected_at=settled_at=radio_ready_at=None
                         return pre_state, False
                     if (pre_state.get('settings_whenfor_visible') and not settings_whenfor_clicked
                             and (pre_state.get('settings_selected')==wanted or settings_toggle_clicked or not toggles)):
-                        client.click(tab, SETTINGS_WHENFOR_SELECTOR)
-                        settings_whenfor_clicked=True
-                        wrong_mode_schedule_closed=False
+                        if safe_modal_click(SETTINGS_WHENFOR_SELECTOR):
+                            settings_whenfor_clicked=True
+                            wrong_mode_schedule_closed=False
                         selected_at=settled_at=radio_ready_at=None
                         return pre_state, False
                 if (not pre_state.get('blocked') and pre_state.get('schedule_button_visible')
                         and not preorder_applied and not preorder_opened
                         and not pre_state.get('menu_cards')
                         and (pre_state.get('selected')==wanted or wanted not in (pre_state.get('actionable') or []))):
-                    client.click(tab, SCHEDULE_BUTTON_SELECTOR)
-                    preorder_opened=True
+                    if safe_modal_click(SCHEDULE_BUTTON_SELECTOR):
+                        preorder_opened=True
                     selected_at=settled_at=radio_ready_at=None
                     return pre_state, False
         if client.dismiss_modal(tab):

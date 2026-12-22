@@ -32,8 +32,9 @@ def normalize_api_options(data, item_id, restaurant_id):
         raise ValueError('Menu-item response is not an object')
     if str(data.get('id')) != str(item_id) or str(data.get('restaurant_id')) != str(restaurant_id):
         raise ValueError('Menu-item response identity mismatch')
-    if not isinstance(data.get('name'), str) or not data['name'].strip():
+    if not isinstance(data.get('name'), str):
         raise ValueError('Menu-item name is missing')
+    blank_item_name = not data['name'].strip()
     _money(data.get('price'), 'item.price')
     groups = []
     option_count = 0
@@ -50,12 +51,15 @@ def normalize_api_options(data, item_id, restaurant_id):
                 raise ValueError('Option tree exceeds maximum group count')
             if not isinstance(raw, dict) or not raw.get('id') or not isinstance(raw.get('name'), str):
                 raise ValueError('Malformed choice group')
-            if not isinstance(raw.get('choice_option_list'), list) or not raw['choice_option_list']:
+            if not isinstance(raw.get('choice_option_list'), list):
+                raise ValueError('Choice group has no option list')
+            minimum, maximum = raw.get('min_choice_options'), raw.get('max_choice_options')
+            empty_zero_max = (not raw['choice_option_list'] and minimum == 0 and maximum == 0)
+            if not raw['choice_option_list'] and not empty_zero_max:
                 raise ValueError('Choice group has no option list')
             gid = str(raw['id'])
             key = f'{parent_key or "item"}/option:{parent_option or "root"}:{parent_option_index if parent_option_index is not None else "root"}/group:{gid}:{index}'
             child_keys.append(key)
-            minimum, maximum = raw.get('min_choice_options'), raw.get('max_choice_options')
             for value in (minimum, maximum):
                 if value is not None and (type(value) is not int or value < 0):
                     raise ValueError('Invalid group selection limit')
@@ -79,6 +83,8 @@ def normalize_api_options(data, item_id, restaurant_id):
                 'total_quantity': qty.get('maximum_units') if qty.get('maximum_units') == qty.get('minimum_units') and (qty.get('maximum_units') or 0) > 0 else None,
                 'options': [],
             }
+            if empty_zero_max:
+                group['empty_zero_max_group'] = True
             groups.append(group)
             for option_index, raw_option in enumerate(raw['choice_option_list']):
                 option_count += 1
@@ -115,7 +121,7 @@ def normalize_api_options(data, item_id, restaurant_id):
         'delivery_minimum_price_variation','pickup_minimum_price_variation',
         'maximum_price_variation','delivery_maximum_price_variation','pickup_maximum_price_variation'
     ) if k in data}
-    return {
+    result = {
         'status': 'captured' if groups else 'confirmed_optionless',
         'method': 'menu_item_api', 'scope': 'all_returned_configurations',
         'option_tree_complete': True, 'conditional_options_captured': True,
@@ -123,15 +129,23 @@ def normalize_api_options(data, item_id, restaurant_id):
         'api_item_name': data['name'], 'item_pricing': pricing,
         'option_count': option_count, 'captured_at': time.time(),
     }
+    review_flags = []
+    if blank_item_name:
+        review_flags.append('blank_item_name')
+    if any(g.get('empty_zero_max_group') for g in groups):
+        review_flags.append('empty_zero_max_choice_group')
+    if review_flags:
+        result['review_flags'] = review_flags
+    return result
 
 
-def fetch_expression(item_id, templates=None, expected_mode=None, since=0, *, include_unavailable=False):
+def fetch_expression(item_id, templates=None, expected_mode=None, since=0, *, include_unavailable=False, rest_template=None):
     if not str(item_id).isdigit():
         raise ApiCaptureError('Non-numeric Grubhub item ID')
     return r'''(async()=>{
       const match=location.hostname.match(/(^|\.)grubhub\.com$/)&&location.pathname.match(/\/restaurant\/[^/]+\/(\d+)/);
       if(!match)return {error:'Not on a Grubhub restaurant page'};
-      const restaurant=match[1],item=ITEM_ID,cached=TEMPLATES,wanted=EXPECTED_MODE,since=SINCE,includeUnavail=INCLUDE_UNAVAIL;
+      const restaurant=match[1],item=ITEM_ID,cached=TEMPLATES,wanted=EXPECTED_MODE,since=SINCE,includeUnavail=INCLUDE_UNAVAIL,cachedRest=REST_TEMPLATE;
       const entries=performance.getEntriesByType('resource').filter(e=>!since||e.startTime>=since).map(e=>e.name);
       const observed=entries.filter(s=>{
         try{const u=new URL(s);return u.hostname==='api-gtm.grubhub.com'&&new RegExp('^/restaurants/'+restaurant+'/menu_items/\\d+$').test(u.pathname)&&u.searchParams.has('version')&&(!wanted||(u.searchParams.get('locationMode')||'').toLowerCase()===wanted);}catch{return false;}
@@ -149,6 +163,7 @@ def fetch_expression(item_id, templates=None, expected_mode=None, since=0, *, in
           restObs=performance.getEntriesByType('resource').map(e=>e.name).filter(matchRest);
         }
         if(restObs.length){template=restObs.at(-1);derivedFromRest=true;}
+        else if(cachedRest&&matchRest(cachedRest)){template=cachedRest;derivedFromRest=true;}
       }
       if(!template)return {error:'No observed menu-item request template',needs_template:true};
       const url=new URL(template);
@@ -177,7 +192,7 @@ def fetch_expression(item_id, templates=None, expected_mode=None, since=0, *, in
         return {status:r.status,restaurant_id:restaurant,body:await r.text(),template:url.href,request_context:context};
       } catch(e){return {error:e.name==='AbortError'?'Menu-item request timed out':'Menu-item browser request failed',error_kind:'menu_item_network_error',retryable:true};}
       finally{clearTimeout(timer);}
-    })()'''.replace('ITEM_ID', json.dumps(str(item_id))).replace('TEMPLATES', json.dumps(templates or {})).replace('EXPECTED_MODE',json.dumps(expected_mode)).replace('SINCE',json.dumps(since)).replace('INCLUDE_UNAVAIL',json.dumps(bool(include_unavailable)))
+    })()'''.replace('ITEM_ID', json.dumps(str(item_id))).replace('TEMPLATES', json.dumps(templates or {})).replace('EXPECTED_MODE',json.dumps(expected_mode)).replace('SINCE',json.dumps(since)).replace('INCLUDE_UNAVAIL',json.dumps(bool(include_unavailable))).replace('REST_TEMPLATE',json.dumps(rest_template))
 
 
 def fetch_full_catalog_expression(restaurant_id, expected_mode=None):
@@ -373,6 +388,7 @@ def _read_response(client, tab, item):
         getattr(client, '_grubhub_order_mode', None),
         getattr(client, '_grubhub_request_since', 0),
         include_unavailable=bool(item.get('daypart_unavailable_now')),
+        rest_template=getattr(client, '_grubhub_restaurant_api_url', None),
     )
     response = client.evaluate(tab, expression)
     if isinstance(response, dict) and response.get('needs_template'):

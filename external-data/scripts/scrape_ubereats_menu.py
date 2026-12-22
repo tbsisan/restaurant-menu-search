@@ -998,7 +998,7 @@ def main() -> None:
     parser.add_argument("--timezone", default="America/Detroit")
     parser.add_argument("--server", default="http://localhost:9377")
     parser.add_argument("--user", default="ubereats-rest", help="Camoufox REST profile id (fresh service-owned profiles only)")
-    parser.add_argument("--max-scrolls", type=int, default=80, help="Native wheel action budget; includes a final observation afterward")
+    parser.add_argument("--max-scrolls", type=int, default=160, help="Native wheel action budget; includes a final observation afterward")
     parser.add_argument("--evidence-dir", type=Path, help="Screenshot, page text, and capture notes directory")
     parser.add_argument("--order-mode", choices=("pickup", "delivery"), required=True)
     parser.add_argument("--menu-output", type=Path, help="Accepted structured menu path; a mode subdirectory is inserted")

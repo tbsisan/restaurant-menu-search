@@ -277,6 +277,18 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             else:
                 mode_context=select_order_mode(client,tab_id,expected_mode)
         client.dismiss_modal(tab_id)
+        prefetched_full_catalog = None
+        rest_id_for_catalog = restaurant_identity(url)
+        if getattr(args, 'include_unavailable_dayparts', False) and rest_id_for_catalog:
+            # Expand Firefox's 250-entry resource-timing buffer and prefetch full catalog
+            # BEFORE scrolling so lazy-loaded food images cannot evict /restaurants/<id>.
+            try:
+                client.evaluate(tab_id, "performance.setResourceTimingBufferSize(Math.max(5000, performance.getEntriesByType('resource').length + 2000))")
+            except Exception:
+                pass
+            prefetched_full_catalog = fetch_full_catalog(client, tab_id, rest_id_for_catalog, expected_mode)
+            if prefetched_full_catalog.get('available') and prefetched_full_catalog.get('url'):
+                client._grubhub_restaurant_api_url = prefetched_full_catalog['url']
         shot = client.screenshot(tab_id)
         if shot:
             (raw_dir / f"grubhub-{args.restaurant_slug}-evidence.png").write_bytes(shot)
@@ -428,16 +440,17 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
 
         # Supplement live DOM scroll with Grubhub's hideUnavailableMenuItems=false
         # full catalog so hidden dayparts (Lunch Specials, Breakfast, Tuesday Special,
-        # Dinner Schedule) and closed-store 0-card menus are captured and merged cleanly.
+        # Dinner Schedule) and closed-store / skipped-category menus are captured cleanly.
         full_catalog_verified = False
         full_catalog_closed_fallback = False
         full_catalog_added_items: list[dict[str, Any]] = []
-        rest_id_for_catalog = restaurant_identity(url)
         closed_empty_dom = not discovered_items and not category_tabs
         if getattr(args, 'include_unavailable_dayparts', False) and rest_id_for_catalog:
-            fc = fetch_full_catalog(client, tab_id, rest_id_for_catalog, expected_mode)
+            fc = prefetched_full_catalog if (isinstance(prefetched_full_catalog, dict) and prefetched_full_catalog.get('available') and prefetched_full_catalog.get('items')) else fetch_full_catalog(client, tab_id, rest_id_for_catalog, expected_mode)
             if fc.get('available') and fc.get('items'):
                 full_catalog_verified = True
+                if fc.get('url'):
+                    client._grubhub_restaurant_api_url = fc['url']
                 atomic_json(raw_dir / 'grubhub-full-catalog.json', {
                     'schema_version': 1,
                     'source_url': url,
@@ -481,13 +494,17 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                     if collect_options and not batch_mode:
                         capture_mounted(full_catalog_added_items)
                 elif full_catalog_added_items:
-                    print(f"  full-catalog (hideUnavailableMenuItems=false): +{len(full_catalog_added_items)} daypart-hidden item placements")
+                    missing_tabs = missing_category_tabs(category_tabs, discovered_items)
+                    print(f"  full-catalog (hideUnavailableMenuItems=false): +{len(full_catalog_added_items)} items (missing_tabs now {len(missing_tabs)})")
                     if bottom_stable and not missing_tabs:
                         discovery_evidence = record_discovery(
                             observation_state, raw_dir, discovered_items, category_tabs, True,
                             traversal=traversal.progress, started_at=discovery_started_at,
                             timezone=args.timezone, mode_context=mode_context, run_id=f"{run_id}:full_catalog",
                         )
+                        if batch_mode:
+                            batch_state['last_run'].update(menu_complete=True, status=traversal.progress['stop_reason'])
+                            atomic_json(batch_path, batch_state)
                     if collect_options and not batch_mode:
                         capture_mounted(full_catalog_added_items)
 
