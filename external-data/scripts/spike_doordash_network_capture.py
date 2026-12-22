@@ -52,7 +52,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 import requests
@@ -1298,7 +1298,7 @@ def harvest_source_url(
             raise ValueError("DoorDash store path or ID mismatch")
         if match[3]:
             menus.add(match[3])
-        return match[1]
+        return unquote(match[1])
 
     verified = store_segment(live)
     aliases = {verified, store_segment(requested)}
@@ -2614,6 +2614,7 @@ def _navigate_and_read_doordash_feed(
     live = initial_page.get("url") or ""
     if store_id_from_url(live) != str(store_id):
         return [], {"error": "store_id_mismatch", "url": live}
+    client.evaluate(tab_id, RESET_COLLECTION_JS)
     items, evidence = read_store_feed(client, tab_id, live, initial_page)
     return items, evidence
 

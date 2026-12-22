@@ -119,6 +119,36 @@ def test_failed_click_is_never_retried(clock):
     assert page.clicked == ['#app']
 
 
+def test_409_conflict_click_repolls_when_blocker_vanishes_or_animates(clock):
+    class VanishingBlocker(BlockerPage):
+        def click(self, tab, selector):
+            self.clicked.append(selector)
+            self.kinds.pop(0)
+            resp = requests.Response()
+            resp.status_code = 409
+            raise requests.HTTPError('409 Conflict', response=resp)
+    page = VanishingBlocker(('modal',))
+    assert ui.dismiss_blockers(page, 'tab', page.probe, max_actions=1) == []
+    assert page.clicked == ['#modal']
+
+    class AnimatingBlocker(BlockerPage):
+        def __init__(self):
+            super().__init__(('modal',))
+            self.conflicts = 1
+        def click(self, tab, selector):
+            self.clicked.append(selector)
+            if self.conflicts:
+                self.conflicts -= 1
+                resp = requests.Response()
+                resp.status_code = 409
+                raise requests.HTTPError('409 Conflict', response=resp)
+            self.kinds.pop(0)
+    page2 = AnimatingBlocker()
+    res = ui.dismiss_blockers(page2, 'tab', page2.probe, max_actions=3)
+    assert [r['kind'] for r in res] == ['modal']
+    assert page2.clicked == ['#modal', '#modal']
+
+
 class ScrollPage:
     def __init__(self, y=1000, stuck=False):
         self.y = y

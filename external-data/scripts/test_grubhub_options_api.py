@@ -364,3 +364,40 @@ def test_new_mode_generation_excludes_older_requests_even_when_the_mode_matches(
     assert response['result']['needs_template']
     response=run_request_js([{'name':old,'startTime':50},{'name':new,'startTime':120}],mode='delivery',since=100)
     assert response['result']['request_context']['time']=='2'
+
+
+def test_warmup_click_504_falls_back_to_verified_restaurant_api_url(tmp_path, monkeypatch):
+    import requests
+    import grubhub_options_api as api
+    monkeypatch.setattr(api.time, 'sleep', lambda _: None)
+    payload = {'id': '1', 'restaurant_id': '2', 'name': 'Water', 'price': {'amount': 100, 'currency': 'USD'}, 'choice_category_list': []}
+    rest_url = 'https://api-gtm.grubhub.com/restaurants/2?version=4&locationMode=PICKUP&hideUnavailableMenuItems=false'
+    class Client:
+        _grubhub_order_mode = 'pickup'
+        _grubhub_restaurant_api_url = rest_url
+        def evaluate(self, tab, js):
+            if 'async()=>{' in js:
+                if 'includeUnavail=true' in js and rest_url in js:
+                    return {
+                        'status': 200,
+                        'restaurant_id': '2',
+                        'body': json.dumps(payload),
+                        'template': 'https://api-gtm.grubhub.com/restaurants/2/menu_items/1?version=4&locationMode=PICKUP',
+                        'request_context': {'locationMode': 'PICKUP', 'version': '4'},
+                    }
+                return {'needs_template': True}
+            if 'button.restaurant-menu-item__button' in js:
+                return False
+            if 'li[role=tab]' in js:
+                return ['Drinks']
+            return False
+        def dismiss_modal(self, *args):
+            pass
+        def click(self, tab, selector):
+            resp = requests.Response()
+            resp.status_code = 504
+            raise requests.HTTPError('504 Gateway Timeout', response=resp)
+    client = Client()
+    result = capture_api_options(client, 'tab', {'id': '1', 'category_name': 'Drinks'}, tmp_path)
+    assert result['status'] == 'confirmed_optionless'
+    assert client._grubhub_api_templates['2'].endswith('locationMode=PICKUP')

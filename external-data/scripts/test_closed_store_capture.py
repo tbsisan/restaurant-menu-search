@@ -498,6 +498,86 @@ def test_grubhub_closed_store_zero_dom_cards_recovers_via_full_catalog_and_passe
     assert metrics["successful"] == 2
 
 
+def test_grubhub_full_catalog_supplement_dedups_mismatched_category_ids_and_prices(tmp_path, monkeypatch):
+    """DOM 64-bit category IDs + '$7.95+' prices must not duplicate 32-bit API category IDs + '$7.95'."""
+    monkeypatch.setattr(gh, "ROOT", tmp_path)
+    monkeypatch.setattr(gh.time, "sleep", lambda _: None)
+    monkeypatch.setattr(gh, "select_order_mode", lambda *a, **k: {"selected_mode": "pickup", "ui_verified": True})
+
+    class FakeClient:
+        proxy = {"host": "proxy.test", "port": 8080, "username": "u", "password": "p"}
+        def __init__(self, *a, **k): pass
+        def health(self): return True
+        def screenshot(self, *a, **k): return None
+        def open_tab(self, *a, **k): return "tab-1"
+        def close_tab(self, *a, **k): pass
+        def close_session(self): pass
+        def wait(self, *a, **k): pass
+        def dismiss_modal(self, *a, **k): return False
+        def scroll(self, *a, **k): pass
+        def evaluate(self, tab, js):
+            if js == gh.CATEGORY_TABS_JS:
+                return ["Appetizers"]
+            if js == gh.SCROLL_STATE_JS:
+                return {"y": 0, "height": 800, "total": 800, "max_y": 0, "body_overflow": "visible", "dialogs": 0}
+            if js == gh.EXTRACT_JS:
+                return [{"id": "101", "name": "Spring Roll", "description": "", "price": "$7.95+", "category_id": "19800763662", "category_name": "Appetizers", "button_text": "Spring Roll $7.95+"}]
+            return None
+
+    monkeypatch.setattr(gh, "CamoufoxRestClient", FakeClient)
+    monkeypatch.setattr(
+        gh,
+        "fetch_full_catalog",
+        lambda client, tab, rest_id, expected_mode=None: {
+            "available": True,
+            "restaurant_id": rest_id,
+            "url": f"https://api-gtm.grubhub.com/restaurants/{rest_id}?version=4&locationMode=PICKUP&hideUnavailableMenuItems=false",
+            "categories": [
+                {"id": "-1674072820", "name": "Appetizers", "available": True, "item_count": 2},
+                {"id": "-1674072819", "name": "Lunch Specials", "available": False, "item_count": 1},
+            ],
+            "items": [
+                # Duplicate of DOM item 101 with 32-bit API category_id and non-'+' price:
+                {"id": "101", "name": "Spring Roll", "description": "", "price": "$7.95", "category_id": "-1674072820", "category_name": "Appetizers", "button_text": "", "available": True, "category_available": True},
+                # Missing item in existing DOM section (should align to DOM category_id):
+                {"id": "102", "name": "Crab Rangoon", "description": "", "price": "$8.50", "category_id": "-1674072820", "category_name": "Appetizers", "button_text": "", "available": True, "category_available": True},
+                # Hidden daypart section (should be added as new section):
+                {"id": "103", "name": "Pad Thai Lunch", "description": "", "price": "$11.95", "category_id": "-1674072819", "category_name": "Lunch Specials", "button_text": "", "available": False, "category_available": False},
+            ],
+        },
+    )
+    def fake_capture_options(client, tab, item, raw_dir=None, expected_mode=None):
+        p = Path(raw_dir) / f"{item['id']}-api.json"
+        body = json.dumps({"id": item["id"]})
+        p.write_text(body)
+        return {
+            "status": "confirmed_optionless",
+            "method": "menu_item_api",
+            "scope": "all_returned_configurations",
+            "option_tree_complete": True,
+            "option_groups": [],
+            "request_context": {"locationMode": "PICKUP"},
+            "raw_artifact": {"path": str(p), "sha256": hashlib.sha256(body.encode()).hexdigest()},
+        }
+    monkeypatch.setattr(gh, "capture_options", fake_capture_options)
+
+    out_base = tmp_path / "external-data/menu-scraping/spicy_bangkok"
+    args = argparse.Namespace(
+        url=GH_URL, sources_file=None, restaurant_slug="spicy_bangkok", restaurant_name="Spicy Bangkok",
+        latitude=42.2, longitude=-83.3, timezone="America/Detroit", address="",
+        server="http://service", user="test", max_stalls=1, max_scrolls=5,
+        no_options=False, max_option_items=0, no_resume=False, output_dir=out_base,
+        order_mode="pickup", pacing="fast", run_id="dedup-test",
+        incremental_target_fraction=1.0, include_unavailable_dayparts=True, allow_closed_preorder=True,
+    )
+    gh.scrape(args)
+    menu = json.loads((out_base / "pickup/menus/grubhub-menu-spicy_bangkok.json").read_text())
+    secs = menu["menu"]["sections"]
+    assert [(s["name"], len(s["items"])) for s in secs] == [("Appetizers", 2), ("Lunch Specials", 1)]
+    assert secs[0]["platform_section_id"] == "19800763662"
+    assert [it["platform_item_id"] for it in secs[0]["items"]] == ["101", "102"]
+
+
 # ---------------------------------------------------------------------------
 # 3. Uber Eats schedule helpers & closed-store safety gate
 # ---------------------------------------------------------------------------

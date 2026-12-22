@@ -260,3 +260,24 @@ def test_escape_can_close_a_late_overlay_before_the_owned_item(monkeypatch):
             assert key=='Escape';self.presses+=1
     client=Overlays();modes.close_owned_item(client,'tab')
     assert client.presses==2
+
+
+def test_radio_click_409_conflict_retries_cleanly(clock):
+    import requests
+    class FlakyRadioClient(Client):
+        def __init__(self, clock):
+            super().__init__(clock)
+            self.conflict_once = True
+        def click(self, tab, selector):
+            self.clicks.append(selector)
+            if self.conflict_once:
+                self.conflict_once = False
+                resp = requests.Response()
+                resp.status_code = 409
+                raise requests.HTTPError('409 Conflict', response=resp)
+            self.selected = 'PICKUP'
+            self.acknowledged = 'PICKUP'
+    client = FlakyRadioClient(clock)
+    result = modes.select_order_mode(client, 'tab', 'pickup')
+    assert result['ui_verified']
+    assert len(client.clicks) == 2

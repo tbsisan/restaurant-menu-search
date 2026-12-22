@@ -126,3 +126,9 @@ def test_explicit_menu_conflict_cannot_hide_behind_an_unhydrated_url(tmp_path):
             discovery={"status": "complete", "collection_state": {"url": other_menu}},
             verified_tab_url=initial, observed_at="2026-01-01T00:00:00Z")
     assert not history.exists()
+
+
+def test_percent_encoded_slug_matches_raw_checkpoint_slug():
+    raw = BASE + "paradise-street-eats-&-biryani-dearborn-800726/20928352" + PICKUP
+    encoded = BASE + "paradise-street-eats-%26-biryani-dearborn-800726" + PICKUP
+    assert dd.harvest_source_url("800726", encoded, encoded, raw) == raw

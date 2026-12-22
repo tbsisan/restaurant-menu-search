@@ -212,8 +212,11 @@ class CamoufoxRestClient:
                 pass
         return value
 
-    def click(self, tab: str, selector: str) -> None:
-        self._post(f'/tabs/{tab}/click', {'selector': selector})
+    def click(self, tab: str, selector: str, *, timeout_ms: int | None = None) -> None:
+        payload: dict[str, Any] = {'selector': selector}
+        if timeout_ms is not None:
+            payload['timeout'] = timeout_ms
+        self._post(f'/tabs/{tab}/click', payload)
 
     def scroll(self, tab: str, amount: int, direction: str = 'down') -> None:
         self._post(f'/tabs/{tab}/scroll', {'direction': direction, 'amount': amount})

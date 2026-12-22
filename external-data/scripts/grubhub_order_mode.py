@@ -2,7 +2,7 @@
 import time
 from pathlib import Path
 import requests
-from menu_browser_interactions import poll_until, close_dialog
+from menu_browser_interactions import poll_until, close_dialog, click_with_timeout
 
 ITEM_DIALOG_OPEN_JS = '!!document.querySelector(\'[data-testid="emi-container"]\')'
 CONTROL_READY_TIMEOUT_S = 90
@@ -216,12 +216,12 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
         raise OrderControlsTimeout(controls)
 
     def safe_modal_click(selector):
-        """Native clicks on animating scheduler modals can return HTTP 409 if the target re-renders."""
+        """Native clicks on animating scheduler modals can return HTTP 409/504 if the target moves or is covered."""
         try:
-            client.click(tab, selector)
+            click_with_timeout(client, tab, selector, timeout_ms=6000)
             return True
         except requests.HTTPError as exc:
-            if exc.response is not None and exc.response.status_code == 409:
+            if exc.response is not None and exc.response.status_code in (409, 504):
                 return False
             raise
 
@@ -252,8 +252,8 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
                     if not wrong_mode_schedule_closed:
                         if safe_modal_click(CLOSE_MODAL_SELECTOR):
                             wrong_mode_schedule_closed=True
-                        selected_at=settled_at=radio_ready_at=None
-                        return pre_state, False
+                    selected_at=settled_at=radio_ready_at=None
+                    return pre_state, False
                 else:
                     apply_rect_prev=None
                 if pre_state.get('settings_update_visible') and preorder_applied and not settings_update_clicked:
@@ -295,16 +295,16 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
             if mode!='pickup':
                 raise RuntimeError('Grubhub location is pickup-only, refusing a delivery capture')
             if state.get('pickup_switch') and switched_after is None:
-                switched_after=state.get('restaurant_requests', 0)
-                client.click(tab, PICKUP_ONLY_SWITCH)
+                if safe_modal_click(PICKUP_ONLY_SWITCH):
+                    switched_after=state.get('restaurant_requests', 0)
             selected_at=None;settled_at=None
             return state, False
         if state.get('out_of_range'):
             if mode!='pickup':
                 raise RuntimeError('Grubhub delivery is outside the selected address range; refusing to capture pickup as delivery')
             if not range_clicked:
-                client.click(tab,'[data-testid="out-of-delivery-switch-pickup"]')
-                range_clicked=True
+                if safe_modal_click('[data-testid="out-of-delivery-switch-pickup"]'):
+                    range_clicked=True
             selected_at=None;settled_at=None
             return state, False
         now=time.monotonic()
@@ -315,10 +315,11 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
             preorder_requests_before is None
             or state.get('restaurant_requests', 0) > preorder_requests_before
             or bool(state.get('menu_cards'))
+            or (state.get('last_request_mode') == wanted and not state.get('schedule_apply_visible'))
         )
         preorder_ack_ok = (
             not preorder_applied
-            or (state.get('last_request_mode') == wanted and preorder_request_refreshed)
+            or (state.get('last_request_mode') in (wanted, None) and preorder_request_refreshed)
         )
         if (state.get('selected')==wanted or verified_single) and preorder_ack_ok:
             if selected_at is None:selected_at=now
@@ -337,10 +338,14 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
             if radio_ready and radio_ready_at is None:
                 radio_ready_at=now
             elif radio_ready and now-radio_ready_at>=1.0:
-                client.click(tab,'[data-testid="order-method-radio-option-'+wanted+'"]')
-                clicked=True
+                if safe_modal_click('[data-testid="order-method-radio-option-'+wanted+'"]'):
+                    clicked=True
+                else:
+                    radio_ready_at=None
         return state, False
-    result = poll_until(inspect, ready=lambda value: value[1], timeout_s=16, poll_s=.25, max_attempts=64)
+    settle_timeout_s = 24 if allow_closed_preorder else 16
+    result = poll_until(inspect, ready=lambda value: value[1], timeout_s=settle_timeout_s,
+                        poll_s=.25, max_attempts=int(settle_timeout_s * 4))
     state, verified = result.value
     if verified:
         client._grubhub_order_mode=mode

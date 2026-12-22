@@ -989,3 +989,32 @@ def test_collect_paired_daypart_assessments_reads_real_sprint32_directory():
     assert "Lunch Menu" in by_prov["ubereats"].menu_names
 
 
+def test_navigate_and_read_doordash_feed_resets_collection_before_reading(monkeypatch):
+    import spike_doordash_network_capture as dd
+
+    calls = []
+    class FakeClient:
+        route_verified = True
+        def _post(self, path, payload):
+            calls.append(("post", path, payload))
+            return {}
+        def evaluate(self, tab_id, expr):
+            calls.append(("eval", expr == dd.RESET_COLLECTION_JS))
+            return {"reset": True}
+
+    url = "https://www.doordash.com/store/test-123/456/?pickup=true"
+    monkeypatch.setattr(dd, "wait_for_initial_menu_render", lambda c, t: ({"url": url}, {"outcome": "menu_cards_rendered"}))
+    def fake_read(c, t, live, initial):
+        calls.append(("read_feed", live))
+        return ([{"item_id": "1", "name": "Taco"}], {"menu_id": "456"})
+    monkeypatch.setattr(dd, "read_store_feed", fake_read)
+
+    items, ev = dd._navigate_and_read_doordash_feed(FakeClient(), "tab-1", url, "123")
+    assert items == [{"item_id": "1", "name": "Taco"}]
+    assert calls == [
+        ("post", "/tabs/tab-1/navigate", {"url": url}),
+        ("eval", True),
+        ("read_feed", url),
+    ]
+
+

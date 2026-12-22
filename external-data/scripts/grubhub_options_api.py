@@ -382,13 +382,16 @@ def _mount_seed_item(client,tab,item,css):
 
 def _read_response(client, tab, item):
     templates = getattr(client, '_grubhub_api_templates', {})
+    expected_mode = getattr(client, '_grubhub_order_mode', None)
+    request_since = getattr(client, '_grubhub_request_since', 0)
+    rest_template = getattr(client, '_grubhub_restaurant_api_url', None)
     expression = fetch_expression(
         item['id'],
         templates,
-        getattr(client, '_grubhub_order_mode', None),
-        getattr(client, '_grubhub_request_since', 0),
+        expected_mode,
+        request_since,
         include_unavailable=bool(item.get('daypart_unavailable_now')),
-        rest_template=getattr(client, '_grubhub_restaurant_api_url', None),
+        rest_template=rest_template,
     )
     response = client.evaluate(tab, expression)
     if isinstance(response, dict) and response.get('needs_template'):
@@ -399,43 +402,63 @@ def _read_response(client, tab, item):
             raise InteractionError('Cannot inspect Grubhub item dialog ownership')
         if present:
             raise ApiCaptureError('No request template available while an existing item dialog is open')
-        client.dismiss_modal(tab)
-        css='button.restaurant-menu-item__button[impressionid='+json.dumps(str(item['id']))+']'
-        _mount_seed_item(client,tab,item,css)
-        _ensure_seed_visible(client,tab,css)
-        def open_item():
+        try:
             client.dismiss_modal(tab)
-            # Grubhub clears the resource history when the browser's default
-            # 250 entries fill. Leave headroom for the request and lazy images.
-            client.evaluate(tab, "performance.setResourceTimingBufferSize(performance.getEntriesByType('resource').length + 1000)")
-            try:
-                client.click(tab, css+' >> nth=0')
-            except requests.HTTPError as exc:
-                if exc.response is None or exc.response.status_code not in (409, 504):
-                    raise
-                raise ApiCaptureError(f'Grubhub warm-up click failed (browser HTTP {exc.response.status_code})',
-                                      kind='menu_item_click_failed', retryable=True, recovery_required=True) from exc
-        with owned_dialog(is_open=lambda: client.evaluate(tab, ITEM_DIALOG_OPEN_JS),
-                          open_dialog=open_item, cleanup=lambda: close_owned_item(client,tab)):
-            # The item request can precede the dialog. Retain the response
-            # immediately, then wait for the dialog so cleanup cannot miss it.
-            # Never fetch the same item again just to check the UI.
-            def seed_ready():
-                nonlocal response
-                if isinstance(response, dict) and response.get('needs_template'):
-                    response = client.evaluate(tab, expression)
+            css='button.restaurant-menu-item__button[impressionid='+json.dumps(str(item['id']))+']'
+            _mount_seed_item(client,tab,item,css)
+            _ensure_seed_visible(client,tab,css)
+            def open_item():
+                client.dismiss_modal(tab)
+                # Grubhub clears the resource history when the browser's default
+                # 250 entries fill. Leave headroom for the request and lazy images.
+                client.evaluate(tab, "performance.setResourceTimingBufferSize(performance.getEntriesByType('resource').length + 1000)")
+                try:
+                    client.click(tab, css+' >> nth=0')
+                except requests.HTTPError as exc:
+                    if exc.response is None or exc.response.status_code not in (409, 504):
+                        raise
+                    raise ApiCaptureError(f'Grubhub warm-up click failed (browser HTTP {exc.response.status_code})',
+                                          kind='menu_item_click_failed', retryable=True, recovery_required=True) from exc
+            with owned_dialog(is_open=lambda: client.evaluate(tab, ITEM_DIALOG_OPEN_JS),
+                              open_dialog=open_item, cleanup=lambda: close_owned_item(client,tab)):
+                # The item request can precede the dialog. Retain the response
+                # immediately, then wait for the dialog so cleanup cannot miss it.
+                # Never fetch the same item again just to check the UI.
+                def seed_ready():
+                    nonlocal response
                     if isinstance(response, dict) and response.get('needs_template'):
-                        return False
-                return client.evaluate(tab, ITEM_DIALOG_OPEN_JS) is True
+                        response = client.evaluate(tab, expression)
+                        if isinstance(response, dict) and response.get('needs_template'):
+                            return False
+                    return client.evaluate(tab, ITEM_DIALOG_OPEN_JS) is True
 
-            result = poll_until(seed_ready, timeout_s=10, poll_s=.25, max_attempts=40,
-                                before_poll=lambda: client.dismiss_modal(tab))
-            if not result.ready:
-                if isinstance(response, dict) and response.get('needs_template'):
-                    raise ApiCaptureError('Item opening did not expose a request template',
-                                          kind='menu_item_template_timeout',retryable=True,recovery_required=True)
-                raise ApiCaptureError('Grubhub item dialog did not appear after opening',
-                                      kind='menu_item_dialog_timeout',retryable=True,recovery_required=True)
+                result = poll_until(seed_ready, timeout_s=10, poll_s=.25, max_attempts=40,
+                                    before_poll=lambda: client.dismiss_modal(tab))
+                if not result.ready:
+                    if isinstance(response, dict) and response.get('needs_template'):
+                        raise ApiCaptureError('Item opening did not expose a request template',
+                                              kind='menu_item_template_timeout',retryable=True,recovery_required=True)
+                    raise ApiCaptureError('Grubhub item dialog did not appear after opening',
+                                          kind='menu_item_dialog_timeout',retryable=True,recovery_required=True)
+        except (ApiCaptureError, requests.HTTPError) as exc:
+            if isinstance(exc, requests.HTTPError) and (
+                exc.response is None or exc.response.status_code not in (409, 504)
+            ):
+                raise
+            if not rest_template:
+                raise
+            # Native warm-up click/mount failed (e.g. closed or virtualized page
+            # returning HTTP 409/504), but we already have a verified mode-matched
+            # /restaurants/<id> URL from fetch_full_catalog to derive /menu_items/<id>.
+            fallback_expr = fetch_expression(
+                item['id'],
+                templates,
+                expected_mode,
+                request_since,
+                include_unavailable=True,
+                rest_template=rest_template,
+            )
+            response = client.evaluate(tab, fallback_expr)
     if isinstance(response, dict) and response.get('template') and response.get('restaurant_id'):
         client._grubhub_api_templates = {**templates, response['restaurant_id']: response['template']}
     return response

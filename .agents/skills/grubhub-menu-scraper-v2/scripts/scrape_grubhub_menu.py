@@ -461,21 +461,40 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                     'item_count': len(fc['items']),
                     'closed_store_fallback': bool(closed_empty_dom and allow_closed_preorder),
                 })
+                def _norm_cat(name: Any) -> str:
+                    return " ".join(str(name or "").lower().split())
+
                 existing_pairs = {dedupe_key(it) for it in discovered_items}
                 existing_ids = {str(it.get('id')) for it in discovered_items if it.get('id') is not None}
+                existing_cat_item_pairs = {
+                    (_norm_cat(it.get('category_name') or it.get('category_id')), str(it.get('id')))
+                    for it in discovered_items
+                    if it.get('id') is not None
+                }
+                existing_cat_id_by_name: dict[str, str] = {}
+                for it in discovered_items:
+                    cname = _norm_cat(it.get('category_name'))
+                    if cname and it.get('category_id') and cname not in existing_cat_id_by_name:
+                        existing_cat_id_by_name[cname] = str(it['category_id'])
                 for fc_item in fc['items']:
+                    item_id = str(fc_item.get('id')) if fc_item.get('id') is not None else ''
+                    cat_norm = _norm_cat(fc_item.get('category_name') or fc_item.get('category_id'))
                     pair = dedupe_key(fc_item)
-                    if pair in existing_pairs:
+                    if pair in existing_pairs or (item_id and (cat_norm, item_id) in existing_cat_item_pairs):
                         continue
                     item_copy = dict(fc_item)
+                    if cat_norm in existing_cat_id_by_name:
+                        item_copy['category_id'] = existing_cat_id_by_name[cat_norm]
                     if (closed_empty_dom
-                            or str(fc_item.get('id')) not in existing_ids
+                            or item_id not in existing_ids
                             or fc_item.get('category_available') is False
                             or fc_item.get('available') is False):
                         item_copy['daypart_unavailable_now'] = True
                     discovered_items.append(item_copy)
                     full_catalog_added_items.append(item_copy)
-                    existing_pairs.add(pair)
+                    existing_pairs.add(dedupe_key(item_copy))
+                    if item_id:
+                        existing_cat_item_pairs.add((cat_norm, item_id))
                 if closed_empty_dom and allow_closed_preorder and discovered_items:
                     full_catalog_closed_fallback = True
                     bottom_stable = True

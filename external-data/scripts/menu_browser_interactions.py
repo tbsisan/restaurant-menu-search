@@ -5,6 +5,7 @@ propagate to the scraper's recovery policy instead of looking like absent UI.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass
+import inspect
 import math
 import sys
 import time
@@ -121,6 +122,19 @@ def wait_for_page_challenge(read: Callable, challenged: Callable, initial: dict,
                       timeout_s=budget, poll_s=PAGE_CHALLENGE_POLL_S)
 
 
+def click_with_timeout(client, tab, selector: str, timeout_ms: int | None = None) -> None:
+    """Call client.click with timeout_ms when the callable accepts it."""
+    if timeout_ms is not None:
+        try:
+            params = inspect.signature(client.click).parameters
+            if 'timeout_ms' in params:
+                client.click(tab, selector, timeout_ms=timeout_ms)
+                return
+        except (TypeError, ValueError):
+            pass
+    client.click(tab, selector)
+
+
 def dismiss_blockers(client, tab, probe: Callable, *, max_actions: int = 3,
                      timeout_s: float = 3, poll_s: float = .2,
                      before_click: Callable | None = None,
@@ -150,7 +164,17 @@ def dismiss_blockers(client, tab, probe: Callable, *, max_actions: int = 3,
             return dismissed
         if before_click:
             before_click(found)
-        client.click(tab, found['selector'])
+        try:
+            click_with_timeout(client, tab, found['selector'], timeout_ms=6000)
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code not in (409, 504):
+                raise
+            # Target moved, vanished, or timed out before pointer press; re-read state within max_actions.
+            time.sleep(poll_s)
+            found = inspect()
+            if found is None:
+                return dismissed
+            continue
         result = poll_until(inspect, ready=lambda state: identity(state) != identity(found),
                             timeout_s=timeout_s, poll_s=poll_s)
         if not result.ready:
