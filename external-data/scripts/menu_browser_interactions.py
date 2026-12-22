@@ -167,7 +167,9 @@ def dismiss_blockers(client, tab, probe: Callable, *, max_actions: int = 3,
         try:
             click_with_timeout(client, tab, found['selector'], timeout_ms=6000)
         except requests.HTTPError as exc:
-            if exc.response is None or exc.response.status_code not in (409, 504):
+            if (found.get('no_conflict_retry')
+                    or exc.response is None
+                    or exc.response.status_code not in (409, 504)):
                 raise
             # Target moved, vanished, or timed out before pointer press; re-read state within max_actions.
             time.sleep(poll_s)

@@ -194,7 +194,7 @@ def _cookie_blocker(client,tab_id,*,ignore_passive=False):
     if ignore_passive and state.get('passive') is True:
         return None
     return {'kind':'Uber Eats cookie acknowledgement','selector':COOKIE_ACK_SELECTOR,
-            'actionable':state['actionable']}
+            'actionable':state['actionable'],'no_conflict_retry':True}
 
 
 def _require_actionable_blocker(state):
@@ -513,10 +513,23 @@ def _scrape_locked(args, client):
             state['last_run'].update(menu_complete=complete,observation=pointer)
             capture.save_json(state_path,state)
 
-        if not inventory_checks['complete'] and not inventory_checks.get('declaration_only_candidates'):
+        reconcilable_stubs = bool(
+            inventory_checks.get('declaration_only_candidates')
+            or inventory_checks.get('declaration_only_menu_candidates')
+        )
+        if not inventory_checks['complete'] and not reconcilable_stubs:
             record_inventory(store_artifact,sections,inventory_checks,started_at=discovery_started_at,
                              phase='discovery',reason='inventory_incomplete')
             raise RuntimeError('Incomplete Uber Eats inventory: ' + ', '.join(inventory_checks['errors']))
+        if reconcilable_stubs:
+            print(
+                f"warning: Uber Eats omitted declaration-only stubs "
+                f"(categories={len(inventory_checks.get('declaration_only_candidates') or [])}, "
+                f"menus={len(inventory_checks.get('declaration_only_menu_candidates') or [])}); "
+                "accepting only after exact DOM coverage across all loaded menus",
+                file=sys.stderr,
+                flush=True,
+            )
         def checkpoint_discovery(items,progress):
             nonlocal inventory_checks
             notes['traversal']=progress
@@ -531,7 +544,8 @@ def _scrape_locked(args, client):
                                  phase='discovery',progress=progress,cards=items)
         traversal=traverse_menus(client, tab_id, store, context, scroll_menu=scroll_until_stable,
                                  dismiss=close_known_modals, max_scrolls=args.max_scrolls,
-                                 on_progress=checkpoint_discovery)
+                                 on_progress=checkpoint_discovery,
+                                 skip_menu_uuids=inventory_checks.get('declaration_only_menu_candidates'))
         ratings=traversal.pop('items')
         coverage = menu_coverage(sections, ratings)
         notes.update(traversal=traversal, dom_coverage=coverage)
@@ -659,9 +673,13 @@ def _scrape_locked(args, client):
         final_sections, final_checks = capture.inventory(final_raw['response']['body']['data'], mode)
         final_checks = reconcile_inventory(final_checks, final_sections, ratings, traversal['progress'])
         stable = (final_checks['complete'] and capture.signature(sections) == capture.signature(final_sections)
-                  and final_checks.get('declaration_only_category_ids') == inventory_checks.get('declaration_only_category_ids'))
-        if (not stable and final_checks['complete'] and not final_checks.get('declaration_only_candidates')
-                and not inventory_checks.get('declaration_only_candidates')):
+                  and final_checks.get('declaration_only_category_ids') == inventory_checks.get('declaration_only_category_ids')
+                  and final_checks.get('declaration_only_menu_ids') == inventory_checks.get('declaration_only_menu_ids'))
+        if (not stable and final_checks['complete']
+                and not final_checks.get('declaration_only_candidates')
+                and not final_checks.get('declaration_only_menu_candidates')
+                and not inventory_checks.get('declaration_only_candidates')
+                and not inventory_checks.get('declaration_only_menu_candidates')):
             changes = checkpoints.price_refresh_plan(state, context, sections, final_sections, captured_now)
             if changes:
                 # A store can switch price lists between initial render and the

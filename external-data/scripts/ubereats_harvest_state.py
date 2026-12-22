@@ -271,8 +271,11 @@ def harvest_metrics(path,target=None,mode='delivery'):
                 if store.get('uuid')!=scope['store_uuid']:return result
                 observed,checks=inventory(store,mode)
                 if not checks['complete']:
-                    corroborated = evidence.get('inventory_checks',{}).get('declaration_only_category_ids')
-                    if (not corroborated or checks.get('declaration_only_candidates') != corroborated
+                    corroborated_cats = evidence.get('inventory_checks',{}).get('declaration_only_category_ids')
+                    corroborated_menus = evidence.get('inventory_checks',{}).get('declaration_only_menu_ids')
+                    if (not (corroborated_cats or corroborated_menus)
+                            or checks.get('declaration_only_candidates') != corroborated_cats
+                            or checks.get('declaration_only_menu_candidates') != corroborated_menus
                             or not evidence.get('dom_coverage',{}).get('complete')):return result
                 if signature(observed)!=signature(sections):return result
             menu=read_artifact(state['accepted_menu'])

@@ -150,3 +150,50 @@ def test_reconciled_catalog_requires_same_gaps_at_both_reads(tmp_path, monkeypat
     with pytest.raises(RuntimeError, match='catalog changed'):
         scraper.scrape(args)
     assert dest.read_bytes() == saved
+
+
+def test_omitted_secondary_menu_and_top_orphans_reconcile_with_warnings(tmp_path, monkeypatch):
+    """Empty/alcohol-stripped secondary menus (like Stardust '$1 shots') reconcile only after exact DOM coverage."""
+    store = orphan_store()
+    store['sections'].append({
+        'uuid': 'menu-shots',
+        'title': '$1 shots',
+        'subtitle': 'Tue 8:00 PM – 10:00 PM',
+        'isTop': False,
+        'subsectionUuids': ['sub-shots'],
+    })
+    sections, checks = capture.inventory(store, 'pickup')
+    assert not checks['complete']
+    assert checks['declaration_only_candidates'] == ['orphan1', 'orphan2']
+    assert checks['declaration_only_menu_candidates'] == ['menu-shots']
+    assert checks['omitted_empty_menus'][0]['title'] == '$1 shots'
+
+    # Fail closed if subsectionsMap actually has metadata for the missing secondary menu
+    with_submap = copy.deepcopy(store)
+    with_submap['subsectionsMap'] = {'sub-shots': {'title': 'Shots'}}
+    _, submap_checks = capture.inventory(with_submap, 'pickup')
+    assert not submap_checks['complete']
+    assert not submap_checks.get('declaration_only_menu_candidates')
+    assert not submap_checks.get('declaration_only_candidates')
+
+    # Reconciles cleanly with explicit warnings only when DOM matches every loaded item exactly
+    cards = [{'menu_uuid': s['menu_uuid'], 'section_name': s['name'], 'item_id': i['platform_item_id']}
+             for s in sections for i in s['items']]
+    progress = {'stop_reason': 'bottom_stable'}
+    verified = reconcile_inventory(checks, sections, cards, progress)
+    assert verified['complete'] is True
+    assert verified['errors'] == []
+    assert verified['declaration_only_category_ids'] == ['orphan1', 'orphan2']
+    assert verified['declaration_only_menu_ids'] == ['menu-shots']
+    assert 'omitted_declaration_only_menus:1' in verified['warnings']
+    assert 'omitted_declaration_only_categories:2' in verified['warnings']
+
+    # End-to-end scrape skips the omitted menu in traverse_menus and certifies harvest_metrics
+    args, _ = run_capture(tmp_path, monkeypatch)
+    ctx, original = capture.verified_context()
+    original['response']['body']['data'] = copy.deepcopy(store)
+    monkeypatch.setattr(capture, 'verified_context', lambda *a: (ctx, copy.deepcopy(original)))
+    monkeypatch.setattr(capture, 'read_store', lambda *a: copy.deepcopy(original))
+    scraper.scrape(args)
+    path = tmp_path / 'pickup/ubereats-harvest-state.json'
+    assert state.harvest_metrics(path, mode='pickup')['artifact_complete'] is True

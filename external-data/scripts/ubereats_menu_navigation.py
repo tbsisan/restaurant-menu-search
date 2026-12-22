@@ -86,9 +86,10 @@ def menu_coverage(sections, cards):
 
 
 def reconcile_inventory(checks, sections, cards, progress):
-    """Allow declaration-only IDs only after exact regular-card coverage in every menu."""
-    candidates = checks.get('declaration_only_candidates')
-    if (not candidates or progress.get('stop_reason') != 'bottom_stable'
+    """Allow declaration-only category/menu IDs only after exact regular-card coverage in every menu."""
+    cat_candidates = checks.get('declaration_only_candidates') or []
+    menu_candidates = checks.get('declaration_only_menu_candidates') or []
+    if (not (cat_candidates or menu_candidates) or progress.get('stop_reason') != 'bottom_stable'
             or progress.get('overlap_review_required') or not menu_coverage(sections, cards)['complete']):
         return checks
     menus = {s['menu_uuid'] for s in sections}
@@ -98,12 +99,28 @@ def reconcile_inventory(checks, sections, cards, progress):
                 if not c.get('in_featured_carousel')}
     if not expected or expected != observed:
         return checks
-    return {**checks, 'complete': True, 'errors': [], 'declaration_only_category_ids': candidates}
+    warnings = []
+    if cat_candidates:
+        warnings.append(f"omitted_declaration_only_categories:{len(cat_candidates)}")
+    if menu_candidates:
+        warnings.append(f"omitted_declaration_only_menus:{len(menu_candidates)}")
+    reconciled = {**checks, 'complete': True, 'errors': [], 'warnings': warnings}
+    if cat_candidates:
+        reconciled['declaration_only_category_ids'] = cat_candidates
+    if menu_candidates:
+        reconciled['declaration_only_menu_ids'] = menu_candidates
+    return reconciled
 
 
-def traverse_menus(client, tab, store, context, *, scroll_menu, dismiss, max_scrolls, on_progress):
+def traverse_menus(client, tab, store, context, *, scroll_menu, dismiss, max_scrolls, on_progress,
+                   skip_menu_uuids=None):
     """Share one wheel budget and publish one final observation across all menus."""
-    menus = [{k: row.get(k) for k in ('uuid', 'title', 'subtitle')} for row in store['sections']]
+    skipped = set(skip_menu_uuids or ())
+    menus = [
+        {k: row.get(k) for k in ('uuid', 'title', 'subtitle')}
+        for row in store['sections']
+        if row.get('uuid') not in skipped
+    ]
     if len(menus) == 1:
         return scroll_menu(client, tab, max_passes=max_scrolls, on_progress=on_progress)
     if (any(not isinstance(m['title'], str) or not m['title'].strip() or not m['uuid'] for m in menus)

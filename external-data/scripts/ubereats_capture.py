@@ -516,11 +516,22 @@ def inventory(store, mode):
     catalogs = store.get('catalogSectionsMap')
     if not isinstance(menus, list) or not menus or not isinstance(catalogs, dict):
         raise RuntimeError('Store inventory is missing declared menus/catalogs')
+    submap = store.get('subsectionsMap') if isinstance(store.get('subsectionsMap'), dict) else {}
+    omitted_empty_menus = []
     for menu in menus:
         menu_id = menu.get('uuid')
         declared = menu.get('subsectionUuids')
         sections = catalogs.get(menu_id)
         if not isinstance(declared, list) or not isinstance(sections, list):
+            if (isinstance(declared, list) and sections is None
+                    and menu.get('isTop') is not True
+                    and all(sid not in submap for sid in declared)):
+                omitted_empty_menus.append({
+                    'menu_uuid': str(menu_id),
+                    'title': menu.get('title'),
+                    'subtitle': menu.get('subtitle'),
+                    'subsection_uuids': [str(sid) for sid in declared],
+                })
             errors.append('missing_declared_menu:' + str(menu_id));continue
         mapped = {s.get('catalogSectionUUID'): s for s in sections if isinstance(s, dict)}
         if len(mapped) != len(sections):errors.append('duplicate_catalog_section_ids')
@@ -574,12 +585,33 @@ def inventory(store, mode):
     checks = {'complete': not errors, 'errors': sorted(set(errors)), 'item_occurrences': count,
                     'unique_item_ids': len({i['platform_item_id'] for s in result for i in s['items']}),
                     'declared_categories': len(expected), 'loaded_categories': len(seen_sections)}
-    # A dangling UUID in the main menu can be absent from every item source.
-    # Keep inventory incomplete until all menus have been independently traversed.
+    # Dangling/stripped category or secondary-menu UUIDs (e.g. alcohol categories
+    # omitted from catalogSectionsMap and subsectionsMap) stay incomplete until
+    # all loaded menus have been independently traversed with exact DOM coverage.
     missing = expected - seen_sections
-    if (missing and all(e.startswith('missing_category:') for e in errors)
-            and _matches_top_menu(store, result, missing)):
-        checks['declaration_only_candidates'] = sorted(sid for _, sid in missing)
+    missing_menu_ids = sorted(m['menu_uuid'] for m in omitted_empty_menus)
+    only_reconcilable_missing = (
+        bool(errors)
+        and all(
+            e.startswith('missing_category:')
+            or (e.startswith('missing_declared_menu:') and e.split(':', 1)[1] in missing_menu_ids)
+            for e in errors
+        )
+    )
+    top_ids = [m.get('uuid') for m in menus if m.get('isTop') is True]
+    top_id = top_ids[0] if len(top_ids) == 1 else None
+    missing_top = {(m, s) for m, s in missing if m == top_id}
+    missing_secondary = {(m, s) for m, s in missing if m != top_id}
+    secondary_absent_from_submap = all(s not in submap for _, s in missing_secondary)
+    if (only_reconcilable_missing
+            and top_id is not None
+            and (not missing_secondary or secondary_absent_from_submap)
+            and _matches_top_menu(store, result, missing_top)):
+        if missing:
+            checks['declaration_only_candidates'] = sorted(sid for _, sid in missing)
+        if omitted_empty_menus:
+            checks['declaration_only_menu_candidates'] = missing_menu_ids
+            checks['omitted_empty_menus'] = omitted_empty_menus
     return result, checks
 
 
