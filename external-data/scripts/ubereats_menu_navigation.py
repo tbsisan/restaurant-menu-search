@@ -85,12 +85,41 @@ def menu_coverage(sections, cards):
     return result
 
 
+def _only_empty_footer_overlap_gaps(progress):
+    """Return True when every unresolved overlap gap is a proven empty page-footer frame."""
+    gaps = progress.get('overlap_gaps')
+    if not isinstance(gaps, list) or not gaps:
+        return False
+    unresolved = [g for g in gaps if isinstance(g, dict) and g.get('status') != 'resolved']
+    if not unresolved:
+        return False
+    traces_by_menu = {
+        m.get('menu_uuid'): m.get('scroll_trace') or []
+        for m in (progress.get('menus') or [])
+        if isinstance(m, dict)
+    }
+    default_trace = progress.get('scroll_trace') or []
+    for g in unresolved:
+        if (g.get('reason') not in ('no_overlap_bridge', 'frontier_not_restored')
+                or g.get('forward_keys') != []
+                or g.get('resume_keys') != []):
+            return False
+        trace = traces_by_menu.get(g.get('menu_uuid'), default_trace)
+        if trace:
+            last_backtrack = max((b.get('frame', 0) for b in (g.get('backtracks') or []) if isinstance(b, dict)), default=g.get('frame', 0))
+            after_frames = [row for row in trace if isinstance(row, dict) and (row.get('frame') or 0) > last_backtrack]
+            if any((row.get('visible_item_count') or 0) > 0 for row in after_frames):
+                return False
+    return True
+
+
 def reconcile_inventory(checks, sections, cards, progress):
     """Allow declaration-only category/menu IDs only after exact regular-card coverage in every menu."""
     cat_candidates = checks.get('declaration_only_candidates') or []
     menu_candidates = checks.get('declaration_only_menu_candidates') or []
+    blocking_overlap = bool(progress.get('overlap_review_required')) and not _only_empty_footer_overlap_gaps(progress)
     if (not (cat_candidates or menu_candidates) or progress.get('stop_reason') != 'bottom_stable'
-            or progress.get('overlap_review_required') or not menu_coverage(sections, cards)['complete']):
+            or blocking_overlap or not menu_coverage(sections, cards)['complete']):
         return checks
     menus = {s['menu_uuid'] for s in sections}
     default = next(iter(menus)) if len(menus) == 1 else None

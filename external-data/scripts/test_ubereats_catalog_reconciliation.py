@@ -188,6 +188,35 @@ def test_omitted_secondary_menu_and_top_orphans_reconcile_with_warnings(tmp_path
     assert 'omitted_declaration_only_menus:1' in verified['warnings']
     assert 'omitted_declaration_only_categories:2' in verified['warnings']
 
+    # Empty-footer overlap gaps (scrolling past the last menu card into the empty footer)
+    # do not block reconciliation when all loaded cards match 100%, while mid-menu gaps still block.
+    footer_gap = {
+        'stop_reason': 'bottom_stable',
+        'overlap_review_required': True,
+        'menus': [{
+            'menu_uuid': 'menu-main',
+            'scroll_trace': [
+                {'frame': 4, 'visible_item_count': 2},
+                {'frame': 5, 'visible_item_count': 0},
+                {'frame': 6, 'visible_item_count': 0},
+                {'frame': 7, 'visible_item_count': 0},
+            ],
+        }],
+        'overlap_gaps': [{
+            'menu_uuid': 'menu-main',
+            'status': 'unresolved', 'reason': 'frontier_not_restored',
+            'forward_keys': [], 'resume_keys': [],
+            'backtracks': [{'attempt': 1, 'frame': 6, 'anchor_overlap_count': 0}],
+        }],
+    }
+    assert reconcile_inventory(checks, sections, cards, footer_gap)['complete'] is True
+    mid_menu_gap = copy.deepcopy(footer_gap)
+    mid_menu_gap['overlap_gaps'][0]['resume_keys'] = ['some-card']
+    assert reconcile_inventory(checks, sections, cards, mid_menu_gap)['complete'] is False
+    items_after_gap = copy.deepcopy(footer_gap)
+    items_after_gap['menus'][0]['scroll_trace'][-1]['visible_item_count'] = 1
+    assert reconcile_inventory(checks, sections, cards, items_after_gap)['complete'] is False
+
     # End-to-end scrape skips the omitted menu in traverse_menus and certifies harvest_metrics
     args, _ = run_capture(tmp_path, monkeypatch)
     ctx, original = capture.verified_context()
