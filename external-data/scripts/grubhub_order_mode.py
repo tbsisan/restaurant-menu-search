@@ -6,6 +6,15 @@ from menu_browser_interactions import poll_until, close_dialog
 ITEM_DIALOG_OPEN_JS = '!!document.querySelector(\'[data-testid="emi-container"]\')'
 CONTROL_READY_TIMEOUT_S = 90
 PICKUP_ONLY_SWITCH = '[data-testid="modal-backdrop"][role="dialog"] button:has-text("Switch to pickup")'
+SCHEDULE_APPLY_SELECTOR = '[data-testid="apply-when-for"]'
+SCHEDULE_BUTTON_SELECTOR = '[data-testid="schedule-order-button"]'
+SETTINGS_WHENFOR_SELECTOR = '[data-testid="whenfor-launcher"]'
+SETTINGS_UPDATE_SELECTOR = '[data-testid="update-cart-edit-modal"]'
+CLOSE_MODAL_SELECTOR = '[data-testid="close-cart-edit-modal"]'
+SETTINGS_TOGGLE_SELECTORS = {
+    'PICKUP': '[data-testid="togglePickup"]',
+    'DELIVERY': '[data-testid="toggleDelivery"]',
+}
 
 
 class PickupUnavailable(RuntimeError):
@@ -56,6 +65,36 @@ ORDER_MODE_STATE_JS = r'''(() => {
    const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
    return !!hit&&(hit===rangeButton||rangeButton.contains(hit));
  })();
+ const hitTestable=el=>{
+   if(!el||el.disabled||el.getAttribute('aria-disabled')==='true')return false;
+   const r=el.getBoundingClientRect();
+   if(!r.width||!r.height)return false;
+   const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+   return !!hit&&(hit===el||el.contains(hit));
+ };
+ const applyBtn=document.querySelector('[data-testid="apply-when-for"]');
+ const scheduleApplyVisible=hitTestable(applyBtn);
+ const applyRect=scheduleApplyVisible?applyBtn.getBoundingClientRect():null;
+ const scheduleApplyText=scheduleApplyVisible?(applyBtn.innerText||'').replace(/\s+/g,' ').trim().slice(0,40).toLowerCase():null;
+ const scheduleBtn=document.querySelector('[data-testid="schedule-order-button"]');
+ const scheduleBtnVisible=hitTestable(scheduleBtn);
+ const whenforLauncher=document.querySelector('[data-testid="whenfor-launcher"]');
+ const settingsWhenforVisible=hitTestable(whenforLauncher);
+ const updateModalBtn=document.querySelector('[data-testid="update-cart-edit-modal"]');
+ const settingsUpdateVisible=hitTestable(updateModalBtn);
+ const toggleMap={PICKUP:document.querySelector('[data-testid="togglePickup"]'),DELIVERY:document.querySelector('[data-testid="toggleDelivery"]')};
+ const settingsToggles=Object.entries(toggleMap).filter(([,el])=>hitTestable(el)).map(([k])=>k);
+ const settingsSelected=Object.entries(toggleMap).find(([,el])=>el&&(
+   el.getAttribute('aria-pressed')==='true'||el.getAttribute('aria-checked')==='true'||
+   el.classList.contains('active')||!!el.querySelector('input:checked')
+ ))?.[0]||null;
+ const orderModeClosed=inputs.filter(input=>{
+   const lbl=document.querySelector('[data-testid="order-method-radio-option-'+CSS.escape(input.value)+'"]');
+   return !!lbl && /\bclosed\b/i.test((lbl.innerText||'').trim());
+ }).map(input=>input.value);
+ const menuUnavailableBanner=[...document.querySelectorAll('h1,h2,h3,h4,h5,h6,p,span,div')]
+   .some(el=>!el.closest('[role="dialog"],[data-testid="modal-backdrop"]') && el.children.length===0 &&
+     el.getClientRects().length && /this menu isn['’]t available right now/i.test((el.textContent||'').trim()));
  // A timeout can mean a loading shell, an unexpected destination, or a rendered
  // menu without the expected controls. Never log raw page text or request URLs.
  const diagnostics = {
@@ -83,6 +122,12 @@ ORDER_MODE_STATE_JS = r'''(() => {
    delivery_header:deliveryHeader,
    request_matches_restaurant:sameRestaurant,
    out_of_range:outOfRange, delivery_only:deliveryOnly,
+   order_mode_closed:orderModeClosed, menu_unavailable_banner:menuUnavailableBanner,
+   schedule_apply_visible:scheduleApplyVisible, schedule_apply_text:scheduleApplyText,
+   schedule_apply_rect:applyRect?[Math.round(applyRect.x),Math.round(applyRect.y),Math.round(applyRect.width),Math.round(applyRect.height)]:null,
+   schedule_button_visible:scheduleBtnVisible,
+   settings_whenfor_visible:settingsWhenforVisible, settings_update_visible:settingsUpdateVisible,
+   settings_toggles:settingsToggles, settings_selected:settingsSelected,
    blocked:outOfRange||dialogs.length>0||!!document.querySelector('[data-testid="close-cart-edit-modal"]')&&(()=>{
      const e=document.querySelector('[data-testid="close-cart-edit-modal"]'),r=e.getBoundingClientRect();
      const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
@@ -98,11 +143,20 @@ def output_directory(base,mode):
     return Path(base)/'pickup' if mode=='pickup' else Path(base)
 
 
-def select_order_mode(client,tab,mode):
+def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
     if mode not in ('delivery','pickup'):raise ValueError('Unsupported Grubhub order mode')
-    wanted=mode.upper();clicked=False;range_clicked=False;selected_at=None;settled_at=None
+    wanted=mode.upper();opposite='DELIVERY' if wanted=='PICKUP' else 'PICKUP'
+    clicked=False;range_clicked=False;selected_at=None;settled_at=None
     switched_after=None
     radio_ready_at=None
+    preorder_applied=False
+    preorder_opened=False
+    preorder_requests_before=None
+    apply_rect_prev=None
+    settings_toggle_clicked=False
+    settings_whenfor_clicked=False
+    settings_update_clicked=False
+    wrong_mode_schedule_closed=False
 
     def verified_pickup_only(state):
         # AlTayeb renders the pickup-only header even before the delivery
@@ -123,6 +177,26 @@ def select_order_mode(client,tab,mode):
             and state.get('last_request_mode')=='DELIVERY'
         )
 
+    def is_closed_for_wanted(state):
+        return bool(
+            wanted in (state.get('order_mode_closed') or [])
+            or state.get('menu_unavailable_banner')
+            or (state.get('schedule_apply_visible') and not state.get('menu_cards') and not state.get('category_tabs'))
+        )
+
+    def apply_matches_wanted(state):
+        text=(state.get('schedule_apply_text') or '').strip().lower()
+        opp_l=opposite.lower()
+        if opp_l in text and mode not in text:
+            return False
+        if mode in text:
+            return True
+        if text in ('', 'save', 'apply', 'schedule', 'confirm', 'continue', 'done'):
+            return (state.get('selected')==wanted
+                    or state.get('settings_selected')==wanted
+                    or (mode=='pickup' and bool(state.get('pickup_header'))))
+        return False
+
     def read_state():
         state=client.evaluate(tab,ORDER_MODE_STATE_JS)
         if not isinstance(state,dict):raise RuntimeError('Cannot inspect Grubhub order mode')
@@ -134,14 +208,70 @@ def select_order_mode(client,tab,mode):
     # Keep that read-only wait separate from the shorter transition budget.
     controls=poll_until(read_state, ready=lambda state: bool(
         state.get('offered') or state.get('out_of_range') or state.get('blocked') or verified_delivery_only(state)
-        or state.get('pickup_switch') or verified_pickup_only(state)),
+        or state.get('pickup_switch') or verified_pickup_only(state)
+        or (allow_closed_preorder and (state.get('schedule_apply_visible') or state.get('schedule_button_visible')))),
         timeout_s=CONTROL_READY_TIMEOUT_S, poll_s=1)
     if not controls.ready:
         raise OrderControlsTimeout(controls)
 
     def inspect():
         nonlocal clicked, range_clicked, selected_at, settled_at, switched_after
-        nonlocal radio_ready_at
+        nonlocal radio_ready_at, preorder_applied, preorder_opened, preorder_requests_before
+        nonlocal apply_rect_prev, settings_toggle_clicked, settings_whenfor_clicked
+        nonlocal settings_update_clicked, wrong_mode_schedule_closed
+        # When closed-store preorder is allowed, inspect before blindly closing
+        # "Schedule my order" so we can apply the next open slot in the requested mode.
+        if allow_closed_preorder:
+            pre_state=read_state()
+            if (not pre_state.get('pickup_prompt') and not pre_state.get('out_of_range')
+                    and is_closed_for_wanted(pre_state)):
+                if pre_state.get('schedule_apply_visible') and not preorder_applied:
+                    if apply_matches_wanted(pre_state):
+                        rect=pre_state.get('schedule_apply_rect')
+                        if rect is None or rect==apply_rect_prev:
+                            preorder_requests_before=pre_state.get('restaurant_requests', 0)
+                            client.click(tab, SCHEDULE_APPLY_SELECTOR)
+                            preorder_applied=True
+                            apply_rect_prev=None
+                            selected_at=settled_at=radio_ready_at=None
+                            return pre_state, False
+                        apply_rect_prev=rect
+                        return pre_state, False
+                    apply_rect_prev=None
+                    if not wrong_mode_schedule_closed:
+                        client.click(tab, CLOSE_MODAL_SELECTOR)
+                        wrong_mode_schedule_closed=True
+                        selected_at=settled_at=radio_ready_at=None
+                        return pre_state, False
+                else:
+                    apply_rect_prev=None
+                if pre_state.get('settings_update_visible') and preorder_applied and not settings_update_clicked:
+                    client.click(tab, SETTINGS_UPDATE_SELECTOR)
+                    settings_update_clicked=True
+                    selected_at=settled_at=radio_ready_at=None
+                    return pre_state, False
+                if (pre_state.get('settings_whenfor_visible') or pre_state.get('settings_toggles')) and not preorder_applied:
+                    toggles=pre_state.get('settings_toggles') or []
+                    if wanted in toggles and pre_state.get('settings_selected')!=wanted and not settings_toggle_clicked:
+                        client.click(tab, SETTINGS_TOGGLE_SELECTORS[wanted])
+                        settings_toggle_clicked=True
+                        selected_at=settled_at=radio_ready_at=None
+                        return pre_state, False
+                    if (pre_state.get('settings_whenfor_visible') and not settings_whenfor_clicked
+                            and (pre_state.get('settings_selected')==wanted or settings_toggle_clicked or not toggles)):
+                        client.click(tab, SETTINGS_WHENFOR_SELECTOR)
+                        settings_whenfor_clicked=True
+                        wrong_mode_schedule_closed=False
+                        selected_at=settled_at=radio_ready_at=None
+                        return pre_state, False
+                if (not pre_state.get('blocked') and pre_state.get('schedule_button_visible')
+                        and not preorder_applied and not preorder_opened
+                        and not pre_state.get('menu_cards')
+                        and (pre_state.get('selected')==wanted or wanted not in (pre_state.get('actionable') or []))):
+                    client.click(tab, SCHEDULE_BUTTON_SELECTOR)
+                    preorder_opened=True
+                    selected_at=settled_at=radio_ready_at=None
+                    return pre_state, False
         if client.dismiss_modal(tab):
             settled_at=radio_ready_at=None
         state=read_state()
@@ -170,7 +300,16 @@ def select_order_mode(client,tab,mode):
         verified_single = verified_pickup_only(state) or (
             mode=='delivery' and verified_delivery_only(state) and not state.get('dialog_visible')
         )
-        if state.get('selected')==wanted or verified_single:
+        preorder_request_refreshed = (
+            preorder_requests_before is None
+            or state.get('restaurant_requests', 0) > preorder_requests_before
+            or bool(state.get('menu_cards'))
+        )
+        preorder_ack_ok = (
+            not preorder_applied
+            or (state.get('last_request_mode') == wanted and preorder_request_refreshed)
+        )
+        if (state.get('selected')==wanted or verified_single) and preorder_ack_ok:
             if selected_at is None:selected_at=now
             if state.get('blocked'):
                 settled_at=None
@@ -196,14 +335,19 @@ def select_order_mode(client,tab,mode):
         client._grubhub_order_mode=mode
         client._grubhub_api_templates={}
         client._grubhub_request_since=client.evaluate(tab,'performance.now()')
-        if verified_pickup_only(state):
+        if preorder_applied:
+            mode_evidence='closed_store_preorder'
+        elif verified_pickup_only(state):
             mode_evidence='pickup_only_header_and_request'
         elif mode=='delivery' and verified_delivery_only(state):
             mode_evidence='delivery_only_header_and_request'
         else:
             mode_evidence='native_radio'
-        return {'selected_mode':mode,'ui_verified':True,'last_restaurant_request_mode':state.get('last_request_mode'),
-                'mode_evidence':mode_evidence}
+        summary={'selected_mode':mode,'ui_verified':True,'last_restaurant_request_mode':state.get('last_request_mode'),
+                 'mode_evidence':mode_evidence}
+        if preorder_applied:
+            summary['closed_store_preorder']=True
+        return summary
     if state.get('out_of_range'):
         raise RuntimeError('Grubhub out-of-range popup did not close after switching to pickup')
     raise RuntimeError(f"Grubhub order mode did not settle to {mode} "
@@ -211,7 +355,8 @@ def select_order_mode(client,tab,mode):
                        f"actionable={state.get('actionable')}, pickup_header={state.get('pickup_header')}, "
                        f"delivery_header={state.get('delivery_header')}, "
                        f"last_request_mode={state.get('last_request_mode')}, "
-                       f"blocked={state.get('blocked')}, clicked={clicked})")
+                       f"blocked={state.get('blocked')}, clicked={clicked}, "
+                       f"preorder_applied={preorder_applied})")
 
 
 def close_owned_item(client,tab):

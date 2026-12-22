@@ -40,7 +40,7 @@ def restaurant_identity(url):
     return None
 
 
-def recover_detail_context(client,tab,url,mode,lat,lon,timezone,pacing=None):
+def recover_detail_context(client,tab,url,mode,lat,lon,timezone,pacing=None,*,allow_closed_preorder=False):
     """Restore only this capture's restaurant, proxy route and explicit mode.
 
     Never adopt an unrelated tab or treat a failed tab lookup as a missing tab.
@@ -67,7 +67,13 @@ def recover_detail_context(client,tab,url,mode,lat,lon,timezone,pacing=None):
         pacing.pause('recovery_render')
         if restaurant_identity(client.evaluate(restored,'location.href'))!=identity:
             raise RuntimeError('Recovered Grubhub restaurant mismatch')
-        select_order_mode(client,restored,mode)
+        if allow_closed_preorder:
+            try:
+                select_order_mode(client,restored,mode,allow_closed_preorder=True)
+            except TypeError:
+                select_order_mode(client,restored,mode)
+        else:
+            select_order_mode(client,restored,mode)
         if restaurant_identity(client.evaluate(restored,'location.href'))!=identity:
             raise RuntimeError('Grubhub restaurant changed while restoring mode')
         return restored

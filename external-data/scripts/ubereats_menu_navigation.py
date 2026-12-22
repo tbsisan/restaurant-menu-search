@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 from menu_browser_interactions import InteractionError, poll_until, scroll_into_view
@@ -45,11 +45,25 @@ def validate_menu_link(page, href, store_id, menu_id):
     current, link = urlsplit(page), urlsplit(href)
     parts = current.path.strip('/').split('/')
     prefix = '/' + '/'.join(parts[:3])
+    link_q = parse_qs(link.query, keep_blank_values=True)
+    allowed_q_keys = {'ps', 'diningMode', 'd', 'st', 'et'}
+    query_ok = (
+        link.query in ('', 'ps=1')
+        or (
+            bool(link_q)
+            and set(link_q).issubset(allowed_q_keys)
+            and all(
+                link_q[k] == parse_qs(current.query, keep_blank_values=True).get(k)
+                for k in ('diningMode', 'd', 'st', 'et')
+                if k in link_q and k in parse_qs(current.query, keep_blank_values=True)
+            )
+        )
+    )
     if (current.scheme != 'https' or current.netloc not in ('www.ubereats.com', 'ubereats.com')
             or parts[0] != 'store' or capture.store_id_from_url(page) != store_id
             or link.scheme != 'https' or link.netloc != current.netloc
             or str(UUID(menu_id)) != menu_id or link.path != prefix + '/' + menu_id
-            or link.query not in ('', 'ps=1') or link.fragment):
+            or not query_ok or link.fragment):
         raise ValueError('Unexpected Uber Eats menu link')
 
 
@@ -186,13 +200,22 @@ def traverse_menus(client, tab, store, context, *, scroll_menu, dismiss, max_scr
                 followed_link = click_control(menu)
                 wait_for(current_menu, lambda mid: mid == menu['uuid'], 'Uber Eats menu did not switch')
                 if followed_link:
-                    try:
-                        fresh = capture.bootstrap_context(client.evaluate(tab, capture.BOOTSTRAP_JS),
-                                                          context['store_uuid'], context['order_mode'])
-                    except RuntimeError as exc:
-                        raise InteractionError('Cannot verify linked Uber Eats menu context') from exc
-                    if fresh['request_body']['time'] != context['request_body']['time']:
-                        raise InteractionError('Uber Eats order time changed during menu switch')
+                    if context.get('verification_basis') == 'closed_store_scheduled_fallback':
+                        state = client.evaluate(tab, capture.MODE_STATE_JS)
+                        q = parse_qs(urlsplit((state or {}).get('url') or '').query)
+                        req_time = context['request_body'].get('time') or {}
+                        if (q.get('d') and q['d'][-1] != str(req_time.get('date'))
+                                or q.get('st') and q['st'][-1] != str(req_time.get('startTime'))
+                                or q.get('et') and q['et'][-1] != str(req_time.get('endTime'))):
+                            raise InteractionError('Uber Eats scheduled order time changed during menu switch')
+                    else:
+                        try:
+                            fresh = capture.bootstrap_context(client.evaluate(tab, capture.BOOTSTRAP_JS),
+                                                              context['store_uuid'], context['order_mode'])
+                        except RuntimeError as exc:
+                            raise InteractionError('Cannot verify linked Uber Eats menu context') from exc
+                        if fresh['request_body']['time'] != context['request_body']['time']:
+                            raise InteractionError('Uber Eats order time changed during menu switch')
             verify_context()
             scanning = True
             result = scroll_menu(client, tab, max_passes=remaining(), on_progress=checkpoint)

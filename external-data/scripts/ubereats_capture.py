@@ -19,6 +19,11 @@ import requests
 from parse_ubereats_jsonld import merge_id_ratings
 from menu_capture_storage import atomic_json as save_json
 from menu_browser_interactions import InteractionError, poll_until
+from menu_daypart_policy import (
+    build_ubereats_scheduled_url,
+    is_ubereats_within_hours,
+    ubereats_next_open_window,
+)
 from restaurant_ordering_availability import hours_observation, mark_temporary_closure
 
 MODE_STATE_JS = r'''(() => {
@@ -55,6 +60,13 @@ MODE_TARGET_JS = r'''(() => {
 
 class ModeSelectionFailed(InteractionError):
     """The requested mode never settled after the normal readiness checks."""
+
+
+class ScheduledOrderingUnavailable(InteractionError):
+    """Even a scheduled open slot confirmed ordering is unavailable for this mode."""
+    def __init__(self, message, notice):
+        super().__init__(message)
+        self.notice = notice
 
 
 class CaptureReadError(RuntimeError):
@@ -329,6 +341,132 @@ def verified_context(client, tab, url, mode, dismiss):
     queries = client.evaluate(tab, BOOTSTRAP_JS)
     context = bootstrap_context(queries, expected, mode)
     result = read_store(client, tab, context)
+    return context, result
+
+
+def read_bootstrap_store(queries, expected_id, *, preferred_mode=None):
+    """Find a getStoreV1 bootstrap entry for expected_id without certifying its mode."""
+    if not isinstance(queries, list):
+        return None, None
+    matches = [
+        q for q in queries
+        if isinstance(q, dict)
+        and isinstance(q.get('data'), dict)
+        and q['data'].get('uuid') == expected_id
+        and isinstance(q.get('queryKey'), list)
+        and len(q['queryKey']) >= 3
+        and isinstance(q['queryKey'][1], dict)
+        and q['queryKey'][1].get('storeUuid') == expected_id
+    ]
+    if not matches:
+        return None, None
+    if preferred_mode:
+        for q in matches:
+            if q['queryKey'][1].get('diningMode') == preferred_mode.upper():
+                return q, q['data']
+    return matches[0], matches[0]['data']
+
+
+def is_closed_outside_hours(store, mode, observed_at, *, timezone_name='America/Detroit', banner=None):
+    """Return (True, reason) only when the storefront is closed outside posted hours.
+
+    Explicitly returns False for pickup_unavailable/delivery_unavailable and for
+    temporarily_closed pauses during listed open hours.
+    """
+    if not isinstance(store, dict):
+        return False, 'missing_store'
+    notice = ordering_notice(store, mode, observed_at, banner=banner)
+    if notice:
+        if notice.get('availability') == mode + '_unavailable':
+            return False, mode + '_unavailable'
+        if notice.get('operating_status') == 'temporarily_closed':
+            return False, 'temporarily_closed'
+    hours_within = is_ubereats_within_hours(
+        store.get('hours'), reference_now=observed_at, timezone_name=timezone_name
+    )
+    if hours_within is True:
+        return False, 'within_listed_hours'
+    if hours_within is False:
+        return True, 'outside_store_hours'
+    if notice and (notice.get('hours_observation') or {}).get('status') == 'outside_listed_hours':
+        return True, 'outside_jsonld_hours'
+    closed_msg = ' '.join(str(store.get('closedMessage') or '').split())
+    if (store.get('isOpen') is False and closed_msg
+            and not re.fullmatch(mode + r' (?:not available|unavailable)[.!]?', closed_msg, re.I)
+            and re.search(r'\b(?:opens?|closed|available)\b', closed_msg, re.I)):
+        return True, 'closed_message_outside_hours'
+    return False, 'not_confirmed_closed'
+
+
+def scheduled_closed_fallback(client, tab, url, mode, dismiss, *, observed_at, timezone_name='America/Detroit'):
+    """Switch a closed storefront to its next open scheduled slot and verify mode + inventory.
+
+    Never overrides delivery-only / pickup_unavailable storefronts or temporary
+    pauses within posted open hours. Requires verified proxy egress.
+    """
+    if client.route_verified is not True:
+        return None
+    expected = store_id_from_url(url)
+    state = client.evaluate(tab, MODE_STATE_JS)
+    if not isinstance(state, dict) or store_id_from_url(state.get('url', '')) != expected:
+        return None
+    boot_query, boot_store = read_bootstrap_store(client.evaluate(tab, BOOTSTRAP_JS), expected, preferred_mode=mode)
+    if boot_store is None:
+        return None
+    closed_ok, closed_reason = is_closed_outside_hours(
+        boot_store, mode, observed_at, timezone_name=timezone_name, banner=state.get('ordering_banner')
+    )
+    if not closed_ok:
+        return None
+    slot = ubereats_next_open_window(
+        boot_store.get('hours'), reference_now=observed_at, timezone_name=timezone_name
+    )
+    if slot is None:
+        return None
+    sched_url = build_ubereats_scheduled_url(url, slot['date'], slot['start_min'], slot['end_min'], mode=mode)
+    client._post(f'/tabs/{tab}/navigate', {'url': sched_url})
+    client.wait(tab, 1500)
+    dismiss(client, tab)
+    select_mode(client, tab, mode, dismiss)
+    sched_time = {
+        'scheduled': True,
+        'date': slot['date'],
+        'startTime': int(slot['start_min']),
+        'endTime': int(slot['end_min']),
+    }
+    fresh_query, _ = read_bootstrap_store(client.evaluate(tab, BOOTSTRAP_JS), expected, preferred_mode=mode)
+    base_query = fresh_query or boot_query
+    base_body = copy.deepcopy(base_query['queryKey'][1]) if isinstance(base_query, dict) else {}
+    base_global = copy.deepcopy(base_query['queryKey'][2]) if (isinstance(base_query, dict) and isinstance(base_query['queryKey'][2], dict)) else {}
+    request_body = {
+        **base_body,
+        'storeUuid': expected,
+        'diningMode': mode.upper(),
+        'time': sched_time,
+    }
+    global_ctx = {
+        **base_global,
+        'diningMode': mode.upper(),
+        'deliveryTime': copy.deepcopy(sched_time),
+    }
+    context = {
+        'order_mode': mode,
+        'store_uuid': expected,
+        'request_body': request_body,
+        'query_key': ['getStoreV1', copy.deepcopy(request_body), global_ctx],
+        'verification_basis': 'closed_store_scheduled_fallback',
+        'scheduled_fallback': dict(slot),
+        'scheduled_url': sched_url,
+        'closed_fallback_reason': closed_reason,
+    }
+    result = read_store(client, tab, context)
+    sched_store = result['response']['body']['data']
+    sched_notice = ordering_notice(sched_store, mode, observed_at, banner=result.get('ordering_banner'))
+    if sched_notice:
+        raise ScheduledOrderingUnavailable(f"Uber Eats {mode}: {sched_notice['banner']}", sched_notice)
+    sections, _ = inventory(sched_store, mode)
+    if not sections:
+        return None
     return context, result
 
 

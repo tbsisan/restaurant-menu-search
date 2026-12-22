@@ -114,7 +114,8 @@ SCROLL_STATE_JS = """({y:window.scrollY,height:window.innerHeight,
 # Item reads use the API, so an existing item quick-view belongs to someone
 # else. Recognize it before considering any Close control as a blocker.
 MODAL_STATE_JS = r'''(() => {
- const quickView=new URL(location.href).searchParams.get('mod')==='quickView';
+ const mod=new URL(location.href).searchParams.get('mod');
+ const quickView=mod==='quickView';
  const itemOpen=[...document.querySelectorAll('[data-testid="add-to-cart-button"]')].some(e=>e.getClientRects().length);
  if(quickView||itemOpen)return {item_dialog:true};
  const buttons=[...document.querySelectorAll('button,[role="button"]')];
@@ -130,6 +131,20 @@ MODAL_STATE_JS = r'''(() => {
    const heading=root?.querySelector('h1,h2,h3')?.textContent.trim();
    return {kind:'Uber Eats Close dialog'+(heading?': '+heading.slice(0,120):''),
      selector:':is(button,[role="button"]) >> nth='+index};
+ }
+ if(mod==='merchantUnavailable'){
+   for(let index=0;index<buttons.length;index++){
+     const e=buttons[index];
+     if(!/^(?:view|browse)\s+menu$/i.test((e.innerText||'').trim()))continue;
+     const root=e.closest('[role="dialog"],[aria-modal="true"],[data-baseweb="modal"]');
+     if(!root)continue;
+     const r=e.getBoundingClientRect();
+     if(!r.width||!r.height)continue;
+     const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+     if(hit!==e&&!e.contains(hit))continue;
+     return {kind:'Uber Eats merchantUnavailable view menu',
+       selector:':is(button,[role="button"]) >> nth='+index};
+   }
  }
  return null;
 })()'''
@@ -369,22 +384,92 @@ def _scrape_locked(args, client):
             raise RuntimeError('Proxy browser egress was not verified; capture refused')
         client.wait(tab_id, timeout_ms=3000)
         discovery_started_at=checkpoints.now()
+        allow_closed_scheduled = bool(getattr(args, 'allow_closed_scheduled', False))
+        observed_local_now = datetime.now(ZoneInfo(args.timezone))
         try:
             context, store_raw = capture.verified_context(client, tab_id, args.url, mode, close_known_modals)
         except capture.ModeSelectionFailed as error:
             try:
-                notice = capture.failed_mode_notice(client, tab_id, args.url, mode, datetime.now(ZoneInfo(args.timezone)))
+                notice = capture.failed_mode_notice(client, tab_id, args.url, mode, observed_local_now)
             except (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as probe_error:
                 notes['availability_probe_error'] = type(probe_error).__name__
                 notice = None
-            if notice:
+            hard_unavailable = bool(
+                notice and (
+                    notice.get('availability') == mode + '_unavailable'
+                    or notice.get('operating_status') == 'temporarily_closed'
+                )
+            )
+            fallback = None
+            if allow_closed_scheduled and not hard_unavailable:
+                try:
+                    fallback = capture.scheduled_closed_fallback(
+                        client, tab_id, args.url, mode, close_known_modals,
+                        observed_at=observed_local_now, timezone_name=args.timezone,
+                    )
+                except capture.ScheduledOrderingUnavailable as unavail_err:
+                    notes['ordering_availability'] = state['last_run']['ordering_availability'] = unavail_err.notice
+                    notes['status'] = 'ordering_unavailable'
+                    raise
+                except (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as fb_error:
+                    notes['closed_fallback_error'] = f'{type(fb_error).__name__}: {fb_error}'
+                    fallback = None
+            if fallback is not None:
+                context, store_raw = fallback
+                notes['closed_store_scheduled_fallback'] = context.get('scheduled_fallback')
+                print(
+                    f"Uber Eats {mode}: closed outside hours; switched to scheduled open slot "
+                    f"{context['scheduled_fallback']['date']} min {context['scheduled_fallback']['start_min']}",
+                    flush=True,
+                )
+            elif notice:
                 notes['ordering_availability'] = state['last_run']['ordering_availability'] = notice
                 notes['status'] = 'ordering_unavailable'
                 raise InteractionError(f"Uber Eats {mode}: {notice['banner']}") from error
-            raise
+            else:
+                raise
         notes.update(order_mode_verified=True, request_context=context)
         store_artifact = capture.save_json(raw_dir / 'store-start.json', store_raw)
         store = store_raw['response']['body']['data']
+        # If ASAP verified while closed outside hours returned empty or missing menus,
+        # retry once on the next open scheduled slot from store.hours.
+        try:
+            sections, inventory_checks = capture.inventory(store, mode)
+            inventory_error = None
+        except RuntimeError as inv_exc:
+            sections, inventory_checks = [], {'complete': False, 'errors': ['missing_declared_menus']}
+            inventory_error = inv_exc
+        if (allow_closed_scheduled
+                and context.get('verification_basis') != 'closed_store_scheduled_fallback'
+                and (inventory_error is not None or 'empty_inventory' in (inventory_checks.get('errors') or []))):
+            closed_ok, _ = capture.is_closed_outside_hours(
+                store, mode, observed_local_now, timezone_name=args.timezone,
+                banner=store_raw.get('ordering_banner'),
+            )
+            if closed_ok:
+                try:
+                    fallback = capture.scheduled_closed_fallback(
+                        client, tab_id, args.url, mode, close_known_modals,
+                        observed_at=observed_local_now, timezone_name=args.timezone,
+                    )
+                except capture.ScheduledOrderingUnavailable as unavail_err:
+                    notes['ordering_availability'] = state['last_run']['ordering_availability'] = unavail_err.notice
+                    notes['status'] = 'ordering_unavailable'
+                    raise
+                if fallback is not None:
+                    context, store_raw = fallback
+                    notes.update(request_context=context, closed_store_scheduled_fallback=context.get('scheduled_fallback'))
+                    store_artifact = capture.save_json(raw_dir / 'store-start.json', store_raw)
+                    store = store_raw['response']['body']['data']
+                    sections, inventory_checks = capture.inventory(store, mode)
+                    inventory_error = None
+                    print(
+                        f"Uber Eats {mode}: empty closed-store ASAP menu; switched to scheduled open slot "
+                        f"{context['scheduled_fallback']['date']} min {context['scheduled_fallback']['start_min']}",
+                        flush=True,
+                    )
+        if inventory_error is not None:
+            raise inventory_error
         # Record authoritative Tier-A daypart assessment from weekly store.hours
         # so paired DoorDash captures can short-circuit canonical probes when no dayparting exists.
         ue_assessment = assess_ubereats_dayparting(store_data=store, observed_at=notes['captured_at'])
@@ -397,7 +482,6 @@ def _scrape_locked(args, client):
             notes['ordering_availability'] = state['last_run']['ordering_availability'] = notice
             capture.save_json(state_path, state)
             print(f"Uber Eats {mode}: {notice['banner']} ({notice.get('operating_status', notice['availability'])})")
-        sections, inventory_checks = capture.inventory(store, mode)
         notes['inventory_checks'] = inventory_checks
         discovery_document=None
 
@@ -636,6 +720,12 @@ def _scrape_locked(args, client):
             sched_d = (parsed_q.get('d') or [None])[-1]
             sched_st = (parsed_q.get('st') or [None])[-1]
             sched_et = (parsed_q.get('et') or [None])[-1]
+            ctx_time = (context.get('request_body') or {}).get('time') or {}
+            if not (sched_d and sched_st) and isinstance(ctx_time, dict) and ctx_time.get('scheduled') is True:
+                if ctx_time.get('date') and ctx_time.get('startTime') is not None:
+                    sched_d = str(ctx_time['date'])
+                    sched_st = str(ctx_time['startTime'])
+                    sched_et = str(ctx_time['endTime']) if ctx_time.get('endTime') is not None else None
             explicit_sid = getattr(args, 'daypart_slice_id', None)
             explicit_kind = getattr(args, 'daypart_slice_kind', None)
             explicit_label = getattr(args, 'daypart_slice_label', None)
@@ -926,6 +1016,8 @@ def main() -> None:
     parser.add_argument('--daypart-slice-label', default=None, help='Optional human label for this daypart slice')
     parser.add_argument('--capture-scheduled-dayparts', action=argparse.BooleanOptionalAction, default=True,
                         help='Automatically capture inactive menus advertised in store.hours using scheduled getStoreV1 (default: on)')
+    parser.add_argument('--allow-closed-scheduled', action=argparse.BooleanOptionalAction, default=True,
+                        help='When closed outside posted hours, fall back to the next open scheduled pickup/delivery slot from store.hours (default: on)')
     args = parser.parse_args()
     checkpoints.install_interrupt_handler()
     try:

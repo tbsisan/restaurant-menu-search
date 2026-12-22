@@ -377,6 +377,113 @@ def ubereats_missing_menu_windows(
     return plan
 
 
+def is_ubereats_within_hours(
+    hours: list[dict[str, Any]] | None,
+    *,
+    reference_now: datetime,
+    timezone_name: str = "America/Detroit",
+) -> bool | None:
+    """Return True if reference_now falls inside any span in UE store.hours, False if outside, None if unparseable."""
+    if not isinstance(hours, list) or not hours:
+        return None
+    tz = ZoneInfo(timezone_name)
+    now_local = reference_now.astimezone(tz)
+    today_wd = now_local.weekday()
+    yesterday_wd = (today_wd - 1) % 7
+    minute = now_local.hour * 60 + now_local.minute
+    saw_valid_span = False
+    for entry in hours:
+        if not isinstance(entry, dict):
+            continue
+        days = _parse_day_range(str(entry.get("dayRange") or ""))
+        if not days:
+            continue
+        for sh in entry.get("sectionHours") or []:
+            if not isinstance(sh, dict):
+                continue
+            st = sh.get("startTime")
+            et = sh.get("endTime")
+            if not isinstance(st, int) or not isinstance(et, int) or et <= st:
+                continue
+            saw_valid_span = True
+            if today_wd in days and st <= minute < et:
+                return True
+            if yesterday_wd in days and et > 1440 and minute < (et - 1440):
+                return True
+    return False if saw_valid_span else None
+
+
+def ubereats_next_open_window(
+    hours: list[dict[str, Any]] | None,
+    *,
+    reference_now: datetime,
+    timezone_name: str = "America/Detroit",
+    horizon_days: int = 7,
+    min_lead_minutes: int = 45,
+) -> dict[str, Any] | None:
+    """Return the earliest upcoming 30-min scheduled slot across all menus in UE store.hours."""
+    if not isinstance(hours, list) or not hours:
+        return None
+    by_weekday: dict[int, list[tuple[int, int, str]]] = {}
+    for entry in hours:
+        if not isinstance(entry, dict):
+            continue
+        days = _parse_day_range(str(entry.get("dayRange") or ""))
+        for sh in entry.get("sectionHours") or []:
+            if not isinstance(sh, dict):
+                continue
+            title = str(sh.get("sectionTitle") or "").strip() or "Menu"
+            st = sh.get("startTime")
+            et = sh.get("endTime")
+            if not isinstance(st, int) or not isinstance(et, int) or et <= st:
+                continue
+            for wd in days:
+                by_weekday.setdefault(wd, []).append((st, et, title))
+    if not by_weekday:
+        return None
+
+    tz = ZoneInfo(timezone_name)
+    now_local = reference_now.astimezone(tz)
+    min_start_dt = now_local + timedelta(minutes=min_lead_minutes)
+    for offset in range(0, horizon_days + 1):
+        cand_date: date = (now_local + timedelta(days=offset)).date()
+        wd = cand_date.weekday()
+        spans = sorted(by_weekday.get(wd) or (), key=lambda row: (row[0], row[1], row[2]))
+        for st, et, title in spans:
+            clamped_et = min(et, 24 * 60)
+            if clamped_et <= st:
+                continue
+            target_st = min(st + 30, max(st, (st + clamped_et) // 2 - 15))
+            target_st = (target_st // 15) * 15
+            if target_st < st:
+                target_st = st
+            slot_dt = datetime.combine(cand_date, dt_time(target_st // 60, target_st % 60), tzinfo=tz)
+            if slot_dt < min_start_dt and offset == 0:
+                lead_min = min_start_dt.hour * 60 + min_start_dt.minute
+                ceiled = ((lead_min + 14) // 15) * 15
+                if min_start_dt.date() == cand_date and st <= ceiled and ceiled + 30 <= clamped_et:
+                    target_st = ceiled
+                    slot_dt = datetime.combine(cand_date, dt_time(target_st // 60, target_st % 60), tzinfo=tz)
+            if slot_dt < min_start_dt:
+                continue
+            target_et = min(clamped_et, target_st + 30)
+            if target_et <= target_st:
+                target_et = min(24 * 60, target_st + 30)
+            if target_et <= target_st:
+                continue
+            return {
+                "menu_title": title,
+                "date": cand_date.isoformat(),
+                "weekday": WEEKDAY_NAMES[wd],
+                "start_min": target_st,
+                "end_min": target_et,
+                "window_start_min": st,
+                "window_end_min": et,
+                "timezone": timezone_name,
+            }
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Cross-provider Daypart Evidence Assessors
 # ---------------------------------------------------------------------------

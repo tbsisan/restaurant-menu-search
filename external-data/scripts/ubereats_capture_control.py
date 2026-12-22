@@ -37,6 +37,11 @@ def recover_detail_context(client,tab,url,mode,lat,lon,timezone,context,sections
         return None
     identity=capture.store_id_from_url(url)
     if identity!=context['store_uuid']:return None
+    is_sched_fallback = (
+        context.get('verification_basis') == 'closed_store_scheduled_fallback'
+        and bool(context.get('scheduled_url'))
+    )
+    target_url = context['scheduled_url'] if is_sched_fallback else url
     created=None
     try:
         existing=client.current_tab()
@@ -45,12 +50,17 @@ def recover_detail_context(client,tab,url,mode,lat,lon,timezone,context,sections
             if capture.store_id_from_url(client.evaluate(existing,'location.href'))!=identity:return None
             restored=existing
         else:
-            restored=created=client.open_tab(url,lat,lon,timezone)
+            restored=created=client.open_tab(target_url,lat,lon,timezone)
             if not client.route_verified:
                 raise ContextRestorationError('Recovered Uber Eats proxy route was not verified')
-        fresh,store=capture.verified_context(client,restored,url,mode,dismiss)
-        if fresh!=context:
-            raise ContextRestorationError('Uber Eats request/page pricing or order-time context changed during recovery')
+        if is_sched_fallback:
+            capture.select_mode(client,restored,mode,dismiss)
+            store=capture.read_store(client,restored,context)
+            fresh=context
+        else:
+            fresh,store=capture.verified_context(client,restored,url,mode,dismiss)
+            if fresh!=context:
+                raise ContextRestorationError('Uber Eats request/page pricing or order-time context changed during recovery')
         if (store['request_body']!=context['request_body'] or
                 store['response']['body']['data'].get('uuid')!=identity):
             raise ContextRestorationError('Uber Eats recovered store response identity/context mismatch')

@@ -267,8 +267,15 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         client.wait(tab_id, timeout_ms=15000)
         pacing.pause('render')
 
+        allow_closed_preorder = bool(getattr(args, 'allow_closed_preorder', False))
         if expected_mode:
-            mode_context=select_order_mode(client,tab_id,expected_mode)
+            if allow_closed_preorder:
+                try:
+                    mode_context=select_order_mode(client,tab_id,expected_mode,allow_closed_preorder=True)
+                except TypeError:
+                    mode_context=select_order_mode(client,tab_id,expected_mode)
+            else:
+                mode_context=select_order_mode(client,tab_id,expected_mode)
         client.dismiss_modal(tab_id)
         shot = client.screenshot(tab_id)
         if shot:
@@ -295,7 +302,13 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                     atomic_json(batch_path,batch_state)
             def restore(diagnostic):
                 nonlocal tab_id
-                restored=recover_detail_context(client,tab_id,url,expected_mode,lat,lon,args.timezone,pacing)
+                if allow_closed_preorder:
+                    try:
+                        restored=recover_detail_context(client,tab_id,url,expected_mode,lat,lon,args.timezone,pacing,allow_closed_preorder=True)
+                    except TypeError:
+                        restored=recover_detail_context(client,tab_id,url,expected_mode,lat,lon,args.timezone,pacing)
+                else:
+                    restored=recover_detail_context(client,tab_id,url,expected_mode,lat,lon,args.timezone,pacing)
                 if not restored:return False
                 tab_id=restored
                 return True
@@ -415,10 +428,12 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
 
         # Supplement live DOM scroll with Grubhub's hideUnavailableMenuItems=false
         # full catalog so hidden dayparts (Lunch Specials, Breakfast, Tuesday Special,
-        # Dinner Schedule) are captured and merged in the same pass!
+        # Dinner Schedule) and closed-store 0-card menus are captured and merged cleanly.
         full_catalog_verified = False
+        full_catalog_closed_fallback = False
         full_catalog_added_items: list[dict[str, Any]] = []
         rest_id_for_catalog = restaurant_identity(url)
+        closed_empty_dom = not discovered_items and not category_tabs
         if getattr(args, 'include_unavailable_dayparts', False) and rest_id_for_catalog:
             fc = fetch_full_catalog(client, tab_id, rest_id_for_catalog, expected_mode)
             if fc.get('available') and fc.get('items'):
@@ -431,6 +446,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                     'observed_at': datetime.now(timezone.utc).isoformat(),
                     'categories': fc['categories'],
                     'item_count': len(fc['items']),
+                    'closed_store_fallback': bool(closed_empty_dom and allow_closed_preorder),
                 })
                 existing_pairs = {dedupe_key(it) for it in discovered_items}
                 existing_ids = {str(it.get('id')) for it in discovered_items if it.get('id') is not None}
@@ -439,12 +455,32 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                     if pair in existing_pairs:
                         continue
                     item_copy = dict(fc_item)
-                    if str(fc_item.get('id')) not in existing_ids or fc_item.get('category_available') is False or fc_item.get('available') is False:
+                    if (closed_empty_dom
+                            or str(fc_item.get('id')) not in existing_ids
+                            or fc_item.get('category_available') is False
+                            or fc_item.get('available') is False):
                         item_copy['daypart_unavailable_now'] = True
                     discovered_items.append(item_copy)
                     full_catalog_added_items.append(item_copy)
                     existing_pairs.add(pair)
-                if full_catalog_added_items:
+                if closed_empty_dom and allow_closed_preorder and discovered_items:
+                    full_catalog_closed_fallback = True
+                    bottom_stable = True
+                    missing_tabs = []
+                    print(f"  closed-store full-catalog fallback: recovered {len(discovered_items)} items across {len(fc['categories'])} categories")
+                    fallback_mode_ctx = {**(mode_context or {}), 'full_catalog_closed_fallback': True} if isinstance(mode_context, dict) else mode_context
+                    discovery_evidence = record_discovery(
+                        observation_state, raw_dir, discovered_items, category_tabs, True,
+                        traversal={**traversal.progress, 'stop_reason': 'closed_store_full_catalog'},
+                        started_at=discovery_started_at, timezone=args.timezone,
+                        mode_context=fallback_mode_ctx, run_id=f"{run_id}:full_catalog",
+                    )
+                    if batch_mode:
+                        batch_state['last_run'].update(menu_complete=True, status='closed_store_full_catalog')
+                        atomic_json(batch_path, batch_state)
+                    if collect_options and not batch_mode:
+                        capture_mounted(full_catalog_added_items)
+                elif full_catalog_added_items:
                     print(f"  full-catalog (hideUnavailableMenuItems=false): +{len(full_catalog_added_items)} daypart-hidden item placements")
                     if bottom_stable and not missing_tabs:
                         discovery_evidence = record_discovery(
@@ -523,7 +559,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
     for item in raw_items:
         if collect_options:
             item['option_capture'] = option_entries.get(capture_key(url,item),{'status':'pending'})
-    capture = {"complete":complete,"stop_reason":"max_scrolls" if traversal.progress["stop_reason"]=="scroll_limit_reached" else traversal.progress["stop_reason"],"traversal":traversal.progress, "missing_categories":missing_tabs,"item_count":len(raw_items),"scroll_stops":stop,"menu_complete":menu_complete,"options_captured":collect_options,"options_complete":options_complete,"options_scope":option_scope,"option_capture_methods":option_methods,"conditional_options_captured":bool(options_complete),"conditional_choices_explored":False,"option_items_attempted_this_run":option_attempts,"option_items_pending":len(unique_option_keys)-option_successes if collect_options else None,"backend":"official-camoufox","run_id":run_id,"order_mode":expected_mode,"order_mode_verified":bool(expected_mode and options_complete),"incremental_batch":batch_mode}
+    capture = {"complete":complete,"stop_reason":"closed_store_full_catalog" if full_catalog_closed_fallback else ("max_scrolls" if traversal.progress["stop_reason"]=="scroll_limit_reached" else traversal.progress["stop_reason"]),"traversal":traversal.progress, "missing_categories":missing_tabs,"item_count":len(raw_items),"scroll_stops":stop,"menu_complete":menu_complete,"options_captured":collect_options,"options_complete":options_complete,"options_scope":option_scope,"option_capture_methods":option_methods,"conditional_options_captured":bool(options_complete),"conditional_choices_explored":False,"option_items_attempted_this_run":option_attempts,"option_items_pending":len(unique_option_keys)-option_successes if collect_options else None,"backend":"official-camoufox","run_id":run_id,"order_mode":expected_mode,"order_mode_verified":bool(expected_mode and options_complete),"incremental_batch":batch_mode,"closed_store_preorder":bool((mode_context or {}).get("closed_store_preorder")),"full_catalog_closed_fallback":full_catalog_closed_fallback}
     capture['overlap_review_required']=traversal.progress['overlap_review_required']
     capture['observation']=discovery_evidence['observation']
     atomic_json(raw_path,{"items":raw_items,"category_tabs":category_tabs,"capture":capture})
@@ -657,6 +693,8 @@ def main() -> None:
     parser.add_argument('--daypart-slice-label',default=None,help='Optional human label for this daypart slice')
     parser.add_argument('--include-unavailable-dayparts',action=argparse.BooleanOptionalAction,default=True,
                         help='Supplement live scroll with hideUnavailableMenuItems=false full-catalog items (default: on)')
+    parser.add_argument('--allow-closed-preorder',action=argparse.BooleanOptionalAction,default=True,
+                        help='Apply Grubhub preorder scheduling and allow full-catalog fallback when the store is closed (default: on)')
     parser.add_argument('--run-id',help=argparse.SUPPRESS)
     parser.add_argument("--url", default="", help="Grubhub restaurant URL. Falls back to sources.json if omitted.")
     parser.add_argument("--sources-file", type=Path, default=None)

@@ -141,9 +141,13 @@ def fetch_expression(item_id, templates=None, expected_mode=None, since=0, *, in
       let template=observed.at(-1)||validOld;
       let derivedFromRest=false;
       if(!template&&includeUnavail){
-        const restObs=entries.filter(s=>{
+        const matchRest=s=>{
           try{const u=new URL(s);return u.hostname==='api-gtm.grubhub.com'&&u.pathname==='/restaurants/'+restaurant&&u.searchParams.has('version')&&(!wanted||(u.searchParams.get('locationMode')||'').toLowerCase()===wanted);}catch{return false;}
-        });
+        };
+        let restObs=entries.filter(matchRest);
+        if(!restObs.length&&since){
+          restObs=performance.getEntriesByType('resource').map(e=>e.name).filter(matchRest);
+        }
         if(restObs.length){template=restObs.at(-1);derivedFromRest=true;}
       }
       if(!template)return {error:'No observed menu-item request template',needs_template:true};
@@ -207,7 +211,7 @@ def fetch_full_catalog_expression(restaurant_id, expected_mode=None):
     })()'''.replace('REST_ID', json.dumps(str(restaurant_id))).replace('EXPECTED_MODE', json.dumps(expected_mode))
 
 
-def normalize_full_catalog_payload(payload, restaurant_id):
+def normalize_full_catalog_payload(payload, restaurant_id, expected_mode=None):
     """Project Grubhub's /restaurants/<id>?hideUnavailableMenuItems=false response into card items + categories."""
     if not isinstance(payload, dict):
         raise ValueError('Full-catalog payload is not a JSON object')
@@ -233,7 +237,12 @@ def normalize_full_catalog_payload(payload, restaurant_id):
         for raw_item in raw_items:
             if not isinstance(raw_item, dict) or raw_item.get('id') is None:
                 continue
-            price_obj = raw_item.get('pickup_price') or raw_item.get('price') or {}
+            if expected_mode == 'pickup':
+                price_obj = raw_item.get('pickup_price') or raw_item.get('price') or {}
+            elif expected_mode == 'delivery':
+                price_obj = raw_item.get('delivery_price') or raw_item.get('price') or {}
+            else:
+                price_obj = raw_item.get('price') or raw_item.get('pickup_price') or {}
             price_text = ''
             if isinstance(price_obj, dict):
                 styled = price_obj.get('styled_text')
@@ -267,7 +276,7 @@ def fetch_full_catalog(client, tab, restaurant_id, expected_mode=None):
         return {'available': False, 'reason': (res.get('reason') if isinstance(res, dict) else 'invalid_response')}
     try:
         parsed = json.loads(res['body'])
-        normalized = normalize_full_catalog_payload(parsed, restaurant_id)
+        normalized = normalize_full_catalog_payload(parsed, restaurant_id, expected_mode=expected_mode)
     except (ValueError, TypeError) as exc:
         return {'available': False, 'reason': f'malformed_full_catalog:{exc}'}
     return {
