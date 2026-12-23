@@ -69,11 +69,21 @@ def menu_expression(context: api.OptionsContext, given: dict[str, Any]) -> str:
     })(%s)''' % json.dumps(args)
 
 
-def price_text(prices: list[float] | None) -> str | None:
-    """The price as the menu card shows it: "$14.99", or "$3.45+" when sizes differ."""
+def preselected_charge(groups: list[dict[str, Any]] | None) -> float:
+    """What the options already chosen when a dish opens add to its price."""
+    return sum((o.get('price') or 0) + preselected_charge(o.get('option_groups'))
+               for g in groups or [] for o in g.get('options') or [] if o.get('selected'))
+
+
+def price_text(prices: list[float] | None, groups: list[dict[str, Any]] | None = None) -> str | None:
+    """The price as the menu card shows it: "$14.99", or "$3.45+" when sizes differ.
+
+    Toast's list leaves out preselected options and the page adds them. All 14 dishes with such a
+    charge at Detroit Perk Coffee matched this on December 23, 2026 ($6.85 listed, $8.85 on the page).
+    """
     if not prices:
         return None
-    return f'${min(prices):,.2f}' + ('+' if len(prices) > 1 else '')
+    return f'${min(prices) + preselected_charge(groups):,.2f}' + ('+' if len(prices) > 1 else '')
 
 
 def read_page(response: Any) -> tuple[list[dict[str, Any]], int | None]:
@@ -93,7 +103,7 @@ def read_page(response: Any) -> tuple[list[dict[str, Any]], int | None]:
             for item in group.get('items') or []:
                 cards.append({'item_id': item['guid'], 'section': group.get('name'), 'section_id': group['guid'],
                               'name': item.get('name'), 'description': item.get('description') or '',
-                              'price': price_text(item.get('prices')), 'menu': menu.get('name'),
+                              'prices': item.get('prices') or [], 'menu': menu.get('name'),
                               'request_group': item.get('itemGroupGuid')})
     if page.get('count') is not None and page['count'] != len(cards):
         raise FullCatalogError('menu_list_miscounted')
@@ -142,7 +152,8 @@ def card_key(card: dict[str, Any]) -> tuple[str, str]:
 def proven_cards(document: dict[str, Any], page_cards: list[dict[str, Any]]) -> set[tuple] | None:
     """Check a saved menu against the page and Toast's saved answers; None when any card lacks proof.
 
-    Every published card must be on the page or in an answer, and no card of the answer may be left out.
+    A full read must hold every card in the all-menus answer. A price read must hold exactly the
+    dishes whose listed price differs at that time.
     """
     from toast_discovery import _card_tuple
     proof = document['harvest']['full_catalog']
@@ -154,23 +165,38 @@ def proven_cards(document: dict[str, Any], page_cards: list[dict[str, Any]]) -> 
         cards, ended = read_answer(receipt)
         return cards if ended and receipt['source_url'] == document['source_url'] and want(receipt['change']) else None
 
-    def brief(card: dict[str, Any]) -> tuple:
-        return (*card_key({**card, 'item_id': card.get('canonical_source_item_id') or card['item_id']}), card.get('name'), card.get('price'))
-
-    required = answer('artifact', lambda change: change == {'respectAvailability': False})
-    answers = [required]
+    source = answer('artifact', lambda change: change == {'respectAvailability': False})
+    if source is None:
+        return None
+    required, on_page = {card_key(c) for c in source}, {_card_tuple(c) for c in page_cards}
     if 'window_artifact' in proof:
-        required = answer('window_artifact', lambda change: set(change) == {'dateTime'})
-        answers.append(required)
-    if any(cards is None for cards in answers):
+        usual = {card_key(c): c['prices'] for c in source}
+        source = answer('window_artifact', lambda change: set(change) == {'dateTime'})
+        if source is None:
+            return None
+        required, on_page = set(repriced_cards(source, usual)), set()
+    listed, published = {card_key(c): c for c in source}, document['result']
+
+    def matches(card: dict[str, Any]) -> bool:
+        found = listed.get(own_key(card))
+        return bool(found) and (card.get('name'), card.get('price')) == (found['name'], price_text(found['prices'], card.get('option_groups')))
+
+    if any(_card_tuple(c) not in on_page and not matches(c) for c in published):
         return None
-    on_page, listed = {_card_tuple(c) for c in page_cards}, {brief(c) for cards in answers for c in cards}
-    published = document['result']
-    if any(_card_tuple(c) not in on_page and brief(c) not in listed for c in published):
-        return None
-    if not {card_key(c) for c in required} <= {card_key(c) for c in published}:
+    keys = {own_key(c) for c in published}
+    if not required <= keys or 'window_artifact' in proof and keys != required:
         return None
     return {_card_tuple(c) for c in published}
+
+
+def own_key(card: dict[str, Any]) -> tuple[str, str]:
+    """card_key for a saved card, whose item ID may carry a price-variant suffix."""
+    return card_key({**card, 'item_id': card.get('canonical_source_item_id') or card['item_id']})
+
+
+def repriced_cards(cards: list[dict[str, Any]], usual: dict[tuple[str, str], list[float]]) -> dict[tuple[str, str], list[float]]:
+    """Dishes whose listed price differs from the usual one. Listed prices are only compared with listed prices."""
+    return {card_key(c): c['prices'] for c in cards if c['prices'] != usual.get(card_key(c), c['prices'])}
 
 
 def is_featured(card: dict[str, Any]) -> bool:
@@ -299,7 +325,7 @@ def capture_full_catalog(*, client: Any, tab_id: str, output_path: Path, source_
         for card in everything:
             if card_key(card) in shown:
                 continue
-            entry = {k: v for k, v in card.items() if k != 'request_group'}
+            entry = {k: v for k, v in card.items() if k not in ('request_group', 'prices')}
             item = str(card['item_id'])
             if item not in outcomes:
                 outcomes[item] = read_options(entry)
@@ -307,6 +333,7 @@ def capture_full_catalog(*, client: Any, tab_id: str, output_path: Path, source_
                     raise FullCatalogError(f"options_missing:{card['name']}")
                 atomic_json(receipts / 'options' / f'{item}.json', outcomes[item])
             entry.update({k: copy.deepcopy(v) for k, v in outcomes[item].items() if k not in entry and k not in ('observed_slices', 'dayparts')})
+            entry['price'] = price_text(card['prices'], entry.get('option_groups'))
             extra.append(entry)
 
         def document(cards: list[dict[str, Any]], window: str | None = None) -> dict[str, Any]:
@@ -330,19 +357,22 @@ def capture_full_catalog(*, client: Any, tab_id: str, output_path: Path, source_
                   'daypart_assessment': assessment.to_dict()}
         publish_merged_toast_slice(output_path, slice_id=SLICE_ID, kind='full_catalog', label='All menus',
                                    document=document(merged), **common)
-        # The same dish at another price at some times becomes its own price variant.
-        full_price = {card_key(e): e.get('price') for e in merged}
-        repriced = []
+        # A dish listed at another price at some times keeps its usual price and gains one variant per other price.
+        usual = {card_key(c): c['prices'] for c in everything}
+        by_prices: dict[str, list[dict[str, Any]]] = {}
         for window, cards in sampled:
-            changed = {card_key(c): c['price'] for c in cards if c['price'] != full_price.get(card_key(c), c['price'])}
-            if changed:
-                repriced.append(window['window_id'])
-                offered = {card_key(c) for c in cards}
-                priced = [{**{k: v for k, v in e.items() if k != 'dayparts'}, 'price': changed.get(card_key(e), e.get('price'))}
-                          for e in merged if is_featured(e) or card_key(e) in offered]
-                publish_merged_toast_slice(output_path, slice_id=window['slice_id'], kind='window', label=window['label'],
-                                           document=document(priced, window['window_id']), scheduled_for={k: window[k] for k in (
-                                               'local_date', 'local_start', 'timezone', 'fulfillment_time_iso')}, **common)
+            if changed := repriced_cards(cards, usual):
+                by_prices.setdefault(json.dumps(sorted(map(list, changed.items()))), []).append({'window': window, 'changed': changed})
+        for same in by_prices.values():
+            window, changed = same[0]['window'], same[0]['changed']
+            priced = [{**{k: v for k, v in e.items() if k != 'dayparts'}, 'price': price_text(changed[card_key(e)], e.get('option_groups'))}
+                      for e in merged if not is_featured(e) and card_key(e) in changed]
+            publish_merged_toast_slice(output_path, slice_id=window['slice_id'], kind='window',
+                                       label=', '.join(s['window']['label'] for s in same),
+                                       document=document(priced, window['window_id']), primary_slice_id=SLICE_ID,
+                                       scheduled_for={k: window[k] for k in ('local_date', 'local_start', 'timezone', 'fulfillment_time_iso')},
+                                       **common)
+        repriced = [s['window']['window_id'] for same in by_prices.values() for s in same]
         state.update(scheduler_probe_status='full_catalog', last_probed_at=format_utc(now), has_dayparting=bool(timed),
                      page_items=len({e['item_id'] for e in live}), all_items=len({e['item_id'] for e in merged}),
                      added_items=len({e['item_id'] for e in extra} - {e['item_id'] for e in live}),

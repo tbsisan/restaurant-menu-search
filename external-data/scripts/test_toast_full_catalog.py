@@ -7,6 +7,7 @@ import pytest
 
 import toast_full_catalog as tfc
 import toast_options_api as api
+from menu_capture_storage import read_artifact
 from menu_daypart_merge import ledger_path, read_ledger
 from menu_daypart_policy import DaypartAssessment
 from toast_capture_storage import expand_toast_document
@@ -117,6 +118,24 @@ def test_a_list_sent_in_pages_is_read_to_its_end(run):
     assert result.state['errors'] == [] and result.state['all_items'] == 3  # Toast said 6 but sent 3 and then nothing.
 
 
+def test_preselected_options_count_toward_the_price_but_are_not_a_time_difference(run):
+    milk = {'modal_capture_status': 'confirmed_optionless', 'option_groups': [
+        {'group': 'Milk', 'options': [{'name': 'Oat', 'price': 0.5, 'selected': True}, {'name': 'Whole', 'price': 9, 'selected': False}]}]}
+    entries = page_entries(); entries[0].update(copy.deepcopy(milk), price='$12.50')  # Toast lists 12 and shows 12.50.
+    result = run(answer(MAIN, LUNCH), lunch_only, entries=entries, capture=lambda e: copy.deepcopy(milk))
+    prices = {e['name']: e['price'] for e in result.document['result']}
+    assert prices == {'Burrito': '$12.50', 'Fajitas': '$14.00+', 'Lunch Taco': '$9.00'}
+    assert result.state['windows_with_other_prices'] == []
+
+
+def test_two_sections_with_the_same_name_keep_their_repeated_dish(run):
+    twice = answer(MAIN, ('Main Menu', 9, 'Dinners', [dish(1, 'Burrito', 12)]))
+    cheap = answer(('Main Menu', 1, 'Dinners', [dish(1, 'Burrito', 12), dish(2, 'Fajitas', 13, 20.5)]))
+    entries = [*page_entries(), {**page_entries()[0], 'section_id': guid(109)}]
+    result = run(twice, lambda slot: cheap if slot[10:13] in ('T16', 'T17', 'T18') else twice, entries=entries)
+    assert {e['section_id'] for e in result.document['result'] if e['name'] == 'Burrito'} == {guid(101), guid(109)}
+
+
 def test_a_store_with_one_menu_is_proven_to_have_no_timed_menus(run):
     result = run(answer(MAIN), lambda slot: answer(MAIN))
     assert result.state['has_dayparting'] is False and result.state['added_items'] == 0
@@ -127,7 +146,11 @@ def test_a_store_with_one_menu_is_proven_to_have_no_timed_menus(run):
 def test_a_dish_priced_differently_at_some_times_keeps_both_prices(run):
     cheap = ('Main Menu', 1, 'Dinners', [dish(1, 'Burrito', 9), dish(2, 'Fajitas', 14, 20.5)])
     result = run(answer(MAIN), lambda slot: answer(cheap) if slot[10:13] in ('T16', 'T17', 'T18') else answer(MAIN))
-    assert {e['price'] for e in result.document['result'] if e['name'] == 'Burrito'} == {'$12.00', '$9.00'}
+    burritos = {e['item_id']: (e['price'], e['dayparts']) for e in result.document['result'] if e['name'] == 'Burrito'}
+    assert len(burritos) == 2 and burritos[guid(1)] == ('$12.00', ['All menus'])  # The usual price stays the main one.
+    price, times = next(v for k, v in burritos.items() if k != guid(1))
+    assert price == '$9.00' and 'Lunch' in times[0] and 'Dinner' not in times[0]
+    assert sum(e['name'] == 'Fajitas' for e in result.document['result']) == 1
     assert result.state['windows_with_other_prices']
 
 
@@ -188,6 +211,17 @@ def test_a_dropped_connection_is_retried_and_earlier_reads_are_kept(run, tmp_pat
 
     artifact = tfc.atomic_json(tmp_path / 'receipt.json', {'response': {'http_status': 403}})
     assert not tfc.dropped(tfc.ToastBatchError('stopped', kind='x', artifact=artifact))
+
+
+def test_a_price_read_must_hold_exactly_the_dishes_that_changed(run):
+    cheap = ('Main Menu', 1, 'Dinners', [dish(1, 'Burrito', 9), dish(2, 'Fajitas', 14, 20.5)])
+    out = run(answer(MAIN), lambda slot: answer(cheap) if slot[10:13] in ('T16', 'T17', 'T18') else answer(MAIN)).out
+    saved = [s for s in read_ledger(ledger_path(out), scope=toast_scope(URL))['slices'].values() if s['kind'] == 'window']
+    assert len(saved) == 1  # Several times with the same prices are one read.
+    document = expand_toast_document(json.loads(read_artifact(saved[0]['receipt'])))
+    assert [e['price'] for e in document['result']] == ['$9.00'] and len(tfc.proven_cards(document, [])) == 1
+    usual_price = copy.deepcopy(document); usual_price['result'][0]['price'] = '$12.00'
+    assert tfc.proven_cards(usual_price, []) is None and tfc.proven_cards({**document, 'result': []}, []) is None
 
 
 def test_a_recent_full_read_is_not_repeated(run):

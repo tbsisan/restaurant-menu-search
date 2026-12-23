@@ -1337,13 +1337,17 @@ def merge_toast_slices(
                         continue
 
             card_key = (effective_id, norm_sec)
-            if card_key in ordinary_by_key:
-                existing = ordinary_by_key[card_key]
-                existing["observed_slices"] = _merge_string_list(existing.get("observed_slices") or [], [sid])
-                existing["dayparts"] = _merge_string_list(existing.get("dayparts") or [], labels)
-                if entry.get("menu"):
-                    existing.setdefault("menu", entry["menu"])
-                _promote_options(existing, entry)
+            # Two sections of one page can share a name; the main slice keeps both of their cards.
+            if card_key in ordinary_by_key and not (
+                    is_primary and entry.get("section_id") != ordinary_by_key[card_key].get("section_id")):
+                for existing in ordinary_cards_by_id[effective_id]:
+                    if (_clean(existing.get("section")) or "uncategorized") != norm_sec:
+                        continue
+                    existing["observed_slices"] = _merge_string_list(existing.get("observed_slices") or [], [sid])
+                    existing["dayparts"] = _merge_string_list(existing.get("dayparts") or [], labels)
+                    if entry.get("menu"):
+                        existing.setdefault("menu", entry["menu"])
+                    _promote_options(existing, entry)
             elif not entry.get("daypart_variant") and effective_id in ordinary_cards_by_id and not is_primary:
                 # Same item in a renamed/secondary section in a non-primary slice:
                 # merge slice/section membership without creating duplicate cards.
@@ -1497,6 +1501,7 @@ def publish_merged_toast_slice(
     daypart_assessment: dict[str, Any] | None = None,
     policy: RecheckPolicy = DEFAULT_POLICY,
     writer: Callable[[Path, dict[str, Any]], dict[str, str]] | None = None,
+    primary_slice_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
     """Upsert one Toast slice into ``<output>.dayparts.json``, merge all active slices, and publish."""
     scope = toast_scope(source_url)
@@ -1516,7 +1521,7 @@ def publish_merged_toast_slice(
         policy=policy,
     )
     active_slices = load_active_slice_documents(ledger)
-    merged = merge_toast_slices(active_slices, primary_slice_id=slice_id, policy=policy)
+    merged = merge_toast_slices(active_slices, primary_slice_id=primary_slice_id or slice_id, policy=policy)
     if daypart_assessment is not None:
         merged["daypart_assessment"] = copy.deepcopy(daypart_assessment)
     write_fn = writer if writer is not None else atomic_json
