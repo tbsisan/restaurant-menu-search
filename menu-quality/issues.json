@@ -2781,6 +2781,72 @@
         "resolved_at": null,
         "notes": null
       }
+    },
+    {
+      "id": "el-asador-steakhouse-detroit-adobo-ensalada-meat-temperature-price",
+      "restaurant_id": "el-asador-steakhouse-detroit",
+      "restaurant_name": "El Asador Steakhouse (Detroit)",
+      "source": "toast",
+      "source_url": "https://order.toasttab.com/online/el-asador-steakhouse-1312-springwells-st?diningOption=takeout",
+      "type": "option_price_looks_misplaced",
+      "summary": "'Carne En Adobo Ensalada' and 'Carne En Adobo Ensalada (Copy)' in Soups & Salads both have a 'Sopa del dia' option group whose only choice is 'Meat Temperature' at $22.99. The first has no price of its own and that choice preselected; the second costs $22.99, so choosing it would add another $22.99. The option looks misnamed or mispriced, but the restaurant's intent is unknown.",
+      "verification_status": "confirmed_in_saved_capture",
+      "issue_status": "needs_review",
+      "severity": "medium",
+      "recorded_at": "2026-12-23T18:33:15-05:00",
+      "evidence": {
+        "captures": [
+          {
+            "source": "toast",
+            "capture_path": "external-data/menu-scraping/toast_spike/el-asador-steakhouse-detroit-takeout-incremental-harvest.json",
+            "capture_sha256": "7915edbaede0a1bbe1c671e343e7648e17b6fa46e14197f15b172018161a7baf"
+          }
+        ],
+        "group_name": "Sopa del dia",
+        "option": {
+          "name": "Meat Temperature",
+          "price": 22.99
+        },
+        "items": [
+          {
+            "item_id": "a080e3e6-d744-4915-9bbf-8e55d93e2d15",
+            "name": "Carne En Adobo Ensalada",
+            "category": "Soups & Salads",
+            "price": null,
+            "option_preselected": true
+          },
+          {
+            "item_id": "82004f91-040e-4906-983b-39aca9cedc79",
+            "name": "Carne En Adobo Ensalada (Copy)",
+            "category": "Soups & Salads",
+            "price": "$22.99",
+            "option_preselected": false
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-23T18:33:15-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "Toast's saved option data shows the $22.99 'Meat Temperature' choice on both listings. The live page was not opened to confirm how it looks to a customer."
+        }
+      ],
+      "unknowns": [
+        "What the restaurant meant the 'Meat Temperature' choice to be, and whether a customer sees $22.99 added.",
+        "Whether both listings are meant to be on the menu."
+      ],
+      "suggested_followup": "Open both listings on the live page before any outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "angle": "A 'Meat Temperature' choice appears to cost $22.99.",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
     }
   ]
 }
