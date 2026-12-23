@@ -30,6 +30,7 @@ OPERATION = ('PaginatedMenuItems', '7b0ec649f0bfb5bea51749e89bd53325a3167a14')
 SLICE_ID = 'full_catalog'
 METHOD = 'toast_all_menus_v1'
 FEATURED = 'featured items'
+MAX_PAGES = 10
 
 
 class FullCatalogError(RuntimeError):
@@ -74,8 +75,8 @@ def price_text(prices: list[float] | None) -> str | None:
     return f'${min(prices):,.2f}' + ('+' if len(prices) > 1 else '')
 
 
-def read_cards(response: Any) -> list[dict[str, Any]]:
-    """Menu cards from one answer. Errors and partial pages are rejected, not repaired."""
+def read_page(response: Any) -> tuple[list[dict[str, Any]], int | None]:
+    """Menu cards from one answer, and how many Toast says there are. Errors are rejected, not repaired."""
     if not isinstance(response, dict) or response.get('http_status') != 200:
         raise FullCatalogError(f"menu_request_failed:{(response or {}).get('error') or (response or {}).get('http_status')}")
     body = response.get('body')
@@ -85,8 +86,6 @@ def read_cards(response: Any) -> list[dict[str, Any]]:
     page = (body.get('data') or {}).get('paginatedMenuItems')
     if not isinstance(page, dict) or not isinstance(page.get('menus'), list):
         raise FullCatalogError('menu_list_missing')
-    if page.get('totalCount') is not None and page.get('count') != page['totalCount']:
-        raise FullCatalogError('menu_list_partial')
     cards = []
     for menu in page['menus']:
         for group in menu.get('groups') or []:
@@ -95,7 +94,23 @@ def read_cards(response: Any) -> list[dict[str, Any]]:
                               'name': item.get('name'), 'description': item.get('description') or '',
                               'price': price_text(item.get('prices')), 'menu': menu.get('name'),
                               'request_group': item.get('itemGroupGuid')})
-    return cards
+    if page.get('count') is not None and page['count'] != len(cards):
+        raise FullCatalogError('menu_list_miscounted')
+    return cards, page.get('totalCount')
+
+
+def read_answer(receipt: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+    """All cards from one request's pages, and whether they reach the end of the list.
+
+    Toast's total can include dishes it never sends (862 stated, 859 sent, at one large store on
+    December 23, 2026), so an empty page after the last dish also proves the end.
+    """
+    cards, ended = [], False
+    for response in receipt.get('responses') or [receipt['response']]:
+        page, total = read_page(response)
+        cards += page
+        ended = total is None or len(cards) >= total or not page
+    return cards, ended
 
 
 def other_days(schedule: dict[str, Any], sampled: list[dict[str, Any]], zone: str, now: datetime) -> list[dict[str, Any]]:
@@ -135,7 +150,8 @@ def proven_cards(document: dict[str, Any], page_cards: list[dict[str, Any]]) -> 
 
     def answer(name: str, want: Callable[[dict[str, Any]], bool]) -> list[dict[str, Any]] | None:
         receipt = json.loads(read_artifact(proof[name]))
-        return read_cards(receipt['response']) if receipt['source_url'] == document['source_url'] and want(receipt['change']) else None
+        cards, ended = read_answer(receipt)
+        return cards if ended and receipt['source_url'] == document['source_url'] and want(receipt['change']) else None
 
     def brief(card: dict[str, Any]) -> tuple:
         return (*card_key({**card, 'item_id': card.get('canonical_source_item_id') or card['item_id']}), card.get('name'), card.get('price'))
@@ -196,12 +212,18 @@ def capture_full_catalog(*, client: Any, tab_id: str, output_path: Path, source_
     saved: dict[str, dict[str, str]] = {}
 
     def ask(name: str, change: dict[str, Any]) -> list[dict[str, Any]]:
-        if pacer is not None:
-            pacer.wait()
-        response = client.evaluate(tab_id, menu_expression(context, {**given, **change}), timeout=60)
-        saved[name] = atomic_json(receipts / f'{now:%Y%m%dT%H%M%S}-{name}.json',
-                                  {'schema_version': 1, 'source_url': source_url, 'change': change, 'response': response})
-        return read_cards(response)
+        receipt = {'schema_version': 1, 'source_url': source_url, 'change': change, 'responses': []}
+        cards, ended = [], False
+        while not ended and len(receipt['responses']) < MAX_PAGES:
+            if pacer is not None:
+                pacer.wait()
+            page = {**given, **change, **({'offset': len(cards)} if cards else {})}
+            receipt['responses'].append(client.evaluate(tab_id, menu_expression(context, page), timeout=60))
+            saved[name] = atomic_json(receipts / f'{now:%Y%m%dT%H%M%S}-{name}.json', receipt)
+            cards, ended = read_answer(receipt)
+        if not ended:
+            raise FullCatalogError('menu_list_partial')
+        return cards
 
     try:
         context = api.parse_context(client.evaluate(tab_id, api.CONTEXT_JS))

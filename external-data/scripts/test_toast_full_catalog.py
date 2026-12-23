@@ -58,7 +58,9 @@ def run(tmp_path, monkeypatch):
                 return {}
             given = json.loads(js[js.rindex('})(') + 3:-1])['body']['variables']['input']
             asked.append(given)
-            return everything if given['respectAvailability'] is False else at(given['dateTime'])
+            if given['respectAvailability'] is False:
+                return everything(given['offset']) if callable(everything) else everything
+            return at(given['dateTime'])
 
         def options(entry):
             read.append(entry['name'])
@@ -68,7 +70,7 @@ def run(tmp_path, monkeypatch):
         state = tfc.capture_full_catalog(
             client=client, tab_id='t', output_path=out, source_url=URL, resolved_url=URL, entries=entries or page_entries(),
             harvest={'state': 'complete'}, ordering_schedule={'future_schedule_dates': slots, 'daily_schedules': []},
-            ordering_state={'ROOT_QUERY': {'paginatedMenuItems:' + json.dumps({'input': {'restaurantGuid': REST, 'respectAvailability': True}}): {}}},
+            ordering_state={'ROOT_QUERY': {'paginatedMenuItems:' + json.dumps({'input': {'restaurantGuid': REST, 'respectAvailability': True, 'offset': 0}}): {}}},
             assessment=DaypartAssessment('toast', 'unknown', 'B'), capture_options_fn=options, pacer=None, now=NOW)
         document = expand_toast_document(json.loads(out.read_text())) if out.exists() else None
         return SimpleNamespace(state=state, asked=asked, read=read, document=document, out=out)
@@ -108,6 +110,13 @@ def test_options_for_a_dish_not_offered_now_are_requested_regardless_of_the_time
     assert all(q['variables']['input']['respectAvailability'] is False for q in any_time)
 
 
+def test_a_list_sent_in_pages_is_read_to_its_end(run):
+    pages = {0: answer(MAIN, totalCount=6), 2: answer(LUNCH, totalCount=6), 3: answer(totalCount=6)}
+    result = run(lambda offset: pages[offset], lunch_only)
+    assert [a['offset'] for a in result.asked if a['respectAvailability'] is False] == [0, 2, 3]
+    assert result.state['errors'] == [] and result.state['all_items'] == 3  # Toast said 6 but sent 3 and then nothing.
+
+
 def test_a_store_with_one_menu_is_proven_to_have_no_timed_menus(run):
     result = run(answer(MAIN), lambda slot: answer(MAIN))
     assert result.state['has_dayparting'] is False and result.state['added_items'] == 0
@@ -124,7 +133,8 @@ def test_a_dish_priced_differently_at_some_times_keeps_both_prices(run):
 
 @pytest.mark.parametrize('everything,reason', [
     (answer(LUNCH), 'page_items_missing_from_full_list:2'),
-    (answer(MAIN, LUNCH, count=1), 'menu_list_partial'),
+    (answer(MAIN, LUNCH, count=1), 'menu_list_miscounted'),
+    (answer(MAIN, LUNCH, totalCount=1000), 'menu_list_partial'),
     ({'http_status': 403, 'error': 'response_not_json'}, 'menu_request_failed'),
     ({'http_status': 200, 'body': {'errors': [{'message': 'PersistedQueryNotFound'}]}}, 'menu_request_rejected'),
 ])
