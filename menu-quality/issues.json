@@ -2281,6 +2281,11 @@
           "method": "user_live_inspection",
           "finding": "User saw the optional checkbox when ordering a lunch special after 3 p.m.",
           "user_statement": "there is an optional checkbox that says \"After 3 fee\" and adds a dollar to your order. Somewhat amusing it is up to the user."
+        },
+        {
+          "recorded_at": "2026-12-23T15:30:00-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "At 3:30 p.m. on a Wednesday all 23 lunch items were still listed at the same prices as at 12:30 p.m.; none of the 27 hidden \"After Lunch\" items had appeared (recheck-20261223T1530.json)."
         }
       ],
       "unknowns": [
