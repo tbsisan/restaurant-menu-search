@@ -329,6 +329,10 @@ class SquareBrowser:
                               'pickup_controls_not_ready')
                     self.blockers()
         state=self.wait(ready_controls,'pickup_controls_not_ready')
+        if not state['dialogs'] and state['header'] and not state['header'][0].casefold().startswith('pickup from '):
+            # A Delivery-default header can render shortly before its Pickup/Delivery chooser.
+            state=poll_until(self.state,ready=lambda s:s['location_dialog'] or bool(s.get('fulfillment_dialog')),
+                             timeout_s=8,poll_s=.4,max_attempts=21).value
         if state['location_dialog'] or state.get('fulfillment_dialog'):
             if any(b['text']=='Pickup' for b in state['buttons']):
                 self.click('[role="dialog"] button:visible:has-text("Pickup")')

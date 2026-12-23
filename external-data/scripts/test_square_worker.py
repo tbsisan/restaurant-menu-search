@@ -92,6 +92,20 @@ def test_delivery_chooser_without_location_radios_is_switched_to_pickup(tmp_path
     assert result['order_mode_verified'] and client.mode=='Pickup' and len(client.clicks)==3
 
 
+def test_delivery_header_rendered_before_its_chooser_is_not_rejected(tmp_path):
+    class LateChooser(Client):
+        early=2
+        def state(self):
+            state=super().state()
+            if self.modal and self.early:
+                self.early-=1
+                state.update(header=['Delivery','Tomorrow: 11:50 AM - 12:00 PM'],dialogs=[],location_dialog=False,buttons=[],radios=[])
+            return state
+    client=LateChooser();client.mode='Delivery'
+    result=scrape(args(tmp_path),client)
+    assert result['order_mode_verified'] and client.mode=='Pickup'
+
+
 def test_pickup_only_location_chooser_does_not_require_mode_tabs(tmp_path):
     class PickupOnly(Client):
         def state(self):
