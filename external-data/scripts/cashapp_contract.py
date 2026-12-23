@@ -110,7 +110,7 @@ def fulfillment(location, native, *, observed_at):
     ranges = [r for day in hours.get('open_hours', {}).get('hours_for_days', []) for r in day.get('ranges', [])]
     open_now = any(r.get('opening_time', float('inf')) <= now_ms < r.get('closing_time', 0) for r in ranges)
     wait=location.get('estimated_pickup_wait_time') or {}
-    current_asap=(native.get('asap_basis')=='explicit_asap_control' or
+    current_asap=(native.get('asap_basis') in ('explicit_asap_control','confirmed_native_prepared_now') or
         native.get('asap_basis')=='confirmed_native_relative_eta'
         and location.get('pickup_fulfillment_scheduling_enabled') is False
         and type(wait.get('earliest')) is int and wait['earliest']>0

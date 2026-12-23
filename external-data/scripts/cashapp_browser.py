@@ -32,6 +32,12 @@ def selection_from_state(settings, after):
     if not pickup and settings.get('confirmation',{}).get('dialog_closed') is True and not any(label(c) in ('pickup','delivery') for c in controls) and re.search(r'\bpickup\b',bar,re.I):
         pickup=True;pickup_basis='confirmed_native_single_mode'
     basis='explicit_asap_control' if asap else None
+    # Newer pickers show one schedule row reading "Prepared now / Pickup in N minutes /
+    # Schedule" instead of an ASAP radio. Confirming it keeps the current ASAP choice.
+    if not asap and pickup and settings.get('confirmation',{}).get('dialog_closed') is True and any(
+            c.get('testid')=='fulfillment-picker-schedule-row' and re.match(r'prepared now\s+pickup in \d+ minutes?\b',label(c)) for c in controls
+            ) and re.search(r'pickup in \d+ minutes?',bar,re.I):
+        asap=True;basis='confirmed_native_prepared_now'
     # Scheduling-disabled storefronts have no time picker. A confirmed native
     # pickup with a current relative ETA is only an ASAP candidate; source open
     # hours and equal ASAP/within-hours wait must still corroborate it.
