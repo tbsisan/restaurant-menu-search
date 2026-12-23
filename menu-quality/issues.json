@@ -2475,6 +2475,178 @@
         "resolved_at": null,
         "notes": null
       }
+    },
+    {
+      "id": "marias-mexican-grill-trenton-doordash-sides-title-conflicts-with-limits",
+      "restaurant_id": "marias-mexican-grill-trenton",
+      "restaurant_name": "Maria's Mexican Grill (Trenton)",
+      "source": "doordash",
+      "source_url": "https://www.doordash.com/store/maria's-mexican-grill-trenton-2702259/12782754/",
+      "type": "option_title_conflicts_with_limits",
+      "summary": "The sides group is titled 'Choose TWO single sides or ONE double side', but DoorDash is set to accept any 1 or 2 choices. One single side, a single plus a double, or two doubles would all fit, at no extra charge.",
+      "verification_status": "confirmed_live_by_user",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-12-23T15:56:05-05:00",
+      "evidence": {
+        "capture_path": "external-data/menu-scraping/doordash_spike/marias-mexican-grill-itempage-harvest.json",
+        "capture_sha256": "2e34135a096c05a8b6616323338948862717133a00c9790efebbf9a48f6cc729",
+        "group_name": "Choose TWO single sides or ONE double side",
+        "group_subtitle": "Select at least 1",
+        "min_qty": 1,
+        "max_qty": 2,
+        "options": [
+          {
+            "name": "Spanish Rice",
+            "price_cents": 0
+          },
+          {
+            "name": "Cilantro-lime Rice",
+            "price_cents": 0
+          },
+          {
+            "name": "Charro Beans",
+            "price_cents": 0
+          },
+          {
+            "name": "Refried Beans",
+            "price_cents": 0
+          },
+          {
+            "name": "Papas",
+            "price_cents": 0
+          },
+          {
+            "name": "Double Spanish",
+            "price_cents": 0
+          },
+          {
+            "name": "Double Cilantro lime rice",
+            "price_cents": 0
+          },
+          {
+            "name": "Double Charro",
+            "price_cents": 0
+          },
+          {
+            "name": "Double Refried",
+            "price_cents": 0
+          },
+          {
+            "name": "Double Papas",
+            "price_cents": 0
+          }
+        ],
+        "items": [
+          {
+            "item_id": "3211738041",
+            "name": "Traditional Tacos (lunch)",
+            "category": "Lunch Special (11am-3pm)",
+            "group_id": "1935350198"
+          },
+          {
+            "item_id": "3211935803",
+            "name": "Street Tacos (lunch)",
+            "category": "Lunch Special (11am-3pm)",
+            "group_id": "1935350198"
+          },
+          {
+            "item_id": "3218180715",
+            "name": "Burritos (lunch)",
+            "category": "Lunch Special (11am-3pm)",
+            "group_id": "1935350198"
+          },
+          {
+            "item_id": "3219374526",
+            "name": "Enchilada/Enchilada Suizas (lunch)",
+            "category": "Lunch Special (11am-3pm)",
+            "group_id": "1935350198"
+          },
+          {
+            "item_id": "3219392678",
+            "name": "Chimichanga (lunch)",
+            "category": "Lunch Special (11am-3pm)",
+            "group_id": "1935350198"
+          },
+          {
+            "item_id": "3224588626",
+            "name": "Chimichangas (DINNER)",
+            "category": "Dinner Menu (ALL DAY)",
+            "group_id": "1935350198"
+          },
+          {
+            "item_id": "3224594028",
+            "name": "Burritos (DINNER)",
+            "category": "Dinner Menu (ALL DAY)",
+            "group_id": "1935350198"
+          },
+          {
+            "item_id": "3224603928",
+            "name": "Traditional Tacos (DINNER)",
+            "category": "Dinner Menu (ALL DAY)",
+            "group_id": "1935350198"
+          },
+          {
+            "item_id": "3224605731",
+            "name": "Street Tacos (DINNER)",
+            "category": "Dinner Menu (ALL DAY)",
+            "group_id": "1935350198"
+          },
+          {
+            "item_id": "3224608099",
+            "name": "Enchilada/Enchilada Suiza (DINNER)",
+            "category": "Dinner Menu (ALL DAY)",
+            "group_id": "1935350198"
+          },
+          {
+            "item_id": "3224614019",
+            "name": "Grilled Burrito (DINNER)",
+            "category": "Dinner Menu (ALL DAY)",
+            "group_id": "1935350198"
+          },
+          {
+            "item_id": "3224700696",
+            "name": "Grilled Quesadilla (DINNER)",
+            "category": "Dinner Menu (ALL DAY)",
+            "group_id": "1935350198"
+          },
+          {
+            "item_id": "3326098196",
+            "name": "Fajita (DINNER)",
+            "category": "Dinner Menu (ALL DAY)",
+            "group_id": "1935350198"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-08-03T00:00:00-04:00",
+          "method": "saved_capture_inspection",
+          "finding": "August 3 capture has minNumOptions 1 and maxNumOptions 2 on the group, with single and double sides in one list."
+        },
+        {
+          "recorded_at": "2026-12-23T15:56:05-05:00",
+          "method": "user_live_inspection",
+          "finding": "User selected one double and one single side on a lunch special, and saw a limit of two selections.",
+          "user_statement": "You can select one double side and one single side for instance. Also, while the written rule says \"Required - select at least 1\" the site enforces a max of two selections."
+        }
+      ],
+      "unknowns": [
+        "Whether the restaurant honors orders that go past the written rule.",
+        "Only the single-plus-double case was tried live; the others follow from the captured limits."
+      ],
+      "suggested_followup": "Bundle with the lunch-hours finding for the same restaurant.",
+      "outreach": {
+        "status": "not_contacted",
+        "angle": "Customers can take more sides than the menu intends.",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
     }
   ]
 }
