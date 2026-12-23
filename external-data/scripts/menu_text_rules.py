@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-PROMPT_VERSION = 3
+PROMPT_VERSION = 4
 MODELS = ('anthropic/claude-haiku-5.5', 'openai/gpt-6-luna-pro')  # Two companies, so shared mistakes are rarer.
 BATCH = 20
 DAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
@@ -112,13 +112,13 @@ Most texts state no rule. Return an empty rules list for them. These are not rul
 
 Fields:
 - quote: the exact words, copied character for character from the text, that state the rule.
-- basis: "stated" when the text says when it is offered ("Fridays only", "until 3 p.m.", "Lunch Specials Sunday"). "implied" when a day only appears in a dish or section name ("Taco Tuesday", "Saturday Bowl"). A day that is only part of a dish's name, with nothing in the context suggesting a daily special, is not a rule ("Sunday Gravy" under Pasta).
+- basis: "stated" when the text says when it is offered ("Fridays only", "until 3 p.m.", "Lunch Specials Sunday"). "implied" when a day only appears in a dish or section name ("Taco Tuesday", "Saturday Bowl"). This includes a meal, deal, buffet or platter named for its days ("Saturday Brunch Plate", "Weeknight Dinner for Two"). It is not a rule when the day is just a fanciful part of one dish's name ("Sunday Gravy" under Pasta).
 - only_part: null when the rule covers the whole dish, section or option. When it covers just one part or choice, copy that part's name from the text: "Soup by the Cup: chicken noodle or lemon rice; clam chowder available Fridays" has only_part "clam chowder".
 - days: days it is offered. Empty when no day is given. "Weekends" is sat and sun; "weekdays" is mon to fri.
 - start, end: 24-hour "HH:MM", or null when not given. "Until 3 p.m." has start null and end "15:00". For a fee that applies after a time, the time still ends the normal offer: "After 3 fee" has end "15:00" and outside "costs_more". Read a bare hour as the likely one for a restaurant.
 - outside: what the text says happens outside those days or hours: "costs_more" for a fee or higher price, "not_offered" for words like "only", "until" or "available", otherwise "not_said".
 - extra_cents: the added price outside the hours, when an amount is given. Otherwise null.
-- alternatives: for "choice" only, each way to satisfy it. "Choose 2 sides" is one entry, min 2, max 2. "Up to 3 toppings" is min null, max 3. "Choose TWO single sides or ONE double side" is two entries. A number in brackets after a choice is how many to choose: "Sauce Choice (3)" is min null, max 3. Numbers that count or measure something else are not a choice rule: "Side 1 - Fries or Rice", "Menu #5 Salad Choice", "Choose Sauce (4oz)".
+- alternatives: for "choice" only, each way to satisfy it. "Choose 2 sides" is one entry, min 2, max 2. "Up to 3 toppings" is min null, max 3. "Choose TWO single sides or ONE double side" is two entries. A number in brackets after a choice is how many to choose: "Sauce Choice (3)" is min null, max 3. Numbers that label, count or measure something else are not a choice rule: "Side 1 - Fries or Rice", "Menu #5 Salad Choice", "Choose Sauce (4oz)", "Pick your Party Platter 2" when it is one of several numbered platters.
 For "time" leave alternatives empty. For "choice" leave days empty, start, end and extra_cents null, and outside "not_said".
 
 Return one result for every id, in order.
@@ -198,6 +198,22 @@ def limit_conflicts(rule: dict[str, Any], minimum: int | None, maximum: int | No
     if minimum is not None and least > minimum:
         found.append('site_accepts_fewer')
     return found
+
+
+def settle_by_site_limits(row: dict[str, Any], limits: Iterable[tuple[int | None, int | None]]) -> dict[str, Any]:
+    """Settle whether a number in an option title is a count, when only that is disputed.
+
+    One model read a single count and the other read no rule. The site's own maximum decides: the
+    same number confirms the count, a different known number means it is a label or a size.
+    """
+    found = [r for r in row['readings'].values() if r]
+    if (row['kind'], row['status']) != ('option_title', 'review') or row['rejected'] or len(found) != 1 or len(row['readings']) < 2:
+        return row
+    rules, highs = found[0], {high for _, high in limits}
+    if len(rules) != 1 or rules[0]['type'] != 'choice' or len(rules[0]['alternatives']) != 1 or len(highs) != 1 or not all(highs):
+        return row
+    same = rules[0]['alternatives'][0]['max'] == highs.pop()
+    return {**row, 'status': 'rule' if same else 'no_rule', 'rules': rules if same else [], 'settled_by': 'site_limits'}
 
 
 class Reader:
@@ -339,6 +355,7 @@ def main() -> int:
             {k: v for k, v in use.items() if k in ('source', 'menu', 'section', 'item', 'min_select', 'max_select', 'no_maximum')})
     for row in rows:
         row['uses'] = places[json.dumps({k: row[k] for k in ('kind', 'text', 'context')}, sort_keys=True)]
+    rows = [settle_by_site_limits(row, [(u.get('min_select'), u.get('max_select')) for u in row['uses']]) for row in rows]
     (args.output / 'rules.json').write_text(json.dumps(
         {'prompt_version': PROMPT_VERSION, 'models': list(MODELS), 'skipped': skipped, 'errors': reader.errors, 'ignored_ai_written': ignored, 'texts': rows},
         indent=1, ensure_ascii=False) + '\n', encoding='utf-8')

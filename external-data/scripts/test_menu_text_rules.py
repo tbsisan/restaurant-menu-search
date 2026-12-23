@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from menu_text_rules import BATCH, Reader, ai_written_descriptions, in_context, limit_conflicts, may_state_rule, meaning, problems, site_limits
+from menu_text_rules import BATCH, Reader, ai_written_descriptions, in_context, limit_conflicts, may_state_rule, meaning, problems, settle_by_site_limits, site_limits
 
 NOTE = 'Lunches Served Tuesday thru Friday until 3 p.m. Add $1.00 after 3 p.m.'
 SIDES = 'Choose TWO single sides or ONE double side'
@@ -88,6 +88,17 @@ def test_site_limits_are_read_under_every_scrapers_field_names(group, wanted):
 def test_a_site_without_a_maximum_allows_more_than_the_title():
     assert limit_conflicts(choice((1, 1)), 1, None, True) == ['site_allows_more']
     assert limit_conflicts(choice((1, 1)), 1, None) == []
+
+
+@pytest.mark.parametrize('limits,wanted', [
+    ([(1, 1), (1, 1)], 'no_rule'), ([(0, 3)], 'rule'), ([(0, 3), (1, 1)], 'review'), ([(None, None)], 'review'), ([], 'review'),
+])
+def test_the_site_maximum_settles_whether_a_number_is_a_count(limits, wanted):
+    row = {'kind': 'option_title', 'text': 'Pick your Platter 3', 'status': 'review', 'rules': [], 'rejected': [],
+           'readings': {'a': [], 'b': [choice((3, 3))]}}
+    settled = settle_by_site_limits(row, limits)
+    assert settled['status'] == wanted and bool(settled['rules']) == (wanted == 'rule')
+    assert settle_by_site_limits({**row, 'readings': {'a': [choice((2, 2))], 'b': [choice((3, 3))]}}, [(3, 3)])['status'] == 'review'
 
 
 def test_only_matching_readings_are_accepted(tmp_path):
