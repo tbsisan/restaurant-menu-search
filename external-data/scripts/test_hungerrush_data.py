@@ -28,6 +28,33 @@ class DataTests(unittest.TestCase):
    if ident=='i36':self.assertTrue(x['sizes'][0]['selected'])
    if ident=='i25':self.assertEqual([p['id']for p in x['preferences']],['i25_pref_gp0','i25_pref_p0']);self.assertTrue(all(any(c['value']=='None'and c['selected']for c in p['choices'])for p in x['preferences']))
    if ident=='i1':self.assertTrue(any(c['value']=='0'and c['label']=='Lite'for m in x['modifiers']for c in m['quantity_choices']))
+ def test_fixed_size_item_without_size_selector_uses_listed_price(self):
+  p=packet('water-source');ident=setup()['identity'];i={**item('beverages','i36'),'displayed_price_text':'$1.00'}
+  d=json.loads(p['body']);s=BeautifulSoup(d['html'],'html.parser')
+  s.select_one('.sizesWrapper').decompose();d['html']=str(s);p['body']=json.dumps(d)
+  if s.find('input',attrs={'name':'i36_size'}):self.fail('fixture still has a size control')
+  x=parse_detail(p,ident,i);self.assertEqual(x['sizes'],[]);self.assertFalse(x['coverage']['size_base_prices'])
+  self.assertIsNone(x['sizes_wrapper_attributes'])
+  # A listed range is a base price plus the largest add-on printed in a required choice.
+  s.select_one('input[name="i36_qty"]').insert_after(BeautifulSoup('<select class="prefmods" id="i36_pref_p1" name="i36_pref_p1" data-val-required="Side is required"><option>No side</option><option>Chips<span>-</span> $0.50</option><option>Fries- $1.00</option></select>','html.parser'))
+  q={**p,'body':json.dumps({**d,'html':str(s)})}
+  y=parse_detail(q,ident,{**i,'displayed_price_text':'$1.00 - $2.00'});self.assertEqual(len(y['preferences']),1)
+  with self.assertRaisesRegex(HungerRushError,'unsupported_no_size_form'):parse_detail(q,ident,{**i,'displayed_price_text':'$1.00 - $3.00'})
+  # Without one unambiguous listed price the base price is unknown, so still reject.
+  for price in (None,'$1.00 - $2.00'):
+   with self.assertRaisesRegex(HungerRushError,'unsupported_no_size_form'):parse_detail(p,ident,{**i,'displayed_price_text':price})
+ def test_modifiers_nested_under_the_only_linked_choice(self):
+  from hungerrush_capture_storage import compact_hungerrush_document,expand_hungerrush_document
+  p=packet('water-source');i=item('beverages','i36');ident=setup()['identity'];d=json.loads(p['body']);base=d['html']
+  def parsed(first,second):
+   form=('<select class="prefmods" id="i36_pref_p0" name="i36_pref_p0" data-val-required="x"><option value="None"%s>None</option><option value="Salad" data-itm="Salad"%s>Salad</option></select>'
+         '<input type="checkbox" id="i36_pref_p0_mod_m1_c" name="i36_pref_p0_mod_m1">')%(first,second)
+   return parse_detail({**p,'body':json.dumps({**d,'html':base+form})},ident,i)
+  x=parsed(' data-itm=""',' selected');self.assertEqual(x['modifiers'][-1]['parent_choice'],{'preference':'i36_pref_p0','value':'Salad'})
+  doc={'units':{'i36':{'detail':x}}};self.assertEqual(expand_hungerrush_document(compact_hungerrush_document(deepcopy(doc)))['units']['i36']['detail']['modifiers'],x['modifiers'])
+  # An unselected linked choice would have its own list that the form does not show.
+  for first,second in [(' data-itm="Soup"',' selected'),(' selected','')]:
+   with self.assertRaisesRegex(HungerRushError,'nested_choice_modifiers_incomplete'):parsed(first,second)
  def test_rejected_responses(self):
   p=packet('water-source');i=item('beverages','i36');ident=setup()['identity']
   for field,value in [('status',500),('content_type','text/html'),('body','broken')]:

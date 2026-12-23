@@ -89,6 +89,25 @@ def _choice(e):
     return {'id':e.get('id'),'value':e.get('value'),'label':e.get_text(' ',strip=True),
             'selected':e.has_attr('selected'),'raw_attributes':dict(e.attrs),'additive_price_cents':None}
 
+def _nested_parent(s, preference):
+    """Modifiers can belong to the item linked by a required choice (a dinner's salad).
+    The form only renders the selected choice's list, so no other choice may link an item."""
+    select=s.find('select',id=preference)
+    linked=[o for o in select.select('option')if o.get('data-itm')]if select else []
+    if len(linked)!=1 or not linked[0].has_attr('selected'):raise HungerRushError('nested_choice_modifiers_incomplete')
+    return {'preference':preference,'value':linked[0].get('value')}
+
+def _listed_price_supported(text, preferences):
+    """Without a size selector, accept one listed price, or a base-to-maximum range that
+    the add-on prices printed in required choices ("BBQ Sauce- $0.99") explain exactly."""
+    text=(text or '').strip()
+    if re.fullmatch(r'\$\d+\.\d{2}',text):return True
+    if not re.fullmatch(r'\$\d+\.\d{2} - \$\d+\.\d{2}',text):return False
+    low,high=[Decimal(x)for x in re.findall(r'\d+\.\d{2}',text)]
+    most=sum(max([Decimal(m[1])for c in p['choices']if (m:=re.search(r'-\s*\$(\d+\.\d{2})$',c['label']))],default=Decimal(0))
+             for p in preferences if 'data-val-required'in p['raw_attributes'])
+    return most>0 and low+most==high
+
 def parse_detail(packet, identity, item):
     body=validate_packet(packet,identity,kind='detail',item_id=item['item_id'])
     query=parse_qs(urlsplit(packet['requested_url']).query,keep_blank_values=True)
@@ -104,7 +123,9 @@ def parse_detail(packet, identity, item):
     s=BeautifulSoup(d['html'],'html.parser');ident=item['item_id'];prefix=s.select('input[name=prefix]')
     if len(prefix)!=1 or prefix[0].get('value')!=ident or prefix[0].get('id')!=ident:raise HungerRushError('form_item_mismatch')
     wrappers=s.select('.sizesWrapper')
-    if len(wrappers)!=1 or wrappers[0].get('id')!=ident+'_sizes':raise HungerRushError('missing_form')
+    if len(wrappers)>1 or wrappers and wrappers[0].get('id')!=ident+'_sizes':raise HungerRushError('missing_form')
+    # A fixed-size item omits the size selector entirely; its only base price is the listed one.
+    if not wrappers and not s.find('input',attrs={'name':ident+'_qty'}):raise HungerRushError('missing_form')
     init=re.findall(r'hrush\.menuitem\.init\(([^;]*)\)',d['html'])
     if len(init)!=1:raise HungerRushError('unsupported_form_generation')
     args=re.findall(r"'([^']*)'",init[0])
@@ -127,7 +148,9 @@ def parse_detail(packet, identity, item):
             row['required_source_attributes']={k:v for k,v in attrs.items()if k.startswith('data-val-required')}
             sizes.append(row)
         elif kind=='checkbox':
-            if not cid or not cid.startswith(ident+'_mod_')or not cid.endswith('_c'):raise HungerRushError('unsupported_checkbox')
+            nested=re.fullmatch('('+re.escape(ident)+r'_pref_p\d+)_mod_\w+_c',cid or '')
+            if nested:row['parent_choice']=_nested_parent(s,nested[1])
+            elif not cid or not cid.startswith(ident+'_mod_')or not cid.endswith('_c'):raise HungerRushError('unsupported_checkbox')
             select=s.find('select',id=cid[:-2]+'_s');row['quantity_choices']=[_choice(o)for o in select.select('option')]if select else []
             mods.append(row)
         elif kind=='radio'and cid and re.fullmatch(re.escape(ident)+r'_mod_m\d+_[123]',cid):
@@ -140,14 +163,15 @@ def parse_detail(packet, identity, item):
         elif kind=='hidden':pass
         elif kind=='text'and name in (ident+'_qty','ItmNotes'):pass
         else:unresolved.append({'code':'unsupported_control','id':cid,'type':kind})
-    if not sizes:raise HungerRushError('unsupported_no_size_form')
+    if wrappers and not sizes or sizes and not wrappers:raise HungerRushError('unsupported_no_size_form')
+    if not sizes and not _listed_price_supported(item.get('displayed_price_text'),preferences):raise HungerRushError('unsupported_no_size_form')
     refs=set()
     for e in s.select('[data-nomods],[data-mods]'):
         for attr in ('data-nomods','data-mods'):refs.update(x for x in e.get(attr,'').split(',')if x)
     if not refs<={m['name']for m in mods}:raise HungerRushError('broken_modifier_reference')
     return {'item_id':ident,'name':item['name'],'memberships':deepcopy(item['memberships']),'request_context':deepcopy(item['request_context']),
             'envelope':{k:v for k,v in d.items()if k!='html'},'sizes':sizes,'modifiers':mods,'preferences':preferences,'half_controls':halves,
-            'controls':controls,'sizes_wrapper_attributes':dict(wrappers[0].attrs),'initialization_args':args,
-            'coverage':{'size_base_prices':True,'observed_controls':not unresolved,'numeric_additive_charges':False,'interpreted_broader_rules':False},
+            'controls':controls,'sizes_wrapper_attributes':dict(wrappers[0].attrs)if wrappers else None,'initialization_args':args,
+            'coverage':{'size_base_prices':bool(sizes),'observed_controls':not unresolved,'numeric_additive_charges':False,'interpreted_broader_rules':False},
             'unresolved':unresolved+[{'code':'numeric_additive_charges_unavailable'},{'code':'broader_cardinality_and_pricing_rules_uninterpreted'}],
             'show_modifier_prices':args[6]=='True'}
