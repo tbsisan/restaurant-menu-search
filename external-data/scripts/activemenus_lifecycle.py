@@ -67,17 +67,61 @@ def prove_bookend(bookend, target, context, requested, hours, clock=None):
     return restaurant, catalog
 
 
-def prove_detail(receipt, target, context, catalog, requested, hours, clock=None):
+def detail_item_fingerprint(item):
+    """Return the shift-independent item identity/price/option fingerprint for detail reuse."""
+    if not isinstance(item, dict):
+        return None
+    return {
+        "id": item.get("id"),
+        "name": item.get("name"),
+        "description": item.get("description"),
+        "price_cents": item.get("price_cents"),
+        "source_base_price_cents": item.get("source_base_price_cents"),
+        "price_basis": item.get("price_basis"),
+        "has_options": item.get("has_options"),
+        "category_ids": item.get("category_ids"),
+        "source_item_quantity_rules": item.get("source_item_quantity_rules"),
+    }
+
+
+def _requested_for_context(context):
+    if not isinstance(context, dict):
+        return None
+    if context.get("kind") == "scheduled":
+        return context.get("pickup_at")
+    return "asap"
+
+
+def prove_detail(receipt, target, context, catalog, requested, hours, clock=None, *, allow_cross_context=False):
     source = receipt["source"]
-    if not receipt["egress"].get("verified") or receipt["context"] != context:
+    if not receipt["egress"].get("verified"):
         raise SourceError("detail_runtime_or_context_mismatch")
+    same_context = receipt["context"] == context
+    if not same_context:
+        if not allow_cross_context:
+            raise SourceError("detail_runtime_or_context_mismatch")
+        rc = receipt.get("context") or {}
+        if (rc.get("order_mode") != context.get("order_mode")
+                or rc.get("timezone") != context.get("timezone")
+                or rc.get("delivery_location_id") != context.get("delivery_location_id")):
+            raise SourceError("detail_runtime_or_context_mismatch")
     if not fresh(source["started_at"], hours, clock):
         raise SourceError("expired_detail")
-    old_restaurant, old_catalog = prove_bookend(receipt["bookend"], target, context, requested, hours, clock)
+    proof_context = context if same_context else receipt["context"]
+    proof_requested = requested if same_context else _requested_for_context(proof_context)
+    old_restaurant, old_catalog = prove_bookend(receipt["bookend"], target, proof_context, proof_requested, hours, clock)
     key = receipt["key"]
     item = catalog["items"].get(key)
-    if not item or not item["eligible"] or receipt["item"] != item or old_catalog["items"].get(key) != item:
-        raise SourceError("detail_inventory_mismatch")
+    source_key = receipt.get("source_key", key)
+    old_item = old_catalog["items"].get(source_key)
+    if same_context:
+        if not item or not item["eligible"] or receipt["item"] != item or old_item != item:
+            raise SourceError("detail_inventory_mismatch")
+    else:
+        if (not item or not item["eligible"] or not old_item
+                or detail_item_fingerprint(receipt["item"]) != detail_item_fingerprint(item)
+                or detail_item_fingerprint(old_item) != detail_item_fingerprint(item)):
+            raise SourceError("detail_inventory_mismatch")
     kind, path, _ = source_route(source["url"], target)
     if kind != "detail" or path[2] != item["id"]:
         raise SourceError("detail_source_identity_mismatch")
@@ -85,7 +129,7 @@ def prove_detail(receipt, target, context, catalog, requested, hours, clock=None
     for native in (receipt["before"], receipt["after"]):
         if prove_context(native, target, receipt["bookend"]["restaurant"]["url"],
                          receipt["bookend"]["contextual"]["url"], old_restaurant,
-                         context["timezone"], requested) != context:
+                         proof_context["timezone"], proof_requested) != proof_context:
             raise SourceError("detail_native_context_mismatch")
     detail = parse_detail(packet_body(source), item, old_restaurant)
     if detail["unresolved_rules"] or detail != receipt["value"]:
@@ -93,14 +137,13 @@ def prove_detail(receipt, target, context, catalog, requested, hours, clock=None
     return receipt
 
 
-def validate_publication(value, target, *, requested=None, age=24, clock=None, merchant=None):
-    value = expand_activemenus_document(value)
+def _validate_single_publication(value, target, *, requested=None, age=24, clock=None, merchant=None, check_current=True):
     if (value.get("schema") != SCHEMA or value.get("provider") != "activemenus"
             or value.get("source_url") != target.url or value.get("requested_pickup_at") != requested
             or not value.get("runtime_verified") or not value.get("egress", {}).get("verified")):
         raise SourceError("publication_scope_unverified")
     context = value["context"]
-    if not context_is_current(context, clock):
+    if check_current and not context_is_current(context, clock):
         raise SourceError("expired_pickup_context")
     start_restaurant, start_catalog = prove_bookend(value["initial"], target, context, requested, age, clock)
     end_restaurant, end_catalog = prove_bookend(value["final"], target, context, requested, age, clock)
@@ -113,7 +156,9 @@ def validate_publication(value, target, *, requested=None, age=24, clock=None, m
     for key, receipt in value["details"].items():
         if receipt["key"] != key:
             raise SourceError("detail_receipt_key_mismatch")
-        details[key] = prove_detail(receipt, target, context, end_catalog, requested, age, clock)
+        cross_ok = bool(receipt.get("reused_from_context"))
+        details[key] = prove_detail(receipt, target, context, end_catalog, requested, age, clock,
+                                    allow_cross_context=cross_ok)
     eligible = {key for key, item in end_catalog["items"].items() if item["eligible"]}
     if "batch" in value:
         batch = value["batch"]
@@ -129,6 +174,74 @@ def validate_publication(value, target, *, requested=None, age=24, clock=None, m
     return details
 
 
+def _validate_merged_publication(value, target, *, requested=None, age=24, clock=None, merchant=None):
+    from menu_daypart_policy import RecheckPolicy
+    if (value.get("schema") != SCHEMA or value.get("provider") != "activemenus"
+            or value.get("source_url") != target.url or value.get("requested_pickup_at") != requested
+            or not value.get("runtime_verified") or not value.get("egress", {}).get("verified")
+            or value.get("restaurant_complete")):
+        raise SourceError("publication_scope_unverified")
+    coverage = value.get("daypart_coverage")
+    if not isinstance(coverage, dict) or not isinstance(coverage.get("slices"), list) or len(coverage["slices"]) < 2:
+        raise SourceError("daypart_coverage_invalid")
+    policy = RecheckPolicy.from_dict(coverage.get("policy"))
+    slices = coverage["slices"]
+    newest_obs = max((s.get("observed_at") or "" for s in slices), default="")
+    validated_slices = {}
+    for srec in slices:
+        if not isinstance(srec, dict) or not isinstance(srec.get("receipt"), dict):
+            raise SourceError("daypart_slice_receipt_missing")
+        raw_slice = json.loads(read_artifact(srec["receipt"]).decode("utf-8"))
+        slice_doc = expand_activemenus_document(raw_slice)
+        # Primary/newest slice must satisfy the caller's freshness age; older active slices follow ledger TTL
+        is_newest = (srec.get("observed_at") or "") == newest_obs
+        slice_age = age if is_newest else max(age, policy.slice_expire_days * 24)
+        slice_details = _validate_single_publication(
+            slice_doc,
+            target,
+            requested=slice_doc.get("requested_pickup_at"),
+            age=slice_age,
+            clock=clock,
+            merchant=merchant,
+            check_current=False,
+        )
+        if bool(srec.get("complete")) != bool(slice_doc.get("menu_complete")):
+            raise SourceError("daypart_slice_completion_mismatch")
+        validated_slices[srec["slice_id"]] = (slice_doc, slice_details)
+
+    catalog = value.get("catalog") or {}
+    items = catalog.get("items") or {}
+    details = {}
+    for key, receipt in (value.get("details") or {}).items():
+        if receipt.get("key") != key:
+            raise SourceError("detail_receipt_key_mismatch")
+        sid = receipt.get("slice_id")
+        if sid not in validated_slices:
+            raise SourceError("merged_detail_slice_missing")
+        _, slice_details = validated_slices[sid]
+        source_key = receipt.get("source_key", key)
+        proven = slice_details.get(source_key)
+        if not proven or proven["source"] != receipt["source"] or proven["value"] != receipt["value"]:
+            raise SourceError("merged_detail_receipt_mismatch")
+        details[key] = receipt
+
+    eligible = {key for key, item in items.items() if isinstance(item, dict) and item.get("eligible")}
+    expected_complete = bool(eligible) and eligible <= set(details) and bool(coverage.get("all_slices_complete"))
+    if value.get("menu_complete") != expected_complete:
+        raise SourceError("coverage_mismatch")
+    if value.get("batch_complete") != all(bool(sdoc.get("batch_complete")) for sdoc, _ in validated_slices.values()):
+        raise SourceError("batch_coverage_mismatch")
+    return details
+
+
+def validate_publication(value, target, *, requested=None, age=24, clock=None, merchant=None):
+    value = expand_activemenus_document(value)
+    coverage = value.get("daypart_coverage")
+    if isinstance(coverage, dict) and coverage.get("merged") is True:
+        return _validate_merged_publication(value, target, requested=requested, age=age, clock=clock, merchant=merchant)
+    return _validate_single_publication(value, target, requested=requested, age=age, clock=clock, merchant=merchant)
+
+
 def context_is_current(context, clock=None):
     return context["kind"] != "scheduled" or instant(context["pickup_at"]) > (clock or datetime.now(timezone.utc))
 
@@ -139,9 +252,91 @@ def reusable(scope, target, catalog, requested, age, clock=None):
         try:
             if key != receipt["key"]:
                 raise SourceError("detail_receipt_key_mismatch")
-            accepted[key] = prove_detail(receipt, target, scope["context"], catalog, requested, age, clock)
+            cross_ok = bool(receipt.get("reused_from_context"))
+            accepted[key] = prove_detail(receipt, target, scope["context"], catalog, requested, age, clock,
+                                         allow_cross_context=cross_ok)
         except (KeyError, TypeError, OSError, ValueError) as error:
             rejected[key] = getattr(error, "code", "damaged_detail_receipt")
+    return accepted, rejected
+
+
+def reusable_across_scopes(work, target, current_context, catalog, requested, age, clock=None):
+    """Reuse fresh verified detail receipts from the current scope first, then compatible prior scopes/shifts.
+
+    Because Five Star's ``/menu/menu-item/{itemId}/{rid}`` detail endpoint is
+    shift-independent, a fresh receipt from another verified pickup context
+    (same restaurant, delivery location, timezone, and identical item
+    fingerprint) is safely reusable without re-fetching over the network.
+    """
+    accepted, rejected = {}, {}
+    scopes = (work or {}).get("scopes") or {}
+    # 1. Current exact context first (strict same-context validation)
+    current_scopes = [s for s in scopes.values() if isinstance(s, dict) and s.get("context") == current_context]
+    other_scopes = [s for s in scopes.values() if isinstance(s, dict) and s.get("context") != current_context]
+
+    for scope in current_scopes:
+        acc, rej = reusable(scope, target, catalog, requested, age, clock)
+        accepted.update(acc)
+        rejected.update(rej)
+
+    # 2. Scan other scopes newest-first by last_bookend timestamp for remaining eligible items
+    def _scope_recency(scope):
+        bookend = scope.get("last_bookend") or {}
+        before = bookend.get("before") or {}
+        return str(before.get("observed_at") or "")
+
+    other_scopes.sort(key=_scope_recency, reverse=True)
+    eligible_keys = {k for k, item in catalog["items"].items() if item.get("eligible")}
+    remaining = eligible_keys - accepted.keys()
+    if not remaining:
+        return accepted, rejected
+
+    # Index remaining eligible keys by native item["id"] for cross-menu_id reuse
+    remaining_by_item_id = {}
+    for key in remaining:
+        iid = str(catalog["items"][key].get("id") or "")
+        if iid:
+            remaining_by_item_id.setdefault(iid, []).append(key)
+
+    for scope in other_scopes:
+        entries = scope.get("entries") or {}
+        for orig_key, receipt in entries.items():
+            if not isinstance(receipt, dict):
+                continue
+            cand_keys = []
+            if orig_key in remaining:
+                cand_keys.append(orig_key)
+            else:
+                orig_item = receipt.get("item") or {}
+                iid = str(orig_item.get("id") or "")
+                for k in remaining_by_item_id.get(iid, ()):
+                    if k in remaining:
+                        cand_keys.append(k)
+            for target_key in cand_keys:
+                candidate = dict(receipt)
+                candidate["reused_from_context"] = True
+                if target_key != orig_key:
+                    candidate["source_key"] = receipt.get("source_key", orig_key)
+                    candidate["key"] = target_key
+                try:
+                    proven = prove_detail(
+                        candidate,
+                        target,
+                        current_context,
+                        catalog,
+                        requested,
+                        age,
+                        clock,
+                        allow_cross_context=True,
+                    )
+                except (KeyError, TypeError, OSError, ValueError):
+                    continue
+                accepted[target_key] = proven
+                remaining.discard(target_key)
+                rejected.pop(target_key, None)
+        if not remaining:
+            break
+
     return accepted, rejected
 
 

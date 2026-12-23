@@ -18,7 +18,7 @@ from activemenus_lifecycle import (
     fresh,
     load_activemenus_checkpoint,
     prove_bookend,
-    reusable,
+    reusable_across_scopes,
     validate_publication,
 )
 from menu_capture_storage import atomic_json, capture_lock, load_checkpoint, read_artifact
@@ -118,7 +118,7 @@ def metrics(output, target, *, age=24, requested=None, run_id=None):
                             raise
                     else:
                         match_merchant(merchant, **target.merchant)
-                        successes, rejected = reusable(scope, source, catalog, requested, age)
+                        successes, rejected = reusable_across_scopes(work, source, scope["context"], catalog, requested, age)
                         new_keys = set(attempt.get("new_successful_keys", ())) & successes.keys()
                         result.update(successful=len(successes), new_successful=len(new_keys), reuse_rejections=rejected)
         if attempt["status"] == "failed":
@@ -164,6 +164,8 @@ def add_options(parser, *, mixed=False):
                         help="maximum source API requests per run (0 auto-sizes for the scheduled batch)")
     parser.add_argument("--activemenus-require-headed", action="store_true",
                         help="require a headed official Camoufox REST backend instead of accepting headless")
+    parser.add_argument("--activemenus-daypart-mode", choices=("auto", "all-shifts", "single"), default="auto",
+                        help="ActiveMenus shift/daypart strategy: auto (default), all-shifts, or single")
 
 
 def worker_failure(output, target, run_id, kind):
@@ -213,6 +215,9 @@ def worker(args):
             cli.extend(["--overlap-rate", str(overlap_rate)])
         if getattr(args, "require_headed", False):
             cli.append("--require-headed")
+        daypart_mode = getattr(args, "daypart_mode", None)
+        if daypart_mode:
+            cli.extend(["--daypart-mode", daypart_mode])
         if args.pickup_at:
             cli.extend(["--pickup-at", args.pickup_at])
         for key in args.item_key or ():
@@ -250,6 +255,9 @@ def launch_worker(profile, target, mode, mean, state, args):
     command.extend(sampling_cli_flags(state, args, mean))
     if getattr(args, "activemenus_require_headed", False):
         command.append("--require-headed")
+    daypart_mode = getattr(args, "activemenus_daypart_mode", "auto")
+    if daypart_mode and daypart_mode != "auto":
+        command.extend(["--daypart-mode", daypart_mode])
     for key in args.activemenus_item_key or ():
         command.extend(["--item-key", key])
     with log.open("w") as handle:
@@ -326,6 +334,7 @@ def main():
     cli.add_argument("--max-per-section", type=int, default=None)
     cli.add_argument("--overlap-rate", type=float, default=0.0)
     cli.add_argument("--require-headed", action="store_true")
+    cli.add_argument("--daypart-mode", choices=("auto", "all-shifts", "single"), default="auto")
     return worker(cli.parse_args())
 
 
