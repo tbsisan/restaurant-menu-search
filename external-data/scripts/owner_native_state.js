@@ -24,6 +24,9 @@
     pickupSelected: selected(dialog || main, 'pickup'),
     deliverySelected: selected(dialog || main, 'delivery'),
     pickupButtons: main ? buttons(main).filter(node => /pickup|^today,|^tomorrow,|^asap/i.test(node.label)).slice(0, 14) : [],
+    // Cloudflare's page replaces the storefront, so only its own title or text counts.
+    botCheck: /^(just a moment|attention required)/i.test(document.title)
+      || /performing security verification/i.test(document.body?.innerText?.slice(0, 2000) || ''),
     menuIsland: !!document.querySelector('astro-island[component-export="MenuIsland"]'),
     dialog: dialog && { heading: text(dialog.querySelector('h1,h2,[role=heading]')), text: text(dialog).slice(0, 3200), buttons: buttons(dialog).slice(0, 55), radios },
   };

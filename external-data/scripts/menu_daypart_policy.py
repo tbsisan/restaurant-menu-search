@@ -68,7 +68,7 @@ DAY_ABBREV_TO_INDEX = {
     "fri": 4, "sat": 5, "sun": 6,
 }
 
-TIER_A_PROVIDERS = frozenset({"ubereats", "grubhub", "square", "slice"})
+TIER_A_PROVIDERS = frozenset({"ubereats", "grubhub", "square", "slice", "owner"})
 TIER_B_PROVIDERS = frozenset({"toast", "clover", "beyondmenu", "chownow", "skytab", "cashapp", "activemenus", "hungerrush"})
 
 
@@ -745,6 +745,64 @@ def assess_slice_dayparting(menu_doc: dict[str, Any] | None, *, observed_at: str
     return DaypartAssessment("slice", "unknown", "A", observed_at=observed_at, reasons=["slice_daypart_flag_absent"])
 
 
+def assess_owner_dayparting(
+    menu_doc: dict[str, Any] | None, *, history: dict[str, Any] | None = None, observed_at: str | None = None,
+) -> DaypartAssessment:
+    """Tier-A assessor using Owner's weekly category hours.
+
+    Owner serves the full menu, including sections closed at the moment, in one document.
+    A category with ``open: true`` and no hours follows the menu's own hours. Some stores
+    leave the menu's hours blank and repeat them on every category instead, so a day without
+    menu hours is compared with the schedule most categories share.
+    """
+    if not isinstance(menu_doc, dict):
+        return DaypartAssessment("owner", "unknown", "A", observed_at=observed_at, reasons=["missing_owner_doc"])
+    observed_at = observed_at or (menu_doc.get("receipt") or {}).get("acquired_at")
+    menu_hours = menu_doc.get("declared_hours") or {}
+    categories = [c for c in (menu_doc.get("categories") or []) if isinstance(c, dict)]
+    restricted: list[str] = []
+    windows: list[dict[str, Any]] = []
+    usual: dict[str, Any] = {}
+    for day, whole in menu_hours.items():
+        usual[day] = (whole or {}).get("hours") or []
+        if not usual[day]:
+            spans = [(c.get("declared_hours") or {}).get(day) for c in categories]
+            spans = [json.dumps(s["hours"]) for s in spans if isinstance(s, dict) and s.get("open") and s.get("hours")]
+            if spans:
+                usual[day] = json.loads(max(spans, key=spans.count))
+    for category in categories:
+        name = str(category.get("name") or "").strip()
+        limited = False
+        for day, rule in (category.get("declared_hours") or {}).items():
+            whole = menu_hours.get(day) or {}
+            if not whole.get("open") or not isinstance(rule, dict):
+                continue
+            spans = rule.get("hours") or []
+            if not rule.get("open") or (spans and spans != usual[day]):
+                limited = True
+                windows.append({"category": name, "day": day, "open": bool(rule.get("open")), "hours": spans})
+        if limited:
+            restricted.append(name)
+    # Declared hours outrank names: an all-day "Dinner" section is just dinner plates.
+    named = [str(c.get("name")).strip() for c in categories
+             if is_daypart_label(c.get("name")) and not (menu_hours and c.get("declared_hours"))]
+    drift = _history_non_shelf_drift(history)
+    reasons: list[str] = []
+    if restricted:
+        reasons.append(f"owner_restricted_category_hours:{len(restricted)}")
+    if named:
+        reasons.append(f"owner_daypart_category_names:{','.join(named[:5])}")
+    if drift:
+        reasons.append(f"owner_history_category_drift:{','.join(drift[:5])}")
+    if reasons:
+        return DaypartAssessment("owner", "confirmed_dayparting", "A", observed_at=observed_at, reasons=reasons,
+                                 daypart_categories=sorted(set(restricted + named + drift)), windows_hint=windows)
+    if categories and menu_hours and all(c.get("declared_hours") for c in categories):
+        return DaypartAssessment("owner", "no_dayparting", "A", observed_at=observed_at,
+                                 reasons=["owner_categories_follow_menu_hours"])
+    return DaypartAssessment("owner", "unknown", "A", observed_at=observed_at, reasons=["owner_category_hours_absent"])
+
+
 def assess_generic_pos_dayparting(
     provider: str,
     *,
@@ -1065,7 +1123,7 @@ def collect_paired_daypart_assessments(
     - Grubhub: ``<slug>/<mode>/menus/raw/grubhub-full-catalog.json`` (Tier-A
       ``hideUnavailableMenuItems=false``), ``grubhub-menu-<slug>.json``, and
       ``grubhub-discovery-history.json``.
-    - Direct POS: Square, Slice (Tier-A), and Toast / Clover / BeyondMenu (Tier-B)
+    - Direct POS: Square, Slice, Owner (Tier-A), and Toast / Clover / BeyondMenu (Tier-B)
       artifacts matching ``restaurant_slug`` (hyphen or underscore variants).
     """
     root = Path(menu_scraping_root)
@@ -1134,17 +1192,18 @@ def collect_paired_daypart_assessments(
                 observed_at=(fc_doc.get("observed_at") if isinstance(fc_doc, dict) else None),
             ))
 
-    # 3. Direct POS Tier-A (Square, Slice) & Tier-B (Toast, Clover, BeyondMenu)
+    # 3. Direct POS Tier-A (Square, Slice, Owner) & Tier-B (Toast, Clover, BeyondMenu)
     for prov, glob_pattern in (
         ("square", f"square_spike/{order_mode}/{slug_hy}*.json"),
         ("slice", f"slice_spike/{order_mode}/{slug_hy}*.json"),
+        ("owner", f"owner_spike/{order_mode}/{slug_hy}*.json"),
         ("toast", f"toast_spike/{slug_hy}*.json"),
         ("clover", f"clover_spike/{order_mode}/{slug_hy}*.json"),
         ("beyondmenu", f"beyondmenu_spike/{order_mode}/{slug_hy}*.json"),
     ):
         matches = [
             p for p in sorted(root.glob(glob_pattern))
-            if not p.name.endswith((".parsed.json", ".attempts.json", ".checkpoint.json", ".discovery.json", ".discovery-history.json", ".fulfillment.json", ".options.json", ".catalog.json", ".option-requests.json", ".dayparts.json"))
+            if not p.name.endswith((".parsed.json", ".attempt.json", ".observations.json", ".attempts.json", ".checkpoint.json", ".discovery.json", ".discovery-history.json", ".fulfillment.json", ".options.json", ".catalog.json", ".option-requests.json", ".dayparts.json"))
         ]
         if not matches:
             continue
@@ -1155,6 +1214,9 @@ def collect_paired_daypart_assessments(
             assessments.append(assess_square_dayparting(doc))
         elif prov == "slice":
             assessments.append(assess_slice_dayparting(doc))
+        elif prov == "owner":
+            assessments.append(assess_owner_dayparting(
+                doc, history=_load_json_safe(matches[-1].with_name(matches[-1].name + ".observations.json"))))
         else:
             secs = []
             for s in (doc.get("sections") or (doc.get("menu") or {}).get("sections") or []):

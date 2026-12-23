@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import gzip
 import json
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -27,7 +28,7 @@ from scrape_owner_menu import PROVIDER, TRANSPORT_FAILURES, capture, interrupt, 
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / 'external-data'
-DEFAULT_OUTPUT_DIR = DATA / 'menu-scraping' / 'owner'
+DEFAULT_OUTPUT_DIR = DATA / 'menu-scraping' / 'owner_spike'
 DEFAULT_TARGETS = DATA / 'menu-scraping' / 'provider-discovery-state.jsonl'
 DEFAULT_SUPPLEMENTS = DATA / 'menu-scraping' / 'owner-target-supplements.json'
 
@@ -93,7 +94,8 @@ def discover(path):
 
 
 def batch_path(root, target, requested=None):
-    return Path(root) / 'pickup' / (digest([target.key, requested]) + '.json')
+    name = re.sub(r'[^a-z0-9]+', '-', target.name.replace("'", '').casefold()).strip('-') or 'restaurant'
+    return Path(root) / 'pickup' / f'{name}-{digest([target.key, requested])[:12]}.json'
 
 
 def metrics(output, target, *, requested=None, age_hours=24, run_id=None):
@@ -104,7 +106,7 @@ def metrics(output, target, *, requested=None, age_hours=24, run_id=None):
     def verify(stage):
         return validate_stage(stage, output=output, target_key=target.key, target_url=target.ordering_url,
             address=target.street, city=target.city, requested=requested, location_id=target.location_id,
-            age_hours=age_hours)
+            age_hours=age_hours, slot_must_be_ahead=False)
 
     try:
         report = load_checkpoint(sibling(output, '.attempt.json'))
@@ -132,6 +134,10 @@ def metrics(output, target, *, requested=None, age_hours=24, run_id=None):
             coverage = expected['coverage']
             result.update(accepted=True, successful=coverage['validated_count'],
                           menu_complete=coverage['served_menu_complete'])
+            selection = published['selection']
+            if coverage['unresolved_item_ids'] and not selection['limit_items'] and not selection['item_slug']:
+                # The whole menu was read. Fetching it again cannot help until the parser learns these options.
+                result['unsupported_items'] = len(coverage['unresolved_item_ids'])
     except (OSError, ValueError, KeyError, TypeError) as exc:
         if getattr(exc, 'code', None) == 'stale_evidence':
             if result['state'] in ('complete', 'partial', 'staged'):
@@ -143,6 +149,8 @@ def metrics(output, target, *, requested=None, age_hours=24, run_id=None):
         result['unproductive'] = True
     elif failure and failure != 'interrupted':
         result['target_failure'] = {'reason': failure}
+    elif result.get('unsupported_items'):
+        result['target_failure'] = {'reason': 'unsupported_options', 'items': result['unsupported_items']}
     return result
 
 
@@ -150,8 +158,11 @@ def add_options(p, *, mixed=False):
     p.add_argument('--owner-targets', type=Path, default=DEFAULT_TARGETS)
     p.add_argument('--owner-pickup-at')
     p.add_argument('--owner-max-age-hours', type=float, default=24)
-    p.add_argument('--owner-limit-items', type=int, default=1)
+    p.add_argument('--owner-limit-items', type=int, default=0,
+                   help='publish only this many items; 0 (default) publishes all. One page load returns the whole '
+                        'menu, so --target-fraction, --max-per-section and --overlap-rate do not apply')
     p.add_argument('--owner-item-slug')
+    p.add_argument('--owner-require-headed', action='store_true', help='reject a headless browser service')
 
 
 def worker_failure(output, target, run_id, requested, kind):
@@ -187,6 +198,8 @@ def worker(args):
         for key, value in flags.items():
             if value is not None:
                 command.extend(['--' + key, str(value)])
+        if args.require_headed:
+            command.append('--require-headed')
         owner_args = worker_parser().parse_args(command)
         browser = CamoufoxRestClient(owner_args.server, args.profile, proxy, geo_mode=route['CAMOFOX_PROXY_GEO_MODE'])
         try:
@@ -221,6 +234,8 @@ def launch(profile, target, mode, _mean, state, args):
     for key, value in flags.items():
         if value is not None:
             command.extend(['--' + key, str(value)])
+    if args.owner_require_headed:
+        command.append('--require-headed')
     with log.open('w') as handle:
         child = subprocess.Popen(command, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True)
     job = {'job_id': job_id, 'run_id': run_id, 'pid': child.pid, 'profile_id': profile,
@@ -234,8 +249,6 @@ def launch(profile, target, mode, _mean, state, args):
 def provider_adapter(args):
     from math import isfinite
 
-    if args.run and not args.status and not args.once:
-        raise OwnerError('development_requires_once')
     if args.owner_pickup_at not in (None, 'asap'):
         instant(args.owner_pickup_at)
     if args.owner_limit_items < 0 or not isfinite(args.owner_max_age_hours) or args.owner_max_age_hours <= 0:
@@ -272,6 +285,7 @@ def main():
     p.add_argument('--item-slug')
     p.add_argument('--age-hours', type=float, required=True)
     p.add_argument('--limit-items', type=int, required=True)
+    p.add_argument('--require-headed', action='store_true')
     return worker(p.parse_args())
 
 

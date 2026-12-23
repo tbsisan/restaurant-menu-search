@@ -140,10 +140,13 @@ def browser_preflight(client, args):
     health = response.json()
     if health.get('backend') != 'official-camoufox':
         raise OwnerError('official_backend_unavailable')
-    if health.get('headless') is not False:
+    if type(health.get('headless')) is not bool:
+        raise OwnerError('official_backend_unavailable')
+    if args.require_headed and health['headless']:
         raise OwnerError('headed_backend_required')
     if client.current_tab() is not None:
         raise OwnerError('profile_already_in_use')
+    return health['headless']
 
 
 def capture(args, *, client=None, after_stage=None):
@@ -205,6 +208,8 @@ def capture(args, *, client=None, after_stage=None):
                     report['last_native_state'] = browser.last_state
                 return None, exc
             finally:
+                if getattr(browser, 'bot_check_wait_s', None) is not None:
+                    report['bot_check_wait_s'] = browser.bot_check_wait_s
                 if tab is not None:
                     client.close_tab(tab, strict=True)
 
@@ -245,7 +250,7 @@ def capture(args, *, client=None, after_stage=None):
                     fulfillment = reusable['receipt']['fulfillment']
             if client is None:
                 client = CamoufoxRestClient(args.server, args.profile or 'owner-' + run_id)
-            browser_preflight(client, args)
+            report['headless'] = browser_preflight(client, args)
             captured = run_capture(attempt, describe, remember, max_attempts=2, pacing=Pacing({'retry': 1})).value
             value, error = captured
             if error:
@@ -307,7 +312,7 @@ def parser():
     p.add_argument('--pickup-at')
     p.add_argument('--location-id')
     p.add_argument('--menu-id')
-    p.add_argument('--limit-items', type=int, default=1)
+    p.add_argument('--limit-items', type=int, default=0, help='0 publishes every validated item')
     p.add_argument('--max-age-hours', type=float, default=24)
     p.add_argument('--item-slug')
     p.add_argument('--target-key')
@@ -315,6 +320,7 @@ def parser():
     p.add_argument('--proxy-kind', choices=('static', 'datacenter'))
     p.add_argument('--server', default=SERVER)
     p.add_argument('--profile')
+    p.add_argument('--require-headed', action='store_true', help='reject a headless browser service')
     p.add_argument('--latitude', type=float, default=42.25)
     p.add_argument('--longitude', type=float, default=-83.11)
     p.add_argument('--timezone', default='America/Detroit')

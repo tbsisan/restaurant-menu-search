@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from menu_browser_interactions import dismiss_blockers, poll_until
+from menu_browser_interactions import PAGE_CHALLENGE_TIMEOUT_S, dismiss_blockers, poll_until, wait_for_page_challenge
 from owner_contract import OwnerError, host_key, instant, normalized_address, storefront_url
 from owner_menu_data import choose_location, location_listing, unpack
 
@@ -19,6 +19,7 @@ SOURCE_JS = (SCRIPT_DIR / 'owner_menu_source.js').read_text()
 STATE_JS = (SCRIPT_DIR / 'owner_native_state.js').read_text()
 UI_TIMEOUT = 20
 UI_POLL = 0.4
+BOT_CHECK_WAIT = PAGE_CHALLENGE_TIMEOUT_S  # Same limit as DoorDash and Toast.
 TIME_PATTERN = r'\b(\d{1,2})(?::(\d{2}))?\s*(AM|PM)\b'
 
 
@@ -94,6 +95,7 @@ class OwnerBrowser:
         self.client, self.tab, self.target_url = client, tab, target_url
         self.last_state = None
         self.last_source = None
+        self.bot_check_wait_s = None
 
     def read(self):
         state = self.client.evaluate(self.tab, STATE_JS, timeout=25)
@@ -123,6 +125,14 @@ class OwnerBrowser:
         return {'kind': 'cookie_notice', 'selector': selector('button', found['label'])} if found else None
 
     def prepare(self, *, address, city, location_id=None, pickup_at=None):
+        first = self.await_state(lambda x: x['menuIsland'] or x.get('botCheck'), 'unsupported_storefront')
+        if first.get('botCheck'):
+            # Cloudflare's automatic check may clear by itself. Never interact with it or reload.
+            waited = wait_for_page_challenge(self.read, lambda x: x.get('botCheck'), first, provider='Owner',
+                                             timeout_s=BOT_CHECK_WAIT)
+            self.bot_check_wait_s = round(waited.elapsed_s, 1)
+            if not waited.ready:
+                raise OwnerError('bot_check')
         state = self.await_state(lambda x: x['menuIsland'], 'unsupported_storefront')
         if self.clear_known_blocker(state):
             dismiss_blockers(self.client, self.tab, lambda: self.clear_known_blocker(self.read()))

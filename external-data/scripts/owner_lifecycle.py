@@ -13,7 +13,8 @@ from owner_contract import OwnerError, SCHEMA_VERSION, SOURCE_SCHEMA, bulk_recei
 from owner_menu_data import choose_location, location_listing, parse_menu, unpack
 
 
-def fresh(receipt, age_hours, *, clock=None):
+def fresh(receipt, age_hours, *, clock=None, slot_must_be_ahead=True):
+    """A replayed receipt needs a pickup slot that is still ahead; finished work only ages out."""
     if isinstance(age_hours, bool) or not isinstance(age_hours, (int, float)) or not math.isfinite(age_hours) or age_hours <= 0:
         raise OwnerError('invalid_capture_limits')
     current = clock or datetime.now(timezone.utc)
@@ -21,7 +22,7 @@ def fresh(receipt, age_hours, *, clock=None):
     if not 0 <= age <= age_hours:
         return False
     context = receipt.get('fulfillment') or {}
-    return context.get('kind') != 'scheduled' or instant(context['accepted_at']) > current
+    return not slot_must_be_ahead or context.get('kind') != 'scheduled' or instant(context['accepted_at']) > current
 
 
 def work_matches(previous, current, age_hours):
@@ -37,14 +38,14 @@ def work_matches(previous, current, age_hours):
 
 
 def validate_stage(stage, *, output, target_key, target_url, address, city,
-                   requested=None, location_id=None, menu_id=None, age_hours=24):
+                   requested=None, location_id=None, menu_id=None, age_hours=24, slot_must_be_ahead=True):
     if (type(stage.get('schema_version')) is not int or stage['schema_version'] != SCHEMA_VERSION
             or stage.get('source_schema') != SOURCE_SCHEMA):
         raise OwnerError('unsupported_capture_schema')
     if stage.get('target_key') != target_key or stage.get('requested_pickup_at') != requested:
         raise OwnerError('attempt_identity_mismatch')
     receipt = stage['receipt']
-    if not fresh(receipt, age_hours):
+    if not fresh(receipt, age_hours, slot_must_be_ahead=slot_must_be_ahead):
         raise OwnerError('stale_evidence')
     identity = receipt['identity']
     reference = receipt['source']
