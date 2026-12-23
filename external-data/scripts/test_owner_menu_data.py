@@ -123,6 +123,7 @@ def test_joes_catering_extras_do_not_count_as_pickup_inventory():
     menu = parsed('joes-west-hollywood')
     assert len(menu['items']) == len(menu['eligible_item_ids']) == 105
     extras = set(menu['unscoped_location_item_ids'])
+    assert {row['item_id'] for row in menu['unlisted_items']} == extras and all(row['name'] and row['price_cents'] for row in menu['unlisted_items'])
     assert len(extras) == 17 and not extras.intersection(menu['eligible_item_ids'])
     knots = next(item for item in menu['items'] if item['name'] == 'Garlic Knots (6)')
     assert knots['group_ids'] == [] and knots['options_complete'] and knots['price_cents'] == 450

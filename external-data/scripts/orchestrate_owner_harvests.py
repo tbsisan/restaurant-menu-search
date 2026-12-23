@@ -21,7 +21,7 @@ from menu_observation_history import digest
 from menu_target_identity import address_index
 from owner_contract import OwnerError, host_key, instant, normalized_address, required_text, storefront_url
 from owner_lifecycle import validate_stage
-from owner_menu_data import choose_location, location_listing, unpack
+from owner_menu_data import choose_location, location_listing, matches_source, unpack
 from resolve_proxy_env import load_export_file, resolve_profile
 from scrape_network_policy import require_resolved_route
 from scrape_owner_menu import PROVIDER, TRANSPORT_FAILURES, capture, interrupt, now, parser as worker_parser, selected_output, sibling
@@ -129,7 +129,7 @@ def metrics(output, target, *, requested=None, age_hours=24, run_id=None):
             catalog = verify(stage)
             expected = selected_output(catalog, **{
                 'limit': published['selection']['limit_items'], 'item_slug': published['selection']['item_slug']})
-            if not expected['items'] or any(published.get(key) != value for key, value in expected.items()):
+            if not expected['items'] or not matches_source(published, expected):
                 raise OwnerError('invalid_publication')
             coverage = expected['coverage']
             result.update(accepted=True, successful=coverage['validated_count'],

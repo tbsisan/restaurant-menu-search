@@ -10,6 +10,14 @@ DISPLAY_TYPES = ('single-select', 'multi-select', 'custom', 'pizza-topping')
 FLAGS = ('hidden', 'visible', 'available', 'soldOut', 'isHidden', 'isAvailable', 'isSoldOut', 'status')
 
 
+# Facts added after captures already existed; an older capture may lack them, not contradict them.
+ADDED_FIELDS = ('unlisted_items', 'catering_menu_available', 'special_hours')
+
+
+def matches_source(capture, expected):
+    return all(capture.get(key) == value or key in ADDED_FIELDS and key not in capture for key, value in expected.items())
+
+
 def invalid(detail):
     return OwnerError('unsupported_source_schema', detail)
 
@@ -27,6 +35,8 @@ def array(value, label):
 
 
 def decode_astro(node):
+    if node == [0]:  # Astro writes an undefined value this way.
+        return None
     if not isinstance(node, list) or len(node) != 2 or type(node[0]) is not int:
         raise invalid('malformed Astro node')
     tag, value = node
@@ -162,17 +172,24 @@ def parse_menu(envelope, *, location, menu_id=None, requested_url=None):
         'currency': currency, 'menu_id': menu_id, 'menu_name': required_text(menu.get('name')),
     }
     graph = normalize_graph(menu)
-    extra_location_items = []
+    extra_location_items, catalog = [], {}
     if scope.get('itemCatalog') is not None:
         catalog = index(scope['itemCatalog'], 'location item catalog')
         ordinary = index(menu['items'], 'menu items')
         if any(catalog.get(key) != row for key, row in ordinary.items()):
             raise invalid('location and menu catalog disagree')
         extra_location_items = [key for key in catalog if key not in ordinary]
+    # The location catalog spans every menu, so an item missing from this one belongs to
+    # another (usually catering) or to a section the site is not showing.
+    unlisted = [{'item_id': key, 'name': catalog[key].get('name'), 'price_cents': catalog[key].get('amount')}
+                for key in extra_location_items]
+    listing = next((row for row in brand['locations'] if row.get('id') == location['location_id']), {})
     return {
         'identity': identity, 'menu_type': menu.get('type'), 'declared_hours': declared_hours(menu),
         'known_location_ids': [row['location_id'] for row in location_listing(brand)],
-        'known_menu_ids': list(menus), 'unscoped_location_item_ids': extra_location_items, 'service_fee': (scope.get('serviceFee') or {}).get('pickup'),
+        'known_menu_ids': list(menus), 'unscoped_location_item_ids': extra_location_items, 'unlisted_items': unlisted,
+        'catering_menu_available': listing.get('hasAvailableCateringMenu'), 'special_hours': listing.get('specialHours'),
+        'service_fee': (scope.get('serviceFee') or {}).get('pickup'),
         **graph,
     }
 

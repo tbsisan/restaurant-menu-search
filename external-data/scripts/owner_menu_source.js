@@ -38,13 +38,15 @@
   const category = pick('id name description hours items hidden visible available soldOut isHidden isAvailable isSoldOut status');
   const group = pick('id name min max displayType modifiers preselectedModifiers');
   const choice = pick('id name amount min max modifierSets variationGroups topping hidden visible available soldOut isHidden isAvailable isSoldOut status');
-  const menu = pick('id name type hours fulfillmentTypes mostOrderedItems', {
+  const menu = pick('id name type hours fulfillmentTypes mostOrderedItems preorderState preorder', {
     items: list(item), categories: list(category), modifierSets: list(group), modifiers: list(choice),
   });
   const scope = pick('locationId serviceFee', {
     menus: list(menu), itemCatalog: list(item),
+    // Some stores also send the menu as it was before Owner's edits, for an A/B test. Note it only.
+    controlMenus: tuple => tuple[0] === 1 ? list(pick('id name type'))(tuple) : tuple,
   });
-  const listing = pick('id slug name fullDisplayName localTimezone status orderTypes checkoutEnabled', {
+  const listing = pick('id slug name fullDisplayName localTimezone status orderTypes checkoutEnabled hasAvailableOloMenu hasAvailableCateringMenu cateringHours specialHours', {
     address: pick('street unit city state zip country full'),
   });
   try {

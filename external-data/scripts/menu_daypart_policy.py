@@ -787,6 +787,8 @@ def assess_owner_dayparting(
     named = [str(c.get("name")).strip() for c in categories
              if is_daypart_label(c.get("name")) and not (menu_hours and c.get("declared_hours"))]
     drift = _history_non_shelf_drift(history)
+    # Items in the page data but on no visible section, e.g. Angelina's "Burritos After Lunch".
+    timed = [i["name"] for i in menu_doc.get("unlisted_items") or [] if is_daypart_label(i.get("name"))]
     reasons: list[str] = []
     if restricted:
         reasons.append(f"owner_restricted_category_hours:{len(restricted)}")
@@ -797,6 +799,9 @@ def assess_owner_dayparting(
     if reasons:
         return DaypartAssessment("owner", "confirmed_dayparting", "A", observed_at=observed_at, reasons=reasons,
                                  daypart_categories=sorted(set(restricted + named + drift)), windows_hint=windows)
+    if timed:
+        return DaypartAssessment("owner", "unknown", "A", observed_at=observed_at,
+                                 reasons=[f"owner_unlisted_daypart_items:{len(timed)}"])
     if categories and menu_hours and all(c.get("declared_hours") for c in categories):
         return DaypartAssessment("owner", "no_dayparting", "A", observed_at=observed_at,
                                  reasons=["owner_categories_follow_menu_hours"])

@@ -90,6 +90,12 @@ def test_parser_rejects_an_edited_publication(tmp_path):
     with pytest.raises(OwnerError, match='invalid_publication'):
         parse_capture(capture)
     assert parse_capture(capture, validate=False)['items']
+    older = publish(tmp_path / 'older', 'mi-pueblo')[2]
+    del older['unlisted_items'], older['special_hours']  # Captured before these were recorded.
+    assert parse_capture(older)['items']
+    older['unlisted_items'] = [{'item_id': 'x', 'name': 'Invented', 'price_cents': 1}]
+    with pytest.raises(OwnerError, match='invalid_publication'):
+        parse_capture(older)
 
 
 def test_time_of_day_assessment_uses_category_schedules(tmp_path):
@@ -109,6 +115,9 @@ def test_time_of_day_assessment_uses_category_schedules(tmp_path):
     assert assess_owner_dayparting({'declared_hours': blank, 'categories': same}).verdict == 'no_dayparting'
     lunch = {'name': 'Boxes', 'declared_hours': schedule('3:00 PM')}
     assert assess_owner_dayparting({'declared_hours': blank, 'categories': [lunch, *same]}).daypart_categories == ['Boxes']
+    hidden = [{'item_id': 'x', 'name': 'Burritos After Lunch', 'price_cents': 1100}]
+    held = assess_owner_dayparting({'declared_hours': blank, 'categories': same, 'unlisted_items': hidden})
+    assert (held.verdict, held.reasons) == ('unknown', ['owner_unlisted_daypart_items:1'])
     drift = {'inventories': {'a': {'categories': {'1': 'Pizza', '2': 'Lunch'}}, 'b': {'categories': {'1': 'Pizza'}}}}
     assert assess_owner_dayparting({'categories': [{'name': 'Pizza'}]}, history=drift).daypart_categories == ['Lunch']
 

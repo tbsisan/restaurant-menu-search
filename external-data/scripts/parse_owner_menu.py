@@ -16,7 +16,7 @@ from pathlib import Path
 from menu_capture_storage import read_artifact
 from menu_daypart_policy import assess_owner_dayparting
 from owner_contract import OwnerError, SCHEMA_VERSION, SOURCE_SCHEMA
-from owner_menu_data import choose_location, location_listing, parse_menu, unpack
+from owner_menu_data import choose_location, location_listing, matches_source, parse_menu, unpack
 from scrape_owner_menu import PROVIDER, selected_output
 
 
@@ -33,7 +33,7 @@ def validate_capture(capture):
                                city=identity['city'], location_id=identity['location_id'])
     catalog = parse_menu(envelope, location=location, menu_id=identity['menu_id'])
     expected = selected_output(catalog, capture['selection']['limit_items'], capture['selection']['item_slug'])
-    if any(capture.get(key) != value for key, value in expected.items()):
+    if not matches_source(capture, expected):
         raise OwnerError('invalid_publication')
 
 
