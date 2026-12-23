@@ -74,6 +74,25 @@ def session_for(tmp_path, monkeypatch, tab):
     return session
 
 
+def test_picker_with_closure_evidence_is_marked_for_review(tmp_path, monkeypatch):
+    panel = (FIXTURES / 'einstein-locations.txt').read_text()
+    pickup = (FIXTURES / 'einstein-pickup.txt').read_text()
+    order = d.matching_location(ENTRY, panel).order
+    next_link = f'\n- link "Next" [e99]:\n  - /url: {serp(ONLINE, 2)}'
+    tab = SearchTab({serp(ONLINE): panel + next_link, serp(ONLINE, 2): RESULTS,
+                     serp(DELIVERY): RESULTS, order.url: pickup})
+    tab.click_urls = {'e99': serp(ONLINE, 2), order.ref: order.url}
+    session = session_for(tmp_path, monkeypatch, tab)
+    monkeypatch.setattr(d, 'address_matched_yelp_closure',
+                        lambda entry, snap: 'CLOSED' if snap.startswith(panel) else None)
+    monkeypatch.setattr(d, 'google_overview_closure', lambda *args: None)
+    record, surfaces = session.investigate(ENTRY)
+    assert record.result == 'pickup_chooser'
+    assert any(s.get('label') == 'Conflicting closure evidence' and s['result'] == 'needs_review'
+               for s in surfaces)
+    assert 'review operating status' in record.note
+
+
 def test_fleet_merges_all_three_serps_and_branch_pickup(tmp_path, monkeypatch):
     panel = (FIXTURES / 'einstein-locations.txt').read_text()
     pickup = (FIXTURES / 'einstein-pickup.txt').read_text()
@@ -114,7 +133,8 @@ def test_missing_or_unrelated_next_page_still_runs_delivery(tmp_path, monkeypatc
     record, surfaces = session.investigate(entry)
     assert tab.queries == [online, delivery] and not tab.clicks
     assert record.result == 'resolution_failed'
-    assert [(s['page'], s['result']) for s in surfaces] == [(1, 'captured'), (2, 'unavailable'), (1, 'captured')]
+    assert [(s['page'], s['result']) for s in surfaces if s['label'] == 'Google search'] == [
+        (1, 'captured'), (2, 'unavailable'), (1, 'captured')]
     assert surfaces[1]['reason'] == 'no_verified_page_two_control'
 
 
@@ -168,3 +188,39 @@ def test_page_two_url_with_old_results_is_not_a_second_capture(tmp_path, monkeyp
     with pytest.raises(d.SearchSubmissionError):
         session.investigate(ENTRY)
     assert len(session.evidence_paths) == 1
+
+
+@pytest.mark.parametrize('family_count,with_next', [(2, True), (3, True), (4, True), (3, False)])
+def test_delivery_pagination_uses_its_own_distinct_organic_providers(tmp_path, monkeypatch, family_count, with_next):
+    address = '5700 Mercury Dr, Dearborn'
+    hosts = ['grubhub.com', 'doordash.com', 'ubereats.com', 'toasttab.com']
+    cards = [card(host, f'https://{host}/store/einstein-bagels', address) for host in hosts]
+    delivery = [RESULTS, *cards[:family_count], cards[0],
+                card('seamless.com', 'https://seamless.com/menu/einstein-bagels', address),
+                card('postmates.com', 'https://postmates.com/store/other-place', address)
+                .replace('Einstein Bagels', 'Another Cafe'),
+                '- text: "Order:"\n  - link "clover.com" [e8]:\n    - /url: https://clover.com/online-ordering/einstein']
+    if with_next:
+        delivery.append(f'- link "Next" [e71]:\n  - /url: {serp(DELIVERY, 2)}')
+    extra = card('slicelife.com', 'https://slicelife.com/restaurants/mi/dearborn/einstein-bagels/menu', address)
+    tab = SearchTab({serp(ONLINE): '\n'.join([RESULTS, *cards, f'- link "Next" [e70]:\n  - /url: {serp(ONLINE, 2)}']),
+                     serp(ONLINE, 2): RESULTS, serp(DELIVERY): '\n'.join(delivery),
+                     serp(DELIVERY, 2): RESULTS + '\n' + extra})
+    tab.click_urls = {'e70': serp(ONLINE, 2), 'e71': serp(DELIVERY, 2)}
+    session = session_for(tmp_path, monkeypatch, tab)
+    record, surfaces = session.investigate(ENTRY)
+
+    decision, = [s for s in surfaces if s['label'] == 'Delivery pagination']
+    assert decision['page_one_providers'] == sorted(['Grubhub', 'DoorDash', 'Uber Eats', 'Toast'][:family_count])
+    assert decision['result'] == ('requested_page_two' if family_count >= 3 else 'skipped_page_two')
+    captured = family_count >= 3 and with_next
+    assert tab.queries == [ONLINE, DELIVERY]
+    assert tab.clicks == (['e70', 'e71'] if captured else ['e70'])
+    assert ('Slice' in record.platforms) == captured
+    if captured:
+        evidence, = record.provider_sources['Slice']
+        assert (evidence['query'], evidence['search_page']) == (DELIVERY, 2)
+    if not with_next:
+        missing, = [s for s in surfaces if s.get('reason') == 'no_verified_page_two_control']
+        assert (missing['query'], missing['page']) == (DELIVERY, 2)
+        assert DELIVERY in record.note and ONLINE not in record.note

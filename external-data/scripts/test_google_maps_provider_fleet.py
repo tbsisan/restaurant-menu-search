@@ -1,14 +1,38 @@
 import json
 from pathlib import Path
 import random
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.error import HTTPError
 
 import pytest
+import requests
 
 import google_maps_provider_fleet as fleet
 from google_maps_provider_fleet import Batch, datacenter_profiles, listing, make_plan, statuses
 from google_maps_provider_session import DiscoverySession, d
+
+
+def test_search_waits_have_a_short_peak_and_a_sparse_long_tail(monkeypatch):
+    rng = random.Random(37)
+    monkeypatch.setattr(d.random, 'lognormvariate', rng.lognormvariate)
+    waits = [d.SEARCH_PAUSE_RANGE.sample() for _ in range(60_000)]
+    assert 3.3 < min(waits) < 4 and 145 < max(waits) <= 150
+    assert 0.09 < sum(30 <= w < 60 for w in waits) / len(waits) < 0.11
+    assert 0.02 < sum(w >= 60 for w in waits) / len(waits) < 0.03
+    # Use two-second buckets centered on odd seconds to check the peak.
+    bins = Counter(int(w // 2) for w in waits)
+    assert bins.most_common(1)[0][0] == 3
+
+
+def test_search_pause_redraws_above_cap_and_sleeps_the_accepted_duration(monkeypatch):
+    draws = iter([200, 146.6])
+    monkeypatch.setattr(d.random, 'lognormvariate', lambda *_: next(draws))
+    sleep = Mock()
+    monkeypatch.setattr(d.time, 'sleep', sleep)
+    d.pause(d.SEARCH_PAUSE_RANGE, 'between restaurants')
+    sleep.assert_called_once_with(pytest.approx(149.9))
 
 
 def test_frozen_plan_keeps_same_name_branches_and_partially_finished_batches(tmp_path):
@@ -113,8 +137,62 @@ def test_signed_chooser_links_preserve_vendor_but_do_not_invent_store_urls():
     assert not d.is_google_order_redirect('https://another.example/goto?url=signed')
 
 
-@pytest.mark.parametrize('error', [d.SearchSubmissionError, d.BotCheckError])
-def test_worker_preserves_progress_and_only_holds_challenged_listings(tmp_path, monkeypatch, error):
+REST = 'http://127.0.0.1:9377'
+
+
+def rest_http_error(status, url=REST + '/tabs/t/snapshot'):
+    response = requests.Response()
+    response.status_code, response.url = status, url
+    response.request = requests.Request('GET', url).prepare()
+    return requests.HTTPError(response=response)
+
+
+@pytest.mark.parametrize('status,retry', [(500, True), (502, True), (504, True), (409, False), (501, False)])
+def test_parser_rest_errors_keep_the_local_http_status(monkeypatch, status, retry):
+    url = REST + '/tabs/t/snapshot'
+    monkeypatch.setattr(d, 'CAMOFOX', REST)
+    monkeypatch.setattr(d.urllib.request, 'urlopen', Mock(side_effect=HTTPError(url, status, 'test', {}, None)))
+    with pytest.raises(RuntimeError) as caught:
+        d.snapshot('t')
+    assert fleet.transient_rest_error(caught.value, REST) is retry
+    assert fleet.transient_rest_error(rest_http_error(status), REST) is retry
+    assert not fleet.transient_rest_error(rest_http_error(status, 'https://restaurant.test/menu'), REST)
+
+
+def test_unavailable_rest_preflight_defers_dispatch_but_rejects_wrong_backend(monkeypatch):
+    response = Mock()
+    response.raise_for_status.side_effect = rest_http_error(503, REST + '/health')
+    monkeypatch.setattr(requests, 'get', Mock(return_value=response))
+    assert fleet.discovery_profile_busy('profile', REST)
+    response.raise_for_status.side_effect = None
+    response.json.return_value = {'backend': 'wrong', 'headless': True}
+    with pytest.raises(RuntimeError, match='Official headless'):
+        fleet.discovery_profile_busy('profile', REST)
+
+
+def test_timeout_reading_parser_response_is_a_transport_failure(monkeypatch):
+    monkeypatch.setattr(d.urllib.request, 'urlopen', Mock(side_effect=TimeoutError('timed out')))
+    with pytest.raises(d.CamofoxDown) as caught:
+        d.snapshot('t')
+    assert fleet.transient_rest_error(caught.value, REST)
+
+
+def test_challenge_survives_failed_diagnostic_snapshot(monkeypatch):
+    session = object.__new__(DiscoverySession)
+    session.debug_screenshot = Mock()
+    monkeypatch.setattr(d, 'snapshot', Mock(side_effect=d.CamofoxDown('connection lost')))
+    with pytest.raises(d.BotCheckError):
+        session.require_manual_check(SimpleNamespace(tab_id='t'))
+
+
+@pytest.mark.parametrize('error,reason', [
+    (d.SearchSubmissionError('test'), 'search_submission_failed'),
+    (rest_http_error(504), 'camoufox_rest_transient'),
+    (d.BotCheckError('test'), 'challenge'),
+    (RuntimeError('unverified egress'), 'hard_failure'),
+    (rest_http_error(500), 'startup'),
+])
+def test_worker_preserves_progress_and_only_holds_challenged_listings(tmp_path, monkeypatch, error, reason):
     args = SimpleNamespace(workspace=tmp_path, profile='profile-a', job='attempt-1')
     entries = [listing({'name': name, 'listing_id': name}) for name in ('Cafe', 'Checkers')]
     batch = Batch('batch-1', entries)
@@ -130,23 +208,33 @@ def test_worker_preserves_progress_and_only_holds_challenged_listings(tmp_path, 
     session = Mock()
     session.evidence_paths = []
     session.client.egress_evidence = {'verified': True}
-    session.investigate.side_effect = [(d.Record(name='Cafe', city='', result='no_chooser'), []), error('test')]
-    monkeypatch.setattr(fleet, 'DiscoverySession', lambda *_: session)
+    session.investigate.side_effect = [(d.Record(name='Cafe', city='', result='no_chooser'), []), error]
+    if reason == 'challenge':
+        # An outage during cleanup must preserve the original manual hold.
+        session.client.close_session.side_effect = rest_http_error(503)
+    factory = Mock(return_value=session, side_effect=error if reason == 'startup' else None)
+    monkeypatch.setattr(fleet, 'DiscoverySession', factory)
     now = fleet.utcnow()
     monkeypatch.setattr(fleet, 'utcnow', lambda: now)
 
-    code = fleet.work(args, batch, {}, {}, 'fixture')
+    code = fleet.work(args, batch, {}, {}, REST)
     done = json.loads((job/'done.json').read_text())
+    if reason == 'startup':
+        assert code == 75 and done['reason'] == 'camoufox_rest_transient'
+        assert not done['unproductive'] and 'listing_id' not in done and done['metrics'] == {}
+        assert list(statuses(tmp_path, batch)) == ['pending', 'pending']
+        return
     assert done['metrics'] == {'checked': 1}
     session.client.close_session.assert_called_once_with(strict=True)
-    if error is d.SearchSubmissionError:
+    if reason in ('search_submission_failed', 'camoufox_rest_transient'):
         assert code == 75 and done['unproductive'] is False
-        assert done['retry_at'] == fleet.iso(now + fleet.SEARCH_SUBMISSION_COOLDOWN)
+        assert done['reason'] == reason
+        assert done['retry_at'] == fleet.iso(now + fleet.DISCOVERY_RETRY_COOLDOWN)
         assert done['listing_id'] == 'Checkers'
         assert list(statuses(tmp_path, batch)) == ['checked', 'pending']
     else:
         assert code != 0 and done['unproductive'] is True and 'retry_at' not in done
-        assert list(statuses(tmp_path, batch)) == ['checked', 'hold']
+        assert list(statuses(tmp_path, batch)) == ['checked', 'hold' if reason == 'challenge' else 'pending']
 
 
 def test_fleet_picker_destination_not_replaced_by_other_panel_fields():

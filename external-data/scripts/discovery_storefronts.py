@@ -52,7 +52,7 @@ ROUTES = (
     Storefront('FoodTec Solutions', TENANT+r'\.foodtecsolutions\.com', r'(?:/ordering(?:/home)?)?'),
     Storefront('Aloha Online Ordering', TENANT+r'\.alohaorderonline\.com', r'(?:/StartOrder\.aspx)?'),
     Storefront('TakeOut7', TENANT+r'\.takeout7\.com', r''),
-    Storefront('Touchpoint', TENANT+r'\.touchpoint\.io', r'/home'),
+    Storefront('Touchpoint', TENANT+r'\.touchpoint\.io', rf'/(?:home|map/locations/{ID}~[a-f0-9]+)'),
     Storefront('Per Diem', TENANT+r'\.order\.tryperdiem\.com', r''),
     Storefront('Thanx', r'order\.thanx\.com', rf'/{SLUG}'),
     Storefront('TapMango', r'order\.tapmango\.com', rf'/merchant/{UUID}/\d+'),

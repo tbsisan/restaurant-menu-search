@@ -13,14 +13,17 @@ import signal
 import subprocess
 import sys
 import traceback
+from urllib.error import HTTPError
 from uuid import uuid4
 
 import requests
 
-from google_maps_provider_session import DiscoverySession, d
+from google_maps_provider_session import DiscoverySession, StaticClient, d
 from google_maps_ordering_review import ordering_review
+from compare_discovery_providers import (EXCLUDED, HISTORICAL, catalog_websites, historical_counts,
+                                         location_evidence, merchant_ordering, provider_names)
 from menu_capture_storage import atomic_json, capture_lock
-from menu_harvest_orchestrator_core import (HarvestProvider, active_profile_cooldowns, iso, profile_tabs,
+from menu_harvest_orchestrator_core import (HarvestProvider, active_profile_cooldowns, iso,
                                             read_state, reap_jobs, run_dispatch, scheduler_lock, utcnow,
                                             work_key, write_state)
 from resolve_proxy_env import DEFAULT_POOL, DEFAULT_PROFILE_MAP, DEFAULT_SECRETS, load_export_file, resolve_profile
@@ -31,7 +34,8 @@ CATALOG = ROOT/'external-data/derived-untracked/downriver-google-maps-food-busin
 WORKSPACE = ROOT/'external-data/raw-untracked/google-maps-provider-discovery'
 SERVER = 'http://127.0.0.1:9377'
 MODE = 'discovery'
-SEARCH_SUBMISSION_COOLDOWN = timedelta(minutes=15)
+DISCOVERY_RETRY_COOLDOWN = timedelta(minutes=15)
+TRANSIENT_REST_STATUS = {408, 429, 500, 502, 503, 504}
 
 
 def read(path):
@@ -85,20 +89,6 @@ def make_plan(catalog, rng):
             'sha256': sha256(source).hexdigest(), 'batches': batches}
 
 
-def catalog_websites(workspace, entries):
-    """Older frozen jobs omitted the Maps website. Join by stable listing ID."""
-    missing = {entry['id'] for entry in entries if not entry.get('website')}
-    manifest = workspace/'plan.json'
-    if not missing or not manifest.is_file():
-        return {}
-    catalog = Path(read(manifest).get('catalog') or CATALOG)
-    if not catalog.is_file():
-        return {}
-    with catalog.open() as stream:
-        return {row['listing_id']: row['website'] for line in stream if line.strip()
-                if (row := json.loads(line)).get('website') and row['listing_id'] in missing}
-
-
 @dataclass
 class Batch:
     key: str
@@ -142,6 +132,42 @@ class WorkerStopped(Exception):
     pass
 
 
+def transient_rest_error(error, server):
+    """Only the browser service can put a profile on a transport cooldown."""
+    if isinstance(error, d.CamofoxDown):
+        return True  # Raised exclusively by the parser's local REST transport.
+    if isinstance(error.__cause__, HTTPError):
+        # The urllib parser preserves its original HTTP error as the cause.
+        return (error.__cause__.url.startswith(server.rstrip('/') + '/') and
+                error.__cause__.code in TRANSIENT_REST_STATUS)
+    if isinstance(error, requests.RequestException) and error.request is not None:
+        if not error.request.url.startswith(server.rstrip('/') + '/'):
+            return False
+        if isinstance(error, requests.HTTPError):
+            return error.response is not None and error.response.status_code in TRANSIENT_REST_STATUS
+        return isinstance(error, (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError))
+    return False
+
+
+def discovery_profile_busy(profile, server):
+    client = StaticClient(server, profile)
+    try:
+        client.health()
+        return bool(client.current_tab())
+    except requests.RequestException as exc:
+        if not transient_rest_error(exc, server):
+            raise
+        print(f'Cannot inspect {profile} on Camoufox REST; deferring dispatch until the service responds', flush=True)
+        return True
+
+
+def retry_details(reason, entry=None):
+    details = {'retry_at': iso(utcnow() + DISCOVERY_RETRY_COOLDOWN), 'reason': reason}
+    if entry is not None:
+        details['listing_id'] = entry['id']
+    return details
+
+
 def stop_worker(_signal, _frame):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise WorkerStopped('Service stopped')
@@ -159,6 +185,7 @@ def work(args, batch, pool, mapping, server):
     pause_profile = True
     retry = {}
     session = None
+    entry = None
     signal.signal(signal.SIGTERM, stop_worker)
     try:
         with capture_lock(args.workspace/'locks'/batch.key):
@@ -180,15 +207,11 @@ def work(args, batch, pool, mapping, server):
                            'surfaces': surfaces, 'evidence': [str(Path('jobs')/args.job/p) for p in session.evidence_paths],
                            'egress': session.client.egress_evidence, 'profile': args.profile,
                            'route_id': settings['CAMOFOX_PROXY_ROUTE_ID'], 'job': args.job}
+                receipt['merchant_ordering'] = merchant_ordering(args.workspace, receipt)
                 atomic_json(args.workspace/'results'/(entry['file_key']+'.json'), receipt)
                 counts['checked'] += 1
                 print(f"saved {entry['name']}: {result.result} {result.platforms}", flush=True)
             code, pause_profile = 0, False
-    except d.SearchSubmissionError as exc:
-        code, pause_profile = 75, False
-        retry = {'retry_at': iso(utcnow() + SEARCH_SUBMISSION_COOLDOWN),
-                 'reason': 'search_submission_failed', 'listing_id': entry['id']}
-        print(f"{exc}; {entry['name']} and {args.profile} eligible again at {retry['retry_at']}", flush=True)
     except d.BotCheckError:
         hold = {'at': iso(), 'reason': 'Google requested manual verification', 'profile': args.profile,
                 'job': args.job, 'listing_id': entry['id'], 'name': entry['name'],
@@ -197,8 +220,14 @@ def work(args, batch, pool, mapping, server):
         print(hold['reason'], flush=True)
     except WorkerStopped:
         code, pause_profile = 143, False
-    except Exception:
-        traceback.print_exc()
+    except Exception as exc:
+        if isinstance(exc, d.SearchSubmissionError) or transient_rest_error(exc, server):
+            code, pause_profile = 75, False
+            reason = 'search_submission_failed' if isinstance(exc, d.SearchSubmissionError) else 'camoufox_rest_transient'
+            retry = retry_details(reason, entry)
+            print(f"{exc}; {batch.key} and {args.profile} eligible again at {retry['retry_at']}", flush=True)
+        else:
+            traceback.print_exc()
     finally:
         try:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -206,6 +235,14 @@ def work(args, batch, pool, mapping, server):
                 # This batch acquired an empty, exclusive profile. Release any
                 # additional tabs the ordering or restaurant website opened.
                 session.client.close_session(strict=True)
+        except requests.RequestException as exc:
+            traceback.print_exc()
+            if code == 0:
+                if transient_rest_error(exc, server):
+                    code, pause_profile = 75, False
+                    retry = retry_details('camoufox_rest_cleanup')
+                else:
+                    code, pause_profile = 1, True
         finally:
             atomic_json(job/'done.json', {'finished_at': iso(), 'exit_code': code, 'metrics': counts,
                                          'unproductive': pause_profile, **retry})
@@ -239,6 +276,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--workspace', type=Path, default=WORKSPACE)
     p.add_argument('--catalog', type=Path)
+    p.add_argument('--min-concurrency', type=int, default=2)
+    p.add_argument('--average-concurrency', type=float, default=3)
+    p.add_argument('--max-concurrency', type=int, default=4)
     p.add_argument('--run', action='store_true')
     p.add_argument('--status', action='store_true')
     p.add_argument('--ordering-review', action='store_true', help='list ordering flags from saved evidence')
@@ -247,7 +287,7 @@ def main():
     p.add_argument('--job', help=argparse.SUPPRESS)
     p.add_argument('--profile', help=argparse.SUPPRESS)
     p.set_defaults(pool=DEFAULT_POOL, profile_map=DEFAULT_PROFILE_MAP, secrets=DEFAULT_SECRETS,
-                   min_concurrency=2, average_concurrency=3, max_concurrency=4, mean_per_section=1,
+                   mean_per_section=1,
                    mean_per_section_jitter=0, duration_ema_alpha=.25, max_unproductive_attempts=3,
                    same_restaurant_cooldown_hours=0, random_seed=None, poll_seconds=5, once=False,
                    unpause_profile=[], clear_blocked_work=False)
@@ -274,10 +314,25 @@ def main():
             print(json.dumps(flags, ensure_ascii=False, indent=2))
             return 0
         results = [receipt['record'] for receipt in receipts]
+        names = provider_names(historical_counts(HISTORICAL)[0])
+        websites = catalog_websites(args.workspace, (receipt['listing'] for receipt in receipts))
+        coverage = Counter()
+        for receipt in receipts:
+            if receipt['record']['result'] in EXCLUDED:
+                continue
+            evidence, _, _ = location_evidence(receipt, args.workspace, names, websites.get(receipt['listing']['id'], ''))
+            if evidence['provider']:
+                coverage['confirmed'] += 1
+            elif evidence['probable']:
+                coverage['probable_only'] += 1
+            else:
+                coverage['no_provider_evidence'] += 1
         counts = Counter(s for b in batches for s in statuses(args.workspace, b))
         state = read_state(args.state)
         print(json.dumps({'total': sum(len(b.entries) for b in batches), 'checked': counts['checked'],
-                          'pending': counts['pending'], 'held': counts['hold'], 'with_providers': sum(bool(r['platforms']) for r in results),
+                          'pending': counts['pending'], 'held': counts['hold'], 'with_providers': coverage['confirmed'],
+                          'with_probable_providers_only': coverage['probable_only'],
+                          'without_provider_evidence': coverage['no_provider_evidence'],
                           'flagged_for_ordering_review': len(flags),
                           'results': Counter(r['result'] for r in results), 'active_jobs': len(state['jobs']),
                           'profiles': [j['profile_id'] for j in state['jobs'].values()],
@@ -293,10 +348,6 @@ def main():
         resume_profile(args, batches, route)
         return 0
     servers = {row['profile_id']: row.get('server', SERVER) for row in mapping['profiles']}
-    for server in {servers[p] for p in args.profile_id if not args.worker or p == args.profile}:
-        health = requests.get(server+'/health', timeout=10).json()
-        if health.get('backend') != 'official-camoufox' or health.get('headless') is not True:
-            raise RuntimeError('Official headless Camoufox REST required')
     if args.worker:
         if args.profile not in args.profile_id:
             raise ValueError('Worker profile has no eligible datacenter route')
@@ -315,7 +366,7 @@ def main():
         recent=lambda _targets,_cooldown: [], output_path=lambda _b,_m: args.workspace/'results',
         launch=lambda profile,batch,_m,_mean,state: launch(args.workspace,profile,batch,state), blocked=blocked)
     code = run_dispatch(args, [adapter], namespaced=True,
-                        profile_busy=lambda profile: profile_tabs(profile, server=servers[profile]))
+                        profile_busy=lambda profile: discovery_profile_busy(profile, servers[profile]))
     if code == 0:
         atomic_json(args.workspace/'complete.json', {'completed_at': iso(), 'catalog_sha256': read(manifest)['sha256'],
                     'checked': sum(len(b.entries) for b in batches)})

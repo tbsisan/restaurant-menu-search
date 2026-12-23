@@ -4,7 +4,7 @@
 For each randomized restaurant from the OSM directory this drives the running
 headed official Camoufox browser through Google's restaurant panel or a
 uniquely matched Locations card. It reads the dialog or standalone provider
-picker; Locations pickers include both exposed pickup and delivery modes.
+picker for pickup or generic ordering and records the source of each provider.
 Restaurants that run both DoorDash and an identifiable POS ordering
 system are collected as candidates for the DoorDash-vs-POS price comparison.
 
@@ -22,7 +22,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
+from http.client import IncompleteRead
 import json
+import math
 import os
 import random
 import re
@@ -33,8 +36,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import InitVar, dataclass, field
-from functools import lru_cache
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -45,8 +48,8 @@ from menu_browser_interactions import poll_until
 from menu_capture_storage import atomic_json, atomic_write
 from restaurant_discovery_eligibility import canadian_address
 from restaurant_ordering_availability import hours_observation, listed_hours_status
-from restaurant_address_matching import address_in_text, compare_streets, parse_street
 from restaurant_name_matching import compare_names, name_words
+from restaurant_address_matching import address_in_text, compare_streets, locality_pattern, parse_street
 
 CAMOFOX = "http://localhost:9377"
 USER_ID = os.environ.get("CAMOFOX_USER_ID", "google-order-provider-sample-20260812")
@@ -88,6 +91,7 @@ def proxy_from_environment() -> dict | None:
 REGION_LAT, REGION_LON = 42.246184, -83.227255
 
 ROOT = Path(__file__).resolve().parent
+FOURSQUARE_EXPORTS = ROOT.parent / "land-ownership-viewer/external-data/raw-untracked/foursquare-os-places"
 DIRECTORY = ROOT / "external-data" / "derived" / "downriver-restaurants.jsonl"
 NOTES_DIR = ROOT / "external-data" / "menu-scraping"
 STATE_FILE = NOTES_DIR / "provider-discovery-state.jsonl"
@@ -99,10 +103,26 @@ SNAPSHOT_DIR = NOTES_DIR / "provider-discovery-snapshots"
 DISCOVERY_MD = NOTES_DIR / "google-order-provider-discovery-2026-08-12.md"
 CANDIDATES_MD = NOTES_DIR / "doordash-pos-comparison-candidates.md"
 
-# Gap between Google searches, as (low, high, mode). Drawn from a triangular
-# distribution with the mode near the low end, so most waits are short but the
-# occasional long one keeps the cadence from looking metronomic.
-SEARCH_PAUSE_RANGE = (10.0, 60.0, 22.0)
+
+@dataclass(frozen=True)
+class LognormalPause:
+    minimum: float
+    mode: float
+    maximum: float
+    sigma: float
+
+    def sample(self) -> float:
+        # A lognormal peaks at exp(mu - sigma²) before adding the minimum.
+        mu = math.log(self.mode - self.minimum) + self.sigma**2
+        while True:
+            seconds = self.minimum + random.lognormvariate(mu, self.sigma)
+            if seconds <= self.maximum:
+                return seconds
+
+
+# Used between restaurants and before city/address follow-ups. With this
+# spread and upper cutoff, 10% of waits fall between 30 and 60 seconds.
+SEARCH_PAUSE_RANGE = LognormalPause(minimum=3.3, mode=7.0, maximum=150.0, sigma=0.945)
 # Shorter settle pause between an action and the dependent read after it.
 ACTION_PAUSE_RANGE = (1.2, 3.0)
 EXTERNAL_SITE_PAUSE_RANGE = (2.7, 4.5)
@@ -249,6 +269,10 @@ class CamofoxDown(RuntimeError):
     """Raised when the Camofox server is not usable."""
 
 
+class SnapshotTimeout(RuntimeError):
+    """The browser service answered, but the page snapshot exceeded its deadline."""
+
+
 class TabOpenError(RuntimeError):
     """Raised when Camofox fails before it returns a usable worker-tab ID.
 
@@ -274,9 +298,12 @@ def _request(method: str, path: str, payload: dict | None = None, timeout: int =
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
         body = exc.read().decode(errors="replace")[:400]
+        if exc.code == 504 and method == "GET" and re.fullmatch(r"/tabs/[^/]+/snapshot", urllib.parse.urlsplit(path).path):
+            raise SnapshotTimeout(f"{method} {path} -> HTTP 504: {body}") from exc
         raise RuntimeError(f"{method} {path} -> HTTP {exc.code}: {body}") from exc
-    except urllib.error.URLError as exc:
-        raise CamofoxDown(f"{method} {path} unreachable: {exc.reason}") from exc
+    except (OSError, IncompleteRead) as exc:
+        # urllib can also raise socket timeouts or a dropped response during read().
+        raise CamofoxDown(f"{method} {path} unreachable: {exc}") from exc
 
 
 def health() -> dict:
@@ -471,7 +498,10 @@ NON_REF_ATTRS = rf'(?: \[(?!{REF_PATTERN}\])[^\]]+\])*'
 LINK_RE = re.compile(rf'^(\s*)- link "(.*?)"{NON_REF_ATTRS}(?: \[({REF_PATTERN})\])?(?: \[[^\]]+\])*:?\s*$')
 LINK_INLINE_RE = re.compile(rf'^(\s*)- link "(.*?)" \[({REF_PATTERN})\]$')
 URL_RE = re.compile(r"^\s*- /url: (.+)$")
-BUTTON_RE = re.compile(rf'^\s*- button "(.*?)"{NON_REF_ATTRS} \[({REF_PATTERN})\]', re.MULTILINE)
+BUTTON_RE = re.compile(
+    rf"""^\s*- (?P<quoted>')?button "(?P<label>.*?)"{NON_REF_ATTRS} \[(?P<ref>{REF_PATTERN})\]""",
+    re.MULTILINE,
+)
 # Google exposes its main search field as a combobox in normal result snapshots.
 # Its accessible label is localized, so rely on the field role and capture the
 # current ref rather than matching an English label or using a CSS selector.
@@ -633,6 +663,9 @@ class LocationCard:
     order: Link | None
 
 
+BRANCH_PHONE_RE = re.compile(r'(?<!\d)(?:\+?1[ .-]*)?\(?\d{3}\)?[ .-]*\d{3}[ .-]*\d{4}(?!\d)')
+
+
 def location_cards(snapshot_text: str) -> list[LocationCard]:
     """Read each Locations card with its own sibling Order/Directions links."""
     lines = snapshot_text.splitlines()
@@ -667,7 +700,7 @@ def location_cards(snapshot_text: str) -> list[LocationCard]:
             if parts.hostname in {'google.com', 'www.google.com'} and parts.path.startswith('/maps/dir//'):
                 address = urllib.parse.unquote_plus(parts.path[len('/maps/dir//'):].split('/data=')[0])
         orders = [link for link in links if link.text.casefold() == 'order' and is_ordering_viewer(link.url)]
-        phone = re.search(r'(?:\+?1[ .-]*)?\(?\d{3}\)?[ .-]*\d{3}[ .-]*\d{4}', button.group(1))
+        phone = BRANCH_PHONE_RE.search(button['label'])
         cards.append(LocationCard(title.group(1), address, phone.group(0) if phone else '', block,
                                   orders[0] if len(orders) == 1 else None))
         parents.add(parent)
@@ -687,6 +720,40 @@ def _phone_digits(value: str) -> str:
     return digits[1:] if len(digits) == 11 and digits.startswith('1') else digits
 
 
+@lru_cache(maxsize=1)
+def _foursquare_branch_phones(directory: Path) -> dict:
+    """Optional local export for discovery queues that preserved only a Foursquare ID."""
+    latest = max(directory.glob('????-??-??/downriver-food-places.csv'), default=None)
+    if latest is None:
+        return {}
+    rows, used, shared = {}, set(), set()
+    with latest.open(newline='', encoding='utf-8-sig') as stream:
+        for row in csv.DictReader(stream):
+            phone = _phone_digits(row['tel'] or '')
+            if len(phone) != 10:
+                continue
+            if phone in used:
+                shared.add(phone)
+            used.add(phone)
+            rows[row['fsq_place_id']] = (row['address'], row['locality'], phone)
+    return {key: row for key, row in rows.items() if row[2] not in shared}
+
+
+def branch_phone(entry: dict) -> str:
+    phone = _phone_digits(entry.get('phone') or entry.get('tel') or '')
+    if phone or entry.get('source') != 'foursquare':
+        return phone
+    source_id = entry.get('fsq_place_id') or entry.get('source_id') or entry.get('id')
+    row = _foursquare_branch_phones(FOURSQUARE_EXPORTS).get(source_id)
+    if row:
+        street, city, number = row
+        address = parse_street(street, city)
+        if (city and re.fullmatch(locality_pattern(city), entry.get('city', ''), re.I)
+                and address.number and address.name and address == parse_street(entry.get('street', ''), city)):
+            return number
+    return ''
+
+
 def branch_zip(entry: dict) -> str:
     match = re.search(r'\b(\d{5})(?:-\d{4})?\s*$', entry.get('address', '') or '')
     return match[1] if match else ''
@@ -702,28 +769,29 @@ def matching_location(entry: dict, snapshot_text: str) -> LocationCard | None:
     city = entry.get('city', '')
     if not city:
         return None
-    city_re = re.compile(rf'\b{re.escape(city)}\s*,\s*[A-Z]{{2}}\b', re.I)
-    street = _street_tokens(entry.get('street', ''))
+    city_re = re.compile(rf'\b(?:{locality_pattern(city)})\s*,\s*(?:MI|Michigan)\b', re.I)
+    street = entry.get('street', '')
+    phone = branch_phone(entry)
     for card in location_cards(snapshot_text):
-        if not name_matches(entry['name'], card.name):
+        if not name_matches(entry['name'], card.name, city):
             continue
         if not city_re.search(card.address or card.snapshot):
             continue
+        same_phone = len(phone) == 10 and phone == _phone_digits(card.phone)
         if card.address and street:
-            address = _street_tokens(card.address)
-            if not street[0][0].isdigit() or not any(address[i:i + len(street)] == street
-                                                    for i in range(len(address) - len(street) + 1)):
+            if not address_in_text(street, city, card.address, same_phone=same_phone,
+                                   allow_street_type_conflict=True, expected_zip=branch_zip(entry)):
                 continue
-        else:
-            phone = _phone_digits(entry.get('phone', ''))
-            if len(phone) != 10 or phone != _phone_digits(card.phone):
-                continue
+        elif not same_phone:
+            continue
         matches.append(card)
     return matches[0] if len(matches) == 1 else None
 
 
 def find_buttons(snapshot_text: str) -> list[tuple[str, str]]:
-    return BUTTON_RE.findall(snapshot_text)
+    # The accessibility snapshot doubles apostrophes inside single-quoted YAML keys.
+    return [(m['label'].replace("''", "'") if m['quoted'] else m['label'], m['ref'])
+            for m in BUTTON_RE.finditer(snapshot_text)]
 
 
 def find_search_box(snapshot_text: str) -> str | None:
@@ -763,12 +831,15 @@ def panel_identities(snapshot_text: str) -> list[str]:
     return names
 
 
-def resolved_panel_name(name: str, snapshot_text: str) -> str:
+def resolved_panel_name(name: str, snapshot_text: str, city: str = '', *, exact_only=False) -> str:
     """The name the panel gives for our restaurant, if the page resolved to it."""
+    best, best_rank = "", (False, -1)
     for candidate in panel_identities(snapshot_text):
-        if name_matches(name, candidate):
-            return candidate
-    return ""
+        match = compare_names(name, candidate, city)
+        rank = (match.exact, match.score)
+        if match.matches and (match.exact or not exact_only) and rank > best_rank:
+            best, best_rank = candidate, rank
+    return best
 
 
 def domain_of(url: str) -> str:
@@ -896,8 +967,12 @@ def yelp_closed_title(snapshot_text: str, name: str) -> str | None:
     """Require a Yelp business-result title, not a generic CLOSED label."""
     for link in parse_links(snapshot_text.splitlines()):
         marker = YELP_CLOSED_RE.search(link.text)
-        if is_yelp_link(link) and marker and name_matches(name, link.text[:marker.start()]):
-            return link.text
+        if is_yelp_link(link) and marker:
+            candidate = link.text[:marker.start()]
+            # No branch address attached to this evidence. Only accept a
+            # spelling equivalent or an explicitly recognized generic suffix.
+            if closure_name_matches(name, candidate):
+                return link.text
     return None
 
 
@@ -914,7 +989,8 @@ def organic_result_content(lines: list[str], index: int, link: Link):
         # A separately wrapped snippet can be one level shallower than its link.
         if neighbor.strip() and (_indent(neighbor) < link.indent - 2
                                  or neighbor.lstrip().startswith('- listitem')
-                                 or LINK_RE.match(neighbor) or LINK_INLINE_RE.match(neighbor)):
+                                 or LINK_RE.match(neighbor) or LINK_INLINE_RE.match(neighbor)
+                                 or neighbor.lstrip().startswith("- 'link ")):
             break
         block.append(neighbor)
     if not any('button "About this result"' in line for line in block):
@@ -929,22 +1005,43 @@ def organic_result_content(lines: list[str], index: int, link: Link):
     return title, organic_snippet(block), block
 
 
+def closure_name_matches(name: str, candidate: str, *, verified_city: str = '') -> bool:
+    match = compare_names(name, candidate, verified_city)
+    if match.exact:
+        return True
+    words = name_words(candidate)
+    if words and words[-1] in {'restaurant', 'restaurants', 'bbq'}:
+        if compare_names(name, ' '.join(words[:-1])).exact:
+            return True
+    # A closed venue and its successor can share a street address. Permit
+    # Hall / Club with a local qualifier only around the same distinctive name.
+    if not (verified_city and match.matches and match.anchor):
+        return False
+    qualifiers = {'hall', 'club', 'downriver', *name_words(verified_city)}
+
+    def venue_core(value):
+        parts = list(name_words(value))
+        while parts and parts[-1] in qualifiers:
+            parts.pop()
+        return parts
+    return venue_core(name) == venue_core(candidate)
+
+
 def address_matched_yelp_closure(entry: dict, snapshot_text: str) -> str | None:
     """Find an explicit Yelp closure whose own search result identifies this location."""
-    apostrophes = str.maketrans('', '', "'’")
-    name = _street_tokens(entry['name'].translate(apostrophes))
-    street = _street_tokens(entry.get('street', ''))
-    city = _street_tokens(entry.get('city', ''))
+    def address_words(text):
+        return ['township' if word == 'twp' else word for word in _street_tokens(text)]
+
+    name = entry['name']
+    street = address_words(entry.get('street', ''))
+    city = address_words(entry.get('city', ''))
     if not name or not street or not street[0].isdigit() or not city:
         return None
-    address = ' '.join(street + city)
     lines = snapshot_text.splitlines()
     for index, line in enumerate(lines):
         if not (LINK_RE.match(line) or LINK_INLINE_RE.match(line)):
             continue
         link = parse_links(lines[index:index + 3])[0]
-        if _street_tokens(link.text.translate(apostrophes))[:len(name)] != name:
-            continue
         result = organic_result_content(lines, index, link)
         if result is None:
             continue
@@ -952,17 +1049,21 @@ def address_matched_yelp_closure(entry: dict, snapshot_text: str) -> str | None:
         if not is_yelp_link(link) and not any(re.fullmatch(
                 r'\s*- generic(?: \[[^\]]+\])?:\s*"?Yelp"?\s*', neighbor, re.I) for neighbor in block):
             continue
-        if not any(f' {address} ' in f' {" ".join(_street_tokens(text))} ' for text in (title, snippet)):
+        if not address_in_text(entry['street'], entry['city'], title + " " + snippet):
+            continue
+        marker = YELP_CLOSED_RE.search(title)
+        business = title[:marker.start()] if marker else re.split(
+            r'\s+[-–—·•|]\s+|\s+Yelp\b', title, maxsplit=1, flags=re.I)[0]
+        if not closure_name_matches(name, business, verified_city=entry['city']):
             continue
         control = next(i for i, line in enumerate(block) if 'button "About this result"' in line)
         description = organic_snippet(block[control + 1:])
         closed_location = re.match(r'^CLOSED in ([^,]+), Yelpers report this location has closed\b\.?', description)
-        if (closed_location and _street_tokens(closed_location[1]) == city
-                and _street_tokens(title.translate(apostrophes))[:len(name)] == name):
+        if closed_location and address_words(closed_location[1]) == city:
             return closed_location[0]
         for text in (title, description):
             marker = YELP_CLOSED_RE.search(text)
-            if not marker or _street_tokens(text[:marker.start()].translate(apostrophes)) != name:
+            if not marker or not closure_name_matches(name, text[:marker.start()], verified_city=entry['city']):
                 continue
             tail = text[marker.end():].lstrip()
             if not tail or tail[0] in '-–—·•,.' or _street_tokens(tail)[:len(street)] == street:
@@ -1035,9 +1136,9 @@ def google_overview_closure(entry: dict, snapshot: str) -> Record | None:
 
 def panel_closure_with_omitted_direction(entry: dict, snapshot: str) -> tuple[str, str] | None:
     """Match a Google closure panel with a directional omitted from its address."""
-    street = _street_tokens(entry.get('street', '').replace('#', ' unit '))
-    city = _street_tokens(entry.get('city', ''))
-    if len(street) < 3 or not street[0].isdigit() or street[1] not in {'n', 's', 'e', 'w'} or not city:
+    street, city = entry.get('street', ''), entry.get('city', '')
+    target = parse_street(street, city)
+    if not (target.number and target.direction and city):
         return None
     if location_cards(snapshot):
         return None
@@ -1047,7 +1148,6 @@ def panel_closure_with_omitted_direction(entry: dict, snapshot: str) -> tuple[st
     target_name = _street_tokens(entry['name'].translate(apostrophes))
     if len(target_name) < 2:
         return None
-    omission = street[:1] + street[2:] + city + ['mi']
     for (start, panel_name), (end, _) in zip(headings, headings[1:] + [(len(lines), '')]):
         panel_words = _street_tokens(panel_name.translate(apostrophes))
         if panel_words[:len(target_name)] != target_name:
@@ -1055,9 +1155,12 @@ def panel_closure_with_omitted_direction(entry: dict, snapshot: str) -> tuple[st
         panel = '\n'.join(lines[start:end])
         statuses = {label.casefold() for label, _ in find_buttons(panel)} & set(CLOSED_MARKERS)
         addresses = panel_street_addresses(panel)
-        if len(statuses) != 1 or len(addresses) != 1 or _street_tokens(addresses[0])[:len(omission)] != omission:
+        if len(statuses) != 1 or len(addresses) != 1 or not panel_address_matches_city(panel, city):
             continue
-        full_address = ' '.join(street + city)
+        comparison = compare_streets(street, addresses[0], city=city)
+        if (comparison.missing != ('direction',) or comparison.conflicting
+                or not {'number', 'name'}.issubset(comparison.agreed)):
+            continue
         for i, line in enumerate(lines):
             if not (LINK_RE.match(line) or LINK_INLINE_RE.match(line)):
                 continue
@@ -1071,7 +1174,7 @@ def panel_closure_with_omitted_direction(entry: dict, snapshot: str) -> tuple[st
             if result is None:
                 continue
             title, snippet, _ = result
-            if any(f' {full_address} ' in f' {" ".join(_street_tokens(text))} ' for text in (title, snippet)):
+            if any(address_in_text(street, city, text) for text in (title, snippet)):
                 return statuses.pop().replace(' ', '_'), title
     return None
 
@@ -1193,13 +1296,8 @@ def panel_address_matches_city(snapshot_text: str, expected_city: str) -> bool:
     # Google and Overture use both forms for this same local municipality.
     # Do not remove Township generically: some Michigan cities and townships
     # are distinct places that happen to share the same base name.
-    variants = [expected_city]
-    if expected_city.casefold() in {'grosse ile', 'grosse ile township'}:
-        variants = ['Grosse Ile', 'Grosse Ile Township']
-    city_re = re.compile(
-        rf"(?<![A-Za-z])(?:{'|'.join(re.escape(city) for city in variants)})(?![A-Za-z])\s*,?\s*MI\b",
-        re.IGNORECASE,
-    )
+    pattern = locality_pattern(expected_city)
+    city_re = re.compile(rf"(?<![A-Za-z])(?:{pattern})(?![A-Za-z])\s*,?\s*(?:MI|Michigan)\b", re.I)
     labelled_addresses = panel_street_addresses(snapshot_text)
     if labelled_addresses:
         return any(city_re.search(address) for address in labelled_addresses)
@@ -1207,7 +1305,7 @@ def panel_address_matches_city(snapshot_text: str, expected_city: str) -> bool:
                     if re.search(r"\b(?:address|directions)\b", line, re.IGNORECASE)]
     if any(city_re.search(line) for line in address_rows):
         return True
-    return result_city(snapshot_text).casefold() in {city.casefold() for city in variants}
+    return bool(re.fullmatch(pattern, result_city(snapshot_text), re.I))
 
 
 # --------------------------------------------------------------------------
@@ -1566,9 +1664,14 @@ def mark_chains(entries: list[dict]) -> None:
 # Pacing
 # --------------------------------------------------------------------------
 
-def pause(range_: tuple[float, ...], why: str) -> None:
-    """Sleep a randomized interval; a 3-tuple skews toward its mode."""
-    seconds = random.triangular(*range_) if len(range_) == 3 else random.uniform(*range_)
+def pause(range_: tuple[float, ...] | LognormalPause, why: str) -> None:
+    """Sample the configured wait and log it before sleeping."""
+    if isinstance(range_, LognormalPause):
+        seconds = range_.sample()
+    elif len(range_) == 3:
+        seconds = random.triangular(*range_)
+    else:
+        seconds = random.uniform(*range_)
     print(f"  … pausing {seconds:.0f}s ({why})")
     time.sleep(seconds)
 
@@ -1586,13 +1689,13 @@ def wait_out_bot_check(tab: "Tab") -> None:
 # Per-restaurant flow
 # --------------------------------------------------------------------------
 
-def google_query(entry: dict, quoted: bool = False, with_street: bool = False,
+def google_query(entry: dict, *, with_street: bool = False,
                  with_city: bool = False) -> str:
-    """Build a name-first query, adding location only to disambiguate a mismatch."""
-    name = f'"{entry["name"]}"' if quoted else entry["name"]
+    """Build a standalone identity-resolver query. The Maps fleet uses DiscoverySession.search_pages."""
     street = entry.get("street", "") if with_street else ""
     location = (entry.get("city", ""), "MI") if with_city else ()
-    return " ".join(p for p in (name, street, *location) if p)
+    intent = "order" if entry.get("source") == "google_maps" else ""
+    return " ".join(p for p in (entry["name"], street, *location, intent) if p)
 
 
 def snapshot_path(name: str, city: str, kind: str) -> Path:
@@ -1736,13 +1839,10 @@ def search_google(tab: Tab, query: str, *, append_to: str | None = None) -> tupl
     return resolved, results_snap
 
 
-def panel_matches_target(name: str, city: str, snap: str) -> bool:
-    """Accept a local panel when its business name and address city agree.
-
-    Ordering controls classify providers only after identity is established;
-    their absence is normal for restaurants that do not offer online ordering.
-    """
-    return bool(resolved_panel_name(name, snap)) and panel_address_matches_city(snap, city)
+def panel_matches_target(name: str, city: str, snap: str, verified_street: bool = False) -> bool:
+    """A fuzzy panel name needs branch evidence beyond a matching city."""
+    return (panel_address_matches_city(snap, city)
+            and bool(resolved_panel_name(name, snap, city, exact_only=not verified_street)))
 
 
 def panel_street_addresses(snapshot_text: str) -> list[str]:
@@ -1755,6 +1855,7 @@ def panel_street_addresses(snapshot_text: str) -> list[str]:
         inline = re.search(r'Address:\s*(\d[^"\n]+)', line)
         if inline:
             addresses.append(inline.group(1))
+            continue
         parent = i
         # Some layouts put the label in an extra wrapper beside the address.
         for _ in range(2):
@@ -1762,61 +1863,68 @@ def panel_street_addresses(snapshot_text: str) -> list[str]:
                            if lines[j].strip() and _indent(lines[j]) < _indent(lines[parent])), None)
             if parent is None:
                 break
-            for text in lines[parent:_subtree_end(lines, parent)]:
+            block = lines[parent:_subtree_end(lines, parent)]
+            if sum(bool(re.search(r'(?:link|button) "Address\b', row)) for row in block) != 1:
+                break
+            rows = []
+            for text in block:
                 match = re.search(r'^\s*- (?:text|generic(?: \[[^\]]+\])?):\s*"?(\d[^"\n]+)', text)
                 if match:
-                    addresses.append(match.group(1))
+                    rows.append(match.group(1))
+            if rows:
+                if len(set(rows)) == 1:
+                    addresses.append(rows[0])
+                break
     return list(dict.fromkeys(addresses))
 
 
 def panel_street_matches(entry: dict, snapshot_text: str) -> bool:
-    def parts(value):
-        tokens = _street_tokens(value.replace('#', ' unit '))
-        index = next((i for i, token in enumerate(tokens)
-                      if token in {'ste', 'suite', 'unit', 'apt'}), len(tokens))
-        unit = tokens[index + 1] if index + 1 < len(tokens) else ''
-        return tokens[:index], unit
-
-    expected, expected_unit = parts(entry.get('street', ''))
-    if not expected or not expected[0][0].isdigit():
+    street, city = entry.get('street', ''), entry.get('city', '')
+    addresses = panel_street_addresses(snapshot_text)
+    if len(addresses) != 1:
         return False
-    phone = _phone_digits(entry.get('phone', ''))
-    matching_panel_phone = len(phone) == 10 and any(
-        _phone_digits(link.text) == phone
-        for link in parse_links(snapshot_text.splitlines())
-        if link.text.casefold().startswith(('call phone number', 'phone:')))
-    city = _street_tokens(entry.get('city', ''))
-    street_types = {'rd', 'st', 'ave', 'dr', 'blvd', 'hwy', 'ln', 'ct', 'pkwy'}
-    for address in panel_street_addresses(snapshot_text):
-        actual, actual_unit = parts(address)
-        if expected_unit and actual_unit and expected_unit != actual_unit:
+    address = addresses[0]
+    if city and re.search(r'\b(?:MI|Michigan)\b', address, re.I):
+        if not re.search(rf'\b(?:{locality_pattern(city)})\s*,?\s+(?:MI|Michigan)\b', address, re.I):
+            return False
+    evidence = compare_streets(street, address, city=city)
+    if evidence.supports_branch():
+        return True
+    if entry.get('name') and resolved_panel_name(entry['name'], snapshot_text, city) and address_in_text(
+            street, city, address, allow_street_type_conflict=True, expected_zip=branch_zip(entry)):
+        return True
+    phone = branch_phone(entry)
+    if len(phone) != 10 or not evidence.supports_branch(same_phone=True):
+        return False
+    # A labelled phone from another Maps card or organic result belongs to
+    # that section. Only corroborate omissions inside the address's section.
+    for section in re.split(r'(?m)^[ \t]*- heading\b[^\n]*\[level=[123]\][^\n]*$', snapshot_text):
+        if address not in panel_street_addresses(section):
             continue
-        if actual[:len(expected)] == expected:
+        phones = {_phone_digits(link.text) for link in parse_links(section.splitlines())
+                  if link.text.casefold().startswith(('call phone number', 'phone:'))}
+        if phones == {phone}:
             return True
-        # Google can omit the street type while retaining the same house,
-        # street and city (e.g. "3822 Oakwood, Melvindale"). Require the
-        # labelled Google phone to corroborate this exact display omission.
-        if matching_panel_phone and city and expected[-1] in street_types:
-            core = expected[:-1]
-            if actual[:len(core)] == core and actual[len(core):len(core)+len(city)] == city:
-                return True
     return False
 
 
 def restaurant_matches_target(entry: dict, snap: str) -> bool:
     if location_cards(snap):
         return matching_location(entry, snap) is not None
-    if not panel_matches_target(entry['name'], entry['city'], snap):
-        return False
-    if entry.get('source') == 'google_maps' and not panel_street_matches(entry, snap):
+    verified_street = panel_street_matches(entry, snap)
+    if entry.get('source') == 'google_maps' and not verified_street:
         if entry.get('street'):
             return False
-        phone = _phone_digits(entry.get('phone') or entry.get('tel') or '')
+        phone = branch_phone(entry)
         panel_phones = {_phone_digits(link.text) for link in parse_links(snap.splitlines())
                         if link.text.casefold().startswith(('call phone number', 'phone:'))}
         if len(phone) != 10 or panel_phones != {phone}:
             return False
-    return entry.get('source') != 'overture' or panel_street_matches(entry, snap)
+    street_required = (entry.get('source') in {'overture', 'foursquare'}
+                       or (entry.get('street') and panel_street_addresses(snap)))
+    if street_required and not verified_street:
+        return False
+    return panel_matches_target(entry['name'], entry['city'], snap, verified_street)
 
 
 def settle_local_panel(tab: Tab, name: str, city: str,
@@ -1891,13 +1999,13 @@ def resolve_restaurant(tab: Tab, entry: dict, unresolved_searches: list[tuple[st
     if panel_matches(resolved, snap):
         return resolved, snap
 
-    # Final fallback: exact name plus street for duplicated or poorly indexed
+    # Final fallback: name plus street for duplicated or poorly indexed
     # businesses. The city remains present because the prior retry was not a
     # verified match.
-    print("  retrying with quoted name" + (" and street address" if entry.get("street") else ""))
+    print("  retrying the search" + (" with the street address" if entry.get("street") else ""))
     pause(SEARCH_PAUSE_RANGE, "between Google searches")
     resolved, snap = search_google(
-        tab, google_query(entry, quoted=True, with_street=True, with_city=True))
+        tab, google_query(entry, with_street=True, with_city=True))
     resolved, snap = settle_local_panel(tab, name, entry["city"], resolved, snap)
     if panel_matches(resolved, snap):
         return resolved, snap
@@ -1946,8 +2054,22 @@ def storefront_address_matches(entry, url, snap):
     slug = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rstrip('/').rsplit('/', 1)[-1]).replace('-', ' ')
     names = [slug, *re.findall(r'^\s*- heading "([^"]+)"', header, re.M)]
     street, city = entry.get('street', ''), entry.get('city', '')
-    return ((address_in_text(street, city, header) or address_in_text(street, city, organic_snippet(header.splitlines())))
-            and any(organic_result_name_matches(entry['name'], label, city) for label in names))
+    return (any(organic_result_name_matches(entry['name'], label, city) for label in names)
+            and any(address_in_text(street, city, text, allow_street_type_conflict=True,
+                                    expected_zip=branch_zip(entry))
+                    for text in (header, organic_snippet(header.splitlines()))))
+
+
+def address_with_zip_matches(entry, snap):
+    """Corroborate a street with the catalog ZIP when a store page omits its city."""
+    postcode = branch_zip(entry)
+    city, street = entry.get('city', ''), entry.get('street', '')
+    if not postcode or not city or not street:
+        return False
+    text = organic_snippet(snap.splitlines())
+    text = re.sub(r'(?:,\s*)?(?:MI\s+)?\b' + re.escape(postcode) + r'(?:-\d{4})?\b',
+                  lambda _: ', ' + city + ', MI ' + postcode, text, flags=re.I)
+    return address_in_text(street, city, text)
 
 
 def branch_ordering_result(channel, title, snippet, name, street, city):
@@ -1962,7 +2084,15 @@ def branch_ordering_result(channel, title, snippet, name, street, city):
                                r'order(?:ing|ed)?\b[^.!?…]*?\bonline)\b', snippet, re.I)))
 
 
-def organic_provider_observations(snap: str, name: str = '', *, city: str = '', street: str = '',
+def unavailable_marketplace_listing(text, platform):
+    """Recognize a listing explicitly removed from this marketplace."""
+    if platform not in {'Grubhub', 'Seamless'}:
+        return False
+    return bool(re.search(r'\bnot\s+available\s+on\s+' + re.escape(platform) + r'\s+anymore\b',
+                          text, re.I))
+
+
+def organic_provider_observations(snap: str, name: str = '', *, city: str = '', street: str = '', expected_zip: str = '',
                                   require_opaque_location: bool = True, ordering_leads=False, merchant_page=False) -> list[dict]:
     """Read provider domains, retaining opaque Google URLs as evidence only.
 
@@ -1984,11 +2114,15 @@ def organic_provider_observations(snap: str, name: str = '', *, city: str = '', 
     for link in parse_links(lines):
         if (link.ref, link.url) in reservation_links:
             continue
-        if ('grubhub.com' in (link.url+' '+link.text).casefold()
+        if (not ordering_leads and 'grubhub.com' in (link.url+' '+link.text).casefold()
                 and re.search(r'(?:/|›\s*)chains(?:/|\b)', link.url+' '+link.text, re.I)):
             continue
         if ('doordash.com' in (link.url+' '+link.text).casefold()
                 and re.search(r'(?:/|›\s*)products(?:/|\b)', link.url+' '+link.text, re.I)):
+            continue
+        if ('grubhub.com' in (link.url+' '+link.text).casefold()
+                and (re.search(r'(?:/|›\s*)reviews(?:/|\b)', link.url+' '+link.text, re.I)
+                     or re.search(r'\breviews\s*[-–—|]', link.text, re.I))):
             continue
         google_wrapper = is_google_order_redirect(link.url)
         target = google_link_destination(link.url)
@@ -1997,7 +2131,9 @@ def organic_provider_observations(snap: str, name: str = '', *, city: str = '', 
             continue
         if (domain_of(target) == 'tables.toasttab.com'
                 or (domain_of(target).endswith('doordash.com') and target_parts.path.startswith('/products/'))
-                or (domain_of(target).endswith('grubhub.com') and target_parts.path.lower().startswith('/chains/'))):
+                or (domain_of(target).endswith('grubhub.com') and '/reviews' in target_parts.path.lower())
+                or (not ordering_leads and domain_of(target).endswith('grubhub.com')
+                    and target_parts.path.lower().startswith('/chains/'))):
             continue
         platform = ordering_platform(target) if target.startswith(('https://', 'http://')) else None
         if platform in DELIVERLOGIC_STOREFRONTS and (
@@ -2026,6 +2162,8 @@ def organic_provider_observations(snap: str, name: str = '', *, city: str = '', 
             if not card:
                 continue
             title, snippet, _ = card
+            if unavailable_marketplace_listing(title + ' ' + snippet, vendor):
+                continue
             if channel:
                 if not branch_ordering_result(channel, title, snippet, name, street, city):
                     continue
@@ -2038,7 +2176,8 @@ def organic_provider_observations(snap: str, name: str = '', *, city: str = '', 
                 if (not name or not organic_result_name_matches(name, title, city)
                         or vendor in STOREFRONT_PATHS and target and not storefront_path_matches(vendor, target)):
                     continue
-                matched = bool(street and city and address_in_text(street, city, title + ' ' + snippet))
+                matched = address_in_text(street, city, title + ' ' + snippet,
+                                          allow_street_type_conflict=True, expected_zip=expected_zip)
                 # A signed Cash App (or similar) card may only expose the host.
                 # Verify the actual checkout path before counting that result.
                 if route_vendor and storefront(source) != vendor:
@@ -2081,11 +2220,13 @@ def organic_provider_observations(snap: str, name: str = '', *, city: str = '', 
                 method = 'merchant_website'
             elif (link.ref, link.url) in panel_links:
                 method = 'google_sidebar'
-            elif organic_result_content(lines, link.line_index, link):
-                method = 'google_organic_result'
             else:
-                # Ignore unrelated links, including image attribution URLs.
-                continue
+                # A link elsewhere on Google (images, carousels, etc.) is not an
+                # ordering result. The chooser is handled separately by chooser().
+                card = organic_result_content(lines, link.line_index, link)
+                if not card or unavailable_marketplace_listing(card[0] + ' ' + card[1], platform):
+                    continue
+                method = 'google_organic_result'
             observations.append({'platform':platform, 'target_url':target, 'method':method,
                                  'result_url':link.url, 'title':link.text,
                                  'visible_domain':visible_domain, 'evidence_kind':kind})
@@ -2133,33 +2274,31 @@ def address_matched_organic_listings(entry: dict, snapshot: str) -> list[dict]:
         return any(tokens[i:i + len(phrase)] == phrase for i in range(len(tokens)))
 
     observations = [row for row in organic_provider_observations(
-        snapshot, entry['name'], city=entry['city'], street=entry['street'],
+        snapshot, entry['name'], city=city, street=street, expected_zip=branch_zip(entry),
         require_opaque_location=False) if row['method'] == 'google_organic_result']
     listings = {(row['platform'], row['result_url']): row for row in observations if row.get('identity')}
     by_url = {row['result_url']: row for row in observations
               if not row.get('identity') and organic_result_name_matches(entry['name'], row['title'], entry['city'])}
     lines = snapshot.splitlines()
-    for index, line in enumerate(lines):
-        if not line.lstrip().startswith('- /url: '):
-            continue
-        observation = by_url.get(line.split('- /url: ', 1)[1].strip())
+    for link in parse_links(lines):
+        observation = by_url.get(link.url)
         if not observation:
             continue
-        # Stop at the next link so evidence from another search result cannot
-        # supply the address. The Google control distinguishes organic results.
-        block = []
-        for neighbor in lines[index + 1:index + 30]:
-            if neighbor.lstrip().startswith('- link '):
-                break
-            block.append(neighbor)
-        if not any('button "About this result"' in line for line in block):
+        card = organic_result_content(lines, link.line_index, link)
+        if card is None:
             continue
-        snippets = (re.match(r'^\s*- (?:text|emphasis(?: \[[^\]]+\])?):\s*(.*)$', line) for line in block)
-        snippet = ' '.join(match[1].strip('"') for match in snippets if match)
+        _, snippet, block = card
         title = observation['title'].split('https://', 1)[0]
         identity = ''
-        if any(address_in_text(street, city, text) for text in (title, snippet)):
+        if any(address_in_text(street, city, text, allow_street_type_conflict=True,
+                               expected_zip=branch_zip(entry)) for text in (title, snippet)):
             identity = 'organic_result_address'
+        elif (phone := branch_phone(entry)) and any(_phone_digits(p) == phone for p in BRANCH_PHONE_RE.findall(snippet)):
+            # Some results put only the street address in the heading and the branch phone in the snippet.
+            heading = next((m[1] for line in block if (m := re.match(r'^\s*- heading "([^"]+)" \[level=3\]', line))), '')
+            if any(compare_streets(street, part, city=city).supports_branch()
+                   for part in re.split(r'\s+[-–—|]\s+', heading)):
+                identity = 'organic_result_street_phone'
         # Only the card's own destination may supply an address. A bare
         # Google redirect cannot borrow a URL from another part of the page.
         if not identity and observation.get('target_url'):
@@ -2199,6 +2338,23 @@ def record_from_address_matched_listings(entry: dict, listings: list[dict], *, c
                       for row in listings],
                   note='Name and street address matched in organic provider listings. '
                        'Google panel and current orderability unverified.')
+
+
+def merge_locations_organic(record, entry, snapshot, search_url):
+    if record.result in {'permanently_closed', 'temporarily_closed', 'resolution_failed'}:
+        return []
+    listings = address_matched_organic_listings(entry, snapshot)
+    if listings:
+        organic = record_from_address_matched_listings(entry, listings, search_url=search_url)
+        record.platforms = sorted(set(record.platforms) | set(organic.platforms))
+        record.providers = sorted(set(record.providers) | set(organic.providers))
+        record.doordash |= organic.doordash
+        record.doordash_url = record.doordash_url or organic.doordash_url
+        if organic.pos and not record.pos:
+            record.pos, record.pos_url, record.pos_identified = organic.pos, organic.pos_url, True
+        record.add_provider_sources(dict(row, platform=name) for name, sources in organic.provider_sources.items()
+                                    for row in sources)
+    return listings
 
 
 # Domains that are never the restaurant's own site, used when the panel has no
@@ -2283,11 +2439,18 @@ def ordering_surface_script():
 
 ORDER_LINK_LABELS = {'order online', 'order online here', 'order now', 'order here', 'start order', 'order',
                      'order pickup', 'order pick up', 'start your order', 'start my order', 'order ahead',
-                     'see menu & order', 'online ordering'}
+                     'order to-go', 'order to go', 'see menu & order', 'online ordering'}
+
+
+def is_order_label(text):
+    label = text.strip().casefold()
+    return label in ORDER_LINK_LABELS or bool(re.match(r'^order online (?:from|at) \d+\b', label))
 
 
 def merchant_link_url(landed: str, href: str) -> str:
     href = href.strip()
+    if len(href) >= 2 and href[0] in {'"', "'"} and href[-1] == href[0]:
+        href = href[1:-1]  # Quoted fragment hrefs occur in the accessibility snapshot.
     url = external_url(urllib.parse.urljoin(landed, href)) if href and href != '#' else ''
     return '' if url.endswith('#') else url
 
@@ -2313,13 +2476,18 @@ def readable_merchant_content(url: str, snap: str) -> str | None:
         return None
     for link in parse_links(outside):
         label = link.text.strip().casefold()
-        if (label in ORDER_LINK_LABELS or label in {'menu', 'our menu'}) and merchant_link_url(url, link.url):
+        if (is_order_label(label) or label in {'menu', 'our menu'}) and merchant_link_url(url, link.url):
             return public
     return None
 
 
-def visit_external_link(tab: "Tab", url: str) -> tuple[str, str]:
+def visit_external_link(tab: "Tab", url: str, diagnostics=None, *, report_snapshot_timeout=False) -> tuple[str, str]:
     """Follow in the existing browser session and return the actual landing page."""
+    def failed(reason):
+        if diagnostics is not None:
+            diagnostics['failure_reason'] = reason
+        return '', ''
+
     try:
         tab.load(url)
         pause(EXTERNAL_SITE_PAUSE_RANGE, "site load")
@@ -2349,9 +2517,16 @@ def visit_external_link(tab: "Tab", url: str) -> tuple[str, str]:
                                       timeout_s=CLOUDFLARE_WAIT_SECONDS, poll_s=1.0).value
     except (CamofoxDown, TabOpenError, BotCheckError):
         raise
-    except RuntimeError:
-        return '', ''
-    return (landed, snap) if external_url(landed) else ('', '')
+    except SnapshotTimeout:
+        if report_snapshot_timeout:
+            raise
+        return failed('snapshot_timeout')
+    except RuntimeError as error:
+        timed_out = re.search(r'timeout|timed out|HTTP 504\b', str(error), re.I)
+        return failed('browser_timeout' if timed_out else 'browser_error')
+    if external_url(landed):
+        return landed, snap
+    return failed('remained_on_google' if is_google_url(landed) else 'no_external_destination')
 
 
 def inspect_first_party_site(tab: "Tab", url: str, *, observe=None) -> tuple[bool, str, str]:
@@ -2379,7 +2554,7 @@ def merchant_branch_content(snapshot, entry):
     sections = re.split(r'(?=^\s*- heading ")', snapshot, flags=re.M)
     address_line = re.compile(r'\b\d{1,6}\s+[\w .’\'-]+?\b(?:rd|road|st|street|ave|avenue|blvd|drive|dr|hwy|highway)\b', re.I)
     locations = [section for section in sections
-                 if address_line.search(section) and any(link.text.strip().casefold() in ORDER_LINK_LABELS
+                 if address_line.search(section) and any(is_order_label(link.text)
                                                          for link in parse_links(section.splitlines()))]
     if len(locations) < 2:
         return snapshot
@@ -2423,10 +2598,14 @@ def merchant_branch_identity(entry, landed, content):
 def first_party_ordering(landed: str, snap: str) -> tuple[bool, str, str]:
     links = parse_links(snap.splitlines())
     order_links = [(link.text.strip().casefold(), url) for link in links
-                   if link.text.strip().casefold() in ORDER_LINK_LABELS
+                   if is_order_label(link.text)
                    and (url := merchant_link_url(landed, link.url))]
-    ordering_url = next((url for label, url in order_links if label in {'order pickup', 'order pick up'}),
-                        order_links[0][1] if order_links else '')
+    # A location page can also carry a chain-wide Order button in its header.
+    ordering_url = ''
+    if order_links:
+        _, ordering_url = max(order_links, key=lambda pair: (
+            branch_checkout_url(pair[1], order_link=True), pair[0] in {'order pickup', 'order pick up'},
+            urllib.parse.urldefrag(pair[1])[0] != urllib.parse.urldefrag(landed)[0]))
     hosted = storefront(ordering_url)
     if hosted:
         return True, hosted, ordering_url
@@ -2467,6 +2646,27 @@ def first_party_ordering(landed: str, snap: str) -> tuple[bool, str, str]:
                 return True, 'Toast', ordering_url
 
     return bool(ordering_url), '', ordering_url
+
+
+def branch_checkout_url(url, *, order_link=False):
+    """A checkout route with a store identifier, excluding generic rewards, menus and locators."""
+    if not external_url(url):
+        return False
+    parts = urllib.parse.urlsplit(url)
+    path = (parts.fragment[1:] if parts.fragment.startswith('/') else parts.path).strip('/').casefold()
+    segments = path.split('/')
+    checkout = bool(re.search(r'(?:^|[/_-])(?:order(?:ing)?|checkout|togo|to-go)(?:$|[/_-])', path))
+    checkout |= (parts.hostname or '').split('.')[0].lower() in {'order', 'orders', 'ordering', 'togo'}
+    if (not (checkout or order_link) or '//' in path or
+            re.search(r'(?:^|/)(?:rewards|gift-?cards?|catering|loyalty|waitlist|store-search|locator)(?:/|$)', path)):
+        return False
+    if any(key.casefold() in {'store', 'storeid', 'location', 'locationid', 'merchantid', 'restaurantid'}
+           and any(values) for key, values in urllib.parse.parse_qs(parts.query).items()):
+        return True
+    return any(bool(re.search(r'\d', segment)) or (
+        i > 0 and segments[i - 1] in {'location', 'locations', 'store', 'stores', 'restaurant', 'restaurants', 'menu'}
+        and segment not in {'', 'order', 'menu', 'search', 'all', 'near-me', 'pickup', 'delivery'})
+        for i, segment in enumerate(segments))
 
 
 def related_merchant_hosts(homepage, checkout):
@@ -2598,6 +2798,7 @@ class GoogleOrderingLinks:
                     row['result_url'], target_url=row['target_url'], website_found_via=via))
             takes_orders, platform, order_url = result
             signal = ''
+            checkout_access = ''
             source = landed
             followed_checkout = False
             if not directory and hasattr(tab, 'ordering_surfaces'):
@@ -2608,7 +2809,8 @@ class GoogleOrderingLinks:
                     widget_url = widget.get('url') or landed
                     self.observations.append(provider_observation(
                         widget['provider'], 'merchant_website', search_url, landed, 'Embedded ordering',
-                        widget_url, target_url=widget_url, website_found_via=via, identity=widget['evidence']))
+                        widget_url, target_url=widget_url, website_found_via=via, identity=widget['evidence'],
+                        checkout_access=widget.get('checkout_access')))
                 if (not platform and not surfaces and order_url and related_merchant_hosts(landed, order_url)
                         and urllib.parse.urldefrag(landed)[0] != urllib.parse.urldefrag(order_url)[0]):
                     followed_checkout = True
@@ -2623,11 +2825,14 @@ class GoogleOrderingLinks:
                             if not surfaces:
                                 scoped = merchant_branch_content(page, entry)
                                 _, platform, nested_url = first_party_ordering(dest, scoped)
+                                if platform and not address_in_text(entry.get('street', ''), entry.get('city', ''), scoped):
+                                    platform = ''
                                 if platform:
                                     order_url = nested_url
                                     signal = 'checkout_page_ordering_link'
                 if len(surfaces) == 1 and not platform and (not order_url or related_merchant_hosts(landed, order_url)):
                     platform, signal = surfaces[0]['provider'], surfaces[0]['evidence']
+                    checkout_access = surfaces[0].get('checkout_access')
                     takes_orders, order_url = True, surfaces[0].get('url') or order_url or source
             if takes_orders:
                 if not platform:
@@ -2637,7 +2842,7 @@ class GoogleOrderingLinks:
                     platform or domain_of(order_url), 'merchant_website', search_url, source,
                     link.text if link else 'Ordering surface', link.url if link else order_url,
                     target_url=order_url, website_found_via=via, identity=signal or branch_identity,
-                    branch_identity=branch_identity))
+                    branch_identity=branch_identity, checkout_access=checkout_access))
                 detected = True, platform, order_url
 
         catalog_fallback = '' if verify_branch else entry.get('website', '')
@@ -2682,9 +2887,15 @@ class GoogleOrderingLinks:
 
     def organic_results(self, snap, page_url, entry, *, matched_listings=None):
         """Queue result cards without borrowing panel fields from other branches."""
-        args = dict(city=entry.get('city', ''), street=entry.get('street', ''))
+        args = dict(city=entry.get('city', ''), street=entry.get('street', ''), expected_zip=branch_zip(entry))
         confirmed = (organic_provider_observations(snap, entry['name'], **args)
                      if matched_listings is None else matched_listings)
+        # Toast Local profiles can be informational or reservation-only.
+        # Inspect the restaurant page before crediting an ordering provider.
+        confirmed = [row for row in confirmed if not (
+            row['platform'] == 'Toast' and row.get('method') == 'google_organic_result'
+            and domain_of(row.get('target_url') or 'https://' + row.get('visible_domain', '')) == 'toast.app'
+            and not urllib.parse.urlsplit(row.get('target_url', '')).path.rstrip('/').endswith('/order'))]
         confirmed_urls = {o['result_url']: o for o in confirmed}
         def observation(row):
             return provider_observation(row['platform'], row['method'], page_url, page_url,
@@ -2737,16 +2948,50 @@ class GoogleOrderingLinks:
             if not (need_pos or need_dd or need_identity):
                 continue
             landed = google_link_destination(url)
+            address_match_method = 'landing_page_address'
             if not landed or verify_branch:
-                landed, snap = visit_external_link(tab, url)
+                visit = {'provider': vendor, 'source_url': url, 'required_address_check': verify_branch}
+                started = time.monotonic()
+                landed, snap = visit_external_link(tab, url, visit)
+                visit['elapsed_seconds'] = round(time.monotonic() - started, 2)
                 matched = True
                 if verify_branch:
-                    if vendor in STOREFRONT_PATHS or storefront(landed, host_hint=True) == vendor:
+                    if vendor == 'Grubhub' and domain_of(landed).endswith('grubhub.com') and '/food/' in urllib.parse.urlsplit(landed).path:
+                        candidates = []
+                        for link in parse_links(snap.splitlines()):
+                            target = merchant_link_url(landed, link.url)
+                            parts = urllib.parse.urlsplit(target)
+                            segments = parts.path.strip('/').split('/')
+                            if (not domain_of(target).endswith('grubhub.com') or len(segments) != 3
+                                    or segments[0] != 'restaurant'):
+                                continue
+                            slug = urllib.parse.unquote(segments[1]).replace('-', ' ')
+                            if (organic_result_name_matches(entry['name'], slug, entry.get('city', ''))
+                                    and address_in_text(entry.get('street', ''), entry.get('city', ''), slug,
+                                                        allow_street_type_conflict=True)):
+                                candidates.append(target)
+                        candidates = list(dict.fromkeys(candidates))
+                        matched = len(candidates) == 1
+                        if matched:
+                            landed = candidates[0]
+                    elif vendor in STOREFRONT_PATHS or storefront(landed, host_hint=True) == vendor:
                         matched = storefront_address_matches(entry, landed, snap)
                     else:
-                        matched = address_in_text(entry.get('street', ''), entry.get('city', ''), snap)
-                visit = {'provider': vendor, 'source_url': url, 'landed_url': landed,
-                               'required_address_check': verify_branch, 'address_matched': matched if verify_branch else None}
+                        street, city = entry.get('street', ''), entry.get('city', '')
+                        postcode = branch_zip(entry)
+                        matched = address_in_text(street, city, snap, expected_zip=postcode)
+                        if not matched:
+                            slug = urllib.parse.unquote(urllib.parse.urlsplit(landed).path).replace('-', ' ')
+                            titles = [slug, *re.findall(r'^\s*- heading "([^"]+)" \[level=1\]', snap, re.M)]
+                            if any(organic_result_name_matches(entry['name'], title, city) for title in titles):
+                                if address_in_text(street, city, snap, allow_street_type_conflict=True,
+                                                   expected_zip=postcode):
+                                    matched = True
+                                    address_match_method = 'landing_page_address_street_type_conflict'
+                                    visit['address_match_method'] = address_match_method
+                                elif vendor in {'Uber Eats', 'Postmates'}:
+                                    matched = address_with_zip_matches(entry, snap)
+                visit.update(landed_url=landed, address_matched=matched if verify_branch else None)
                 if vendor in {'Uber Eats', 'Postmates'} and re.search(r'\bnot accepting orders\b', snap, re.I):
                     visit['availability'] = 'not_accepting_orders'
                     if hasattr(tab, 'restaurant_hours'):
@@ -2756,8 +3001,19 @@ class GoogleOrderingLinks:
                         observation['conflict'] = observation['status'] == 'within_listed_hours'
                         visit['hours_observation'] = observation
                 visits.append(visit)
+                if unavailable_marketplace_listing(snap, vendor):
+                    continue
                 if not matched:
                     continue
+                if vendor == 'Toast' and domain_of(landed) == 'toast.app':
+                    path = urllib.parse.urlsplit(landed).path.rstrip('/')
+                    if not path.endswith('/order'):
+                        order_links = [link for link in parse_links(snap.splitlines())
+                                       if is_order_label(link.text) and
+                                       domain_of(merchant_link_url(landed, link.url)) == 'toast.app' and
+                                       urllib.parse.urlsplit(merchant_link_url(landed, link.url)).path.rstrip('/') == path + '/order']
+                        if not order_links:
+                            continue
             if not landed or domain_of(landed) == 'tables.toasttab.com':
                 continue
             observed = ordering_platform(landed)
@@ -2780,7 +3036,9 @@ class GoogleOrderingLinks:
             for row in self.redirect_sources.get((vendor, url), []):
                 resolved = {**row, 'platform': platform, 'target_url': landed}
                 if verify_branch:
-                    resolved['identity'] = 'storefront_name_address' if vendor in STOREFRONT_PATHS or storefront(landed) == vendor else 'landing_page_address'
+                    resolved['identity'] = ('storefront_name_address'
+                                            if vendor in STOREFRONT_PATHS or storefront(landed) == vendor
+                                            else address_match_method)
                 self.observations.append(resolved)
             if platform not in record.platforms:
                 record.platforms.append(platform)
@@ -3006,6 +3264,9 @@ def _investigate(tab, entry, cached, followups):
                 if title := address_matched_yelp_closure(entry, search_snapshot):
                     save_snapshot(name, entry['city'], 'yelp-closure', search_url, search_snapshot)
                     return record_from_yelp_closure(entry, title)
+                if record := google_overview_closure(entry, search_snapshot):
+                    save_snapshot(name, entry['city'], 'google-overview-closure', search_url, search_snapshot)
+                    return record
             if is_google_url(url):
                 listings = address_matched_organic_listings(entry, snapshot_text)
                 if recovered := verified_organic_fallback(tab, entry, snapshot_text, url, listings):
@@ -3028,7 +3289,10 @@ def _investigate(tab, entry, cached, followups):
 
     if location_cards(snap):
         if matching_location(entry, snap):
-            return investigate_location_ordering(tab, entry, followups)
+            record = investigate_location_ordering(tab, entry, followups)
+            if not followups.search_results_collected:
+                merge_locations_organic(record, entry, snap, page_url)
+            return record
         return Record(name=name, city=entry['city'], result='resolution_failed',
                       osm_id=entry['id'], checked_at=now(),
                       note='Locations results do not uniquely match the directory address/phone; providers unknown.')
@@ -3309,7 +3573,7 @@ def main() -> int:
                 break
 
             if not first:
-                pause(SEARCH_PAUSE_RANGE, "between Google searches")
+                pause(SEARCH_PAUSE_RANGE, "between restaurants")
             first = False
 
             try:

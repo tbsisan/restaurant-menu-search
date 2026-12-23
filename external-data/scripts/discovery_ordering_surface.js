@@ -1,6 +1,15 @@
 // Runs on the already loaded merchant page. Return provider evidence, never resource query strings.
 (expectedUrl) => {
   if (location.href !== expectedUrl) return [];
+  const path = location.pathname;
+  const menuRoute = /^\/menu\/[^/]+\/?$/.test(path);
+  // A branded checkout can retain the merchant URL while Cloudflare serves
+  // a denial in place of Olo's app. Keep this evidence distinct from an open menu.
+  if (menuRoute && document.title === 'Attention Required! | Cloudflare' &&
+      document.querySelector('h1')?.textContent.trim() === 'Sorry, you have been blocked' &&
+      [...document.querySelectorAll('h2')].some(h =>
+        /^You are unable to access\s+whitelabel\.olo\.com$/i.test(h.textContent.trim())))
+    return [{provider:'Olo', evidence:'cloudflare_denial_names_olo_whitelabel', checkout_access:'blocked'}];
   const links = [...document.links];
   const resources = [...document.querySelectorAll('script[src],link[href]')].map(el => el.src || el.href)
     .concat(performance.getEntriesByType('resource').map(entry => entry.name))
@@ -8,7 +17,6 @@
   const found = [];
   const has = (host, path) => resources.some(url => url.hostname === host && path.test(url.pathname));
   const signal = (provider, evidence) => found.push({provider, evidence});
-  const path = location.pathname;
   const owner = links.some(link => ['owner.com', 'www.owner.com'].includes(link.hostname) &&
     (/powered by owner/i.test(link.textContent) || new URL(link.href).searchParams.get('utm_medium') === 'powered-by'));
   if (owner && document.querySelector('astro-island[component-export="MenuIsland"]')) signal('Owner', 'owner_footer_and_menu_island');

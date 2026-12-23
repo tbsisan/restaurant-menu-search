@@ -1,4 +1,4 @@
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -30,7 +30,7 @@ def test_public_order_link_survives_rewards_widget_in_fleet_receipt(monkeypatch)
         return observed
 
     session.evidence = save
-    monkeypatch.setattr(d, 'visit_external_link', lambda tab, url: (HOME, raw))
+    monkeypatch.setattr(d, 'visit_external_link', lambda tab, url, **kwargs: (HOME, raw))
     assert d.inspect_first_party_site(session.tab, HOME) == (True, '', LOCATOR)
     monkeypatch.setattr(d, 'inspect_first_party_site', session.inspect_first_party_site)
     record = d.Record(entry['name'], entry['city'], 'no_chooser')
@@ -78,7 +78,6 @@ def test_fleet_saves_cloudflare_verification_as_incomplete_surface(monkeypatch):
     assert session.blocked_sites == [{'label': 'Restaurant website', 'result': 'incomplete',
                                      'reason': 'cloudflare_verification', 'requested_url': HOME,
                                      'landed_url': HOME, 'evidence': 'jobs/job-123/listing/first-party'}]
-
 
 
 def test_named_contact_form_does_not_contribute_provider_links():
@@ -167,3 +166,76 @@ def test_homepage_directions_corroborate_branch_with_misspelled_street():
     assert d.merchant_branch_identity(entry, home, page) == 'merchant_website_directions'
     assert not d.merchant_branch_identity(entry, home, page.replace('42.3027067', '42.309'))
     assert not d.merchant_branch_identity(entry, 'https://another-sandwich-shop.example/', page)
+
+
+@pytest.mark.parametrize('host,navigation_times_out', [
+    ('halftimebar.shop', False), ('sinlimitetaqueria.shop', True)])
+def test_parked_website_timeout_preserves_google_result(tmp_path, monkeypatch, host, navigation_times_out):
+    entry = {'id': host, 'name': 'Local Cafe', 'city': 'Taylor', 'street': '123 Main St', 'file_key': host}
+    search = 'https://www.google.com/search?q=local+cafe+taylor'
+    signed = 'https://www.google.com/goto?url=merchant'
+    vendor = 'https://www.google.com/goto?url=provider'
+    hosted = 'https://order.toasttab.com/online/local-cafe'
+    panel = (f'- link "Website" [e1]:\n  - /url: {signed}\n'
+             f'- link "Local Cafe Taylor Toast https://order.toasttab.com › online" [e2]:\n  - /url: {vendor}\n'
+             '- button "About this result" [e3]\n- text: 123 Main St, Taylor, MI')
+    session = object.__new__(DiscoverySession)
+    session.job, session.tab, session.client = tmp_path, Mock(tab_id='t'), Mock()
+    session.client.evaluate.return_value = ''
+    session.tab.current_url.return_value = 'https://' + host
+    if navigation_times_out:
+        session.tab.load.side_effect = [None, RuntimeError('navigate timed out after reaching destination')]
+    # The resolver refresh and the ordering-row hydration both happen on Google.
+    session.tab.snapshot.side_effect = [(search, panel), (search, panel), (hosted, 'Local Cafe'),
+                                        d.SnapshotTimeout('first'), d.SnapshotTimeout('second')]
+    # The search/pagination path is tested separately from downstream website timeouts.
+    session.search_pages = lambda *_: iter([('local cafe taylor', 1, (search, panel))])
+    monkeypatch.setattr(d, 'restaurant_matches_target', lambda *_: True)
+    monkeypatch.setattr(d, 'pause', lambda *_: None)
+    monkeypatch.setattr(d, 'inspect_first_party_site', session.inspect_first_party_site)
+
+    def google_evidence(_):
+        assert not session.tab.load.called  # No attempt to snapshot the wedged page as a Google result.
+        return search, panel
+
+    monkeypatch.setattr(d, 'snapshot', google_evidence)
+    record, surfaces = session.investigate(entry)
+    assert record.result == 'no_chooser' and record.platforms == ['Toast']
+    assert record.provider_sources['Toast'][0]['source_url'] == search
+    assert record.pos_url == hosted
+    assert 'website timed out' in record.note
+    assert surfaces[0]['query'] == 'local cafe taylor' and surfaces[0]['result'] == 'captured'
+    assert surfaces[1:] == [{'label': 'Restaurant website', 'result': 'incomplete', 'reason': 'snapshot_timeout',
+                         'requested_url': signed, 'landed_url': 'https://' + host, 'snapshot_attempts': 2}]
+    assert all((tmp_path/path/'evidence.json').exists() for path in session.evidence_paths)
+    assert session.tab.load.call_args_list == [call(vendor), call(signed)]
+    assert session.tab.snapshot.call_count == 5
+
+
+def test_merchant_snapshot_retry_can_recover(monkeypatch):
+    session = object.__new__(DiscoverySession)
+    session.current = {'name': 'Local Cafe', 'street': '123 Main St', 'city': 'Taylor'}
+    session.tab = Mock()
+    session.tab.current_url.return_value = HOME
+    session.tab.snapshot.side_effect = [d.SnapshotTimeout('first'), (HOME, HEADER)]
+    session.site_platforms = set()
+    session.evidence = lambda stage, observed: observed
+    monkeypatch.setattr(d, 'pause', lambda *_: None)
+    assert session.inspect_first_party_site(session.tab, HOME) == (True, '', LOCATOR)
+    session.tab.load.assert_called_once_with(HOME)
+
+
+@pytest.mark.parametrize('url,error', [('https://www.google.com/goto?url=opaque', d.SnapshotTimeout),
+                                       ('https://www.google.com/sorry/index', d.BotCheckError),
+                                       (HOME, d.CamofoxDown)])
+def test_website_failure_keeps_google_and_transport_errors_actionable(monkeypatch, url, error):
+    session = object.__new__(DiscoverySession)
+    session.incomplete_websites = []
+    session.tab = Mock()
+    session.tab.current_url.return_value = url
+    session.tab.snapshot.side_effect = d.CamofoxDown() if error is d.CamofoxDown else d.SnapshotTimeout()
+    session.require_manual_check = Mock(side_effect=d.BotCheckError('verification'))
+    monkeypatch.setattr(d, 'pause', lambda *_: None)
+    with pytest.raises(error):
+        session.inspect_first_party_site(session.tab, HOME)
+    assert session.incomplete_websites == [] and session.tab.snapshot.call_count == 1

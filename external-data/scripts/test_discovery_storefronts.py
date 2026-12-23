@@ -96,6 +96,17 @@ def test_nonordering_urls_are_unattributed(url):
     assert not storefront(url)
 
 
+def test_touchpoint_branch_pickup_link():
+    host = 'https://chickenshack.touchpoint.io'
+    pickup = host + '/map/locations/cs021~ff5907d6686f7d8267d2fd7b3f134da31'
+    snap = ('- link "Order Now" [e1]:\n  - /url: javascript:;\n'
+            f'- link "Order Pick-up (opens in a new tab)" [e2]:\n  - /url: {pickup}')
+    assert d.first_party_ordering('https://www.chickenshack.com/locations/brownstown/', snap) == (
+        True, 'Touchpoint', pickup)
+    assert not storefront(host + '/map/locations')
+    assert not storefront(host + '/gift')
+
+
 def test_hidden_payment_route_needs_checkout_path_and_branch(monkeypatch, tmp_path):
     href = '/goto?url=opaque'
     snap = (f'- link "Local Cafe https://cash.app" [e1]:\n  - /url: {href}\n'
@@ -145,19 +156,42 @@ def test_custom_domain_widget_without_clickable_order_link_keeps_provenance(monk
     assert (row['platform'], row['identity'], row['source_url']) == ('Wix', 'wix_restaurants_order_viewer', HOME)
 
 
-def test_checkout_hop_preserves_source_and_does_not_visit_other_branches(monkeypatch):
+@pytest.mark.parametrize('surface', [
+    {'provider':'Olo', 'evidence':'olo_menu_app'},
+    {'provider':'Olo', 'evidence':'cloudflare_denial_names_olo_whitelabel', 'checkout_access':'blocked'},
+])
+def test_checkout_hop_preserves_source_and_does_not_visit_other_branches(monkeypatch, surface):
     calls = []
     def visit(tab, url):
         calls.append(url)
         return url, '- link "Start my order" [e1]:\n  - /url: /order' if url == HOME else '- heading "Local Cafe"'
     class Tab:
         def ordering_surfaces(self, page):
-            return [] if page == HOME else [{'provider':'Olo', 'evidence':'olo_menu_app'}]
+            return [] if page == HOME else [surface]
     monkeypatch.setattr(d, 'visit_external_link', visit)
     pending = d.GoogleOrderingLinks()
     assert pending.merchant_homepage(Tab(), ENTRY, HOME, 'catalog', GOOGLE) == (True, 'Olo', HOME+'order')
     assert calls == [HOME, HOME+'order']
     assert pending.observations[0]['source_url'] == HOME+'order'
+    assert pending.observations[0]['identity'] == surface['evidence']
+    assert pending.observations[0].get('checkout_access') == surface.get('checkout_access')
+
+
+def test_checkout_locator_does_not_credit_another_branch(monkeypatch):
+    locator = HOME + 'locations'
+    other = 'https://order.incentivio.com/c/bellacinos/locations/springfieldmoglenstone'
+    def visit(tab, url):
+        if url == HOME:
+            return HOME, '- link "Order online" [e1]:\n  - /url: ' + locator
+        return locator, '- heading "Springfield" [level=3]\n- link "Order" [e2]:\n  - /url: ' + other
+    class Tab:
+        def ordering_surfaces(self, page):
+            return []
+    monkeypatch.setattr(d, 'visit_external_link', visit)
+    pending = d.GoogleOrderingLinks()
+    _, vendor, _ = pending.merchant_homepage(Tab(), ENTRY, HOME, 'catalog', GOOGLE)
+    assert vendor != 'Incentivio'
+    assert all(row['platform'] != 'Incentivio' for row in pending.observations)
 
 
 def test_no_panel_can_resolve_an_opaque_restaurant_checkout(monkeypatch, tmp_path):
@@ -182,11 +216,18 @@ def test_direct_payment_card_and_bare_chooser_domain_are_distinct():
 def test_merchant_page_javascript_distinguishes_ordering_assets_from_marketing():
     import json
     import subprocess
+    denial = {'url': HOME+'menu/local-cafe', 'title':'Attention Required! | Cloudflare',
+              'h1':'Sorry, you have been blocked', 'h2':'You are unable to access whitelabel.olo.com'}
     cases = [
         ({'resources':['https://static.parastorage.com/services/wix-stores/v1/theme.js']}, []),
         ({'resources':['https://static.parastorage.com/services/restaurants-orders-ooi/1.453.0/OnlineOrdersViewerWidgetNoCss.bundle.min.js']}, ['Wix']),
         ({'resources':['https://serve-next.olo.com/_next/static/app.js'], 'url':HOME+'menu/local-cafe'}, ['Olo']),
         ({'resources':['https://serve-next.olo.com/_next/static/app.js']}, []),
+        (denial, ['Olo']),
+        ({**denial, 'h2':'You are unable to access whitelabel.olo.com.example.org'}, []),
+        ({**denial, 'title':'Local Cafe'}, []),
+        ({**denial, 'h1':'Frequently asked questions'}, []),
+        ({**denial, 'url':HOME}, []),
         ({'chunk':'"orderButton":{"mode":"redirect","url":"https://order.ressto.co/rockys-chinese-restaurant"}'}, ['Ressto']),
         ({'chunk':'"tableBooking":{"mode":"redirect","url":"https://order.ressto.co/rockys-chinese-restaurant"}'}, []),
     ]
@@ -195,8 +236,10 @@ def test_merchant_page_javascript_distinguishes_ordering_assets_from_marketing()
     const scan = eval('(' + input.script + ')');
     const reports = input.cases.map(test => {
       global.location = new URL(test.url || 'https://local-cafe.example/');
-      global.document = {links: [], body:{innerText:''}, querySelector:() => null,
-        querySelectorAll: selector => selector === 'script:not([src])' && test.chunk ?
+      global.document = {links: [], title:test.title, body:{innerText:''},
+        querySelector: selector => selector === 'h1' && test.h1 ? {textContent:test.h1} : null,
+        querySelectorAll: selector => selector === 'h2' && test.h2 ? [{textContent:test.h2}] :
+          selector === 'script:not([src])' && test.chunk ?
           [{textContent:'self.__next_f.push(' + JSON.stringify([1,test.chunk]) + ')'}] : []};
       global.performance = {getEntriesByType: () => (test.resources || []).map(name => ({name}))};
       return scan(location.href).map(hit => hit.provider);

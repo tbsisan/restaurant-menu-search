@@ -32,6 +32,29 @@ def offline(monkeypatch, tmp_path):
     monkeypatch.setattr(d, 'SNAPSHOT_DIR', tmp_path)
 
 
+@pytest.mark.parametrize(('outcome', 'reason'), [
+    (d.SnapshotTimeout('snapshot deadline'), 'snapshot_timeout'),
+    (RuntimeError('navigation timed out'), 'browser_timeout'),
+    (RuntimeError('navigation failed'), 'browser_error'),
+    ((SEARCH, ''), 'remained_on_google'),
+])
+def test_unresolved_picker_redirect_records_reason_and_time(tmp_path, outcome, reason):
+    signed = 'https://www.google.com/goto?url=opaque'
+    class RedirectTab(Tab):
+        def snapshot(self):
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    pending = d.GoogleOrderingLinks()
+    pending.chooser([d.Link('orders.example', 'e1', signed)], SEARCH, control='Order pickup', mode='Pickup')
+    pending.finish(RedirectTab({signed: (SEARCH, '')}), ENTRY, d.Record(ENTRY['name'], ENTRY['city'], 'pickup_chooser'))
+    visit, = json.loads(next(tmp_path.glob('*.provider-redirects.json')).read_text())
+    assert visit['landed_url'] == ''
+    assert visit['failure_reason'] == reason
+    assert visit['elapsed_seconds'] >= 0
+
+
 def test_external_cloudflare_waits_for_verification(monkeypatch):
     home = 'https://local-cafe.example/'
     blocked = '- text: Performing security verification\n- text: Performance and Security by Cloudflare'
@@ -45,7 +68,6 @@ def test_external_cloudflare_waits_for_verification(monkeypatch):
     monkeypatch.setattr(d.time, 'sleep', lambda _: None)
     url, snapshot = d.visit_external_link(SlowTab(), home)
     assert url == home and snapshot == '- heading "Menu"'
-
 
 
 def test_signed_website_notice_and_relative_checkout():
@@ -94,6 +116,22 @@ def test_signed_organic_order_needs_branch_evidence(address, expected):
     assert list(rec.provider_sources) == expected
 
 
+@pytest.mark.parametrize('path,links,expected', [
+    ('/r/local-cafe', '- link "Pickup" [e1]:\n  - /url: https://toast.app/pickup', False),
+    ('/r/local-cafe', '- link "Order Online" [e1]:\n  - /url: https://toast.app/r/local-cafe/order', True),
+    ('/r/local-cafe/order', '', True),
+])
+def test_toast_local_profile_needs_branch_ordering(path, links, expected, monkeypatch):
+    url = 'https://toast.app' + path
+    monkeypatch.setattr(d, 'visit_external_link',
+                        lambda tab, url, diagnostics: (url, '10 Fort St, Trenton, MI\n' + links))
+    pending = d.GoogleOrderingLinks()
+    pending.remember('Toast', url, SEARCH, verify_branch=True)
+    record = d.Record(name='Local Cafe', city='Trenton', result='no_chooser')
+    pending.finish(object(), ENTRY, record)
+    assert ('Toast' in record.platforms) == expected
+
+
 @pytest.mark.parametrize('picker,organic', [('Toast', 'Toast'), ('DoorDash', 'Caviar'), ('Grubhub', 'Seamless')])
 def test_confirmed_pickup_picker_skips_organic_followup(picker, organic, monkeypatch):
     pending = d.GoogleOrderingLinks()
@@ -111,7 +149,7 @@ def test_ubereats_not_accepting_orders_is_saved_as_location_status(monkeypatch, 
     monkeypatch.setattr(d, 'SNAPSHOT_DIR', tmp_path)
     url = 'https://www.ubereats.com/store/local-cafe/123'
     monkeypatch.setattr(d, 'visit_external_link',
-                        lambda tab, url, *args: (url, '10 Fort St, Trenton, MI\nNot accepting orders'))
+                        lambda tab, url, diagnostics: (url, '10 Fort St, Trenton, MI\nNot accepting orders'))
     pending = d.GoogleOrderingLinks()
     pending.remember('Uber Eats', url, SEARCH, verify_branch=True)
     pending.finish(object(), ENTRY, d.Record('Local Cafe', 'Trenton', 'no_chooser'))
@@ -207,6 +245,15 @@ def test_flat_receipt_loads_and_round_trips_in_grouped_format():
     assert source['target_url'] == dest and source['link_url'] == flat['link_url']
     assert 'platform' not in source and 'search_url' not in source
     assert d.Record(**saved) == d.Record(**record.to_json()) == record
+
+
+def test_delivery_only_dialog_is_skipped_even_with_pickup_button_in_background():
+    snap = ('- button "Pickup" [e1]\n- dialog "Order delivery" [e2]:\n'
+            '  - link "DoorDash" [e3]:\n    - /url: https://doordash.com/store/cafe')
+    tab = Tab({})
+    tab.url, tab.snap = SEARCH, snap
+    assert d.find_order_button('- button "Order delivery" [e4]') is None
+    assert d.read_pickup_providers(tab)[2] == []
 
 
 def test_partial_homepage_name_and_catalog_precedence():

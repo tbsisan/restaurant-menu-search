@@ -8,15 +8,19 @@ import sys
 import time
 from urllib.parse import parse_qs, urljoin, urlsplit
 
+import requests
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 import google_provider_discovery as d
 from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
+from discovery_storefronts import PROVIDER_FAMILIES
 from menu_browser_interactions import poll_until
 from menu_capture_storage import atomic_json, atomic_write
 
 EXCLUDED_RESULTS = {'permanently_closed', 'temporarily_closed', 'resolution_failed'}
 DIAGNOSTIC_RESULTS = {'resolution_failed', 'chooser_did_not_open'}
+DELIVERY_PAGE_TWO_MIN_PROVIDERS = 3
 
 
 def event(kind, **values):
@@ -24,6 +28,14 @@ def event(kind, **values):
 
 
 class StaticClient(CamoufoxRestClient):
+    def health(self):
+        response = requests.get(self.server + '/health', timeout=10)
+        response.raise_for_status()
+        health = response.json()
+        if health.get('backend') != 'official-camoufox' or health.get('headless') is not True:
+            raise RuntimeError('Official headless Camoufox REST required')
+        return True
+
     def verify_proxy_egress(self, tab, direct_ip):
         observed = super().verify_proxy_egress(tab, direct_ip)
         if ipaddress.ip_address(observed) != ipaddress.ip_address(self.proxy['host']):
@@ -75,6 +87,16 @@ def pagination_queries(query, snapshot, location_suffix):
     return queries
 
 
+def delivery_result_providers(entry, snapshot):
+    """Count distinct ordering families visible in the restaurant's organic result cards."""
+    city = entry.get('city', '')
+    rows = d.organic_provider_observations(snapshot, entry['name'], city=city, street=entry.get('street', ''),
+                                          require_opaque_location=False, ordering_leads=True)
+    return sorted({PROVIDER_FAMILIES.get(row['platform'], row['platform']) for row in rows
+                   if row['method'] == 'google_organic_result'
+                   and (row.get('identity') or d.organic_result_name_matches(entry['name'], row['title'], city))})
+
+
 def read(path, default=None):
     return json.loads(path.read_text()) if path.exists() else default
 
@@ -86,6 +108,7 @@ class DiscoverySession:
         self.tab = d.Tab()
         self.job = job
         self.current = None
+        self.client.health()
         if self.client.current_tab():
             raise RuntimeError('Assigned browser profile already has an open tab')
         d.USER_ID, d.CAMOFOX = profile, server
@@ -93,10 +116,35 @@ class DiscoverySession:
         d.wait_out_bot_check = self.require_manual_check
         d.inspect_first_party_site = self.inspect_first_party_site
 
+    def external_timeout_url(self, tab):
+        # The tab registry can identify the destination even when the renderer hangs.
+        url = tab.current_url()
+        if is_google_challenge(url, ''):
+            self.require_manual_check(tab)
+        return d.external_url(url)
+
     def inspect_first_party_site(self, tab, url, *, observe=None):
-        landing = d.visit_external_link(tab, url)
+        try:
+            landing = d.visit_external_link(tab, url, report_snapshot_timeout=True)
+            reached_site = bool(landing[0])
+            if not reached_site:
+                landing = tab.snapshot()  # Check for a Google challenge or a failed handoff.
+        except d.SnapshotTimeout:
+            if not self.external_timeout_url(tab):
+                raise
+            try:
+                landing = tab.snapshot()
+                reached_site = bool(d.external_url(landing[0]))
+            except d.SnapshotTimeout:
+                landed = self.external_timeout_url(tab)
+                if not landed:
+                    raise
+                self.incomplete_websites.append({'label': 'Restaurant website', 'result': 'incomplete',
+                    'reason': 'snapshot_timeout', 'requested_url': url, 'landed_url': landed, 'snapshot_attempts': 2})
+                event('merchant_website_incomplete', restaurant=self.current['name'], host=d.domain_of(landed))
+                return False, '', ''
         # Classify and extract from the same snapshot that we save.
-        resolved_url, snap = self.evidence('first-party', observed=landing if landing[0] else None)
+        resolved_url, snap = self.evidence('first-party', observed=landing)
         if not d.external_url(resolved_url):
             return False, '', ''
         content = d.readable_merchant_content(resolved_url, snap)
@@ -108,7 +156,7 @@ class DiscoverySession:
                                        'reason': reason, 'requested_url': url, 'landed_url': resolved_url,
                                        'evidence': str(Path('jobs') / self.job.name / self.evidence_paths[-1])})
             return False, '', ''
-        if not landing[0]:
+        if not reached_site:
             return False, '', ''
         scoped = d.merchant_branch_content(content, self.current)
         result = d.first_party_ordering(resolved_url, scoped)
@@ -144,8 +192,13 @@ class DiscoverySession:
         followups.apply_observations(record)
 
     def require_manual_check(self, tab):
-        url, snapshot = d.snapshot(tab.tab_id)
-        atomic_write(self.directory/'verification.txt', f'# url: {url}\n{snapshot}'.encode())
+        # The caller already saw the challenge. A failed diagnostic read must
+        # still leave the listing and profile on hold for the operator.
+        try:
+            url, snapshot = d.snapshot(tab.tab_id)
+            atomic_write(self.directory/'verification.txt', f'# url: {url}\n{snapshot}'.encode())
+        except Exception as exc:
+            event('verification_evidence_failed', error=type(exc).__name__)
         self.debug_screenshot('google-verification')
         raise d.BotCheckError('Google requested manual verification')
 
@@ -188,9 +241,14 @@ class DiscoverySession:
         return url, snap
 
     def investigate(self, entry):
+        self.incomplete_websites = []
         record, surfaces = self._investigate(entry)
-        if any(s.get('reason') == 'no_verified_page_two_control' for s in surfaces):
-            record.note += ' Google did not expose a verified second page for the order online search.'
+        for surface in surfaces:
+            if surface.get('reason') == 'no_verified_page_two_control':
+                record.note += f' Google did not expose a verified second page for "{surface["query"]}".'
+        if self.incomplete_websites:
+            record.note += ' Restaurant website timed out; its ordering providers remain unknown.'
+            surfaces.extend(self.incomplete_websites)
         surfaces.extend(self.blocked_sites)
         return record, surfaces
 
@@ -225,8 +283,13 @@ class DiscoverySession:
             first = d.settle_local_panel(self.tab, entry['name'], entry.get('city', ''), *first)
             first = verified(query, 1, first)
             yield query, 1, first
-            if ending != 'order online':
-                continue
+            if ending == 'delivery':
+                providers = delivery_result_providers(entry, first[1])
+                open_next = len(providers) >= DELIVERY_PAGE_TWO_MIN_PROVIDERS
+                surfaces.append({'label': 'Delivery pagination', 'query': query, 'page_one_providers': providers,
+                                 'result': 'requested_page_two' if open_next else 'skipped_page_two'})
+                if not open_next:
+                    continue
             # Refresh native refs after saving the first page. Follow only a link
             # that actually belongs to page two of this query.
             url, snap = verified(query, 1, self.tab.snapshot())
@@ -314,6 +377,16 @@ class DiscoverySession:
                                 [(url, snap) for url, snap, _ in pages])
             if self.blocked_sites:
                 record.note += ' First-party human verification prevented inspection; provider coverage is incomplete.'
+            for _, saved_snapshot, folder in pages:
+                yelp = d.address_matched_yelp_closure(entry, saved_snapshot)
+                overview = d.google_overview_closure(entry, saved_snapshot)
+                if yelp or overview:
+                    surfaces.append({'label': 'Conflicting closure evidence', 'result': 'needs_review',
+                                     'yelp': yelp or None,
+                                     'google_overview': overview.result if overview else None,
+                                     'evidence': str(Path('jobs') / self.job.name / folder)})
+            if any(surface.get('label') == 'Conflicting closure evidence' for surface in surfaces):
+                record.note += ' Closure evidence conflicts with the Google panel; review operating status.'
             return record, surfaces
 
         for url, snap, folder in pages:
