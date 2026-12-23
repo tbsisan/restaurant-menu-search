@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from menu_capture_storage import atomic_json, capture_lock, read_artifact
 from menu_daypart_merge import ledger_path, read_ledger
-from menu_daypart_policy import DEFAULT_POLICY, format_utc, parse_utc
+from menu_daypart_policy import DEFAULT_POLICY, WEEKDAY_NAMES, format_utc, parse_utc
 import toast_options_api as api
 from toast_capture_control import ToastBatchError
 from toast_daypart import (load_ledger_valid_outcomes, publish_merged_toast_slice, resolve_toast_canonical_windows,
@@ -125,14 +125,17 @@ def read_answer(receipt: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
 
 
 def other_days(schedule: dict[str, Any], sampled: list[dict[str, Any]], zone: str, now: datetime) -> list[dict[str, Any]]:
-    """Lunch and dinner on each of the next seven days not sampled yet, from times the store offers."""
+    """Lunch and dinner on each weekday not sampled yet, at the first date the store offers them.
+
+    A holiday can remove a weekday from the coming week, so every date Toast lists is considered.
+    """
     seen = {(w['weekday'], w['local_start'] >= '16:00') for w in sampled}
     found = []
     for day in schedule.get('future_schedule_dates') or []:
         slots = [(at.astimezone(ZoneInfo(zone)), raw) for raw in day.get('times') or [] if (at := parse_utc(raw))]
         for hour, part in ((12, 'lunch'), (18, 'dinner')):
             near = [(abs(at.hour * 60 + at.minute - hour * 60), at, raw) for at, raw in slots
-                    if now < at < now + timedelta(days=8) and abs(at.hour * 60 + at.minute - hour * 60) <= 60]
+                    if at > now and abs(at.hour * 60 + at.minute - hour * 60) <= 60]
             if not near:
                 continue
             _, at, raw = min(near)
@@ -304,6 +307,8 @@ def capture_full_catalog(*, client: Any, tab_id: str, output_path: Path, source_
                 times.setdefault(menu, []).append(window['label'])
         timed = {m for m, labels in times.items() if len(labels) < len(sampled) or m not in on_page}
         never = sorted(m for m in timed if not times[m] and m not in on_page)
+        unchecked = [day for day in WEEKDAY_NAMES if day not in {w['weekday'] for w, _ in sampled}] if never else []
+        unseen_label = 'No sampled time' + (f" (no pickup times to check on {', '.join(unchecked)})" if unchecked else '')
 
         outcomes = {**saved_options(receipts / 'options'), **load_ledger_valid_outcomes(output_path, source_url=source_url),
                     **{str(e['item_id']): e for e in entries if e.get('item_id') and has_options(e)}}
@@ -348,7 +353,7 @@ def capture_full_catalog(*, client: Any, tab_id: str, output_path: Path, source_
             entry.pop('observed_slices', None); entry.pop('dayparts', None)
             if menu:
                 entry['menu'] = menu
-                entry['dayparts'] = (times[menu] or ['No sampled time']) if menu in timed else ['All menus']
+                entry['dayparts'] = (times[menu] or [unseen_label]) if menu in timed else ['All menus']
             merged.append(entry)
         assessment = replace(assessment, tier='A', verdict='confirmed_dayparting' if timed else 'no_dayparting',
                              reasons=[*assessment.reasons, f'toast_full_catalog:{len(timed)}_timed_menus'])
@@ -376,7 +381,7 @@ def capture_full_catalog(*, client: Any, tab_id: str, output_path: Path, source_
         state.update(scheduler_probe_status='full_catalog', last_probed_at=format_utc(now), has_dayparting=bool(timed),
                      page_items=len({e['item_id'] for e in live}), all_items=len({e['item_id'] for e in merged}),
                      added_items=len({e['item_id'] for e in extra} - {e['item_id'] for e in live}),
-                     timed_menus={m: times[m] for m in sorted(timed)}, menus_never_offered=never,
+                     timed_menus={m: times[m] for m in sorted(timed)}, menus_never_offered=never, weekdays_not_checked=unchecked,
                      windows_with_other_prices=repriced, probed_window_ids=[w['window_id'] for w, _ in sampled],
                      next_recheck_at=format_utc(now + timedelta(days=policy.dayparting_recheck_days)))
     except (FullCatalogError, api.OptionsCaptureError, ValueError, KeyError, TypeError) as error:

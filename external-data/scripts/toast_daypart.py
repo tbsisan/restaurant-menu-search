@@ -1171,6 +1171,34 @@ def upsert_toast_slice(
         return ledger
 
 
+def _split_shared_ids(entries: list[dict[str, Any]], slice_id: str) -> list[dict[str, Any]]:
+    """Give a dish ID used at two prices or names one ID per version, and return the versions added.
+
+    Toast reuses an ID when a dish sits on two menus, such as a weekday and a weekend menu.
+    The first card keeps the plain ID.
+    """
+    versions: dict[str, dict[tuple[str, int | None], str]] = {}
+    added = []
+    for entry in entries:
+        iid = str(entry.get("item_id") or "") if isinstance(entry, dict) else ""
+        if not iid or _clean(entry.get("section")) == _clean(FEATURED_ITEMS):
+            continue
+        version = (str(entry.get("name") or "").strip(), _toast_item_price_cents(entry))
+        known = versions.setdefault(iid, {})
+        if version not in known:
+            known[version] = f"{iid.split('@')[0]}@{slice_id}:{len(known) + 1}" if known else iid
+            if len(known) > 1:
+                primary = next(iter(known))
+                added.append({"source_item_id": iid.split("@")[0], "name": version[0], "primary_slice": slice_id,
+                              "primary_price_cents": primary[1], "variant_id": known[version],
+                              "variant_slice": slice_id, "variant_price_cents": version[1]})
+        if known[version] != iid:
+            entry.setdefault("canonical_source_item_id", iid.split("@")[0])
+            entry["item_id"] = entry["source_item_id"] = known[version]
+            entry["daypart_variant"] = True
+    return added
+
+
 def merge_toast_slices(
     slices: list[tuple[dict[str, Any], dict[str, Any]]],
     *,
@@ -1222,7 +1250,7 @@ def merge_toast_slices(
         single["daypart_coverage"] = _build_coverage_summary(
             [primary_rec],
             unique_item_count=len(unique_ids),
-            price_variants=[],
+            price_variants=_split_shared_ids(entries, primary_rec["slice_id"]),
             price_drift_slices=[],
             policy=policy,
         )
@@ -1371,6 +1399,8 @@ def merge_toast_slices(
                 merged_entries.append(entry)
                 ordinary_by_key[card_key] = entry
                 ordinary_cards_by_id.setdefault(effective_id, []).append(entry)
+
+    price_variants += _split_shared_ids(merged_entries, primary_rec["slice_id"])
 
     # Propagate best promoted options back onto primary Featured Items copies too
     for entry in merged_entries:

@@ -51,7 +51,7 @@ def run(tmp_path, monkeypatch):
     days = [{'date': f'2026-12-{d}', 'spans': []} for d in range(21, 28)]
     slots = [{'date': d['date'], 'times': [f"{d['date']}T{h:02d}:{m:02d}:00+0000" for h in range(15, 24) for m in (0, 15, 30, 45)]} for d in days]
 
-    def go(everything, at, entries=None, capture=None):
+    def go(everything, at, entries=None, capture=None, slots=slots):
         asked, read = [], []
 
         def evaluate(tab, js, **kw):
@@ -134,6 +134,37 @@ def test_two_sections_with_the_same_name_keep_their_repeated_dish(run):
     entries = [*page_entries(), {**page_entries()[0], 'section_id': guid(109)}]
     result = run(twice, lambda slot: cheap if slot[10:13] in ('T16', 'T17', 'T18') else twice, entries=entries)
     assert {e['section_id'] for e in result.document['result'] if e['name'] == 'Burrito'} == {guid(101), guid(109)}
+
+
+def test_one_dish_id_at_two_prices_on_two_menus_loads_as_two_prices(run):
+    import sys
+    sys.path.insert(0, str(tfc.Path(tfc.__file__).resolve().parents[2]))
+    from menu_matcher.adapters import load_menu
+    weekend = ('Weekend Menu', 5, 'Dinners', [dish(1, 'Burrito', 11), dish(2, 'Fajitas', 14, 20.5)])
+    other = ('Other App Menu', 6, 'Dinners', [dish(1, 'Burrito', 13)])
+    result = run(answer(MAIN, weekend, other), lambda slot: answer(MAIN))
+    burritos = {e['item_id']: e['price'] for e in result.document['result'] if e['name'] == 'Burrito'}
+    assert burritos[guid(1)] == '$12.00' and sorted(burritos.values()) == ['$11.00', '$12.00', '$13.00']
+    assert {i.price_cents for i in load_menu(result.out, 'x', 'toast', 'pickup') if i.name == 'Burrito'} == {1100, 1200, 1300}
+    assert len(tfc.proven_cards(result.document, [])) == len(result.document['result'])
+
+
+def test_a_weekday_without_pickup_times_is_named_or_found_later(run):
+    friday = ('Friday Specials', 7, 'Specials', [dish(6, 'Perch', 13)])
+    times = lambda date: {'date': date, 'times': [f'{date}T{h}:00:00+0000' for h in (17, 23)]}
+    closed_friday = [times(f'2026-12-{d}') for d in (21, 22, 23, 24, 26, 27)]
+    served = lambda slot: answer(MAIN, friday) if slot[:10] == '2027-01-01' else answer(MAIN)
+    result = run(answer(MAIN, friday), served, slots=closed_friday)
+    perch = next(e for e in result.document['result'] if e['name'] == 'Perch')
+    assert result.state['weekdays_not_checked'] == ['Friday'] and 'Friday' in perch['dayparts'][0]
+
+
+def test_a_menu_is_found_on_a_later_date_when_a_holiday_closes_the_first(run):
+    friday = ('Friday Specials', 7, 'Specials', [dish(6, 'Perch', 13)])
+    times = lambda date: {'date': date, 'times': [f'{date}T{h}:00:00+0000' for h in (17, 23)]}
+    dates = [times(d) for d in ('2026-12-21', '2026-12-22', '2026-12-23', '2026-12-24', '2026-12-26', '2026-12-27', '2027-01-01')]
+    result = run(answer(MAIN, friday), lambda slot: answer(MAIN, friday) if slot[:10] == '2027-01-01' else answer(MAIN), slots=dates)
+    assert result.state['menus_never_offered'] == [] and 'Friday' in result.state['timed_menus']['Friday Specials'][0]
 
 
 def test_a_store_with_one_menu_is_proven_to_have_no_timed_menus(run):
