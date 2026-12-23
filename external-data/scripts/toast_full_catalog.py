@@ -22,6 +22,7 @@ from menu_capture_storage import atomic_json, capture_lock, read_artifact
 from menu_daypart_merge import ledger_path, read_ledger
 from menu_daypart_policy import DEFAULT_POLICY, format_utc, parse_utc
 import toast_options_api as api
+from toast_capture_control import ToastBatchError
 from toast_daypart import (load_ledger_valid_outcomes, publish_merged_toast_slice, resolve_toast_canonical_windows,
                            toast_scope, write_toast_daypart_assessment)
 from toast_harvest_state import MODAL_CAPTURED, MODAL_CONFIRMED_OPTIONLESS, modal_outcome
@@ -180,6 +181,24 @@ def has_options(outcome: dict[str, Any]) -> bool:
     return modal_outcome(outcome) in (MODAL_CAPTURED, MODAL_CONFIRMED_OPTIONLESS)
 
 
+def dropped(error: ToastBatchError) -> bool:
+    """True when the connection failed, as opposed to Toast refusing or changing its answer."""
+    try:
+        return json.loads(read_artifact(error.artifact))['response'].get('error') == 'request_failed'
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def saved_options(folder: Path) -> dict[str, dict[str, Any]]:
+    """Options read by an earlier visit that stopped partway."""
+    found = {}
+    for path in folder.glob('*.json'):
+        outcome = json.loads(path.read_text(encoding='utf-8'))
+        if has_options(outcome) and api.reusable_capture({'item_id': path.stem, **outcome}):
+            found[path.stem] = outcome
+    return found
+
+
 def with_groups(context: api.OptionsContext, cards: list[dict[str, Any]]) -> api.OptionsContext:
     """Let option requests find dishes whose section is not on the page."""
     groups, requests_ = dict(context.item_groups), dict(context.request_groups)
@@ -260,9 +279,21 @@ def capture_full_catalog(*, client: Any, tab_id: str, output_path: Path, source_
         timed = {m for m, labels in times.items() if len(labels) < len(sampled) or m not in on_page}
         never = sorted(m for m in timed if not times[m] and m not in on_page)
 
-        outcomes = {**load_ledger_valid_outcomes(output_path, source_url=source_url),
+        outcomes = {**saved_options(receipts / 'options'), **load_ledger_valid_outcomes(output_path, source_url=source_url),
                     **{str(e['item_id']): e for e in entries if e.get('item_id') and has_options(e)}}
-        client._toast_options_context = (tab_id, with_groups(context, everything))
+        reachable = with_groups(context, everything)
+
+        def read_options(entry: dict[str, Any], tries: int = 2) -> dict[str, Any]:
+            client._toast_options_context = (tab_id, reachable)
+            if pacer is not None:
+                pacer.wait()
+            try:
+                return capture_options_fn({**entry, 'any_time': True})
+            except ToastBatchError as error:
+                if tries > 1 and dropped(error):
+                    return read_options(entry, tries - 1)
+                raise
+
         shown = {card_key(e) for e in live}
         extra = []
         for card in everything:
@@ -271,11 +302,10 @@ def capture_full_catalog(*, client: Any, tab_id: str, output_path: Path, source_
             entry = {k: v for k, v in card.items() if k != 'request_group'}
             item = str(card['item_id'])
             if item not in outcomes:
-                if pacer is not None:
-                    pacer.wait()
-                outcomes[item] = capture_options_fn({**entry, 'any_time': True})
+                outcomes[item] = read_options(entry)
                 if not has_options(outcomes[item]):
                     raise FullCatalogError(f"options_missing:{card['name']}")
+                atomic_json(receipts / 'options' / f'{item}.json', outcomes[item])
             entry.update({k: copy.deepcopy(v) for k, v in outcomes[item].items() if k not in entry and k not in ('observed_slices', 'dayparts')})
             extra.append(entry)
 

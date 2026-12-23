@@ -172,6 +172,24 @@ def test_a_later_ordinary_read_keeps_the_known_times(run):
     assert items['Burrito']['dayparts'] == ['Live Dinner', 'All menus'] and items['Burrito']['menu'] == 'Main Menu'
 
 
+def test_a_dropped_connection_is_retried_and_earlier_reads_are_kept(run, tmp_path, monkeypatch):
+    failures = []
+
+    def capture(entry):
+        if entry['name'] == 'Do Not Use' and len(failures) < 2:
+            failures.append(entry['name'])
+            raise tfc.ToastBatchError('stopped', kind='x', artifact=artifact)
+        return copy.deepcopy(OPTIONS)
+    artifact = tfc.atomic_json(tmp_path / 'receipt.json', {'response': {'error': 'request_failed'}})
+    everything = answer(MAIN, LUNCH, HIDDEN)
+    with pytest.raises(tfc.ToastBatchError):  # Two failures in a row stop the visit so it can be resumed.
+        run(everything, lunch_only, capture=capture)
+    assert run(everything, lunch_only, capture=capture).read == ['Do Not Use']
+
+    artifact = tfc.atomic_json(tmp_path / 'receipt.json', {'response': {'http_status': 403}})
+    assert not tfc.dropped(tfc.ToastBatchError('stopped', kind='x', artifact=artifact))
+
+
 def test_a_recent_full_read_is_not_repeated(run):
     first = run(answer(MAIN, LUNCH), lunch_only)
     again = run(answer(MAIN, LUNCH), lunch_only)
