@@ -142,6 +142,10 @@ def site_limits(group: dict[str, Any]) -> dict[str, Any]:
         return {'min_select': None, 'max_select': None, 'no_maximum': False}
     low, high = (group[a] if group.get(a) is not None else group.get(b)
                  for a, b in (('min_select', 'min_selections'), ('max_select', 'max_selections')))
+    # Grubhub's max_selections counts different options; its unit limits cap the total chosen.
+    units = group.get('quantity_settings') or {}
+    low = units['minimum_units'] if units.get('minimum_units') is not None else low
+    high = units['maximum_units'] if units.get('maximum_units') is not None else high
     # A saved but empty maximum on a multi-select group means the site set none.
     open_ended = high is None and 'max_selections' in group and group.get('selection') == 'multi_select'
     return {'min_select': low, 'max_select': high, 'no_maximum': open_ended}

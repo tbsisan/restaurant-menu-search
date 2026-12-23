@@ -75,6 +75,8 @@ def test_title_rules_are_compared_with_the_site_limits():
 @pytest.mark.parametrize('group,wanted', [
     ({'min_select': 0, 'max_select': 2}, (0, 2, False)),
     ({'min_selections': 1, 'max_selections': 6, 'selection': 'multi_select'}, (1, 6, False)),
+    ({'min_selections': 1, 'max_selections': 21, 'quantity_settings': {'maximum_units': 2, 'minimum_units': 1}}, (1, 2, False)),
+    ({'min_selections': 0, 'max_selections': 1, 'quantity_settings': {'maximum_units': 4, 'minimum_units': 0}}, (0, 4, False)),
     ({'min_selections': 1, 'max_selections': None, 'selection': 'multi_select'}, (1, None, True)),
     ({'min_select': 1, 'max_select': 0, 'selection_bounds_valid': False}, (None, None, False)),
     ({'required': False, 'selection': 'multi_select'}, (None, None, False)),
