@@ -64,8 +64,9 @@ from camoufox_rest_client import (
     direct_egress_ip, parse_ip as parse_public_ip,  # Compatibility exports for saved investigation scripts.
 )
 from camoufox_rest_health import read_proxy_environment as proxy_from_environment
-from menu_capture_storage import atomic_json, capture_lock, CaptureLockedError, CheckpointError
+from menu_capture_storage import atomic_json, capture_lock, read_artifact, CaptureLockedError, CheckpointError
 from menu_capture_control import Pacing, run_capture
+from menu_observation_history import read_history
 from toast_capture_control import (
     Pacer, ToastBatchError, CONTROL_DELAYS, MAX_OPEN_ATTEMPTS, MAX_CAPTURE_ATTEMPTS,
     operation_attempt, detail_attempt, describe_attempt,
@@ -81,7 +82,7 @@ from toast_browser_interactions import (
     browser_read_failure, wait_for_toast_challenge,
     prepare_item_for_click, prepare_item_target, wait_for_menu,
 )
-from menu_options_storage import compact_toast_document
+from menu_options_storage import compact_toast_document, expand_toast_document
 from toast_capture_storage import (
     SCHEMA_VERSION, STORAGE_ERROR_EXIT_CODE, checkpoint_lock_path,
     read_toast_checkpoint, validate_toast_checkpoint,
@@ -95,6 +96,17 @@ from toast_harvest_state import (
     MAX_MODAL_ATTEMPTS, MODAL_OUTCOME_FIELDS, modal_outcome, modal_attempts,
     compact_modal_outcome, canonical_menu_entries, sample_incremental_items,
     valid_outcomes, failed_outcomes, preserve_history, select_batch, progress,
+)
+from toast_daypart import (
+    TOAST_SCHEDULE_STATE_JS,
+    assess_toast_dayparting,
+    extract_jsonld_menus,
+    extract_ordering_state_schedule,
+    infer_toast_live_slice,
+    load_ledger_valid_outcomes,
+    publish_merged_toast_slice,
+    sweep_toast_dayparts,
+    write_toast_daypart_assessment,
 )
 
 
@@ -480,6 +492,9 @@ def write_checkpoint(
     complete: bool,
     options_captured: bool = True,
     harvest: dict[str, Any] | None = None,
+    *,
+    daypart_coverage: dict[str, Any] | None = None,
+    daypart_assessment: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """Persist a valid raw Toast response after every acquisition step.
 
@@ -504,6 +519,10 @@ def write_checkpoint(
         entry.get('option_tree_complete') is True for entry in identified)
     if harvest is not None:
         document["harvest"] = harvest
+    if daypart_coverage is not None:
+        document["daypart_coverage"] = daypart_coverage
+    if daypart_assessment is not None:
+        document["daypart_assessment"] = daypart_assessment
     validate_toast_checkpoint(document)
     return atomic_json(path, compact_toast_document(document))
 
@@ -737,6 +756,22 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
 
         previous_document = checkpoint if capture_options and args.resume else None
         previous = valid_outcomes(previous_document) if previous_document is not None else {}
+        if capture_options and args.resume:
+            damaged_in_checkpoint = {
+                str(e.get("canonical_source_item_id") or e.get("item_id") or "")
+                for e in ((previous_document or {}).get("result") or [])
+                if isinstance(e, dict)
+                and e.get("item_id")
+                and str(e.get("canonical_source_item_id") or e.get("item_id")) not in previous
+                and modal_outcome(e) in (MODAL_CAPTURED, MODAL_CONFIRMED_OPTIONLESS)
+            }
+            ledger_valid = load_ledger_valid_outcomes(
+                args.output,
+                source_url=args.url,
+                exclude_item_ids=damaged_in_checkpoint | set(previous),
+            )
+            if ledger_valid:
+                previous = {**ledger_valid, **previous}
         prior_failures = failed_outcomes(previous_document, previous) if previous_document is not None else {}
         successful_modal_by_item_id = {key: outcome for key, outcome in previous.items() if key in live_by_item_id}
         for item_id, outcome in {**prior_failures, **successful_modal_by_item_id}.items():
@@ -893,6 +928,112 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
         harvest['discovery']['final_artifact'] = final_discovery['artifact']
         harvest['discovery']['final_observation'] = final_discovery['observation']
         final_url = stage('final_url', lambda: client.evaluate(tab_id, 'location.href')) or args.url
+
+        def _extract_snapshot_menus() -> list[dict[str, Any]]:
+            try:
+                snap = json.loads(read_artifact(discovery_proof['artifact']))['snapshot']
+                return extract_jsonld_menus(
+                    snap.get('source_url') or final_url or args.url,
+                    snap.get('jsonld'),
+                )
+            except Exception:
+                return []
+
+        def _write_merged_checkpoint(path: Path, merged_doc: dict[str, Any]) -> dict[str, str]:
+            expanded = expand_toast_document(merged_doc)
+            return write_checkpoint(
+                path,
+                merged_doc['source_url'],
+                merged_doc.get('final_url') or final_url,
+                expanded['result'],
+                complete=bool(merged_doc.get('complete', False)),
+                options_captured=bool(merged_doc.get('options_captured', True)),
+                harvest=expanded.get('harvest'),
+                daypart_coverage=merged_doc.get('daypart_coverage'),
+                daypart_assessment=merged_doc.get('daypart_assessment'),
+            )
+
+        published_in_try = False
+        ordering_schedule: dict[str, Any] | None = None
+        if getattr(args, 'sweep_dayparts', False):
+            try:
+                sched_probe = client.evaluate(tab_id, TOAST_SCHEDULE_STATE_JS)
+                if isinstance(sched_probe, dict):
+                    dining_opt = (parse_qs(urlsplit(args.url).query).get('diningOption') or ['takeout'])[-1]
+                    ordering_schedule = extract_ordering_state_schedule(
+                        sched_probe.get('ordering_state'), dining_option=dining_opt,
+                    )
+            except Exception:
+                ordering_schedule = None
+
+            summary = refresh_harvest()
+            complete_live = not capture_options or summary["options_complete"]
+            if complete_live and capture_options and not getattr(args, 'no_daypart_merge', False):
+                harvest["state"] = "complete"
+                observed_at = datetime.now(timezone.utc)
+                jsonld_menus = _extract_snapshot_menus()
+                history_doc = read_history(observations.history_path(args.output))
+                assessment = assess_toast_dayparting(
+                    menu_doc={'result': entries, 'harvest': harvest},
+                    jsonld_menus=jsonld_menus,
+                    ordering_schedule=ordering_schedule,
+                    history=history_doc,
+                    observed_at=observed_at.isoformat().replace('+00:00', 'Z'),
+                )
+                assessment_dict = assessment.to_dict()
+                write_toast_daypart_assessment(args.output, assessment)
+                slice_id, slice_kind, slice_label = infer_toast_live_slice(
+                    observed_at,
+                    timezone_name=args.timezone,
+                    explicit_slice_id=getattr(args, 'daypart_slice_id', None),
+                    explicit_kind=getattr(args, 'daypart_slice_kind', None),
+                    explicit_label=getattr(args, 'daypart_slice_label', None),
+                )
+                slice_doc = {
+                    'schema_version': SCHEMA_VERSION,
+                    'source_url': args.url,
+                    'final_url': final_url,
+                    'complete': True,
+                    'options_captured': capture_options,
+                    'result': entries,
+                    'harvest': harvest,
+                }
+                publish_merged_toast_slice(
+                    args.output,
+                    source_url=args.url,
+                    slice_id=slice_id,
+                    kind=slice_kind,
+                    label=slice_label,
+                    document=slice_doc,
+                    observed_at=observed_at,
+                    complete=True,
+                    menu_ids=[m['menu_id'] for m in jsonld_menus if m.get('menu_id')],
+                    daypart_assessment=assessment_dict,
+                    writer=_write_merged_checkpoint,
+                )
+                sweep_toast_dayparts(
+                    client=client,
+                    tab_id=tab_id,
+                    output_path=args.output,
+                    source_url=args.url,
+                    resolved_url=final_url,
+                    entries=entries,
+                    successful_modal_by_item_id=successful_modal_by_item_id,
+                    discovery_fn=inspect_inventory,
+                    capture_options_fn=lambda e: capture_item_options(
+                        client, tab_id, e, option_raw_dir, options_method, pacing=timing,
+                    ),
+                    pacer=pacer,
+                    timezone_name=args.timezone,
+                    jsonld_menus=jsonld_menus,
+                    ordering_schedule=ordering_schedule,
+                    history=history_doc,
+                    restaurant_slug=getattr(args, 'restaurant_slug', None),
+                    menu_scraping_root=getattr(args, 'menu_scraping_root', None),
+                    window_switcher=getattr(args, '_daypart_window_switcher', None),
+                    writer=_write_merged_checkpoint,
+                )
+                published_in_try = True
     except BaseException as error:
         journal.update(status='interrupted' if isinstance(error,KeyboardInterrupt) else 'failed',
                        finished_at=datetime.now(timezone.utc).isoformat())
@@ -902,12 +1043,57 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
         if tab_id:
             client.close_tab(tab_id)
 
-    summary = refresh_harvest()
-    complete = not capture_options or summary["options_complete"]
-    if harvest is not None:
-        harvest["state"] = "complete" if complete else "in_progress"
-    write_checkpoint(args.output, args.url, final_url, entries, complete=complete,
-                     options_captured=capture_options, harvest=harvest)
+    if not published_in_try:
+        summary = refresh_harvest()
+        complete = not capture_options or summary["options_complete"]
+        if harvest is not None:
+            harvest["state"] = "complete" if complete else "in_progress"
+        observed_at = datetime.now(timezone.utc)
+        jsonld_menus = _extract_snapshot_menus()
+        history_doc = read_history(observations.history_path(args.output))
+        assessment = assess_toast_dayparting(
+            menu_doc={'result': entries, 'harvest': harvest},
+            jsonld_menus=jsonld_menus,
+            ordering_schedule=ordering_schedule,
+            history=history_doc,
+            observed_at=observed_at.isoformat().replace('+00:00', 'Z'),
+        )
+        assessment_dict = assessment.to_dict()
+        write_toast_daypart_assessment(args.output, assessment)
+        if complete and capture_options and not getattr(args, 'no_daypart_merge', False):
+            slice_id, slice_kind, slice_label = infer_toast_live_slice(
+                observed_at,
+                timezone_name=args.timezone,
+                explicit_slice_id=getattr(args, 'daypart_slice_id', None),
+                explicit_kind=getattr(args, 'daypart_slice_kind', None),
+                explicit_label=getattr(args, 'daypart_slice_label', None),
+            )
+            slice_doc = {
+                'schema_version': SCHEMA_VERSION,
+                'source_url': args.url,
+                'final_url': final_url,
+                'complete': True,
+                'options_captured': capture_options,
+                'result': entries,
+                'harvest': harvest,
+            }
+            publish_merged_toast_slice(
+                args.output,
+                source_url=args.url,
+                slice_id=slice_id,
+                kind=slice_kind,
+                label=slice_label,
+                document=slice_doc,
+                observed_at=observed_at,
+                complete=True,
+                menu_ids=[m['menu_id'] for m in jsonld_menus if m.get('menu_id')],
+                daypart_assessment=assessment_dict,
+                writer=_write_merged_checkpoint,
+            )
+        else:
+            write_checkpoint(args.output, args.url, final_url, entries, complete=complete,
+                             options_captured=capture_options, harvest=harvest,
+                             daypart_assessment=assessment_dict)
     journal.update(status='complete',finished_at=datetime.now(timezone.utc).isoformat())
     atomic_json(journal_path,journal)
     section_count = len({e["section"] for e in entries if e.get("section")})
@@ -961,6 +1147,20 @@ def main() -> None:
                              "captures are reused; use --no-resume to refresh legacy DOM options.")
     parser.add_argument("--no-long-breaks", action="store_true",
                         help="Keep normal and reading pauses but disable the sparse 20-55 second step-away tier.")
+    parser.add_argument("--daypart-slice-id", default=None,
+                        help="Optional explicit daypart slice id for <output>.dayparts.json merging.")
+    parser.add_argument("--daypart-slice-kind", choices=("live", "window", "menu", "full_catalog"), default=None,
+                        help="Optional explicit daypart slice kind.")
+    parser.add_argument("--daypart-slice-label", default=None,
+                        help="Optional human label for the daypart slice.")
+    parser.add_argument("--restaurant-slug", default=None,
+                        help="Optional restaurant slug for cross-provider daypart assessment lookup.")
+    parser.add_argument("--menu-scraping-root", type=Path, default=None,
+                        help="Optional root directory containing paired provider menu artifacts.")
+    parser.add_argument("--sweep-dayparts", action="store_true",
+                        help="Evaluate cross-provider daypart plan & persist/probe scheduled Toast windows.")
+    parser.add_argument("--no-daypart-merge", action="store_true",
+                        help="Disable multi-pass daypart slice ledger merging for single-pass debugging.")
     args = parser.parse_args()
     incremental_modes = sum((
         args.incremental_per_section is not None,

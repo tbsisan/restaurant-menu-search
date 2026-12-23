@@ -70,6 +70,7 @@ def valid_outcomes(document):
     if document.get('options_captured', True) is False:
         return {}
     result = {}
+    variant_canonicals = {}
     for entry in stored_entries(document):
         key = str(entry.get('item_id') or '')
         if not key or key in result:
@@ -79,6 +80,12 @@ def valid_outcomes(document):
             outcome = compact_modal_outcome(entry)
             outcome.setdefault('modal_capture_status', status)
             result[key] = outcome
+            canonical = str(entry.get('canonical_source_item_id') or '')
+            if canonical and canonical != key and canonical not in variant_canonicals:
+                variant_canonicals[canonical] = outcome
+    for canonical, outcome in variant_canonicals.items():
+        if canonical not in result:
+            result[canonical] = outcome
     return result
 
 
@@ -98,8 +105,13 @@ def failed_outcomes(document, successful_keys=()):
 def preserve_history(harvest, document, visible_keys):
     """Keep disappeared cards/receipts outside the current, parseable inventory."""
     visible = set(visible_keys)
-    historical = {str(entry['item_id']): entry for entry in stored_entries(document)
-                  if entry.get('item_id') is not None and str(entry['item_id']) not in visible}
+    historical = {}
+    for entry in stored_entries(document):
+        if entry.get('daypart_variant'):
+            continue
+        raw_id = entry.get('item_id')
+        if raw_id is not None and str(raw_id) not in visible:
+            historical[str(raw_id)] = entry
     if historical:
         harvest['historical_entries'] = copy.deepcopy(list(historical.values()))
     else:

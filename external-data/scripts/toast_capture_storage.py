@@ -43,7 +43,10 @@ def _validate_entries(entries):
         _optional_fields(entry, {
             'item_id': (str, int), 'section': (str,), 'name': (str,), 'description': (str,),
             'option_groups': (list,), 'modal_capture_status': (str,), 'modal_attempts': (int,),
+            'source_item_id': (str, int), 'canonical_source_item_id': (str, int),
+            'daypart_variant': (bool,),
         })
+        _string_lists(entry, ('observed_slices', 'dayparts', 'sections'))
         if entry.get('modal_attempts', 0) is not None and entry.get('modal_attempts', 0) < 0:
             raise ValueError('negative modal_attempts')
         if 'capture_attempts' in entry:
@@ -93,6 +96,7 @@ def validate_toast_checkpoint(document: dict) -> dict:
         })
     _optional_fields(document, {
         'source_url': (str,), 'final_url': (str,), 'harvest': (dict,),
+        'daypart_coverage': (dict,), 'daypart_assessment': (dict,),
     })
     for key in ('complete', 'options_captured', 'option_trees_complete'):
         if key in document and type(document[key]) is not bool:

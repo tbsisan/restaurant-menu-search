@@ -491,7 +491,8 @@ def reusable_capture(entry):
                 receipt.get('endpoint') != ENDPOINT):
             return False
         target = entry['request_context']
-        if target != receipt.get('request_context') or target.get('item_id') != str(entry.get('item_id')):
+        canonical_id = str(entry.get('canonical_source_item_id') or entry.get('item_id'))
+        if target != receipt.get('request_context') or target.get('item_id') != canonical_id:
             return False
         if receipt.get('request_body') != request_body(target):
             return False
