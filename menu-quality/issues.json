@@ -1515,6 +1515,616 @@
         "resolved_at": null,
         "notes": null
       }
+    },
+    {
+      "id": "cheezy-dearborn-toast-shawarma-description",
+      "restaurant_id": "cheezy-dearborn",
+      "restaurant_name": "Cheezy",
+      "source": "toast",
+      "source_url": "https://www.toasttab.com/local/order/cheezy-13944-michigan-avenue/r-13e7ca50-95c3-4dae-964d-fb1fa36cecc5?diningOption=takeout",
+      "type": "possible_item_description_mismatch",
+      "summary": "The captured 12-inch Chicken Shwarma pizza lists falafel, mozzarella, pesto, and olive oil in its description. The description does not mention chicken.",
+      "verification_status": "confirmed_in_saved_capture",
+      "issue_status": "needs_review",
+      "severity": "unknown",
+      "recorded_at": "2026-12-15T01:32:24-05:00",
+      "evidence": {
+        "capture_path": "external-data/menu-scraping/toast_spike/cheezy-dearborn-raw.json",
+        "capture_sha256": "df3e9fc30b923055d4cf345d6a7e0e0fcd455fec2ba93ebc8689f8c72966333d",
+        "capture_complete": true,
+        "items": [
+          {
+            "row": 64,
+            "item_id": "59e53c60-2d11-4a4c-9e9d-4fcebb65712a",
+            "name": "Chicken Shwarma pizza 12”",
+            "category": "Medium Pizza",
+            "price_cents": 1399,
+            "description": "falafel mozzarella cheese pesto sauce olive oil"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-15T01:32:24-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "The same Toast result row contains the chicken shawarma name and the falafel description."
+        }
+      ],
+      "unknowns": [
+        "Whether the current Toast menu still displays this description.",
+        "Whether the description is intentional, incomplete, or associated with the item incorrectly in the saved extraction."
+      ],
+      "suggested_followup": "Verify the card and item detail on Toast before treating the description as a restaurant menu error.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "cheezy-dearborn-doordash-overlapping-pizza-sections",
+      "restaurant_id": "cheezy-dearborn",
+      "restaurant_name": "Cheezy",
+      "source": "doordash",
+      "source_url": "https://www.doordash.com/store/cheezy-llc-dearborn-28847189/121988772/?pickup=true",
+      "type": "possible_cross_category_duplicate_with_different_prices",
+      "summary": "Two 12-inch Chicken Alfredo Pizza cards have different DoorDash item IDs and pickup prices. They appear under Medium Pizza and Pizza.",
+      "verification_status": "confirmed_in_saved_capture",
+      "issue_status": "needs_review",
+      "severity": "unknown",
+      "recorded_at": "2026-12-15T01:40:08-05:00",
+      "evidence": {
+        "capture_path": "external-data/menu-scraping/pickup-mode-spotchecks-20261106/28847189-cheezy/live-discovery.json",
+        "capture_sha256": "f35708d5b8c5278e9558c04d0998006dea32be469768f13fd191c851bd467ace",
+        "capture_scope": "Completed pickup card discovery. The artifact does not contain these two items' descriptions or modifier groups.",
+        "items": [
+          {
+            "row": 46,
+            "item_id": "44731089516",
+            "name": "Chicken Alfredo Pizza 12”",
+            "category": "Medium Pizza",
+            "price_cents": 1398
+          },
+          {
+            "row": 135,
+            "item_id": "44731089614",
+            "name": "Chicken Alfredo Pizza 12”",
+            "category": "Pizza",
+            "price_cents": 1473
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-15T01:40:08-05:00",
+          "method": "saved_capture_section_and_item_id_inspection",
+          "finding": "Pizza and Medium Pizza share 11 of their 12 normalized card names. Each of the 11 name pairs has distinct item IDs. Neither Alfredo ID appeared in Most Ordered."
+        },
+        {
+          "recorded_at": "2026-12-15T02:53:54-05:00",
+          "method": "saved_html_menu_payload_inspection_by_item_id",
+          "capture_path": "external-data/menu-scraping/pickup-mode-spotchecks-20261106/28847189-cheezy/initial-page.html",
+          "capture_sha256": "bc4cb367fc41da1793eac43cf55c6a9d56e87ff71adec16090bdf997d4d6910a",
+          "finding": "Both Alfredo IDs have identical descriptions in the embedded menu data. Their quick-add records differ in price. The capture still lacks the full item-detail modifier groups for these IDs."
+        },
+        {
+          "recorded_at": "2026-12-15T20:07:28.137429-05:00",
+          "method": "agent_live_pickup_component_and_rendered_card_comparison",
+          "capture_path": "external-data/raw-untracked/dd-coverage-20261215/Cheezy/structured.json",
+          "capture_sha256": "2ca856da01fcfb4bef13a044a03a505daccb47011860e9faaebd2c837d0caf7b",
+          "rendered_path": "external-data/raw-untracked/dd-coverage-20261215/Cheezy/rendered.json",
+          "rendered_sha256": "7e5e8d5baf4ffb348494b93cdca1db488ee16bf0f3c19fcc4ea47c742b14cd43",
+          "finding": "Both 12-inch Alfredo listings appeared again in regular categories with the same item IDs, prices and descriptions. The pickup cards showed $13.98 in Medium Pizza and $14.73 in Pizza. Whether the configurations are equivalent remains unknown."
+        }
+      ],
+      "unknowns": [
+        "Whether the two Alfredo offers have different configurations or inclusions.",
+        "Whether the section overlap and price differences are intentional or still visible."
+      ],
+      "suggested_followup": "Compare both pickup item-detail pages and modifier groups before drawing a conclusion about the listings.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "beirut-restaurant-romulus-clover-zero-card-optional-size",
+      "restaurant_id": "beirut-restaurant-romulus",
+      "restaurant_name": "Beirut Restaurant",
+      "source": "clover",
+      "source_url": "https://beirutrestaurantmi.cloveronline.com/menu/all",
+      "type": "public_menu_card_price_discrepancy",
+      "summary": "Tabbouli Salad and Turkish Coffee both display $0.00 for pickup. All listed sizes carry a charge, but the saved Clover catalog allows zero size selections.",
+      "verification_status": "confirmed_in_saved_capture",
+      "issue_status": "needs_review",
+      "severity": "unknown",
+      "recorded_at": "2026-12-15T18:08:05-05:00",
+      "evidence": {
+        "capture_path": "external-data/menu-scraping/clover_spike/pickup/beirut-restaurant-romulus-id-beirutrestaurantmi-clover-pickup.json",
+        "capture_sha256": "aac8cbeca5d63668991266db5184d02921996dd2a22070240a26bf10e236a467",
+        "capture_complete": true,
+        "raw_snapshot_path": "external-data/menu-scraping/clover_spike/pickup/beirut-restaurant-romulus-id-beirutrestaurantmi-clover-pickup-raw/clover/catalog-snapshot-f9495d7450187427b687bd3dea5a37f604eac7cb6959f8814519174372911db1.json",
+        "raw_snapshot_sha256": "f9495d7450187427b687bd3dea5a37f604eac7cb6959f8814519174372911db1",
+        "merchant_id": "P071FRBSZ89B1",
+        "items": [
+          {
+            "item_id": "S6XMC296ZTFC0",
+            "name": "Tabbouli Salad",
+            "category": "Salads",
+            "price_cents": 0,
+            "size_group_id": "NH6ZWSDX0EX1G",
+            "minimum_selections": 0,
+            "choices": [
+              {
+                "name": "Small",
+                "option_id": "FPA0PA4QA8E66",
+                "price_cents": 1041
+              },
+              {
+                "name": "Large",
+                "option_id": "Y0DGCA3GBVGRG",
+                "price_cents": 1353
+              }
+            ]
+          },
+          {
+            "item_id": "JVPAAR2N9GJHT",
+            "name": "Turkish Coffee",
+            "category": "Beverages",
+            "price_cents": 0,
+            "size_group_id": "5EKWFDK6XA1QC",
+            "minimum_selections": 0,
+            "choices": [
+              {
+                "name": "Cup",
+                "option_id": "AXXEJ80GSQXS2",
+                "price_cents": 416
+              },
+              {
+                "name": "Pot",
+                "option_id": "P63M19GPBNT7Y",
+                "price_cents": 728
+              }
+            ]
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-15T18:08:05-05:00",
+          "method": "agent_review_of_saved_pickup_cards_and_modifier_rules",
+          "finding": "Matched rendered card prices and item IDs to the structured pickup menu at 7650 Merriman Road. Salad sizes cost $10.41 or $13.53. Coffee sizes cost $4.16 or $7.28."
+        }
+      ],
+      "unknowns": [
+        "The item dialogs may require a size despite the catalog minimum. A purchasable zero-price item has not been established."
+      ],
+      "suggested_followup": "Recheck the pickup cards and size requirements in each item dialog before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "cheezy-dearborn-doordash-pistachio-cake-spelling",
+      "restaurant_id": "cheezy-dearborn",
+      "restaurant_name": "Cheezy",
+      "source": "doordash",
+      "source_url": "https://www.doordash.com/store/cheezy-llc-dearborn-28847189/121988772/?pickup=true",
+      "type": "possible_item_name_typo",
+      "summary": "Two pickup cards read “pistachoi  Cake” while both descriptions use “Pistachio”.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-12-15T20:07:28.137429-05:00",
+      "evidence": {
+        "capture_path": "external-data/raw-untracked/dd-coverage-20261215/Cheezy/structured.json",
+        "capture_sha256": "2ca856da01fcfb4bef13a044a03a505daccb47011860e9faaebd2c837d0caf7b",
+        "items": [
+          {
+            "item_id": "44731089576",
+            "name": "pistachoi  Cake ",
+            "category": "Desserts",
+            "price_cents": 818
+          },
+          {
+            "item_id": "44731089688",
+            "name": "pistachoi  Cake ",
+            "category": "Sweets",
+            "price_cents": 537
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-15T20:07:28.137429-05:00",
+          "method": "agent_live_pickup_component_and_rendered_card_comparison",
+          "capture_path": "external-data/raw-untracked/dd-coverage-20261215/Cheezy/structured.json",
+          "capture_sha256": "2ca856da01fcfb4bef13a044a03a505daccb47011860e9faaebd2c837d0caf7b",
+          "rendered_path": "external-data/raw-untracked/dd-coverage-20261215/Cheezy/rendered.json",
+          "rendered_sha256": "7e5e8d5baf4ffb348494b93cdca1db488ee16bf0f3c19fcc4ea47c742b14cd43",
+          "finding": "The item IDs and titles in the embedded pickup menu match the rendered cards in Desserts and Sweets. Both descriptions begin with “Pistachio cake”."
+        }
+      ],
+      "unknowns": [
+        "The intended spelling is unverified. The two products may be different servings."
+      ],
+      "suggested_followup": "Recheck both titles on DoorDash before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "the-pizza-box-dearborn-heights-ubereats-sauces-bounds",
+      "restaurant_id": "the-pizza-box-dearborn-heights",
+      "restaurant_name": "The Pizza Box",
+      "source": "ubereats",
+      "source_url": "https://www.ubereats.com/store/the-pizza-box/_5eg9CsyVyG6nsqBHoluuQ",
+      "type": "inconsistent_modifier_selection_bounds",
+      "summary": "On the pickup menu, Sauces requires a selection and shows “Choose between 1 and 0”. All 13 sauce checkboxes were disabled.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "needs_review",
+      "severity": "unknown",
+      "recorded_at": "2026-12-15T21:53:54-05:00",
+      "evidence": {
+        "capture_path": "external-data/raw-untracked/evening-20261215/checks/sauces.json",
+        "capture_sha256": "e44316ce58a7164cb7b8ce0c0a1f2c4e29517730a021f68afeb7d3204ad46b00",
+        "items": [
+          {
+            "item_id": "3512da9c-efae-5e6b-b7be-19e3a905a1f8",
+            "name": "Sauces",
+            "group_id": "deb961ef-7118-5fe4-b585-f40d87ff4f0f",
+            "group": "Sauces (3.5oz) on Side",
+            "min_select": 1,
+            "max_select": 0,
+            "choice_count": 13
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-15T21:51:44-05:00",
+          "method": "live_pickup_item_response",
+          "capture_path": "external-data/raw-untracked/evening-20261215/checks/sauces.json",
+          "capture_sha256": "e44316ce58a7164cb7b8ce0c0a1f2c4e29517730a021f68afeb7d3204ad46b00",
+          "finding": "The required group has minPermitted 1 and maxPermitted 0. The response includes 13 priced choices."
+        },
+        {
+          "recorded_at": "2026-12-15T21:53:54-05:00",
+          "method": "agent_live_pickup_item_dialog",
+          "rendered_path": "external-data/raw-untracked/evening-20261215/checks/sauces-ui.json",
+          "rendered_sha256": "e1e4ba730736acfea8755c499a54bbb4b44ceaa54f21fb6edc3ef8cb086c0180",
+          "screenshot_path": "external-data/raw-untracked/evening-20261215/checks/sauces-ui.png",
+          "screenshot_sha256": "1778493ba25f457d9f5044cc657e499d47577560f809f53408b0820b733c0a69",
+          "finding": "The dialog showed the contradictory range and 13 disabled checkbox inputs. No cart or order actions were taken."
+        }
+      ],
+      "unknowns": [
+        "The intended maximum, the cause of the restriction and whether it persists during other ordering hours are unknown."
+      ],
+      "suggested_followup": "Recheck the pickup dialog during service before any outreach. Confirm whether Uber Eats or a menu configuration sets the maximum.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "blue-agave-taylor-clover-unconfigured-storefront",
+      "restaurant_id": "blue-agave-mexican-bar-grill-taylor",
+      "restaurant_name": "Blue Agave Mexican Bar & Grill",
+      "source": "clover",
+      "source_url": "https://www.clover.com/online-ordering/blue-agave-mexican-bar-taylor",
+      "type": "unconfigured_online_ordering_storefront",
+      "summary": "The restaurant's official website ORDER ONLINE button links to a verified Taylor Clover storefront that contains only a single $1.00 'CUP OF WATER' item with dine-in, pickup, and delivery services all disabled.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "confirmed_error",
+      "severity": "high",
+      "recorded_at": "2026-12-19T14:56:00-05:00",
+      "evidence": {
+        "capture_path": "external-data/menu-scraping/clover_spike/pickup/blue-agave-mexican-bar-grill-taylor-id-blue-agave-mexican-bar-taylor-clover-pickup-raw/clover/catalog-snapshot-44c86173b4ea211cbef24317fdd0882b3832b95a72e5dd1c4ace19da7fd1562b.json",
+        "capture_sha256": "44c86173b4ea211cbef24317fdd0882b3832b95a72e5dd1c4ace19da7fd1562b",
+        "capture_complete": false,
+        "website_url": "https://www.blueagavetaylor.com/",
+        "resolved_url": "https://blue-agave-mexican-bar-taylor.cloveronline.com/menu/all",
+        "merchant_address": "26747 Van Born Road, Taylor, MI 48180-1062",
+        "items": [
+          {
+            "item_id": "JQ29JQ6G1K5B0",
+            "name": "CUP OF WATER",
+            "price_cents": 100
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-16T14:20:18-05:00",
+          "method": "clover_harvest_snapshot",
+          "finding": "Decoded Clover Flight payload for BLUE AGAVE MEXICAN BAR (26747 Van Born Road, Taylor) showed only 1 item ('CUP OF WATER', $1.00) and DINE_IN/PICKUP/DELIVERY services all enabled=false."
+        },
+        {
+          "recorded_at": "2026-12-19T14:25:00-05:00",
+          "method": "agent_live_website_check",
+          "finding": "Confirmed https://www.blueagavetaylor.com/ still links its primary ORDER ONLINE button to https://www.clover.com/online-ordering/blue-agave-mexican-bar-taylor."
+        }
+      ],
+      "unknowns": [
+        "Whether the restaurant intentionally paused Clover online ordering or never completed setting up its online menu."
+      ],
+      "suggested_followup": "Keep Clover held for harvest; strong outreach lead if the restaurant wants a working direct pickup menu instead of a dead ORDER ONLINE link.",
+      "outreach": {
+        "status": "not_contacted",
+        "angle": "Alert owner that their homepage ORDER ONLINE button leads to a disabled Clover page with only a $1 Cup of Water item.",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "malek-al-kabob-taylor-chownow-chicken-or-lamb-missing-chicken",
+      "restaurant_id": "malek-al-kabob-taylor",
+      "restaurant_name": "Malek Al-Kabob Taylor",
+      "source": "chownow",
+      "source_url": "https://www.chownow.com/order/19427/locations/27938",
+      "type": "missing_promised_modifier_choice",
+      "summary": "Required modifier group 725401 ('Chicken or Lamb', min_qty=1, max_qty=null) on 5 menu items promises a choice of chicken or lamb but only offers 'Lamb', making chicken unselectable.",
+      "verification_status": "confirmed_live_by_user",
+      "issue_status": "confirmed_error",
+      "severity": "medium",
+      "recorded_at": "2026-12-21T00:55:00-05:00",
+      "evidence": {
+        "capture_path": "external-data/menu-scraping/chownow/pickup/source/48e7e18630e4fadbb3fd289a5e634f33fd08eef5a77d1bd26c74929064bc2aa6.json",
+        "capture_sha256": "48e7e18630e4fadbb3fd289a5e634f33fd08eef5a77d1bd26c74929064bc2aa6",
+        "publication_path": "external-data/menu-scraping/chownow/pickup/9cae394d2f5a1f39da42ca0e7aa4050e49153567a0313299bb7476d4501fc2fb.json",
+        "publication_sha256": "04a1b5f9b13b7738231846759cc9bd9019654ad924e59bb1b716b943101fa376",
+        "capture_complete": false,
+        "group_id": "725401",
+        "group_name": "Chicken or Lamb",
+        "min_qty": 1,
+        "max_qty": null,
+        "options": [
+          {
+            "platform_option_id": "5363540",
+            "name": "Lamb",
+            "price_cents": 0
+          }
+        ],
+        "items": [
+          {
+            "item_id": "2756455_3305494",
+            "name": "Hummus & Meat",
+            "category": "Appetizers | Warm",
+            "price_cents": 1589
+          },
+          {
+            "item_id": "2756497_3305554",
+            "name": "Shish Kafta",
+            "category": "Entrees | Meat",
+            "price_cents": 2119
+          },
+          {
+            "item_id": "2756504_3305562",
+            "name": "Rice Almond Gallayah",
+            "category": "Entrees | Meat",
+            "price_cents": 2331
+          },
+          {
+            "item_id": "2756507_3305566",
+            "name": "Hummus & Meat",
+            "category": "Entrees | Meat",
+            "price_cents": 2225
+          },
+          {
+            "item_id": "2756555_3305627",
+            "name": "Combo For Eight",
+            "category": "Party Trays",
+            "price_cents": 21895
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-20T20:44:00-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "ChowNow v3 API modifier_category 725401 ('Chicken or Lamb', min_qty=1, max_qty=null) contains only choice 5363540 ('Lamb')."
+        },
+        {
+          "recorded_at": "2026-12-21T00:52:14-05:00",
+          "method": "user_live_inspection",
+          "finding": "User verified live on ChowNow that 'Chicken or Lamb' only offers Lamb, while Chicken IS available in other groups (ruling out an out-of-stock toggle).",
+          "user_statement": "as well as one saying cheicken or lamb, but only offering lamb, so it doesn't appear to be stock related."
+        }
+      ],
+      "unknowns": [
+        "Whether the missing Chicken choice was accidentally deleted or hidden in ChowNow's POS sync."
+      ],
+      "suggested_followup": "Recheck live before outreach; offer to help clean up the mismatched meat selector across all 5 dishes.",
+      "outreach": {
+        "status": "not_contacted",
+        "angle": "Diners ordering Hummus & Meat, Shish Kafta, Rice Almond Gallayah, or Combo For Eight on ChowNow cannot choose Chicken even though the description promises Chicken or Lamb.",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "malek-al-kabob-taylor-chownow-lamb-beef-or-chicken-missing-lamb",
+      "restaurant_id": "malek-al-kabob-taylor",
+      "restaurant_name": "Malek Al-Kabob Taylor",
+      "source": "chownow",
+      "source_url": "https://www.chownow.com/order/19427/locations/27938",
+      "type": "missing_promised_modifier_choice",
+      "summary": "Required modifier group 725412 ('Lamb, Beef or Chicken', min_qty=1, max_qty=1) on 3 dishes promises Lamb, Beef, or Chicken but only offers 'Beef' and 'Chicken' (even though Lamb is available in group 725401).",
+      "verification_status": "confirmed_live_by_user",
+      "issue_status": "confirmed_error",
+      "severity": "medium",
+      "recorded_at": "2026-12-21T00:55:00-05:00",
+      "evidence": {
+        "capture_path": "external-data/menu-scraping/chownow/pickup/source/48e7e18630e4fadbb3fd289a5e634f33fd08eef5a77d1bd26c74929064bc2aa6.json",
+        "capture_sha256": "48e7e18630e4fadbb3fd289a5e634f33fd08eef5a77d1bd26c74929064bc2aa6",
+        "capture_complete": false,
+        "group_id": "725412",
+        "group_name": "Lamb, Beef or Chicken",
+        "min_qty": 1,
+        "max_qty": 1,
+        "options": [
+          {
+            "name": "Beef"
+          },
+          {
+            "name": "Chicken"
+          }
+        ],
+        "items": [
+          {
+            "item_id": "2756503_3305561",
+            "name": "Gallayah",
+            "category": "Entrees | Meat"
+          },
+          {
+            "item_id": "2756506_3305565",
+            "name": "Malek Stir-fry",
+            "category": "Entrees | Meat"
+          },
+          {
+            "item_id": "3943906_4714914",
+            "name": "Loaded Shawarama",
+            "category": "Specials"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-21T00:52:14-05:00",
+          "method": "user_live_inspection",
+          "finding": "User verified live that 'Lamb, Beef or Chicken' only offers Beef and Chicken while Lamb is offered in 'Chicken or Lamb', confirming it is a menu configuration error rather than a stockout.",
+          "user_statement": "I was able to verify a dish with chicken, beef, or lamb mentioned but only chicken and beef in the selectors, as well as one saying cheicken or lamb, but only offering lamb, so it doesn't appear to be stock related."
+        },
+        {
+          "recorded_at": "2026-12-21T00:55:00-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "Confirmed in ChowNow v3 source JSON that group 725412 on Gallayah, Malek Stir-fry, and Loaded Shawarama lists only Beef and Chicken."
+        }
+      ],
+      "unknowns": [
+        "Whether Lamb is intentionally omitted from these 3 dishes despite the group label and descriptions."
+      ],
+      "suggested_followup": "Pair with the 'Chicken or Lamb' and 'Add Hummus' findings when preparing outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "angle": "Diners ordering Gallayah, Malek Stir-fry, or Loaded Shawarama cannot pick Lamb despite the menu description and selector title promising Lamb, Beef, or Chicken.",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "malek-al-kabob-taylor-chownow-add-hummus-lists-house-sauce",
+      "restaurant_id": "malek-al-kabob-taylor",
+      "restaurant_name": "Malek Al-Kabob Taylor",
+      "source": "chownow",
+      "source_url": "https://www.chownow.com/order/19427/locations/27938",
+      "type": "mismatched_modifier_group_label",
+      "summary": "Optional modifier group 725411 titled 'Add Hummus' on Gallayah and Malek Stir-fry contains only 'Zesty House Sauce' and no hummus option.",
+      "verification_status": "confirmed_live_by_user",
+      "issue_status": "confirmed_error",
+      "severity": "low",
+      "recorded_at": "2026-12-21T00:55:00-05:00",
+      "evidence": {
+        "capture_path": "external-data/menu-scraping/chownow/pickup/source/48e7e18630e4fadbb3fd289a5e634f33fd08eef5a77d1bd26c74929064bc2aa6.json",
+        "capture_sha256": "48e7e18630e4fadbb3fd289a5e634f33fd08eef5a77d1bd26c74929064bc2aa6",
+        "capture_complete": false,
+        "group_id": "725411",
+        "group_name": "Add Hummus",
+        "min_qty": 0,
+        "max_qty": null,
+        "options": [
+          {
+            "name": "Zesty House Sauce"
+          }
+        ],
+        "items": [
+          {
+            "item_id": "2756503_3305561",
+            "name": "Gallayah",
+            "category": "Entrees | Meat"
+          },
+          {
+            "item_id": "2756506_3305565",
+            "name": "Malek Stir-fry",
+            "category": "Entrees | Meat"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-20T20:44:00-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "ChowNow v3 modifier group 725411 ('Add Hummus') contains only choice 'Zesty House Sauce'."
+        },
+        {
+          "recorded_at": "2026-12-21T00:52:14-05:00",
+          "method": "user_live_inspection",
+          "finding": "User verified live on ChowNow that 'Add Hummus' contains only a house sauce option.",
+          "user_statement": "Also verified the \"add hummus\" with only a house sauce option."
+        }
+      ],
+      "unknowns": [
+        "Whether hummus was removed from this group or the group was misnamed in ChowNow."
+      ],
+      "suggested_followup": "Include alongside the two meat-selector findings for Malek Al-Kabob Taylor.",
+      "outreach": {
+        "status": "not_contacted",
+        "angle": "Menu cleanup bundle for Malek Al-Kabob Taylor on ChowNow.",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
     }
   ]
 }
