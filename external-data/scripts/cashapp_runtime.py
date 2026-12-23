@@ -105,6 +105,24 @@ def replay_pending(output, *, max_age_hours=DEFAULT_MAX_AGE_HOURS):
         return capture
 
 
+def selection_matches(saved, derived):
+    # pickup_basis was added for the observed single-mode renderer; older
+    # receipts retain enough raw state to recompute it without trusting flags.
+    return set(derived)-set(saved)<={'pickup_basis'} and all(derived.get(k)==v for k,v in saved.items())
+
+
+def as_recorded(saved, derived):
+    """Judge receipts from before the "Prepared now" picker was recognized by the weaker basis they recorded.
+
+    Otherwise the raw state recomputes to a newer label and a sound partial capture looks damaged,
+    which blocks the store from being captured again.
+    """
+    if (saved.get('asap_basis')=='confirmed_native_relative_eta'
+            and derived.get('asap_basis')=='confirmed_native_prepared_now'):
+        return {**derived,'asap_basis':saved['asap_basis']}
+    return derived
+
+
 def checked_capture(capture, *, max_age_hours=DEFAULT_MAX_AGE_HOURS, clock=None, expected_url=None, require_headed=False):
     if not isinstance(max_age_hours, (float, int)) or isinstance(max_age_hours, bool) or not 0 < max_age_hours < float('inf'):
         raise CashAppError('invalid_freshness_policy')
@@ -134,14 +152,12 @@ def checked_capture(capture, *, max_age_hours=DEFAULT_MAX_AGE_HOURS, clock=None,
     clock = clock or datetime.now(timezone.utc)
     if not start <= finish <= clock or clock - start > timedelta(hours=max_age_hours): raise CashAppError('stale_acquisition')
     selected = selection_from_state(native['selection']['settings'],native['selection']['after'])
-    def matches(saved,derived):
-        # pickup_basis was added for the observed single-mode renderer; older
-        # receipts retain enough raw state to recompute it without trusting flags.
-        return set(derived)-set(saved)<={'pickup_basis'} and all(derived.get(k)==v for k,v in saved.items())
-    if not matches(native['selection'],selected): raise CashAppError('native_selection_mismatch')
+    selected = as_recorded(native['selection'],selected)
+    if not selection_matches(native['selection'],selected): raise CashAppError('native_selection_mismatch')
     selected_after = selection_from_state(native['selection']['settings'],native['after'])
     if selected_after['bar'] != selected['bar']: selected_after['asap_selected'] = False
-    if not matches(native['selection_after'],selected_after): raise CashAppError('native_selection_mismatch')
+    selected_after = as_recorded(native['selection_after'],selected_after)
+    if not selection_matches(native['selection_after'],selected_after): raise CashAppError('native_selection_mismatch')
     before = fulfillment(location, selected, observed_at=selected['observed_at'])
     after = fulfillment(location, selected_after, observed_at=selected_after['observed_at'])
     if not instant(before['observed_at']) <= start <= finish <= instant(after['observed_at']): raise CashAppError('context_window_mismatch')

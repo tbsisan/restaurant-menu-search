@@ -74,3 +74,16 @@ def test_confirmed_prepared_now_row_is_a_current_asap_choice():
     # A scheduled row or an unconfirmed dialog must not claim it.
     for settings in (_prepared_now_settings('Tomorrow\n11:00 AM\nSchedule'),_prepared_now_settings(closed=False)):
         assert selection_from_state(settings,after)['asap_basis']!='confirmed_native_prepared_now'
+
+
+def test_receipt_from_before_prepared_now_keeps_its_recorded_basis():
+    from cashapp_runtime import as_recorded,selection_matches
+    new={'asap_selected':True,'asap_basis':'confirmed_native_prepared_now','bar':'Pickup in 22 minutes'}
+    old={**new,'asap_basis':'confirmed_native_relative_eta'}
+    assert not selection_matches(old,new)
+    assert as_recorded(old,new)==old and selection_matches(old,as_recorded(old,new))
+    # Only this one relabel is forgiven; the reverse and any other change still fail.
+    assert not selection_matches(new,as_recorded(new,old))
+    for changed in ({'asap_basis':None},{'bar':'Pickup in 5 minutes'},{'asap_selected':False}):
+        saved={**old,**changed}
+        assert not selection_matches(saved,as_recorded(saved,new))
