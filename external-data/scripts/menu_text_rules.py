@@ -136,7 +136,18 @@ def meaning(rules: Iterable[dict[str, Any]]) -> str:
                               sorted([a['min'] or 0, a['max'] or 0] for a in r['alternatives'])] for r in rules), default=str)
 
 
-def limit_conflicts(rule: dict[str, Any], minimum: int | None, maximum: int | None) -> list[str]:
+def site_limits(group: dict[str, Any]) -> dict[str, Any]:
+    """A saved option group's own limits. Scrapers name these fields differently."""
+    if group.get('selection_bounds_valid') is False:
+        return {'min_select': None, 'max_select': None, 'no_maximum': False}
+    low, high = (group[a] if group.get(a) is not None else group.get(b)
+                 for a, b in (('min_select', 'min_selections'), ('max_select', 'max_selections')))
+    # A saved but empty maximum on a multi-select group means the site set none.
+    open_ended = high is None and 'max_selections' in group and group.get('selection') == 'multi_select'
+    return {'min_select': low, 'max_select': high, 'no_maximum': open_ended}
+
+
+def limit_conflicts(rule: dict[str, Any], minimum: int | None, maximum: int | None, no_maximum: bool = False) -> list[str]:
     """How a site's own option limits allow choices that the title's rule does not."""
     ways = rule['alternatives']
     most = max((w['max'] for w in ways), default=None) if all(w['max'] is not None for w in ways) else None
@@ -144,7 +155,7 @@ def limit_conflicts(rule: dict[str, Any], minimum: int | None, maximum: int | No
     found = []
     if len(ways) > 1:
         found.append('site_cannot_tell_alternatives_apart')
-    if most is not None and maximum and maximum > most:
+    if most is not None and (no_maximum or maximum and maximum > most):
         found.append('site_allows_more')
     if maximum and least > maximum:
         found.append('site_allows_too_few')
@@ -238,7 +249,7 @@ def texts_from_menu(path: str | Path, source: str, mode: str = 'pickup') -> list
         for group in item.options or []:
             if not isinstance(group, dict):
                 continue
-            add('option_title', group.get('group'), **where, min_select=group.get('min_select'), max_select=group.get('max_select'))
+            add('option_title', group.get('group'), **where, **site_limits(group))
             for option in next((v for v in group.values() if isinstance(v, list)), []):
                 add('option_name', option.get('name') if isinstance(option, dict) else option, **where, option_title=group.get('group'))
     return found

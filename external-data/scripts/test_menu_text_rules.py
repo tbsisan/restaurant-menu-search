@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from menu_text_rules import BATCH, Reader, limit_conflicts, may_state_rule, meaning, problems
+from menu_text_rules import BATCH, Reader, limit_conflicts, may_state_rule, meaning, problems, site_limits
 
 NOTE = 'Lunches Served Tuesday thru Friday until 3 p.m. Add $1.00 after 3 p.m.'
 SIDES = 'Choose TWO single sides or ONE double side'
@@ -70,6 +70,22 @@ def test_title_rules_are_compared_with_the_site_limits():
     assert limit_conflicts(choice((2, 2)), 1, 5) == ['site_allows_more', 'site_accepts_fewer']
     assert limit_conflicts(choice((2, 2)), 0, 1) == ['site_allows_too_few', 'site_accepts_fewer']
     assert limit_conflicts(choice((2, 2)), None, None) == []
+
+
+@pytest.mark.parametrize('group,wanted', [
+    ({'min_select': 0, 'max_select': 2}, (0, 2, False)),
+    ({'min_selections': 1, 'max_selections': 6, 'selection': 'multi_select'}, (1, 6, False)),
+    ({'min_selections': 1, 'max_selections': None, 'selection': 'multi_select'}, (1, None, True)),
+    ({'min_select': 1, 'max_select': 0, 'selection_bounds_valid': False}, (None, None, False)),
+    ({'required': False, 'selection': 'multi_select'}, (None, None, False)),
+])
+def test_site_limits_are_read_under_every_scrapers_field_names(group, wanted):
+    assert tuple(site_limits(group).values()) == wanted
+
+
+def test_a_site_without_a_maximum_allows_more_than_the_title():
+    assert limit_conflicts(choice((1, 1)), 1, None, True) == ['site_allows_more']
+    assert limit_conflicts(choice((1, 1)), 1, None) == []
 
 
 def test_only_matching_readings_are_accepted(tmp_path):
