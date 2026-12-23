@@ -53,8 +53,18 @@ def progress(catalog,tasks,successful):
             'availability_checked':sum(row['contextual_availability'] is not None for row in rows)}
 
 
+def finished_clock(work,main,clock,max_age_hours):
+    """A complete menu only ages out. Its pickup slot passing, or the date changing, matters
+    when resuming partial work, so judge finished evidence as of the moment it was finished."""
+    if not main or main.get('complete') is not True or (work or {}).get('run_id')!=main['capture_run']['run_id']:return clock
+    finish=instant(main['capture_run']['finished_at']);age=min(max_age_hours,main['max_age_hours'])
+    return finish if 0<=(clock-finish).total_seconds()<=age*3600 else clock
+
+
 def lifecycle_metrics(value,work,main,target,clock,max_age_hours,output):
     def issue(area,error):value['evidence_issues'].append({'area':area,'reason':getattr(error,'code',type(error).__name__)})
+    try:clock=finished_clock(work,main,clock,max_age_hours)
+    except ERRORS as error:issue('publication',error)
     latest=value['latest_attempt'];value.update(worker_scope='resumable_bulk_catalog',freshness_evaluated=True,reuse_rejections=[],stale_evidence=False,new_availability_batches=0)
     if main:
         try:
