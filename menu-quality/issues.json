@@ -2400,6 +2400,81 @@
         "resolved_at": null,
         "notes": null
       }
+    },
+    {
+      "id": "marias-mexican-grill-trenton-doordash-lunch-orderable-after-3pm",
+      "restaurant_id": "marias-mexican-grill-trenton",
+      "restaurant_name": "Maria's Mexican Grill (Trenton)",
+      "source": "doordash",
+      "source_url": "https://www.doordash.com/store/maria's-mexican-grill-trenton-2702259/12782754/",
+      "type": "unenforced_time_rule",
+      "summary": "The 'Lunch Special (11am-3pm)' section sits in the main DoorDash menu and appears to stay orderable after 3 p.m.",
+      "verification_status": "confirmed_live_by_user",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-12-23T15:52:04-05:00",
+      "evidence": {
+        "capture_path": "external-data/menu-scraping/doordash_spike/marias-mexican-grill-itempage-harvest.json",
+        "capture_sha256": "2e34135a096c05a8b6616323338948862717133a00c9790efebbf9a48f6cc729",
+        "section": "Lunch Special (11am-3pm)",
+        "items": [
+          {
+            "item_id": "3211738041",
+            "name": "Traditional Tacos (lunch)",
+            "category": "Lunch Special (11am-3pm)"
+          },
+          {
+            "item_id": "3211935803",
+            "name": "Street Tacos (lunch)",
+            "category": "Lunch Special (11am-3pm)"
+          },
+          {
+            "item_id": "3218180715",
+            "name": "Burritos (lunch)",
+            "category": "Lunch Special (11am-3pm)"
+          },
+          {
+            "item_id": "3219374526",
+            "name": "Enchilada/Enchilada Suizas (lunch)",
+            "category": "Lunch Special (11am-3pm)"
+          },
+          {
+            "item_id": "3219392678",
+            "name": "Chimichanga (lunch)",
+            "category": "Lunch Special (11am-3pm)"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-08-03T00:00:00-04:00",
+          "method": "saved_capture_inspection",
+          "finding": "August 3 capture lists the section with the time limit only in its title. Time of day not checked."
+        },
+        {
+          "recorded_at": "2026-12-23T15:52:04-05:00",
+          "method": "user_live_inspection",
+          "finding": "User found the lunch special still orderable after 3 p.m.",
+          "user_statement": "doordash also seems to let you order the main menu lunch special after 3"
+        }
+      ],
+      "unknowns": [
+        "How far the user took the order (cart or checkout).",
+        "Whether the restaurant fills or rejects lunch orders placed after 3 p.m.",
+        "Current items and prices; the capture is from August."
+      ],
+      "suggested_followup": "Recheck after 3 p.m. and refresh the capture before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "angle": "Lunch-priced items may be ordered outside lunch hours.",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
     }
   ]
 }
