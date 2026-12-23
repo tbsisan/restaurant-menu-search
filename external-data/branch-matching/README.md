@@ -15,6 +15,22 @@ python3 external-data/scripts/calibrate_branch_probability.py --score \
   overture:13243719-118c-4fd9-b8d8-b15126678bd3 osm:way/442983057
 ```
 
+## Checking an address against its pin
+
+Run the offline parcel audit on the 18 reviewed distant pairs, or pass one or more pairs of catalog IDs.
+
+```bash
+uv run --no-project external-data/scripts/audit_branch_locations.py
+uv run --no-project external-data/scripts/audit_branch_locations.py --pair \
+  foursquare:6290cdc800b98a19a2449513 google:0x883b35b358a0967d:0xb9ed7e174d992104
+```
+
+Each JSON line gives both listings, the pin gap and the distance from **each** pin to each known address. The reference is the Wayne County assessment parcel footprint. A pin inside the parcel has distance zero. Multi-parcel sites use the closest matching footprint. Parcel IDs and snapshot filenames are included. The default inputs live in `~/Projects/land-ownership-viewer/external-data/raw-untracked/parcels`. Use `--parcel-dir` for another copy.
+
+The lookup requires a house number, street name and municipality. It allows omitted street types and directions but rejects explicit conflicts. A missing parcel, missing number or municipality outside the snapshots leaves the distance unknown. Parcels establish the physical site. They do not establish which tenant operated there or when.
+
+The audit also lists differently named catalog records at the same numbered address, retaining suite numbers and source IDs. A successor restaurant can be a clue to a move when the same distinctive business appears elsewhere. Dates, a move announcement or comparable evidence are needed to establish succession. A food hall, a gas station hosting a truck, and successive tenants can all produce the same address pattern. These diagnostics support review. The fitted score still uses the original catalog pins.
+
 ## Population and labels
 
 The candidate search includes cross-source food listings within 500 m, plus exact normalized name, phone, complete street name and house number, or a full website page unique in each source at any distance in the local catalog. Named OSM buildings and host stores qualify through an identifier or address match. Chain screening uses all three CSVs in `~/Projects/outputs/michigan-restaurant-chains-20261201`, aliases, source brand tags, and names observed at three distinct numbered sites in one catalog. Linked records inherit that exclusion. This conservative screen can remove independent businesses that share a name. It can also miss chains recorded under unfamiliar aliases. Overture rows with Foursquare lineage are excluded from this trial.
