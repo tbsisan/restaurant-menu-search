@@ -89,7 +89,8 @@ def test_menus_not_offered_now_are_added_with_the_times_they_are_offered(run):
     assert items['Lunch Taco']['price'] == '$8.50' and items['Lunch Taco']['menu'] == 'Lunch'
     assert result.read == ['Lunch Taco', 'Do Not Use']  # Options already read are not read again.
     assert items['Burrito']['dayparts'] == ['All menus']
-    assert any('lunch' in label.lower() for label in items['Lunch Taco']['dayparts'])
+    lunch = items['Lunch Taco']['dayparts']
+    assert 'Wednesday 12:00' in lunch and 'Saturday 11:30' in lunch and not any('18:' in label for label in lunch)
     assert items['Do Not Use']['dayparts'] == ['No sampled time']
     assert result.state['menus_never_offered'] == ['Staff Test'] and result.state['added_items'] == 2
     assert result.asked[0]['respectAvailability'] is False and all(a['respectAvailability'] for a in result.asked[1:])
@@ -167,6 +168,16 @@ def test_a_menu_is_found_on_a_later_date_when_a_holiday_closes_the_first(run):
     assert result.state['menus_never_offered'] == [] and 'Friday' in result.state['timed_menus']['Friday Specials'][0]
 
 
+def test_a_price_special_on_one_weekday_names_that_day(run):
+    thursday = ('Main Menu', 1, 'Dinners', [dish(1, 'Burrito', 9), dish(2, 'Fajitas', 14, 20.5)])
+    lunch_too = ('Main Menu', 1, 'Dinners', [dish(1, 'Burrito', 9), dish(2, 'Fajitas', 11, 20.5)])
+    served = lambda slot: answer(MAIN) if slot[:10] != '2026-12-24' else answer(lunch_too if slot[10:13] == 'T17' else thursday)
+    rows = run(answer(MAIN), served).document['result']
+    special = [e for e in rows if e['name'] == 'Burrito' and e['price'] == '$9.00']
+    assert len(special) == 1  # One entry for the price, even though the lunch and dinner reads differ.
+    assert sorted(special[0]['dayparts']) == ['Thursday 12:00', 'Thursday 18:00']
+
+
 def test_a_store_with_one_menu_is_proven_to_have_no_timed_menus(run):
     result = run(answer(MAIN), lambda slot: answer(MAIN))
     assert result.state['has_dayparting'] is False and result.state['added_items'] == 0
@@ -180,7 +191,7 @@ def test_a_dish_priced_differently_at_some_times_keeps_both_prices(run):
     burritos = {e['item_id']: (e['price'], e['dayparts']) for e in result.document['result'] if e['name'] == 'Burrito'}
     assert len(burritos) == 2 and burritos[guid(1)] == ('$12.00', ['All menus'])  # The usual price stays the main one.
     price, times = next(v for k, v in burritos.items() if k != guid(1))
-    assert price == '$9.00' and 'Lunch' in times[0] and 'Dinner' not in times[0]
+    assert price == '$9.00' and 'Wednesday 12:00' in ' '.join(times) and '18:' not in ' '.join(times)
     assert sum(e['name'] == 'Fajitas' for e in result.document['result']) == 1
     assert result.state['windows_with_other_prices']
 

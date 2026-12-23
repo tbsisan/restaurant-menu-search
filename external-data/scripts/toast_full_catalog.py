@@ -143,7 +143,7 @@ def other_days(schedule: dict[str, Any], sampled: list[dict[str, Any]], zone: st
                 continue
             seen.add((f'{at:%A}', part == 'dinner'))
             found.append({'window_id': f'{at:%A}_{part}'.lower(), 'slice_id': f'window:{at:%A}_{part}'.lower(),
-                          'label': f'{at:%A} {part} ({at:%H:%M})', 'local_date': f'{at:%Y-%m-%d}', 'weekday': f'{at:%A}',
+                          'local_date': f'{at:%Y-%m-%d}', 'weekday': f'{at:%A}',
                           'local_start': f'{at:%H:%M}', 'timezone': zone, 'fulfillment_time_iso': raw})
     return found
 
@@ -288,17 +288,12 @@ def capture_full_catalog(*, client: Any, tab_id: str, output_path: Path, source_
             reference_now=now, timezone_name=schedule.get('timezone') or timezone_name,
             daily_schedules=schedule.get('daily_schedules'),
             future_schedule_dates=schedule.get('future_schedule_dates'), policy=policy)['runnable']
+        # Daily specials change menus and prices, so every weekday is sampled, and each time is named by its real day.
+        windows += other_days(schedule, windows, schedule.get('timezone') or timezone_name, now)
+        windows = [{**w, 'label': f"{w['weekday']} {w['local_start']}"} for w in windows]
         sampled = [(w, ask(w['window_id'], {'dateTime': w['fulfillment_time_iso']})) for w in windows]
         menu_of = {card_key(c): c['menu'] for c in everything}
         on_page = {menu_of[card_key(e)] for e in live if card_key(e) in menu_of}
-        # Menus for one weekday can miss every typical time; look at the other days only for those.
-        unseen = {c['menu'] for c in everything} - on_page - {c['menu'] for _, cards in sampled for c in cards}
-        zone = schedule.get('timezone') or timezone_name
-        for window in other_days(schedule, windows, zone, now) if unseen else []:
-            sampled.append((window, ask(window['window_id'], {'dateTime': window['fulfillment_time_iso']})))
-            unseen -= {c['menu'] for c in sampled[-1][1]}
-            if not unseen:
-                break
 
         # A menu is timed when some sampled time, or the page itself, did not offer it.
         times: dict[str, list[str]] = {c['menu']: [] for c in everything}
@@ -370,7 +365,7 @@ def capture_full_catalog(*, client: Any, tab_id: str, output_path: Path, source_
                 by_prices.setdefault(json.dumps(sorted(map(list, changed.items()))), []).append({'window': window, 'changed': changed})
         for same in by_prices.values():
             window, changed = same[0]['window'], same[0]['changed']
-            priced = [{**{k: v for k, v in e.items() if k != 'dayparts'}, 'price': price_text(changed[card_key(e)], e.get('option_groups'))}
+            priced = [{**e, 'dayparts': [s['window']['label'] for s in same], 'price': price_text(changed[card_key(e)], e.get('option_groups'))}
                       for e in merged if not is_featured(e) and card_key(e) in changed]
             publish_merged_toast_slice(output_path, slice_id=window['slice_id'], kind='window',
                                        label=', '.join(s['window']['label'] for s in same),

@@ -2847,6 +2847,94 @@
         "resolved_at": null,
         "notes": null
       }
+    },
+    {
+      "id": "za-bros-pizzeria-woodhaven-other-app-menus-on-toast",
+      "restaurant_id": "za-bros-pizzeria-woodhaven",
+      "restaurant_name": "Za Bros Pizzeria (Woodhaven)",
+      "source": "toast",
+      "source_url": "https://order.toasttab.com/online/zabrospizzeria?diningOption=takeout",
+      "type": "other_channel_menus_published",
+      "summary": "The Toast ordering page lists four copies of the menu: 'Za Bros Pizzeria', 'Owner / Otter Menu', 'Za Bros Pizzeria (GrubHub)' and 'Za Bros Pizzeria (UberEats)'. 49 of 49 dishes cost more in the Grubhub and Uber Eats copies (for example Create Your Za (Small), $10.99 instead of $9.99), so a Toast customer could pay the higher price for the same dish.",
+      "verification_status": "confirmed_in_saved_capture",
+      "issue_status": "needs_review",
+      "severity": "high",
+      "recorded_at": "2026-12-23T18:37:10-05:00",
+      "evidence": {
+        "captures": [
+          {
+            "source": "toast",
+            "capture_path": "external-data/raw-untracked/toast-all-menus-20261223/before/za-bros-pizzeria-woodhaven-takeout-incremental-harvest.json",
+            "capture_sha256": "a68f4201ab62e55b541e10f6e6d3aa98e039bfc3867c8de06a2aaeab07788d1e"
+          }
+        ],
+        "cards_on_page": 213,
+        "distinct_dishes": 65,
+        "examples": [
+          {
+            "item_id": "3957e91d-0ed5-4250-80f4-36b1a8ffd8b0",
+            "name": "Create Your Za (Small)",
+            "prices_by_menu": {
+              "Za Bros Pizzeria": "$9.99",
+              "Owner / Otter Menu": "$9.99",
+              "Za Bros Pizzeria (GrubHub)": "$10.99",
+              "Za Bros Pizzeria (UberEats)": "$10.99"
+            }
+          },
+          {
+            "item_id": "fbb7efb9-74f1-4582-a7b9-7801ee918a5b",
+            "name": "Create Your Za (Medium)",
+            "prices_by_menu": {
+              "Za Bros Pizzeria": "$11.99",
+              "Owner / Otter Menu": "$11.99",
+              "Za Bros Pizzeria (GrubHub)": "$13.19",
+              "Za Bros Pizzeria (UberEats)": "$13.19"
+            }
+          },
+          {
+            "item_id": "ebbe8bbe-767e-4876-a3f3-79b3f7e0b186",
+            "name": "Create Your Za (Large)",
+            "prices_by_menu": {
+              "Za Bros Pizzeria": "$13.99",
+              "Owner / Otter Menu": "$13.99",
+              "Za Bros Pizzeria (GrubHub)": "$15.39",
+              "Za Bros Pizzeria (UberEats)": "$15.39"
+            }
+          },
+          {
+            "item_id": "9edfb9cc-ce5c-4e94-b0b5-a6ebe86195b6",
+            "name": "Create Your Za (Extra Large)",
+            "prices_by_menu": {
+              "Za Bros Pizzeria": "$16.99",
+              "Owner / Otter Menu": "$16.99",
+              "Za Bros Pizzeria (GrubHub)": "$18.69",
+              "Za Bros Pizzeria (UberEats)": "$18.69"
+            }
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-23T18:37:10-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "The saved page has all four copies, and Toast's menu request returned all four at every pickup time checked on December 23, 2026."
+        }
+      ],
+      "unknowns": [
+        "Whether the menu names are shown to customers, or only the repeated sections."
+      ],
+      "suggested_followup": "Look at the live page before any outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "angle": "Grubhub and Uber Eats prices appear on their own Toast page.",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
     }
   ]
 }

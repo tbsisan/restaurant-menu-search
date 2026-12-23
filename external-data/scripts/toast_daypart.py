@@ -1265,6 +1265,7 @@ def merge_toast_slices(
     ordinary_cards_by_id: dict[str, list[dict[str, Any]]] = {}
     price_variants: list[dict[str, Any]] = []
     price_drift_slices: list[str] = []
+    variant_ids: dict[tuple[str, str, int | None], str] = {}
 
     def _promote_options(target: dict[str, Any], donor: dict[str, Any]) -> None:
         if _entry_has_valid_options(target) or not _entry_has_valid_options(donor):
@@ -1293,8 +1294,8 @@ def merge_toast_slices(
             if not isinstance(raw_entry, dict):
                 continue
             section = raw_entry.get("section")
-            # An all-menus read already knows when each menu is offered; keep that over its own label.
-            own_times = raw_entry.get("dayparts") if rec.get("kind") == "full_catalog" else None
+            # An all-menus read already knows when each menu or price is offered; keep that over its own label.
+            own_times = raw_entry.get("dayparts") if (doc.get("harvest") or {}).get("full_catalog") else None
             labels = list(own_times or [label])
             is_featured = _clean(section) == _clean(FEATURED_ITEMS)
             if is_featured:
@@ -1331,7 +1332,8 @@ def merge_toast_slices(
                 ex_rec, ex_name, ex_price = canonical_meta[source_id]
                 if ex_name != name or ex_price != price:
                     if _is_same_cycle_variant(ex_rec, rec, policy):
-                        effective_id = f"{source_id}@{sid}"
+                        # Another slice may already have added this same price; share its card.
+                        effective_id = variant_ids.setdefault((source_id, name, price), f"{source_id}@{sid}")
                         entry["item_id"] = effective_id
                         entry["source_item_id"] = effective_id
                         entry["canonical_source_item_id"] = source_id
