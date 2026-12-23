@@ -44,6 +44,16 @@ def fields(row, allowed, required=()):
     return row
 
 
+def schedule_rules(rules):
+    if not isinstance(rules, list): raise SliceDataError('unsupported_category_schedule')
+    for rule in rules:
+        fields(rule, {'dayOfWeek', 'startTime', 'endTime'}, {'dayOfWeek', 'startTime', 'endTime'})
+        if rule['dayOfWeek'] not in ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') or any(
+                not isinstance(rule[k], str) or not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', rule[k]) for k in ('startTime', 'endTime')):
+            raise SliceDataError('unsupported_category_schedule')
+    return copy.deepcopy(rules)
+
+
 def index(rows):
     if not isinstance(rows, list):
         raise SliceDataError('invalid_source_list')
@@ -401,13 +411,7 @@ def parse_catalog(html, response_url, *, requested_url=None, expected_shop_id=No
         if text(category['name']) != section['section'] or text(category.get('description'), empty=True) != section['description']:
             raise SliceDataError('catalog_state_mismatch')
         if 'schedules' in category:
-            schedules = category['schedules']
-            if not isinstance(schedules, list): raise SliceDataError('unsupported_category_schedule')
-            for rule in schedules:
-                fields(rule, {'dayOfWeek', 'startTime', 'endTime'}, {'dayOfWeek', 'startTime', 'endTime'})
-                if rule['dayOfWeek'] not in ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') or any(
-                        not isinstance(rule[k], str) or not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', rule[k]) for k in ('startTime', 'endTime')):
-                    raise SliceDataError('unsupported_category_schedule')
+            schedules = schedule_rules(category['schedules'])
             if schedules != [{k: v for k, v in r.items() if k != 'id'} for r in section['availabilities']]:
                 raise SliceDataError('category_schedule_mismatch')
             section['source_normalized_schedules'] = copy.deepcopy(schedules)
@@ -533,11 +537,13 @@ def parse_options(payload, product, shop_id):
         raise SliceDataError('incomplete_variant_coverage')
     if not categories or ident(raw['categoryId']) not in categories:
         raise SliceDataError('category_relationship_mismatch')
-    category_descriptions = {}
+    category_descriptions, category_availabilities = {}, {}
     for category_id, category in categories.items():
         if category.get('hidden') is True:
             raise SliceDataError('unsupported_hidden_category_detail')
-        fields(category, {'id', 'name', 'description', 'productIds'}, {'id', 'name', 'productIds'})
+        fields(category, {'id', 'name', 'description', 'productIds', 'availabilities'}, {'id', 'name', 'productIds'})
+        if 'availabilities' in category:
+            category_availabilities[category_id] = schedule_rules(category['availabilities'])
         if category_id not in product['section_ids'] or references(category['productIds']) != [item_id]:
             raise SliceDataError('category_relationship_mismatch')
         text(category['name'])
@@ -623,6 +629,7 @@ def parse_options(payload, product, shop_id):
             **({'empty_options_encoding': 'omitted_tables_and_links'} if omitted_empty else {}),
             **({'source_deals_exempt': deals_exempt} if 'isDealsExempt' in raw else {}),
             **({'source_category_descriptions': category_descriptions} if category_descriptions else {}),
+            **({'source_category_availabilities': category_availabilities} if category_availabilities else {}),
             'source_product_unavailable': raw.get('unavailable'),
             'option_capture_status': 'success' if groups else 'confirmed_optionless',
             'option_scope': 'returned_legacy_variant_groups', 'conditional_choices_explored': False,
