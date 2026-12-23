@@ -14,6 +14,7 @@ from menu_browser_interactions import (
 from toast_browser_interactions import wait_for_toast_challenge
 from menu_capture_control import Pacing
 from menu_capture_storage import atomic_json, atomic_write, read_artifact, validate_object
+from menu_options_storage import expand_toast_document
 from menu_virtualized_discovery import Observation, StopDiscovery, discover_static
 from toast_options_api import menu_structure, menu_page_identity
 
@@ -327,35 +328,73 @@ def same_discovery(first, last):
         json.loads(read_artifact(last['artifact']))['snapshot'])
 
 
+def _card_tuple(card):
+    item_id = card.get('canonical_source_item_id') or card.get('item_id')
+    return (item_id, *(card.get(field) for field in CARD_FIELDS if field != 'item_id'))
+
+
+def _verified_snapshot_cards(document, *, require_final=False):
+    """Validate immutable discovery proof(s) for one Toast document and return checked cards."""
+    proof = (document.get('harvest') or {})['discovery']
+    validate_object(proof, schema_version=1, fields={'method': str, 'artifact': dict})
+    if proof.get('method') != METHOD or proof.get('complete') is not True:
+        return None
+    signatures = []
+    checked_cards = None
+    names = ('artifact', 'final_artifact') if require_final else ('artifact',)
+    for name in names:
+        accepted = json.loads(read_artifact(proof[name]))
+        validate_object(accepted, schema_version=1, fields={'snapshot': dict, 'traversal': dict, 'policy': dict})
+        if (accepted.get('method') != METHOD or accepted.get('complete') is not True or
+                accepted['requested_source_url'] != document['source_url'] or
+                accepted['traversal'].get('stop_reason') != 'inventory_stable'):
+            return None
+        policy, trace = accepted['policy'], accepted['traversal']
+        if (type(policy.get('stable_frames')) is not int or policy['stable_frames'] < 1 or
+                type(policy.get('min_observations')) is not int or policy['min_observations'] < 1 or
+                type(trace.get('stable_frames')) is not int or type(trace.get('frames')) is not int or
+                trace.get('ready') is not True or
+                trace.get('current_item_count') != len(accepted['snapshot']['cards']) or
+                trace.get('stable_frames', -1) < policy['stable_frames'] or trace.get('frames', 0) < policy['min_observations']):
+            return None
+        checks = coverage(accepted['snapshot'], document['source_url'], accepted['resolved_source_url'])
+        if not (checks['complete'] and checks == accepted['coverage']):
+            return None
+        checked_cards = inventory_cards(accepted['snapshot'], checks)
+        signatures.append(inventory_signature(accepted['snapshot']))
+    if not all(signature == signatures[0] for signature in signatures):
+        return None
+    return checked_cards
+
+
 def verified_discovery(document, *, require_final=False):
     """Recompute coverage from immutable evidence and bind it to published cards."""
     try:
-        proof = (document.get('harvest') or {})['discovery']
-        validate_object(proof, schema_version=1, fields={'method': str, 'artifact': dict})
-        if proof.get('method') != METHOD or proof.get('complete') is not True:
+        checked_cards = _verified_snapshot_cards(document, require_final=require_final)
+        if checked_cards is None:
             return False
-        signatures = []
-        names = ('artifact', 'final_artifact') if require_final else ('artifact',)
-        for name in names:
-            accepted = json.loads(read_artifact(proof[name]))
-            validate_object(accepted, schema_version=1, fields={'snapshot': dict, 'traversal': dict, 'policy': dict})
-            if (accepted.get('method') != METHOD or accepted.get('complete') is not True or
-                    accepted['requested_source_url'] != document['source_url'] or
-                    accepted['traversal'].get('stop_reason') != 'inventory_stable'):
+        dp_cov = document.get('daypart_coverage')
+        if not (isinstance(dp_cov, dict) and dp_cov.get('merged') is True and isinstance(dp_cov.get('slices'), list) and len(dp_cov['slices']) > 1):
+            return _cards(checked_cards) == _cards(document['result'])
+
+        # Multi-slice merged document: verify primary cards plus every contributing slice receipt.
+        union_card_tuples = {_card_tuple(card) for card in checked_cards}
+        primary_tuples = set(union_card_tuples)
+        for srec in dp_cov['slices']:
+            if not isinstance(srec, dict) or not isinstance(srec.get('receipt'), dict):
                 return False
-            policy, trace = accepted['policy'], accepted['traversal']
-            if (type(policy.get('stable_frames')) is not int or policy['stable_frames'] < 1 or
-                    type(policy.get('min_observations')) is not int or policy['min_observations'] < 1 or
-                    type(trace.get('stable_frames')) is not int or type(trace.get('frames')) is not int or
-                    trace.get('ready') is not True or
-                    trace.get('current_item_count') != len(accepted['snapshot']['cards']) or
-                    trace.get('stable_frames', -1) < policy['stable_frames'] or trace.get('frames', 0) < policy['min_observations']):
+            slice_raw = json.loads(read_artifact(srec['receipt']))
+            slice_doc = expand_toast_document(slice_raw)
+            if slice_doc.get('source_url') != document['source_url']:
                 return False
-            checks = coverage(accepted['snapshot'], document['source_url'], accepted['resolved_source_url'])
-            if not (checks['complete'] and checks == accepted['coverage'] and
-                    _cards(inventory_cards(accepted['snapshot'], checks)) == _cards(document['result'])):
+            slice_cards = _verified_snapshot_cards(slice_doc, require_final=require_final)
+            if slice_cards is None:
                 return False
-            signatures.append(inventory_signature(accepted['snapshot']))
-        return all(signature == signatures[0] for signature in signatures)
+            if _cards(slice_cards) != _cards(slice_doc.get('result') or []):
+                return False
+            union_card_tuples.update(_card_tuple(card) for card in slice_cards)
+
+        published_tuples = {_card_tuple(card) for card in document['result']}
+        return primary_tuples <= published_tuples and published_tuples <= union_card_tuples
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return False

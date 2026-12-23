@@ -125,10 +125,21 @@ def profile_ids(profile_map_path: Path, explicit: list[str] | None) -> list[str]
 _ARTIFACT_SOURCE_CACHE: dict[Path, tuple[tuple[int, int, int], str | None, bool]] = {}
 
 
+_NON_CHECKPOINT_SUFFIXES = (
+    ".dayparts.json",
+    ".daypart-assessment.json",
+    ".discovery.json",
+    ".discovery-history.json",
+    ".attempts.json",
+)
+
+
 def compatible_artifacts(output_dir: Path, target: ToastTarget) -> list[Path]:
     """Find raw checkpoints for exactly this Toast order URL, regardless of filename."""
     matches: list[Path] = []
     for path in output_dir.glob("*.json"):
+        if path.name.endswith(_NON_CHECKPOINT_SUFFIXES):
+            continue
         try:
             st = path.stat()
         except OSError:
@@ -245,6 +256,8 @@ def worker(args: argparse.Namespace) -> int:
             sys.executable, str(SCRAPER), target.ordering_url, str(output),
             "--user", profile_id, *location_flags(env, "toast", target),
             "--pacing", args.pacing,
+            "--restaurant-slug", slugify(f"{target.name}-{target.city}"),
+            "--menu-scraping-root", str(ROOT / "external-data/menu-scraping"),
         ]
         if getattr(args, "target_fraction", None) is not None:
             cmd += ["--incremental-target-fraction", str(args.target_fraction)]

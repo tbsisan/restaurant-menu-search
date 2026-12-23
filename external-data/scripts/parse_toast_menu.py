@@ -94,6 +94,11 @@ def main() -> None:
             "ingredients_or_description": entry.get("description") or "",
             "price": entry.get("price"),
         }
+        if entry.get("item_id") is not None:
+            parsed_item["item_id"] = str(entry["item_id"])
+        for dp_key in ("dayparts", "observed_slices", "daypart_variant", "canonical_source_item_id"):
+            if entry.get(dp_key) is not None:
+                parsed_item[dp_key] = entry[dp_key]
         options = captured_options(entry, options_captured)
         if options is not None:
             parsed_item["options"] = options
@@ -115,6 +120,9 @@ def main() -> None:
     for key in ('option_capture_methods', 'option_trees_complete'):
         if key in response:
             output['source'][key] = response[key]
+    for dp_top in ('daypart_coverage', 'daypart_assessment'):
+        if dp_top in response:
+            output[dp_top] = response[dp_top]
     atomic_json(args.output, output)
     section_count = len(output["menu_sections"])
     item_count = sum(len(section["items"]) for section in output["menu_sections"])
