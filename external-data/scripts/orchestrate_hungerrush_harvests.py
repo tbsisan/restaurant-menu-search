@@ -23,7 +23,7 @@ def add_options(p,*,mixed=False):
  p.add_argument('--hungerrush-discovery-state',type=Path,default=DEFAULT_TARGETS if mixed else None)
  p.add_argument('--hungerrush-supplements',type=Path,default=DEFAULT_SUPPLEMENTS);p.add_argument('--hungerrush-cohort-only',action='store_true');p.add_argument('--hungerrush-category',action='append')
  p.add_argument('--hungerrush-category-limit',type=int,default=0);p.add_argument('--hungerrush-detail-limit',type=int,default=0)
- p.add_argument('--hungerrush-per-category',type=int);p.add_argument('--hungerrush-sample-seed',type=int);p.add_argument('--hungerrush-get-limit',type=int,default=0);p.add_argument('--hungerrush-item-id');p.add_argument('--hungerrush-pickup-at');p.add_argument('--hungerrush-capability',default=PARTIAL_CAPABILITY)
+ p.add_argument('--hungerrush-per-category',type=int);p.add_argument('--hungerrush-sample-seed',type=int);p.add_argument('--hungerrush-get-limit',type=int,default=0);p.add_argument('--hungerrush-item-id');p.add_argument('--hungerrush-pickup-at');p.add_argument('--hungerrush-daypart-slice');p.add_argument('--hungerrush-capability',default=PARTIAL_CAPABILITY)
  p.add_argument('--hungerrush-native-compare',action='store_true');p.add_argument('--hungerrush-max-age-hours',type=float,default=24)
  p.add_argument('--hungerrush-server',default='http://localhost:9377');p.add_argument('--hungerrush-max-request-attempts',type=int,default=2)
  p.add_argument('--hungerrush-request-delay',nargs=2,type=float,default=(1.,2.));p.add_argument('--hungerrush-retry-delay',nargs=2,type=float,default=(3.,6.))
@@ -43,7 +43,7 @@ def forward_options(args,prefix=''):
  cmd=[]
  for field in ('category-limit','detail-limit','get-limit','capability','max-age-hours','server','max-request-attempts'):
   cmd+=['--'+prefix+field,str(getattr(args,'hungerrush_'+field.replace('-','_')))]
- for field in ('item-id','pickup-at','per-category','sample-seed'):
+ for field in ('item-id','pickup-at','daypart-slice','per-category','sample-seed'):
   if (v:=getattr(args,'hungerrush_'+field.replace('-','_')))is not None:cmd+=['--'+prefix+field,str(v)]
  for category in args.hungerrush_category or[]:cmd+=['--'+prefix+'category',category]
  for field in ('request-delay','retry-delay'):cmd+=['--'+prefix+field,*map(str,getattr(args,'hungerrush_'+field.replace('-','_')))]

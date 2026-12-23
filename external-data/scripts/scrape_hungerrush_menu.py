@@ -10,6 +10,7 @@ import random
 import math
 from pathlib import Path
 import signal
+from urllib.parse import parse_qs,urlsplit
 import uuid
 import requests
 from camoufox_rest_client import CamoufoxRestClient,ProxyVerificationError
@@ -23,6 +24,7 @@ from hungerrush_data import parse_category,parse_detail
 from hungerrush_browser import HungerRushBrowser,scrub
 import hungerrush_capture_storage as storage
 import hungerrush_category_acquisition as category_acquisition
+import hungerrush_daypart as daypart
 
 def classify(error,phase):
     kind=getattr(error,'code',type(error).__name__);status=getattr(error,'status',None)
@@ -132,16 +134,17 @@ def scrape(args,client=None,*,browser_class=HungerRushBrowser):
             work.update(identity=identity,context=ctx);evidence['setup']=save('setup',proof);persist()
             categories=[]
             shell=proof['native'];from hungerrush_data import parse_shell
-            roster=parse_shell(shell['html'],shell['url'])['categories']
+            shell_info=parse_shell(shell['html'],shell['url'])
+            roster=shell_info['categories']
             url_to_label={r['url']:r['label']for r in roster}
             if args.category:
                 for label in args.category:
                     matches=[r for r in roster if r['label'].casefold()==label.casefold()or r['url']==label]
                     if len(matches)!=1:raise HungerRushError('category_not_found')
-                    if 'Name='not in matches[0]['url']:raise HungerRushError('unsupported_category_roster_as_inventory')
+                    if 'Name'not in parse_qs(urlsplit(matches[0]['url']).query):raise HungerRushError('unsupported_category_roster_as_inventory')
                     categories.append(matches[0]['url'])
             else:
-                categories=[r['url']for r in roster if 'Name='in r['url']]
+                categories=[r['url']for r in roster if 'Name'in parse_qs(urlsplit(r['url']).query)]
                 if args.category_limit>0:categories=categories[:args.category_limit]
                 if not categories:raise HungerRushError('category_not_found')
             categories=list(dict.fromkeys(categories));work['category_scope']=categories
@@ -252,14 +255,57 @@ def scrape(args,client=None,*,browser_class=HungerRushBrowser):
             value={'schema_version':1,'platform':'hungerrush','source_schema':SOURCE_SCHEMA,'parser_version':PARSER_VERSION,'source_url':identity['source_url'],'context':ctx,
                    'request_scope':{'categories':sorted(args.category)if args.category else None,'item_id':args.item_id},'capability':PARTIAL_CAPABILITY,'category_scope':categories,
                    'category_labels':{u:url_to_label[u]for u in categories if u in url_to_label},'bounded_scope':bool(args.category or args.item_id or args.category_limit>0),'status':'complete'if completion['complete']else'partial','complete':completion['complete'],
+                   'store_status':shell_info.get('store_status'),'featured_deals':shell_info.get('featured_deals',[]),'category_schedule_hints':shell_info.get('category_schedule_hints',[]),
                    'result':items,'units':{k:work['units'][k]for k in good},'selected_keys':selection['selected_keys'],'deferred_keys':selection['deferred_keys'],'overlap_keys':overlap_keys,'completion':completion,'capture_run':run,'evidence':evidence,
                    'sampling_policy':{k:selection.get(k)for k in ('mean_per_category','per_category','target_fraction','max_per_section','overlap_rate','sample_seed')},'reused_category_fragments':report.get('reused_category_fragments',0),'catalog_only_item_ids':[i['item_id']for i in items if not i['has_options']],'max_age_hours':args.max_age_hours,'limits':['pickup_preview_no_accepted_time','numeric_additive_charges_unsupported','broader_rules_uninterpreted','bounded_category_scope']}
             storage.validate_publication(value,max_age_hours=args.max_age_hours,requested_time=args.pickup_at,require_headed=require_headed)
-            compact_value=storage.compact_hungerrush_document(value)
+            compact_single=storage.compact_hungerrush_document(value)
+            observed_at=run['finished_at']
+            explicit_slice=getattr(args,'daypart_slice',None)
+            ledger=None
+            if args.item_id is None:
+                if explicit_slice:
+                    slice_id,slice_kind,slice_label=explicit_slice,'live',explicit_slice
+                else:
+                    slice_id,slice_kind,slice_label=daypart.infer_live_window_slice(observed_at,timezone_name=args.timezone)
+                ledger=daypart.upsert_hungerrush_slice(
+                    output,
+                    scope=daypart.hungerrush_daypart_scope(identity),
+                    slice_id=slice_id,
+                    kind=slice_kind,
+                    label=slice_label,
+                    document=compact_single,
+                    observed_at=observed_at,
+                    complete=bool(value['complete']),
+                    slices_dir=Path(str(output)+'.raw')/'daypart-slices',
+                )
+                active_slices=daypart.load_active_slice_documents(ledger)
+                published_expanded=daypart.merge_hungerrush_slices(active_slices,primary_slice_id=slice_id)
+            else:
+                slice_ref=save('slice-publication',compact_single)
+                published_expanded=deepcopy(value)
+                item_slice_id=f'item:{args.item_id}'
+                item_slice_label=f'Item {args.item_id}'
+                for row in published_expanded['result']:
+                    row['observed_slices']=[item_slice_id];row['dayparts']=[item_slice_label]
+                published_expanded['daypart_coverage']=daypart.single_slice_coverage(
+                    slice_id=item_slice_id,kind='live',label=item_slice_label,
+                    observed_at=observed_at,document=published_expanded,receipt=slice_ref,
+                )
+            hist_doc=load_checkpoint(str(output)+'.discovery-history.json')
+            assessment=daypart.assess_hungerrush_dayparting(
+                publication=published_expanded,
+                ledger=ledger,
+                history=hist_doc,
+                observed_at=observed_at,
+            ).to_dict()
+            published_expanded['daypart_assessment']=assessment
+            atomic_json(daypart.hungerrush_assessment_path(output),assessment)
+            compact_value=storage.compact_hungerrush_document(published_expanded)
             reference=save('publication',compact_value);atomic_json(output,compact_value);work.setdefault('captures',[]).append(reference)
-            report.update(status=value['status'],complete=value['complete'],finished_at=storage.now(),publication=reference,progress=completion);work['status']=value['status'];persist()
+            report.update(status=published_expanded['status'],complete=published_expanded['complete'],finished_at=observed_at,publication=reference,progress=published_expanded['completion']);work['status']=published_expanded['status'];persist()
             storage.validate_publication(compact_value,output=output,max_age_hours=args.max_age_hours,requested_time=args.pickup_at,require_headed=require_headed)
-            return value
+            return published_expanded
         except BaseException as e:
             if work is not None and getattr(e,'code',None)in ('inventory_drift','category_roster_drift'):work.get('category_acquisition',{})['state']='invalidated'
             report.update(status='interrupted'if isinstance(e,KeyboardInterrupt)else'failed',complete=False,finished_at=storage.now(),diagnostic=classify(e,phase))
@@ -286,7 +332,7 @@ def parser():
     p.add_argument('--max-per-section','--max-per-category',dest='max_per_section',type=int,default=None,help='optional per-category cap on sampled items')
     p.add_argument('--overlap-rate',type=float,default=0.0,help='optional fraction in [0, 1] of batch size to revisit from already-captured items')
     p.add_argument('--sample-seed',type=int);p.add_argument('--category',action='append',default=None);p.add_argument('--category-limit',type=int,default=0);p.add_argument('--detail-limit',type=int,default=None);p.add_argument('--item-id')
-    p.add_argument('--expected-site-id');p.add_argument('--expected-business-id');p.add_argument('--expected-store-id');p.add_argument('--expected-city');p.add_argument('--capability',default=PARTIAL_CAPABILITY);p.add_argument('--order-mode',default='pickup');p.add_argument('--pickup-at');p.add_argument('--native-compare',action='store_true')
+    p.add_argument('--expected-site-id');p.add_argument('--expected-business-id');p.add_argument('--expected-store-id');p.add_argument('--expected-city');p.add_argument('--capability',default=PARTIAL_CAPABILITY);p.add_argument('--order-mode',default='pickup');p.add_argument('--pickup-at');p.add_argument('--daypart-slice',default=None,help='optional explicit daypart slice id (defaults to local time-of-day bucket)');p.add_argument('--native-compare',action='store_true')
     p.add_argument('--get-limit',type=int,default=0,help='explicit safe source GET budget; zero derives a bounded maximum from category/detail/attempt limits');p.add_argument('--max-age-hours',type=float,default=24);p.add_argument('--max-request-attempts',type=int,default=2)
     p.add_argument('--request-delay',nargs=2,type=float,default=(1.,2.));p.add_argument('--retry-delay',nargs=2,type=float,default=(3.,6.))
     p.add_argument('--server',default='http://localhost:9377');p.add_argument('--user');p.add_argument('--run-id');p.add_argument('--geo-mode',default='session-location')

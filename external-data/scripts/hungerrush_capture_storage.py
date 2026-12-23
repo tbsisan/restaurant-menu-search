@@ -297,8 +297,10 @@ def record(output,identity,ctx,items,packets,run_id,phase):
         diagnostics={'run_id':run_id,'phase':phase},observation_id=run_id+'-'+phase)
 
 def reusable(unit,item,ctx,*,max_age_hours,clock,require_headed=False):
-    if unit.get('context')!=ctx or unit.get('parser_version')!=PARSER_VERSION or unit.get('task')!=detail_task(item,ctx):raise HungerRushError('receipt_context_mismatch')
-    if unit.get('item_binding')!=item:raise HungerRushError('item_binding_changed')
+    from hungerrush_daypart import strip_daypart_item_fields
+    base_item=strip_daypart_item_fields(item)
+    if unit.get('context')!=ctx or unit.get('parser_version')!=PARSER_VERSION or unit.get('task')!=detail_task(base_item,ctx):raise HungerRushError('receipt_context_mismatch')
+    if unit.get('item_binding')!=base_item:raise HungerRushError('item_binding_changed')
     age=min(max_age_hours,validate_age(unit['max_age_hours']))
     if unit.get('acquisition_category_receipts'):
         import hungerrush_category_acquisition as category_acquisition
@@ -306,12 +308,12 @@ def reusable(unit,item,ctx,*,max_age_hours,clock,require_headed=False):
         if {k:r['source']for k,r in unit['acquisition_category_receipts'].items()}!=unit['acquisition_inventory']:raise HungerRushError('original_category_receipt_binding_mismatch')
     else:original={k:read(r,unit['acquired_run_id'])for k,r in unit['acquisition_inventory'].items()}
     for p in original.values():fresh(p,age,clock)
-    if item not in inventory(original,ctx['identity']):raise HungerRushError('original_inventory_binding_changed')
+    if base_item not in inventory(original,ctx['identity']):raise HungerRushError('original_inventory_binding_changed')
     packet=read(unit['source'],unit['acquired_run_id'])
     if packet.get('method')!='GET'or packet.get('credentials_mode')!='same-origin'or packet.get('header_names')!=['X-Requested-With']:raise HungerRushError('invalid_request_recipe')
     fresh(packet,age,clock)
     if max(instant(p['finished_at'])for p in original.values())>instant(packet['started_at']):raise HungerRushError('detail_precedes_original_inventory')
-    parsed=parse_detail(packet,ctx['identity'],item)
+    parsed=parse_detail(packet,ctx['identity'],base_item)
     if parsed!=unit['detail']or parsed['coverage']['observed_controls']is not True:raise HungerRushError('receipt_projection_mismatch')
     return parsed
 
@@ -327,6 +329,10 @@ def scan(work,items,ctx,*,max_age_hours,clock,require_headed=False):
 
 def validate_publication(value,*,output=None,max_age_hours=24,clock=None,requested_time=None,require_headed=False):
     value=expand_hungerrush_document(value)
+    if isinstance(value.get('daypart_coverage'),dict)and value['daypart_coverage'].get('merged')is True:
+        from hungerrush_daypart import validate_merged_publication
+        return validate_merged_publication(value,output=output,max_age_hours=max_age_hours,clock=clock,requested_time=requested_time,require_headed=require_headed)
+    from hungerrush_daypart import strip_daypart_item_fields
     clock=clock or datetime.now(timezone.utc);max_age_hours=min(validate_age(max_age_hours),validate_age(value['max_age_hours']))
     if value.get('platform')!='hungerrush'or value.get('source_schema')!=SOURCE_SCHEMA or value.get('parser_version')!=PARSER_VERSION:raise HungerRushError('unsupported_capture')
     ctx=value['context'];validate_identity(ctx['identity'],value['source_url']);require_supported(mode=ctx['mode'],capability=value['capability'])
@@ -362,7 +368,7 @@ def validate_publication(value,*,output=None,max_age_hours=24,clock=None,request
         valid=instant(run['started_at'])<=instant(egress['verified_at'])<=instant(run['finished_at'])and all(instant(egress['verified_at'])<=instant(p['started_at'])<=instant(p['finished_at'])<=instant(run['finished_at'])for p in current_packets)
     else:valid=instant(run['started_at'])<=instant(egress['verified_at'])<=first<=last<=instant(run['finished_at'])
     if not valid:raise HungerRushError('invalid_runtime_window')
-    if signature(maps[0])!=signature(maps[1])or maps[0]!=value['result']:raise HungerRushError('inventory_drift')
+    if signature(maps[0])!=signature(maps[1])or maps[0]!=[strip_daypart_item_fields(r)for r in value['result']]:raise HungerRushError('inventory_drift')
     units=value['units'];good={}
     for item in maps[0]:
         key=detail_task(item,ctx)['key']

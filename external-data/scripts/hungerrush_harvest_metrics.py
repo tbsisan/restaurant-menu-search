@@ -37,7 +37,9 @@ def harvest_metrics(output,target,*,max_age_hours=24,requested_time=None,request
     if '/order/menu/'in urlsplit(target.ordering_url).path.lower()and urlsplit(target.ordering_url).path.rsplit('/',1)[-1]!=identity['business_id']:raise HungerRushError('target_identity_mismatch')
     validate_publication(main,output=output,max_age_hours=max_age_hours,requested_time=requested_time,require_headed=require_headed)
     scope_matches=(requested_categories is None or main.get('request_scope')=={'categories':sorted(requested_categories),'item_id':requested_item_id})
-    value.update(runtime_verified=scope_matches,batch_complete=main['completion']['batch_complete']if scope_matches else False,scope_complete=main['completion']['scoped_partial_complete']if scope_matches else False,context=main['context'],request_scope=main.get('request_scope'))
+    dp_cov=main.get('daypart_coverage');dp_assess=main.get('daypart_assessment')
+    needs_dp_recheck=bool(isinstance(dp_cov,dict)and any(s.get('needs_recheck')for s in (dp_cov.get('slices')or[])))
+    value.update(runtime_verified=scope_matches,batch_complete=main['completion']['batch_complete']if scope_matches else False,scope_complete=main['completion']['scoped_partial_complete']if scope_matches else False,context=main['context'],request_scope=main.get('request_scope'),daypart_coverage=dp_cov,daypart_assessment=dp_assess,store_status=main.get('store_status'),needs_daypart_recheck=needs_dp_recheck)
    except HungerRushError as e:
     if e.code=='stale_evidence':value.update(stale_evidence=True,state='stale')
     elif e.code in ('newer_attempt_invalidates_output','requested_time_mismatch'):pass

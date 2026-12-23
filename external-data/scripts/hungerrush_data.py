@@ -52,18 +52,22 @@ def parse_shell(html, url):
         if node is None or not node.get_text(' ',strip=True):raise HungerRushError('missing_native_location_field',key)
         identity['native_location'][key]=node.get_text(' ',strip=True)
     validate_identity(identity,url)
-    endpoints=[];excluded=[]
+    endpoints=[];endpoint_elements=[];excluded=[]
     for e in s.select('[data-endpoint]'):
         endpoint=quote(urljoin(url,e['data-endpoint']),safe=':/?&=%');row={'url':endpoint,'label':e.get_text(' ',strip=True),'raw_attributes':dict(e.attrs)}
         try:validate_request(endpoint,identity,kind='category')
         except HungerRushError:excluded.append(row);continue
-        if endpoint not in [r['url']for r in endpoints]:endpoints.append(row)
+        if endpoint not in [r['url']for r in endpoints]:
+            endpoints.append(row);endpoint_elements.append((e,row))
     if not endpoints:raise HungerRushError('missing_category_endpoints')
     mode_match=re.search(r'orderType\s*:\s*"([^"]*)"',t);raw_mode=mode_match.group(1)if mode_match else None
     native_carryout=any("changeOrderType('Carryout')"in e.get('onclick','')and e.get_text(' ',strip=True).startswith('Carryout')for e in s.select('button.storefront'))
+    from hungerrush_daypart import extract_shell_daypart_metadata
+    shell_meta=extract_shell_daypart_metadata(s,endpoint_elements)
     return {'identity':identity,'categories':endpoints,'excluded_navigation':excluded,'source_order_type':raw_mode,
             'mode_selected':'pickup'if raw_mode in ('Web-Pickup','Web Pickup')and native_carryout else None,
-            'orderable_verified':False}
+            'orderable_verified':False,'store_status':shell_meta['store_status'],
+            'featured_deals':shell_meta['featured_deals'],'category_schedule_hints':shell_meta['category_schedule_hints']}
 
 def parse_category(packet, identity, category):
     s=BeautifulSoup(validate_packet(packet,identity,kind='category'),'html.parser');rows=[];placeholders=[]

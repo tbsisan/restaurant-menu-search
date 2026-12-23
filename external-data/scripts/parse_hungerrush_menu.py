@@ -40,6 +40,7 @@ from hungerrush_capture_storage import (
     validate_publication,
 )
 from hungerrush_data import parse_detail, parse_shell
+from hungerrush_daypart import assess_hungerrush_dayparting, strip_daypart_item_fields
 
 
 def _intern_group(group: dict[str, Any], table: dict[str, dict[str, Any]]) -> str:
@@ -313,7 +314,7 @@ def _build_canonical_output(
         entry: dict[str, Any] = {
             'id': canonical_id,
             'item_id': canonical_id,
-            'source_item_id': raw_iid,
+            'source_item_id': str(row.get('source_item_id') or raw_iid),
             'name': row.get('name') or '',
             'title': row.get('name') or '',
             'category': primary_category,
@@ -330,6 +331,9 @@ def _build_canonical_output(
             'has_options': bool(row.get('has_options')),
             'options_captured': detail is not None,
         }
+        for dp_key in ('observed_slices', 'dayparts', 'daypart_variant', 'canonical_source_item_id'):
+            if row.get(dp_key) is not None:
+                entry[dp_key] = row[dp_key]
         if table is not None:
             entry['option_group_ids'] = option_groups
         else:
@@ -410,9 +414,21 @@ def parse_hungerrush_publication(
 
     details_by_item_key: dict[str, dict[str, Any]] = {}
     for row in raw_items:
-        tkey = detail_task(row, ctx)['key'] if ctx else None
-        if tkey and tkey in units and isinstance(units[tkey], dict) and isinstance(units[tkey].get('detail'), dict):
-            details_by_item_key[item_key(row)] = units[tkey]['detail']
+        unit = None
+        ukey = row.get('unit_key')
+        if isinstance(ukey, str) and ukey in units:
+            unit = units[ukey]
+        elif ctx:
+            base_row = strip_daypart_item_fields(row)
+            if row.get('daypart_variant') and row.get('canonical_source_item_id'):
+                base_row['item_id'] = row['canonical_source_item_id']
+                vkey = f"{detail_task(base_row, ctx)['key']}@{row.get('variant_slice_id')}"
+                unit = units.get(vkey)
+            else:
+                tkey = detail_task(base_row, ctx)['key']
+                unit = units.get(tkey)
+        if isinstance(unit, dict) and isinstance(unit.get('detail'), dict):
+            details_by_item_key[item_key(row)] = unit['detail']
 
     label_map = _extract_label_map_from_publication(expanded)
     category_urls = list(expanded.get('category_scope') or [])
@@ -436,6 +452,11 @@ def parse_hungerrush_publication(
     if response_path is not None:
         source_meta['response_path'] = response_path
 
+    extra_top: dict[str, Any] = {}
+    for meta_key in ('daypart_coverage', 'daypart_assessment', 'store_status', 'featured_deals'):
+        if expanded.get(meta_key) is not None:
+            extra_top[meta_key] = expanded[meta_key]
+
     return _build_canonical_output(
         raw_items=raw_items,
         details_by_item_key=details_by_item_key,
@@ -444,6 +465,7 @@ def parse_hungerrush_publication(
         order_mode=order_mode,
         source_meta=source_meta,
         dedup_options=dedup_options,
+        extra_top_level=extra_top or None,
     )
 
 
@@ -493,6 +515,13 @@ def parse_hungerrush_packets(
     if response_path is not None:
         source_meta['response_path'] = response_path
 
+    assessment = assess_hungerrush_dayparting(
+        category_labels=label_map,
+        category_schedule_hints=setup.get('category_schedule_hints'),
+        store_status=setup.get('store_status'),
+        featured_deals=setup.get('featured_deals'),
+    ).to_dict()
+
     return _build_canonical_output(
         raw_items=raw_items,
         details_by_item_key=details_by_item_key,
@@ -510,6 +539,9 @@ def parse_hungerrush_packets(
             'full_price_complete': False,
             'orderable_verified': False,
             'original_observation_windows': windows,
+            'store_status': setup.get('store_status'),
+            'featured_deals': setup.get('featured_deals', []),
+            'daypart_assessment': assessment,
         },
     )
 
