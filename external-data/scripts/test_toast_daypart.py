@@ -862,11 +862,11 @@ def test_scrape_toast_menu_sweep_dayparts_probed_and_deferred_modes(tmp_path: Pa
     assert ledger["probe_state"]["scheduler_probe_status"] == "probed"
     assert "weekday_lunch" in ledger["probe_state"]["windows_with_delta"]
 
-    # 2. Without switcher (default live mode before scheduler DOM probe): records plan safely without clicking
+    # 2. Without switcher (the default): asks for all menus, and keeps the live capture when that fails
     current_items_box[0] = [all_items[0]]
     out2 = tmp_path / "sweep-plan-only.json"
     args2 = argparse.Namespace(**{**args.__dict__, "output": out2, "_daypart_window_switcher": None})
     toast.scrape(args2)
     ledger2 = read_ledger(ledger_path(out2), scope=tdp.toast_scope(API_URL))
-    assert ledger2["probe_state"]["scheduler_probe_status"] == "awaiting_live_scheduler_dom_verification"
-    assert len(ledger2["probe_state"]["planned_windows"]) >= 4
+    assert ledger2["probe_state"]["scheduler_probe_status"] == "full_catalog_failed"
+    assert "page_menu_request_missing" in ledger2["probe_state"]["errors"][0]["reason"]

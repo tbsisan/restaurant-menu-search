@@ -97,6 +97,7 @@ from toast_harvest_state import (
     compact_modal_outcome, canonical_menu_entries, sample_incremental_items,
     valid_outcomes, failed_outcomes, preserve_history, select_batch, progress,
 )
+from toast_full_catalog import capture_full_catalog
 from toast_daypart import (
     TOAST_SCHEDULE_STATE_JS,
     assess_toast_dayparting,
@@ -784,6 +785,7 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
         if capture_options:
             # Make a new state object; retired selections/history are snapshots.
             harvest = copy.deepcopy((previous_document or {}).get('harvest') or {})
+            harvest.pop('full_catalog', None)  # Proof for that earlier list of cards only.
             harvest['run_id']=run_id
             harvest['control_stages'] = copy.deepcopy(journal['stages'])
             harvest['discovery'] = discovery_proof
@@ -956,6 +958,7 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
         published_in_try = False
         ordering_schedule: dict[str, Any] | None = None
         if getattr(args, 'sweep_dayparts', False):
+            sched_probe = None
             try:
                 sched_probe = client.evaluate(tab_id, TOAST_SCHEDULE_STATE_JS)
                 if isinstance(sched_probe, dict):
@@ -1011,28 +1014,42 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
                     daypart_assessment=assessment_dict,
                     writer=_write_merged_checkpoint,
                 )
-                sweep_toast_dayparts(
-                    client=client,
-                    tab_id=tab_id,
-                    output_path=args.output,
-                    source_url=args.url,
-                    resolved_url=final_url,
-                    entries=entries,
-                    successful_modal_by_item_id=successful_modal_by_item_id,
-                    discovery_fn=inspect_inventory,
-                    capture_options_fn=lambda e: capture_item_options(
-                        client, tab_id, e, option_raw_dir, options_method, pacing=timing,
-                    ),
-                    pacer=pacer,
-                    timezone_name=args.timezone,
-                    jsonld_menus=jsonld_menus,
-                    ordering_schedule=ordering_schedule,
-                    history=history_doc,
-                    restaurant_slug=getattr(args, 'restaurant_slug', None),
-                    menu_scraping_root=getattr(args, 'menu_scraping_root', None),
-                    window_switcher=getattr(args, '_daypart_window_switcher', None),
-                    writer=_write_merged_checkpoint,
-                )
+                if getattr(args, '_daypart_window_switcher', None) is None:
+                    sweep = capture_full_catalog(
+                        client=client, tab_id=tab_id, output_path=args.output, source_url=args.url,
+                        resolved_url=final_url, entries=entries, harvest=harvest,
+                        ordering_state=sched_probe.get('ordering_state') if isinstance(sched_probe, dict) else None,
+                        ordering_schedule=ordering_schedule, assessment=assessment,
+                        capture_options_fn=lambda e: capture_item_options(
+                            client, tab_id, e, option_raw_dir, options_method, pacing=timing,
+                        ),
+                        pacer=pacer, timezone_name=args.timezone, writer=_write_merged_checkpoint,
+                    )
+                    print(f"All menus: {sweep.get('scheduler_probe_status')}; {sweep.get('added_items', 0)} added items; "
+                          f"{len(sweep.get('timed_menus') or {})} timed menus; errors {sweep.get('errors')}")
+                else:
+                    sweep_toast_dayparts(
+                        client=client,
+                        tab_id=tab_id,
+                        output_path=args.output,
+                        source_url=args.url,
+                        resolved_url=final_url,
+                        entries=entries,
+                        successful_modal_by_item_id=successful_modal_by_item_id,
+                        discovery_fn=inspect_inventory,
+                        capture_options_fn=lambda e: capture_item_options(
+                            client, tab_id, e, option_raw_dir, options_method, pacing=timing,
+                        ),
+                        pacer=pacer,
+                        timezone_name=args.timezone,
+                        jsonld_menus=jsonld_menus,
+                        ordering_schedule=ordering_schedule,
+                        history=history_doc,
+                        restaurant_slug=getattr(args, 'restaurant_slug', None),
+                        menu_scraping_root=getattr(args, 'menu_scraping_root', None),
+                        window_switcher=getattr(args, '_daypart_window_switcher', None),
+                        writer=_write_merged_checkpoint,
+                    )
                 published_in_try = True
     except BaseException as error:
         journal.update(status='interrupted' if isinstance(error,KeyboardInterrupt) else 'failed',
@@ -1158,7 +1175,7 @@ def main() -> None:
     parser.add_argument("--menu-scraping-root", type=Path, default=None,
                         help="Optional root directory containing paired provider menu artifacts.")
     parser.add_argument("--sweep-dayparts", action="store_true",
-                        help="Evaluate cross-provider daypart plan & persist/probe scheduled Toast windows.")
+                        help="Once options are complete, also read menus not offered right now and when each is offered.")
     parser.add_argument("--no-daypart-merge", action="store_true",
                         help="Disable multi-pass daypart slice ledger merging for single-pass debugging.")
     args = parser.parse_args()

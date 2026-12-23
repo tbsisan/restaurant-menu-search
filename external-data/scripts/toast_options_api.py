@@ -290,7 +290,8 @@ def item_target(context, item):
         if len(request_ids) != 1:
             raise ValueError('ambiguous_request_group')
         return {'restaurant_guid': context.restaurant_guid, 'item_id': item_id,
-                'group_id': _guid(next(iter(request_ids))), 'source_url': context.source_url}
+                'group_id': _guid(next(iter(request_ids))), 'source_url': context.source_url,
+                **({'any_time': True} if item.get('any_time') else {})}
     except (TypeError, ValueError) as error:
         raise OptionsCaptureError('toast_api_item_group_missing_or_ambiguous') from error
 
@@ -302,6 +303,9 @@ def request_body(target):
         {'input': {'restaurantGuid': target['restaurant_guid'], 'menuGroupGuid': target['group_id'],
                    'menuItemGuid': target['item_id'], 'visibility': 'TOAST_ONLINE_ORDERING'}},
     )
+    if target.get('any_time'):  # A dish not offered right now is otherwise answered "Menu item not found."
+        for variables in inputs:
+            variables['input']['respectAvailability'] = False
     return [{'operationName': name, 'variables': variables,
              'extensions': {'persistedQuery': {'version': 1, 'sha256Hash': digest}}}
             for (name, digest), variables in zip(OPERATIONS, inputs)]

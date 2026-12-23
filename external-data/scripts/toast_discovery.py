@@ -367,6 +367,18 @@ def _verified_snapshot_cards(document, *, require_final=False):
     return checked_cards
 
 
+def _proven_card_tuples(document, *, require_final=False):
+    """Cards of one capture, proven by the page alone or together with Toast's all-menus answer."""
+    page_cards = _verified_snapshot_cards(document, require_final=require_final)
+    if page_cards is None:
+        return None
+    if (document.get('harvest') or {}).get('full_catalog') is not None:
+        from toast_full_catalog import proven_cards
+        return proven_cards(document, page_cards)
+    result = document.get('result') or []
+    return {_card_tuple(card) for card in page_cards} if _cards(page_cards) == _cards(result) else None
+
+
 def verified_discovery(document, *, require_final=False):
     """Recompute coverage from immutable evidence and bind it to published cards."""
     try:
@@ -375,7 +387,7 @@ def verified_discovery(document, *, require_final=False):
             return False
         dp_cov = document.get('daypart_coverage')
         if not (isinstance(dp_cov, dict) and dp_cov.get('merged') is True and isinstance(dp_cov.get('slices'), list) and len(dp_cov['slices']) > 1):
-            return _cards(checked_cards) == _cards(document['result'])
+            return _proven_card_tuples(document, require_final=require_final) is not None
 
         # Multi-slice merged document: verify primary cards plus every contributing slice receipt.
         union_card_tuples = {_card_tuple(card) for card in checked_cards}
@@ -387,14 +399,12 @@ def verified_discovery(document, *, require_final=False):
             slice_doc = expand_toast_document(slice_raw)
             if slice_doc.get('source_url') != document['source_url']:
                 return False
-            slice_cards = _verified_snapshot_cards(slice_doc, require_final=require_final)
-            if slice_cards is None:
+            slice_tuples = _proven_card_tuples(slice_doc, require_final=require_final)
+            if slice_tuples is None:
                 return False
-            if _cards(slice_cards) != _cards(slice_doc.get('result') or []):
-                return False
-            union_card_tuples.update(_card_tuple(card) for card in slice_cards)
+            union_card_tuples.update(slice_tuples)
 
         published_tuples = {_card_tuple(card) for card in document['result']}
         return primary_tuples <= published_tuples and published_tuples <= union_card_tuples
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
         return False

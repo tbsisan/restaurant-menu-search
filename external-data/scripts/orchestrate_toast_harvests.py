@@ -258,6 +258,7 @@ def worker(args: argparse.Namespace) -> int:
             "--pacing", args.pacing,
             "--restaurant-slug", slugify(f"{target.name}-{target.city}"),
             "--menu-scraping-root", str(ROOT / "external-data/menu-scraping"),
+            "--sweep-dayparts",  # Once a store is complete, add the menus it is not offering right now.
         ]
         if getattr(args, "target_fraction", None) is not None:
             cmd += ["--incremental-target-fraction", str(args.target_fraction)]

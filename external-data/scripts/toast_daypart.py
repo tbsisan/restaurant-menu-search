@@ -1265,6 +1265,9 @@ def merge_toast_slices(
             if not isinstance(raw_entry, dict):
                 continue
             section = raw_entry.get("section")
+            # An all-menus read already knows when each menu is offered; keep that over its own label.
+            own_times = raw_entry.get("dayparts") if rec.get("kind") == "full_catalog" else None
+            labels = list(own_times or [label])
             is_featured = _clean(section) == _clean(FEATURED_ITEMS)
             if is_featured:
                 if is_primary:
@@ -1273,7 +1276,7 @@ def merge_toast_slices(
                     if fid:
                         feat.setdefault("source_item_id", fid)
                     feat["observed_slices"] = [sid]
-                    feat["dayparts"] = [label]
+                    feat["dayparts"] = labels
                     merged_entries.append(feat)
                 continue
 
@@ -1323,7 +1326,7 @@ def merge_toast_slices(
                                 existing_card.get("observed_slices") or [], [sid]
                             )
                             existing_card["dayparts"] = _merge_string_list(
-                                existing_card.get("dayparts") or [], [label]
+                                existing_card.get("dayparts") or [], labels
                             )
                             if isinstance(section, str) and section.strip():
                                 existing_card["sections"] = _merge_string_list(
@@ -1337,14 +1340,16 @@ def merge_toast_slices(
             if card_key in ordinary_by_key:
                 existing = ordinary_by_key[card_key]
                 existing["observed_slices"] = _merge_string_list(existing.get("observed_slices") or [], [sid])
-                existing["dayparts"] = _merge_string_list(existing.get("dayparts") or [], [label])
+                existing["dayparts"] = _merge_string_list(existing.get("dayparts") or [], labels)
+                if entry.get("menu"):
+                    existing.setdefault("menu", entry["menu"])
                 _promote_options(existing, entry)
             elif not entry.get("daypart_variant") and effective_id in ordinary_cards_by_id and not is_primary:
                 # Same item in a renamed/secondary section in a non-primary slice:
                 # merge slice/section membership without creating duplicate cards.
                 for existing in ordinary_cards_by_id[effective_id]:
                     existing["observed_slices"] = _merge_string_list(existing.get("observed_slices") or [], [sid])
-                    existing["dayparts"] = _merge_string_list(existing.get("dayparts") or [], [label])
+                    existing["dayparts"] = _merge_string_list(existing.get("dayparts") or [], labels)
                     if isinstance(section, str) and section.strip():
                         existing["sections"] = _merge_string_list(
                             existing.get("sections") or ([existing["section"]] if existing.get("section") else []),
@@ -1356,7 +1361,7 @@ def merge_toast_slices(
                     entry["item_id"] = source_id
                     entry["source_item_id"] = source_id
                 entry["observed_slices"] = [sid]
-                entry["dayparts"] = [label]
+                entry["dayparts"] = labels
                 if isinstance(section, str) and section.strip():
                     entry["sections"] = _merge_string_list(entry.get("sections") or [], [section.strip()])
                 merged_entries.append(entry)
