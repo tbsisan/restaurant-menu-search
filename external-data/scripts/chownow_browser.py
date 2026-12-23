@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from chownow_contract import ACCEPT, ChowNowError, api_url, app_name, aware, local_time, storefront, verify_restaurant
+from chownow_daypart import snap_picker_time
+from chownow_menu_data import verify_native_cards
 from menu_browser_interactions import dismiss_blockers, poll_until
 from menu_target_identity import normalized_address
 
@@ -71,6 +73,7 @@ class ChowNowBrowser:
         self.client, self.tab, self.scope = client, tab, scope
         self.last_state = None
         self.last_packet = None
+        self.last_restaurant = None
 
     def state(self):
         self.last_state = self.client.evaluate(self.tab, STATE)
@@ -165,6 +168,7 @@ class ChowNowBrowser:
             {'kind': 'cookie banner', 'selector': '#onetrust-accept-btn-handler'} if self.state()['cookie'] else None))
         headers = self.app_headers(initial)
         source = self.get(api_url(self.scope), headers)
+        self.last_restaurant = source
         identity = verify_restaurant(self.scope, source, street=street, city=city, timezone=timezone_name)
         pickup = source['fulfillment']['pickup']
         initial = self.state()
@@ -204,3 +208,90 @@ class ChowNowBrowser:
             self.last_context = {'kind': 'scheduled', 'token': token, 'accepted_at': instant.isoformat()}
         verify_native(self.state(), identity, **{key:self.last_context[key] for key in ('kind','token')})
         return identity, headers, self.last_context, pickup
+
+    def select_scheduled_slot(
+        self,
+        *,
+        identity,
+        pickup,
+        source,
+        token,
+        range_start_min=None,
+        range_end_min=None,
+        snap_tolerance_minutes=30,
+    ):
+        """Switch the active tab to another scheduled pickup slot without reloading the app."""
+        if not isinstance(token, str) or not re.fullmatch(r'\d{12}', token):
+            raise ChowNowError('pickup_time_mismatch', 'expected 12-digit slot token')
+        current = self.state()
+        if not current['pickup'] and current['delivery'] and not current['start']:
+            self.click(PICKUP)
+            current = self.poll(lambda row: row['pickup'] or bool(row['date']))
+        if not current['date']:
+            if current['start']:
+                self.click(OTHER)
+            elif current['when']:
+                self.click(WHEN)
+            else:
+                raise ChowNowError('pickup_time_unavailable', 'no fulfillment time control')
+            current = self.poll(lambda row: bool(row['date'] and row['time']), 'pickup_time_unavailable')
+
+        date_options = [opt['value'] for opt in (current['date'].get('options') or [])]
+        target_date = token[:8]
+        if target_date not in date_options:
+            raise ChowNowError('pickup_time_unavailable', f'date {target_date} not offered')
+        self.select(DATE, 'date', target_date)
+
+        time_state = (self.last_state or {}).get('time') or {}
+        time_options = [opt['value'] for opt in (time_state.get('options') or [])]
+        chosen_hhmm = snap_picker_time(
+            token[8:],
+            time_options,
+            range_start_min=range_start_min,
+            range_end_min=range_end_min,
+            tolerance_minutes=snap_tolerance_minutes,
+        )
+        if chosen_hhmm is None:
+            raise ChowNowError('pickup_time_unavailable', f'time {token[8:]} not offered')
+        self.select(TIME, 'time', chosen_hhmm)
+
+        actual_token = target_date + chosen_hhmm
+        instant = local_time(actual_token, identity['timezone'])
+        if (instant <= datetime.now(timezone.utc) or
+                not any(day.get('date') == instant.date().isoformat() for day in pickup.get('hours', []))
+                and not any(day.get('date') == instant.date().isoformat()
+                            for day in ((source or {}).get('order_ahead') or {}).get('days', []))):
+            raise ChowNowError('pickup_time_unavailable')
+        self.click(UPDATE)
+        self.poll(lambda row: not row['date'] and accepted_label(row, instant))
+        self.last_context = {
+            'kind': 'scheduled',
+            'token': actual_token,
+            'accepted_at': instant.isoformat(),
+            'requested_token': token,
+            'snapped': actual_token != token,
+        }
+        verify_native(self.state(), identity, kind='scheduled', token=actual_token)
+        return self.last_context
+
+    def wait_for_native_cards(self, source_body, graph, *, expected_when):
+        """Wait briefly for React to finish rendering switched-daypart cards before verifying."""
+        last_error = None
+
+        def cards_ready(row):
+            nonlocal last_error
+            if not isinstance(row, dict) or row.get('when') != expected_when:
+                return False
+            try:
+                verify_native_cards(source_body, graph, row.get('cards') or [])
+                return True
+            except ChowNowError as exc:
+                last_error = exc
+                return False
+
+        result = poll_until(self.state, ready=cards_ready, timeout_s=READY_SECONDS, poll_s=.35)
+        if not result.ready:
+            if last_error is not None:
+                raise last_error
+            raise ChowNowError('pickup_time_mismatch', 'changed during card verification')
+        return result.value

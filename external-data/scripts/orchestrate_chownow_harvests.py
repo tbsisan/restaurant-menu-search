@@ -15,6 +15,7 @@ import uuid
 
 from camoufox_rest_client import CamoufoxRestClient
 from chownow_contract import PROVIDER, ChowNowError, aware, storefront, target_key
+from chownow_daypart import verify_merged_publication
 from chownow_menu_data import selected_output
 from menu_capture_storage import atomic_json, capture_lock, load_checkpoint, read_artifact
 from menu_harvest_orchestrator_core import HarvestProvider, iso
@@ -39,6 +40,7 @@ class Target:
     timezone: str = 'America/Detroit'
     latitude: float = 42.25
     longitude: float = -83.11
+    restaurant_slug: str | None = None
 
     @property
     def key(self):
@@ -69,10 +71,13 @@ def discover(path):
         street = row.get('street') or addresses.get(str(row.get('osm_id') or row.get('source_id') or ''))
         if not all(isinstance(v, str) and v.strip() for v in (street, row.get('name'), row.get('city'))):
             continue
+        slug = row.get('restaurant_slug') or row.get('slug')
+        slug = slug.strip() if isinstance(slug, str) and slug.strip() else None
         target = Target(row['name'], row['city'], street, scope['url'],
                         row.get('timezone') or 'America/Detroit',
                         42.25 if row.get('latitude') is None else row['latitude'],
-                        -83.11 if row.get('longitude') is None else row['longitude'])
+                        -83.11 if row.get('longitude') is None else row['longitude'],
+                        slug)
         targets.setdefault(target.key, target)
     return list(targets.values())
 
@@ -117,12 +122,29 @@ def metrics(output, target, *, requested, age=DEFAULT_MAX_AGE, run_id=None):
                     or published.get('stage') != report['stage']):
                 raise ChowNowError('invalid_publication')
             graph = validate_stage(stage, validation)
-            expected = selected_output(graph, published['limit_items'])
-            if not expected['items'] or any(published.get(key) != value for key, value in expected.items()):
-                raise ChowNowError('invalid_publication')
-            coverage = expected['coverage']
-            result.update(accepted=True, successful=coverage['validated_count'],
-                          menu_complete=coverage['served_menu_complete'])
+            if isinstance(published.get('daypart_coverage'), dict):
+                verify_merged_publication(
+                    output,
+                    published,
+                    scope={'provider': PROVIDER, 'restaurant_id': target.key, 'order_mode': 'pickup'},
+                )
+                coverage = published.get('coverage') or {}
+                if not published.get('items') or not isinstance(coverage, dict):
+                    raise ChowNowError('invalid_publication')
+                result.update(
+                    accepted=True,
+                    successful=int(coverage.get('validated_count') or 0),
+                    menu_complete=bool(coverage.get('served_menu_complete')),
+                    restaurant_complete=bool(coverage.get('restaurant_complete')),
+                    daypart_slices=int(published['daypart_coverage'].get('slice_count') or 0),
+                )
+            else:
+                expected = selected_output(graph, published['limit_items'])
+                if not expected['items'] or any(published.get(key) != value for key, value in expected.items()):
+                    raise ChowNowError('invalid_publication')
+                coverage = expected['coverage']
+                result.update(accepted=True, successful=coverage['validated_count'],
+                              menu_complete=coverage['served_menu_complete'])
     except (OSError, ValueError, KeyError, TypeError) as error:
         result.update(state='stale' if getattr(error, 'code', None) == 'stale_evidence' else 'damaged',
                       failure_kind=None if getattr(error, 'code', None) == 'stale_evidence' else 'evidence_invalid')
@@ -141,6 +163,10 @@ def add_options(parser):
     parser.add_argument('--chownow-max-age-hours', type=float, default=DEFAULT_MAX_AGE)
     parser.add_argument('--chownow-limit-items', type=int, default=0)
     parser.add_argument('--chownow-require-headed', action='store_true')
+    parser.add_argument('--chownow-sweep-dayparts', action=argparse.BooleanOptionalAction, default=None,
+                        help='Sweep minimal open scheduled ChowNow pickup windows (default: auto when --chownow-pickup-at is unset and --chownow-limit-items is 0)')
+    parser.add_argument('--chownow-menu-scraping-root', type=Path, default=None,
+                        help='Optional menu-scraping root for paired-provider daypart short-circuit checks')
 
 
 def worker(args):
@@ -165,10 +191,17 @@ def worker(args):
         flags = {'street': target.street, 'city': target.city, 'timezone': target.timezone,
                  'latitude': target.latitude, 'longitude': target.longitude, 'output': args.output,
                  'target-key': target.key, 'run-id': args.run_id, 'max-age-hours': args.age,
-                 'proxy-kind': kind, 'limit-items': args.limit, 'pickup-at': args.pickup_at}
+                 'proxy-kind': kind, 'limit-items': args.limit, 'pickup-at': args.pickup_at,
+                 'restaurant-slug': target.restaurant_slug,
+                 'menu-scraping-root': getattr(args, 'menu_scraping_root', None)}
         cmd = [target.ordering_url]
         if args.require_headed:
             cmd.append('--require-headed')
+        sweep_opt = getattr(args, 'sweep_dayparts', None)
+        if sweep_opt is True:
+            cmd.append('--sweep-dayparts')
+        elif sweep_opt is False:
+            cmd.append('--no-sweep-dayparts')
         for flag, value in flags.items():
             if value is not None:
                 cmd.extend(['--' + flag, str(value)])
@@ -202,10 +235,16 @@ def launch(profile, target, mode, _mean, state, args):
     flags = {'profile': profile, 'target-json': json.dumps(asdict(target)), 'output': output,
              'done-file': done, 'run-id': run_id, 'pool': args.pool, 'profile-map': args.profile_map,
              'secrets': args.secrets, 'pickup-at': args.chownow_pickup_at, 'age': args.chownow_max_age_hours,
-             'limit': args.chownow_limit_items}
+             'limit': args.chownow_limit_items,
+             'menu-scraping-root': getattr(args, 'chownow_menu_scraping_root', None)}
     command = [sys.executable, str(Path(__file__).resolve())]
     if args.chownow_require_headed:
         command.append('--require-headed')
+    sweep_opt = getattr(args, 'chownow_sweep_dayparts', None)
+    if sweep_opt is True:
+        command.append('--sweep-dayparts')
+    elif sweep_opt is False:
+        command.append('--no-sweep-dayparts')
     for flag, value in flags.items():
         if value is not None:
             command.extend(['--' + flag, str(value)])
@@ -254,6 +293,8 @@ def main():
     parser.add_argument('--limit', type=int, required=True)
     parser.add_argument('--pickup-at')
     parser.add_argument('--require-headed', action='store_true')
+    parser.add_argument('--sweep-dayparts', action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument('--menu-scraping-root', type=Path, default=None)
     return worker(parser.parse_args())
 
 

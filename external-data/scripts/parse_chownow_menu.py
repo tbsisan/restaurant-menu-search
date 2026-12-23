@@ -134,6 +134,9 @@ def parse_publication(document: dict[str, Any], *, verify_stage_metadata: bool =
         if variants_out is not None:
             entry['default_variant_id'] = raw.get('default_variant_id')
             entry['variants'] = variants_out
+        for dp_key in ('source_item_id', 'canonical_source_item_id', 'daypart_variant', 'dayparts', 'observed_slices'):
+            if raw.get(dp_key) is not None:
+                entry[dp_key] = raw[dp_key]
         canonical_items.append(entry)
 
     stage_meta: dict[str, Any] = {}
@@ -150,7 +153,7 @@ def parse_publication(document: dict[str, Any], *, verify_stage_metadata: bool =
         except (OSError, ValueError, KeyError, TypeError):
             pass
 
-    return {
+    parsed_doc = {
         'schema_version': 1,
         'provider': PROVIDER,
         'source_schema': document.get('source_schema'),
@@ -165,6 +168,13 @@ def parse_publication(document: dict[str, Any], *, verify_stage_metadata: bool =
         'option_groups_table': option_table,
         'items': canonical_items,
     }
+    if isinstance(document.get('menu_ids'), list):
+        parsed_doc['menu_ids'] = list(document['menu_ids'])
+    if isinstance(document.get('daypart_coverage'), dict):
+        parsed_doc['daypart_coverage'] = document['daypart_coverage']
+    if isinstance(document.get('daypart_assessment'), dict):
+        parsed_doc['daypart_assessment'] = document['daypart_assessment']
+    return parsed_doc
 
 
 def main() -> int:
