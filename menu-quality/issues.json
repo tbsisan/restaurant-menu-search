@@ -2647,6 +2647,140 @@
         "resolved_at": null,
         "notes": null
       }
+    },
+    {
+      "id": "hunters-pizza-westland-grubhub-two-sauce-title-allows-one",
+      "restaurant_id": "hunters-pizza-chicken-soul-food-westland",
+      "restaurant_name": "Hunter's Pizza Chicken Soul Food (Westland)",
+      "source": "grubhub",
+      "source_url": "https://www.grubhub.com/restaurant/hunters-pizza-chicken-subs-35201-hunter-avenue-westland/8284992",
+      "type": "option_title_conflicts_with_limits",
+      "summary": "The wingding combo's sauce group is titled 'Sauce Choice on The Side (2)', but Grubhub accepts at most one sauce.",
+      "verification_status": "confirmed_in_saved_capture",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-12-23T16:31:26-05:00",
+      "evidence": {
+        "capture_path": "external-data/menu-scraping/hunter_s_pizza_chicken_soul_food_westland/pickup/menus/grubhub-menu-hunter_s_pizza_chicken_soul_food_westland.json",
+        "capture_sha256": "8332cb6b9620419560a86790d4b3e598b11e8b61e50b82e2f903007af4c5fe5a",
+        "group_name": "Sauce Choice on The Side (2)",
+        "min_qty": 0,
+        "max_qty": 1,
+        "items": [
+          {
+            "name": "#4 6 PIECE WINGDING COMBO *",
+            "category": "COMBO MEALS"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-23T16:31:26-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "December 15 capture has a limit of 1 in both max_selections and maximum_units. The restaurant's other '(2)' to '(5)' groups allow the number in their title."
+        }
+      ],
+      "unknowns": [
+        "Whether (2) means two sauces here. It does in the other groups on this menu.",
+        "Not checked live."
+      ],
+      "suggested_followup": "Recheck the live option picker before any outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "angle": "Customers may be unable to pick the second sauce the title offers.",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "primos-pizza-allen-park-small-salad-dressing-title-allows-more",
+      "restaurant_id": "primos-pizza-catering-allen-park",
+      "restaurant_name": "Primo's Pizza and Catering (Allen Park)",
+      "source": "multiple",
+      "source_url": "https://order.toasttab.com/online/primos-pizza-catering-8237-allen-rd?diningOption=takeout",
+      "type": "option_title_conflicts_with_limits",
+      "summary": "Small salads have a group titled 'Dressing Choice (1)', but the site limits do not stop at one: Toast has no maximum, Uber Eats allows 7 and Grubhub 99. The dressings carry no extra price in the captures.",
+      "verification_status": "confirmed_in_saved_capture",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-12-23T16:31:26-05:00",
+      "evidence": {
+        "captures": [
+          {
+            "source": "ubereats",
+            "capture_path": "external-data/menu-scraping/primo_s_pizza_and_catering_featuring_rudys_broasted_chicken_and_ribs_allen_park/menus/pickup/ubereats-menu-candidate.json",
+            "capture_sha256": "f1e62e528ec90cab0021ebb0da47d38164c5dc60182a8b80a174fc39e344f2ed",
+            "min_qty": 1,
+            "max_qty": 7
+          },
+          {
+            "source": "grubhub",
+            "capture_path": "external-data/menu-scraping/primo_s_pizza_and_catering_featuring_rudys_broasted_chicken_and_ribs_allen_park/pickup/menus/grubhub-menu-primo_s_pizza_and_catering_featuring_rudys_broasted_chicken_and_ribs_allen_park.json",
+            "capture_sha256": "e9a8db98841f84a408422d2a3bbcabfbe8c95a358b7815d7b727287e1918f8b9",
+            "min_qty": 1,
+            "max_qty": 99
+          },
+          {
+            "source": "toast",
+            "capture_path": "external-data/menu-scraping/toast_spike/primo-s-pizza-and-catering-featuring-rudys-broasted-chicken-and-ribs-allen-park-takeout-incremental-harvest.json",
+            "capture_sha256": "a3e01c90069c123a432b00f702b61334ffa4cedc96e736790c113428489e2b60",
+            "min_qty": 1,
+            "max_qty": null
+          }
+        ],
+        "group_name": "Dressing Choice (1)",
+        "items": [
+          {
+            "name": "SM-Tossed",
+            "category": "Salads-Small or Large"
+          },
+          {
+            "name": "Greek Sm",
+            "category": "Salads-Small or Large"
+          },
+          {
+            "name": "SM-Grilled/Crispy Chicken Salad",
+            "category": "Salads-Small or Large"
+          },
+          {
+            "name": "Chicken Caesar Sm",
+            "category": "Salads-Small or Large"
+          },
+          {
+            "name": "SM-Taco Salad",
+            "category": "Salads-Small or Large"
+          }
+        ],
+        "items_note": "All five on Uber Eats; Grubhub and Toast use this title only on SM-Grilled/Crispy Chicken Salad."
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-23T16:31:26-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "Large salads use 'Dressing Choice (2)' and both Uber Eats and Grubhub stop at 2 there, so the small-salad limit looks like an oversight."
+        }
+      ],
+      "unknowns": [
+        "Whether the restaurant minds extra dressings on small salads.",
+        "Not checked live."
+      ],
+      "suggested_followup": "Recheck the live option picker before any outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "angle": "Customers can add unlimited free dressings to small salads.",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
     }
   ]
 }
