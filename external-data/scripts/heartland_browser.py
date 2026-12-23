@@ -162,7 +162,7 @@ class HeartlandBrowser:
         item_id = candidates[0]
         item, card = graph['items'][item_id], matched[item_id]
         selector = ('button.menu-item-card[data-menu-section-id=' + json.dumps(card['section_id'])
-                    + '][aria-label=' + json.dumps(item['name']) + ']')
+                    + '][aria-label=' + json.dumps(item['name'], ensure_ascii=False) + ']')
         self.client.click(self.tab, selector)
         state = self.wait(self.state, lambda row: row['dialog'].startswith(item['name'] + '\n')
                           and ('Add to Order ' + card['price']) in ' '.join(row['dialog'].split()),

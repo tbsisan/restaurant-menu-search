@@ -357,7 +357,7 @@ def _mount_seed_item(client,tab,item,css):
         raise ApiCaptureError('Saved batch item is unmounted and its category is unavailable')
     # Reuse the verified category navigation and native wheel workflow. Item
     # detail URLs did not reliably restore a modal on a cold Grubhub load.
-    client.click(tab,'li[role="tab"]:has-text('+json.dumps(category)+') >> nth=0')
+    client.click(tab,'li[role="tab"]:has-text('+json.dumps(category,ensure_ascii=False)+') >> nth=0')
     # Inkster passed through a blank Reviews viewport before mounting Desserts.
     # Let the category jump finish before sending any additional wheel input.
     if poll_until(lambda: client.evaluate(tab,mounted), timeout_s=3, poll_s=.25,

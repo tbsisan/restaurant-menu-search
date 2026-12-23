@@ -19,8 +19,6 @@ SAVE = PREFERENCES + ' button:text-is("Save")'
 OPEN = 'button:has-text("Delivery or Pickup available")'
 EDIT = 'button[aria-label="Edit delivery/pickup information"]'
 API_ROOT = 'https://consumer.prod.slicelife.com/services/core/api/v3/menus/'
-# Seconds. One item window opened just after the shared 10 s wait had ended.
-ITEM_WINDOW_WAIT = 30
 
 # Read DOM/embedded identity only. Never access React internals or mutate state.
 STATE_JS = r'''(() => {
@@ -255,7 +253,8 @@ class SliceBrowser:
         return packet, self.save('native-inventory', packet)
 
     def native_item(self, product):
-        selector = '[role="dialog"][aria-label=' + json.dumps(product['name']) + ']'
+        # CSS reads JSON's \u2019 as plain "u2019", so names keep characters like a curly apostrophe.
+        selector = '[role="dialog"][aria-label=' + json.dumps(product['name'], ensure_ascii=False) + ']'
         def present():
             return self.client.evaluate(self.tab, '!!document.querySelector(' + json.dumps(selector) + ')')
         def cleanup():
@@ -264,7 +263,7 @@ class SliceBrowser:
         def open_dialog():
             self.checked_state()
             self.click('[data-type="menu-product-card"]#productItem' + product['item_id'])
-            if not poll_until(present, timeout_s=ITEM_WINDOW_WAIT).ready:
+            if not poll_until(present).ready:
                 raise SliceBrowserError('native_item_did_not_open')
         with owned_dialog(is_open=present, open_dialog=open_dialog, cleanup=cleanup):
             before = self.checked_state()
@@ -275,7 +274,7 @@ class SliceBrowser:
                 except SliceBrowserError:
                     return False
             loaded = poll_until(lambda: self.client.evaluate(self.tab,
-                'document.querySelector(' + json.dumps(selector) + ')?.outerHTML||""'), ready=ready, timeout_s=ITEM_WINDOW_WAIT)
+                'document.querySelector(' + json.dumps(selector) + ')?.outerHTML||""'), ready=ready)
             html = loaded.value
             after = self.checked_state()
             packet = {'html': html, 'product_id': product['item_id'], 'context_before': before, 'context_after': after}

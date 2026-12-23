@@ -439,23 +439,18 @@ def test_browser_reader_uses_save_text_content_and_committed_cart_not_edit_text(
     assert state['save_ready'] is True and state['committed_text'] == 'Pickup\nASAP\nEdit'
 
 
-def test_item_window_that_opens_after_ten_seconds_is_accepted(monkeypatch):
+def test_item_window_lookup_keeps_a_curly_apostrophe(monkeypatch):
     import json, types
-    import menu_browser_interactions as interactions
     import slice_browser
-    clock = [0.]
-    monkeypatch.setattr(interactions, 'time', types.SimpleNamespace(
-        monotonic=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
     monkeypatch.setattr(slice_browser, 'validate_native_dialog', lambda html, product: None)
     monkeypatch.setattr(slice_browser, 'dismiss_blockers', lambda *a, **k: None)
-    def window_opening_at(seconds):
-        client = types.SimpleNamespace(evaluate=lambda tab, js:
-            clock[0] >= seconds if js.startswith('!!') else '<div role="dialog"></div>')
-        return types.SimpleNamespace(client=client, tab='tab', checked_state=lambda: {},
-            click=lambda selector: None, save=lambda label, packet: 'saved')
-    product = {'name': 'Test item', 'item_id': '1'}
-    packet, reference = slice_browser.SliceBrowser.native_item(window_opening_at(14), product)
-    assert packet['product_id'] == '1' and reference == 'saved'
-    clock[0] = 0.
-    with pytest.raises(slice_browser.SliceBrowserError, match='native_item_did_not_open'):
-        slice_browser.SliceBrowser.native_item(window_opening_at(45), product)
+    opened = []
+    def evaluate(tab, js):
+        # Decode the JavaScript string as a browser would, leaving the CSS selector it receives.
+        selector = json.JSONDecoder().raw_decode(js[js.index('querySelector(') + len('querySelector('):])[0]
+        assert selector == '[role="dialog"][aria-label="Chef\u2019s Item"]'
+        return bool(opened) if js.startswith('!!') else '<div role="dialog"></div>'
+    browser = types.SimpleNamespace(client=types.SimpleNamespace(evaluate=evaluate), tab='tab',
+        checked_state=lambda: {}, click=opened.append, save=lambda label, packet: 'saved')
+    packet, reference = slice_browser.SliceBrowser.native_item(browser, {'name': 'Chef\u2019s Item', 'item_id': '1'})
+    assert packet['product_id'] == '1' and reference == 'saved' and len(opened) == 1

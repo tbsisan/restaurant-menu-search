@@ -70,7 +70,7 @@ def select_order_mode(client,tab,mode,source_url,output,*,label,pacing,delivery_
             if not state.get('cart_open'):
                 client.click(tab,'[data-testid="cart-icon"]')
                 wait(lambda:select_mode_state(client,tab),lambda s:s.get('cart_open'))
-            client.click(tab,'button[aria-label='+json.dumps('Remove '+item['name'].strip()+' from order')+']')
+            client.click(tab,'button[aria-label='+json.dumps('Remove '+item['name'].strip()+' from order',ensure_ascii=False)+']')
             wait(lambda:select_mode_state(client,tab),lambda s:not s.get('cart_items'),
                  'Temporary Clover item was not removed')
         state=select_mode_state(client,tab)
