@@ -2125,6 +2125,276 @@
         "resolved_at": null,
         "notes": null
       }
+    },
+    {
+      "id": "angelinas-allen-park-owner-after-3-fee-is-optional",
+      "restaurant_id": "angelinas-mexican-restaurant-allen-park",
+      "restaurant_name": "Angelina's Mexican Restaurant (Allen Park)",
+      "source": "owner",
+      "source_url": "https://angelinasfreshmex.com/menu/allen-park",
+      "type": "unenforced_time_rule",
+      "summary": "Lunch Specials says 'until 3 p.m. Add $1.00 after 3 p.m.', but the $1.00 'After 3 fee' is an optional checkbox on all 23 lunch items, so the customer decides whether to pay it. The section is orderable all day.",
+      "verification_status": "confirmed_live_by_user",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-12-23T15:24:39-05:00",
+      "evidence": {
+        "capture_path": "external-data/raw-untracked/owner-offhours-probe-20261223/recheck-20261223T1230.json",
+        "capture_sha256": "e3be004a783159aa2e349cebd3a24fcd07b498aebfdc4914bd2e842844be7712",
+        "section_note": "Lunches Served Tuesday thru Friday until 3 p.m. Add $1.00 after 3 p.m. All lunches served with rice & beans.",
+        "group_id": "OTku5VwXCcaF",
+        "group_name": "After 3 fee",
+        "min_qty": 0,
+        "max_qty": 1,
+        "options": [
+          {
+            "name": "After 3 fee",
+            "price_cents": 100
+          }
+        ],
+        "items": [
+          {
+            "item_id": "H2iHfeIX7Yhf",
+            "name": "Lunch Carnitas Tacos",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "rBBYd71oRBjU",
+            "name": "Lunch Burritos",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "vYyQPcxZ6m80",
+            "name": "Lunch Baja Fish Tacos",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "Uw6fMADvRmAq",
+            "name": "Lunch Chile Relleno",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "tOSOeJcHADWP",
+            "name": "Lunch Quesadillas",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "yOFKD8PrXzkI",
+            "name": "Lunch Chimichangas",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "744ZsifI2lkz",
+            "name": "Lunch Corn Tacos",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "ESvj11B25Nnd",
+            "name": "Lunch Enchiladas Suizas",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "ZOoivQq19lc8",
+            "name": "Lunch Fajita Tacos",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "xI36U5oaCVlr",
+            "name": "Lunch Enchiladas",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "FS3iV8ss9P8F",
+            "name": "Lunch Fiesta Taco Supreme",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "fUb8kOqjcstN",
+            "name": "Lunch Flautas",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "kh1LrEP47ATz",
+            "name": "Lunch Flour Tacos",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "oux8OI4qefv5",
+            "name": "Lunch Grilled Fish Taco",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "D0FkAbKWsjtw",
+            "name": "Lunch Tacos Al Carbon",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "hGosAAztiHpI",
+            "name": "Lunch Street Taco",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "EhDlrxL8Nkrn",
+            "name": "Lunch Pork Tamales",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "YsdeY3FHCEyD",
+            "name": "Lunch Tex Mex Tamales",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "n90dsqCkSoLJ",
+            "name": "Lunch Taquitos",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "0V7DVGXVZJBr",
+            "name": "Lunch Shrimp Tacos",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "7nRfa2fHGxKJ",
+            "name": "Lunch Quesabirria",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "FKEjdhebJJlt",
+            "name": "Lunch Veggie Taco Carbon",
+            "category": "Lunch Specials"
+          },
+          {
+            "item_id": "h6mTyCxoAeb5",
+            "name": "Lunch Tostadas",
+            "category": "Lunch Specials"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-23T12:30:00-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "All 23 lunch items carry the optional group (minimum 0, maximum 1), before 3 p.m. as well. Same in the 00:10 capture."
+        },
+        {
+          "recorded_at": "2026-12-23T15:24:39-05:00",
+          "method": "user_live_inspection",
+          "finding": "User saw the optional checkbox when ordering a lunch special after 3 p.m.",
+          "user_statement": "there is an optional checkbox that says \"After 3 fee\" and adds a dollar to your order. Somewhat amusing it is up to the user."
+        }
+      ],
+      "unknowns": [
+        "Which Angelina's location the user checked (Allen Park or Southgate).",
+        "Whether staff add the fee themselves when a late order arrives without it.",
+        "Whether Owner can require an option only at certain times."
+      ],
+      "suggested_followup": "Recheck after 3 p.m. on a weekday before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "angle": "Late lunch orders can skip the $1 fee.",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "blue-agave-taylor-lunch-orderable-after-2pm",
+      "restaurant_id": "blue_agave_mexican_bar_and_grill_taylor",
+      "restaurant_name": "Blue Agave Mexican Bar & Grill",
+      "source": "ubereats",
+      "source_url": "https://www.ubereats.com/store/blue-agave-mexican-bar-%26-grill/HJ-Yu1JbTNeWwD-_AyzqhQ",
+      "type": "unenforced_time_rule",
+      "summary": "Lunch specials labeled 'UNTIL 2 PM ONLY' can still be added to the cart and taken to checkout after 2 p.m. on Uber Eats. DoorDash also listed them after 2 p.m.",
+      "verification_status": "confirmed_live_by_user",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-12-23T15:24:39-05:00",
+      "evidence": {
+        "capture_path": "external-data/menu-scraping/blue_agave_mexican_bar_and_grill_taylor/menus/pickup/ubereats-menu-candidate.json",
+        "capture_sha256": "f8adea92903f2b94910b2fd48521e3899bf290e8809ac652e11a7370a7e3feca",
+        "section": "LUNCH SPECIALS (UNTIL 2 PM ONLY)",
+        "items": [
+          {
+            "item_id": "8d0bf566-d7be-5f55-8c93-c1479d9bc348",
+            "name": "Tamales Lunch (UNTIL 2 PM ONLY)",
+            "category": "LUNCH SPECIALS (UNTIL 2 PM ONLY)"
+          },
+          {
+            "item_id": "5041564a-de15-5a03-a139-d2bf9a4c3bee",
+            "name": "Chimichanga Lunch (UNTIL 2 PM ONLY)",
+            "category": "LUNCH SPECIALS (UNTIL 2 PM ONLY)"
+          },
+          {
+            "item_id": "c3bcc52f-c37f-5f03-b228-ac824e696fcd",
+            "name": "Enchilada Lunch (UNTIL 2 PM ONLY)",
+            "category": "LUNCH SPECIALS (UNTIL 2 PM ONLY)"
+          },
+          {
+            "item_id": "c17d6168-96ee-5fbb-ae2c-d200adee2b4e",
+            "name": "Mini Burritos Lunch (UNTIL 2 PM ONLY)",
+            "category": "LUNCH SPECIALS (UNTIL 2 PM ONLY)"
+          },
+          {
+            "item_id": "a6688622-deb5-56f0-ba84-bae0b9487d8b",
+            "name": "Taco Lunch (UNTIL 2 PM ONLY)",
+            "category": "LUNCH SPECIALS (UNTIL 2 PM ONLY)"
+          },
+          {
+            "item_id": "8b350863-4512-5c70-a137-a164f2785831",
+            "name": "Super Quesadilla Lunch (UNTIL 2 PM ONLY)",
+            "category": "LUNCH SPECIALS (UNTIL 2 PM ONLY)"
+          },
+          {
+            "item_id": "44c625e5-7cff-5930-b026-37d8583febb9",
+            "name": "Taco Dorados Lunch (UNTIL 2 PM ONLY)",
+            "category": "LUNCH SPECIALS (UNTIL 2 PM ONLY)"
+          },
+          {
+            "item_id": "4bc71d33-1725-5e34-82af-2dbaf0504717",
+            "name": "Fish Taco Lunch (UNTIL 2 PM ONLY)",
+            "category": "LUNCH SPECIALS (UNTIL 2 PM ONLY)"
+          },
+          {
+            "item_id": "23d97c30-c340-5a9e-9ff7-3cbad9e6869c",
+            "name": "Shrimp Taco Lunch (UNTIL 2 PM ONLY)",
+            "category": "LUNCH SPECIALS (UNTIL 2 PM ONLY)"
+          }
+        ],
+        "menu_hours": "10:30 AM-8:10 PM for the whole menu; no separate lunch hours"
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-16T19:27:20.960978+00:00",
+          "method": "saved_capture_inspection",
+          "finding": "Captured at 2:27 p.m. Detroit time with all 9 lunch items marked available. A DoorDash capture minutes later also listed the section."
+        },
+        {
+          "recorded_at": "2026-12-23T15:24:39-05:00",
+          "method": "user_live_inspection",
+          "finding": "User added the specials to the Uber Eats cart and reached checkout in the afternoon of December 23.",
+          "user_statement": "i was able to add the blue agave specials to my cart and proceed to checkout on uber eats."
+        }
+      ],
+      "unknowns": [
+        "Whether the restaurant fills or rejects lunch orders placed after 2 p.m.",
+        "Whether DoorDash allows checkout after 2 p.m.; only the listing was seen there."
+      ],
+      "suggested_followup": "Recheck after 2 p.m. before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "angle": "Lunch-priced items may be ordered outside lunch hours.",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
     }
   ]
 }
