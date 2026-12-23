@@ -745,6 +745,13 @@ def assess_slice_dayparting(menu_doc: dict[str, Any] | None, *, observed_at: str
     return DaypartAssessment("slice", "unknown", "A", observed_at=observed_at, reasons=["slice_daypart_flag_absent"])
 
 
+# A clock limit in a section's own text: "until 3 p.m.", "11am-3pm", "after 3 p.m.".
+SECTION_TIME_NOTE_RE = re.compile(
+    r"\b(?:until|till?|before|after|from)\s+\d{1,2}(?::\d\d)?\s*[ap]\.?m\b"
+    r"|\b\d{1,2}(?::\d\d)?\s*(?:[ap]\.?m\.?)?\s*(?:-|\u2013|to|until|till?)\s*\d{1,2}(?::\d\d)?\s*[ap]\.?m\b",
+    re.IGNORECASE)
+
+
 def assess_owner_dayparting(
     menu_doc: dict[str, Any] | None, *, history: dict[str, Any] | None = None, observed_at: str | None = None,
 ) -> DaypartAssessment:
@@ -786,19 +793,29 @@ def assess_owner_dayparting(
     # Declared hours outrank names: an all-day "Dinner" section is just dinner plates.
     named = [str(c.get("name")).strip() for c in categories
              if is_daypart_label(c.get("name")) and not (menu_hours and c.get("declared_hours"))]
+    # Stores can state the limit only in the section's note, while the site leaves it orderable all
+    # day: Angelina's "Lunches Served Tuesday thru Friday until 3 p.m. Add $1.00 after 3 p.m."
+    noted = []
+    for category in categories:
+        note = " ".join(str(category.get("description") or "").split())
+        if SECTION_TIME_NOTE_RE.search(note):
+            noted.append(str(category.get("name") or "").strip())
+            windows.append({"category": noted[-1], "note": note})
     drift = _history_non_shelf_drift(history)
     # Items in the page data but on no visible section, e.g. Angelina's "Burritos After Lunch".
     timed = [i["name"] for i in menu_doc.get("unlisted_items") or [] if is_daypart_label(i.get("name"))]
     reasons: list[str] = []
     if restricted:
         reasons.append(f"owner_restricted_category_hours:{len(restricted)}")
+    if noted:
+        reasons.append(f"owner_section_time_note:{','.join(noted[:5])}")
     if named:
         reasons.append(f"owner_daypart_category_names:{','.join(named[:5])}")
     if drift:
         reasons.append(f"owner_history_category_drift:{','.join(drift[:5])}")
     if reasons:
         return DaypartAssessment("owner", "confirmed_dayparting", "A", observed_at=observed_at, reasons=reasons,
-                                 daypart_categories=sorted(set(restricted + named + drift)), windows_hint=windows)
+                                 daypart_categories=sorted(set(restricted + noted + named + drift)), windows_hint=windows)
     if timed:
         return DaypartAssessment("owner", "unknown", "A", observed_at=observed_at,
                                  reasons=[f"owner_unlisted_daypart_items:{len(timed)}"])

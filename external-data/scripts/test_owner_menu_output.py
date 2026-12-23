@@ -122,6 +122,19 @@ def test_time_of_day_assessment_uses_category_schedules(tmp_path):
     assert assess_owner_dayparting({'categories': [{'name': 'Pizza'}]}, history=drift).daypart_categories == ['Lunch']
 
 
+def test_owner_section_note_with_a_clock_limit_counts_as_time_of_day():
+    week = {day: {'open': True, 'hours': []} for day in ('monday', 'tuesday')}
+    def store(note):
+        return assess_owner_dayparting({'declared_hours': week, 'categories': [
+            {'name': 'Tacos', 'declared_hours': week}, {'name': 'Specials', 'declared_hours': week, 'description': note}]})
+    lunch = store('Lunches Served Tuesday thru Friday until 3 p.m. Add $1.00 after 3 p.m.')
+    assert lunch.verdict == 'confirmed_dayparting' and lunch.daypart_categories == ['Specials']
+    assert lunch.windows_hint[0]['note'].startswith('Lunches Served')
+    assert store('Available 11am-3pm').verdict == 'confirmed_dayparting'
+    for plain in (None, 'Served after 12 hours in the smoker', 'Comes with 2 to 3 sides', '10 piece or 20 piece'):
+        assert store(plain).verdict == 'no_dayparting'
+
+
 def test_owner_assessment_is_shared_with_paired_providers(tmp_path):
     target, output, _ = publish(tmp_path / 'owner_spike', 'pizza-connect')
     slug = output.name.rsplit('-', 1)[0]
