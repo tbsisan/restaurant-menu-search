@@ -461,6 +461,13 @@ def parse_publication(document, *, response_path=None, dedup_options=True, valid
     context = doc.get("context") or {}
     restaurant = doc.get("restaurant") or {}
     details = doc.get("details") or {}
+    daypart_coverage = doc.get("daypart_coverage") if isinstance(doc.get("daypart_coverage"), dict) else None
+    daypart_assessment = doc.get("daypart_assessment") if isinstance(doc.get("daypart_assessment"), dict) else None
+    single_slice_meta = (
+        daypart_coverage["slices"][0]
+        if daypart_coverage and isinstance(daypart_coverage.get("slices"), list) and len(daypart_coverage["slices"]) == 1
+        else None
+    )
     fulfillment = context.get("order_mode") or "pickup"
     ordinary_cats = catalog.get("categories") or {}
     contextual_cats = catalog.get("contextual_categories") or {}
@@ -527,6 +534,22 @@ def parse_publication(document, *, response_path=None, dedup_options=True, valid
             entry["source_base_price_cents"] = raw["source_base_price_cents"]
         if raw.get("availability") is not None:
             entry["availability"] = raw["availability"]
+        if raw.get("availability_days") is not None:
+            entry["availability_days"] = raw["availability_days"]
+        if raw.get("observed_slices") is not None:
+            entry["observed_slices"] = list(raw["observed_slices"])
+        elif single_slice_meta is not None and single_slice_meta.get("slice_id"):
+            entry["observed_slices"] = [single_slice_meta["slice_id"]]
+        if raw.get("dayparts") is not None:
+            entry["dayparts"] = list(raw["dayparts"])
+        elif single_slice_meta is not None and single_slice_meta.get("label"):
+            entry["dayparts"] = [single_slice_meta["label"]]
+        if raw.get("daypart_variant"):
+            entry["daypart_variant"] = True
+        if raw.get("canonical_source_item_id") is not None:
+            entry["canonical_source_item_id"] = raw["canonical_source_item_id"]
+        if raw.get("canonical_task_key") is not None:
+            entry["canonical_task_key"] = raw["canonical_task_key"]
         if detail_val is not None:
             entry["source_option_group_ids"] = [
                 g["id"] for g in raw_groups if isinstance(g, dict) and g.get("id")
@@ -537,16 +560,23 @@ def parse_publication(document, *, response_path=None, dedup_options=True, valid
             entry["options"] = converted_groups
         canonical_items.append(entry)
 
-    menu_sections = [
-        {
+    menu_sections = []
+    for cid, cat in ordinary_cats.items():
+        ctx_cat = contextual_cats.get(cid)
+        sec_entry = {
             "section_id": cid,
             "section": cat["name"],
             "description": cat.get("description"),
             "item_ids": [catalog["items"][k]["id"] for k in cat.get("items") or () if k in catalog["items"]],
             "contextual": cid in contextual_cats,
         }
-        for cid, cat in ordinary_cats.items()
-    ]
+        sec_slices = (ctx_cat or cat).get("observed_slices")
+        sec_dayparts = (ctx_cat or cat).get("dayparts")
+        if sec_slices is not None:
+            sec_entry["observed_slices"] = list(sec_slices)
+        if sec_dayparts is not None:
+            sec_entry["dayparts"] = list(sec_dayparts)
+        menu_sections.append(sec_entry)
     popular_item_ids = [catalog["items"][k]["id"] for k in popularity_keys if k in catalog["items"]]
 
     source_meta = {
@@ -562,6 +592,8 @@ def parse_publication(document, *, response_path=None, dedup_options=True, valid
         "batch_complete": bool(doc.get("batch_complete")),
         "runtime_verified": bool(doc.get("runtime_verified")),
     }
+    if isinstance(doc.get("daypart_probe"), dict):
+        source_meta["daypart_probe"] = copy.deepcopy(doc["daypart_probe"])
     if response_path is not None:
         source_meta["response_path"] = response_path
 
@@ -583,6 +615,10 @@ def parse_publication(document, *, response_path=None, dedup_options=True, valid
         "menu_sections": menu_sections,
         "items": canonical_items,
     }
+    if daypart_coverage is not None:
+        output["daypart_coverage"] = copy.deepcopy(daypart_coverage)
+    if daypart_assessment is not None:
+        output["daypart_assessment"] = copy.deepcopy(daypart_assessment)
     if table is not None:
         output[VERSION_KEY] = STORAGE_VERSION
         output[TABLE_KEY] = table

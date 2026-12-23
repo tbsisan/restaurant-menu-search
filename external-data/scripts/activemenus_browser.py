@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from activemenus_contract import API_PATH, ORIGIN, SourceError, identifier, pickup_slot, storefront
-from menu_browser_interactions import dismiss_blockers, poll_until
+from menu_browser_interactions import close_dialog, dismiss_blockers, poll_until
 
 NAV = "app-location-header .location-input:visible"
 SAVE = "#save_order_settings:visible"
@@ -280,6 +280,86 @@ class Browser:
         return self.wait(lambda state: not state["scheduler"] and native_slot(state["fulfillment"], slot.date(), timezone) == slot
                          and resource(state, self.target, "restaurant", after=cursor)
                          and resource(state, self.target, "contextual", after=cursor), "native_scheduled_context_not_applied")
+
+    def close_scheduler(self):
+        """Close the native order-settings modal cleanly with Escape if it is still open."""
+        try:
+            if self.state().get("scheduler"):
+                close_dialog(self.client, self.tab, lambda: bool(self.state().get("scheduler")), max_presses=2)
+        except Exception:
+            pass
+
+    def prepare_window(self, *, service_date, window_start_min, window_end_min, preferred_min, timezone):
+        """Switch pickup time via the native scheduler to the best offered slot inside a shift window.
+
+        Returns ``(state, chosen_slot_iso, None)`` on success, or ``(None, None, reason)``
+        when the requested date or time window is not offered in the native scheduler
+        (after closing the modal cleanly so the tab remains usable).
+        """
+        from datetime import date as dt_date
+        dismiss_blockers(self.client, self.tab, self.blocker)
+        target_date = dt_date.fromisoformat(service_date) if isinstance(service_date, str) else service_date
+        initial = self.state()
+        if initial["scheduler"]:
+            self.close_scheduler()
+            initial = self.state()
+        if initial["scheduler"]:
+            return None, None, "native_scheduler_stuck_open"
+        observed = instant(initial["observed_at"]).astimezone(ZoneInfo(timezone))
+        cursor = max((entry["start"] for entry in initial["resources"]), default=-1)
+        self.click(NAV, lambda state: not state["scheduler"] and state["fulfillment"] == initial["fulfillment"])
+        opened = self.wait(lambda state: state["scheduler"] and state["day_chips"] and state["modes"],
+                           "native_scheduler_missing")
+        if "Pickup" not in opened["modes"]:
+            self.close_scheduler()
+            return None, None, "native_scheduler_pickup_unavailable"
+        if "pickup" not in opened["time_label"].casefold():
+            self.click('.os-pill:text-is("Pickup"):visible', lambda state: "Pickup" in state["modes"] and state["scheduler"])
+            opened = self.wait(lambda state: state["scheduler"] and "pickup" in state["time_label"].casefold(),
+                               "native_scheduler_pickup_not_selected")
+        labels = {f"{target_date.month}/{target_date.day}", f"{target_date:%b} {target_date.day}", f"{target_date:%b %d}"}
+        matches = [i for i, chip in enumerate(opened["day_chips"]) if chip.splitlines()[-1] in labels]
+        if len(matches) != 1:
+            self.close_scheduler()
+            return None, None, "date_outside_native_chips"
+        if opened["day_chips"][matches[0]] != opened["active_day"]:
+            self.click(f".os-date-chip:visible:not(.os-date-chip--cal) >> nth={matches[0]}",
+                       lambda state: state["scheduler"] and state["day_chips"] == opened["day_chips"])
+            self.wait(lambda state: state["active_day"] == opened["day_chips"][matches[0]],
+                      "native_scheduled_date_not_selected")
+        self.click(TIME, lambda state: state["scheduler"] and not state["time_open"])
+        choices = self.wait(lambda state: state["choices"], "native_pickup_times_missing")["choices"]
+        tz = ZoneInfo(timezone)
+        candidates = []
+        for choice in choices:
+            try:
+                clock = parse_clock(choice)
+            except SourceError:
+                continue
+            cand_dt = datetime.combine(target_date, clock, tzinfo=tz)
+            cand_min = clock.hour * 60 + clock.minute
+            if cand_dt <= observed:
+                continue
+            if window_start_min <= cand_min < window_end_min:
+                candidates.append((cand_min, choice, cand_dt))
+        if not candidates:
+            self.close_scheduler()
+            return None, None, "no_native_slot_in_shift_window"
+        buffered = [c for c in candidates if c[0] <= window_end_min - 15]
+        pool = buffered or candidates
+        _, chosen_label, chosen_dt = min(pool, key=lambda c: (abs(c[0] - preferred_min), c[0]))
+        self.click(f".os-time-option:visible >> text={json.dumps(chosen_label)}",
+                   lambda state: state["scheduler"] and chosen_label in state["choices"])
+        self.wait(lambda state: state["current_time"] == chosen_label and not state["time_open"],
+                  "native_scheduled_slot_not_selected")
+        self.click(SAVE, lambda state: state["scheduler"] and state["current_time"] == chosen_label)
+        final_state = self.wait(
+            lambda state: not state["scheduler"] and native_slot(state["fulfillment"], target_date, timezone) == chosen_dt
+            and resource(state, self.target, "restaurant", after=cursor)
+            and resource(state, self.target, "contextual", after=cursor),
+            "native_scheduled_context_not_applied",
+        )
+        return final_state, chosen_dt.isoformat(), None
 
     def get(self, url, kind, *, reload=False):
         selected, _, _ = source_route(url, self.target)
