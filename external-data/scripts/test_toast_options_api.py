@@ -83,6 +83,22 @@ def test_butter_chicken_preserves_optional_limits_paid_substitutions_and_include
     assert extras['options'][0]['name']=='add POTATO' and extras['options'][0]['price']==1.95
 
 
+def test_null_modifier_price_is_kept_only_for_included_groups():
+    response=fixture('butter-chicken')
+    groups=response['body'][0]['data']['menuItemDetails']['modifierGroups']
+    included=next(g for g in groups if g['pricingMode']=='INCLUDED')
+    for modifier in included['modifiers']:modifier['price']=None
+    result=api.normalize_options(response,target(response))
+    spice=next(g for g in result['option_groups'] if g['pricing_mode']=='INCLUDED' and g['group_id']==included['guid'])
+    assert spice['options'] and all(o['price'] is None for o in spice['options'])
+    del included['modifiers'][0]['price']
+    with pytest.raises(ValueError,match='modifier_identity_or_price_invalid'):api.normalize_options(response,target(response))
+    response=fixture('butter-chicken')
+    paid=next(g for g in response['body'][0]['data']['menuItemDetails']['modifierGroups'] if g['pricingMode']!='INCLUDED')
+    paid['modifiers'][0]['price']=None
+    with pytest.raises(ValueError,match='modifier_identity_or_price_invalid'):api.normalize_options(response,target(response))
+
+
 def test_full_nested_side_tree_is_retained_in_each_selection_context():
     response=fixture();result=api.normalize_options(response,target(response))
     groups=list(walk_groups(result['option_groups']))
@@ -188,6 +204,46 @@ def test_context_binds_ordering_slug_and_does_not_print_session():
     value=api.parse_context(snapshot())
     assert value.restaurant_guid==RESTAURANT and len(value.item_groups)==1
     assert 'fixture-visitor' not in repr(value)
+
+
+def test_slugless_branded_order_page_needs_exactly_one_store_in_its_ordering_state():
+    root='https://malekalkabob.com/order'
+    snap=snapshot();snap['source_url']=root+'?diningOption=takeout'
+    snap['jsonld']=[t.replace(URL,root).replace(URL.split('?')[0],root) for t in snap['jsonld']]
+    with pytest.raises(api.OptionsCaptureError):api.parse_context(snap)  # marketing locations alone
+    store={'__typename':'Restaurant','shortUrl':SLUG,'guid':RESTAURANT}
+    snap['ordering_state']=json.dumps({'ROOT_QUERY':{'restaurantV2':store}})
+    context=api.parse_context(snap)
+    assert context.restaurant_guid==RESTAURANT and len(context.item_groups)==1
+    expression=api.fetch_expression(context,{'restaurant_guid':RESTAURANT,'item_id':'i','group_id':'g'})
+    harness=r'''
+      const vm=require('vm'),fs=require('fs'),input=JSON.parse(fs.readFileSync(0,'utf8'));
+      Promise.all(input.paths.map(pathname=>vm.runInNewContext(input.expression,{location:{protocol:'https:',host:'malekalkabob.com',pathname},
+        AbortController,setTimeout,clearTimeout,fetch:async()=>({status:200,json:async()=>[]})}))).then(r=>process.stdout.write(JSON.stringify(r.map(x=>x.error||'ok'))));
+    '''
+    output=subprocess.run(['node','-e',harness],text=True,capture_output=True,check=True,timeout=10,
+        input=json.dumps({'expression':expression,'paths':['/order','/order/','/order/item-soup_1','/order/other-store','/']}))
+    assert json.loads(output.stdout)==['ok','ok','ok','source_changed','source_changed']
+    snap['ordering_state']=json.dumps({'ROOT_QUERY':{'a':store,'b':{**store,'guid':'219deea1-f90c-4f29-8cef-ef0a3f3a465b'}}})
+    with pytest.raises(api.OptionsCaptureError):api.parse_context(snap)
+
+
+def test_slugless_page_items_may_name_their_store_but_only_one():
+    root='https://malekalkabob.com/order'
+    snap=snapshot();snap['source_url']=root+'?diningOption=takeout'
+    data=json.loads(snap['jsonld'][0]);data['@id']=root
+    section=data['hasMenu']['hasMenuSection'][0];section['@id']=root+'#'+section['@id'].split('#')[1]
+    assert SLUG in section['hasMenuItem'][0]['url']
+    snap['jsonld']=[json.dumps(data)]
+    assert api.menu_structure(snap['source_url'],snap['jsonld'],allow_root_order=True)['item_store']==SLUG
+    assert api.parse_context(snap).restaurant_guid==RESTAURANT
+    # Item links naming a store the page does not know, or two stores, stay rejected.
+    other=copy.deepcopy(snap);other['locations']=other['locations'][:1]
+    with pytest.raises(api.OptionsCaptureError):api.parse_context(other)
+    item=section['hasMenuItem'][0]
+    section['hasMenuItem'].append({**item,'url':item['url'].replace(SLUG,'other-store')})
+    with pytest.raises(ValueError,match='menu_item_source_mismatch'):
+        api.menu_structure(snap['source_url'],[json.dumps(data)],allow_root_order=True)
 
 
 def test_ordering_state_is_authoritative_over_marketing_location_metadata():

@@ -96,6 +96,7 @@ def menu_structure(source_url, jsonld, *, allow_root_order=False, strict_ids=Tru
     identify = menu_page_identity if allow_root_order else _page_identity
     identity = identify(source_url)
     item_groups, sections, issues = {}, {}, []
+    item_stores = set()
     roots = 0
 
     def identifier(value):
@@ -133,7 +134,14 @@ def menu_structure(source_url, jsonld, *, allow_root_order=False, strict_ids=Tru
                 if not value.get('url'):
                     issues.append('menu_item_url_missing')
                 else:
-                    if identify(value['url']) != identity:
+                    owner = identify(value['url'])
+                    if owner != identity:
+                        # A slug-less branded page may still link items under its store's
+                        # slug. Accept that only while every item names the same store.
+                        if identity[1] or owner[0] != identity[0]:
+                            raise ValueError('menu_item_source_mismatch')
+                    item_stores.add(owner[1])
+                    if len(item_stores) > 1:
                         raise ValueError('menu_item_source_mismatch')
                     item = identifier(urlsplit(value['url']).path.rsplit('_', 1)[-1])
                     choices = item_groups.setdefault(item, [])
@@ -169,7 +177,8 @@ def menu_structure(source_url, jsonld, *, allow_root_order=False, strict_ids=Tru
             continue
         menus(value)
     return {'item_groups': item_groups, 'sections': list(sections.values()),
-            'matching_roots': roots, 'issues': sorted(set(issues))}
+            'matching_roots': roots, 'issues': sorted(set(issues)),
+            **({'item_store': next(iter(item_stores))} if not identity[1] and any(item_stores) else {})}
 
 
 @dataclass(frozen=True)
@@ -226,7 +235,7 @@ def parse_context(snapshot):
         if not isinstance(snapshot, dict):
             raise ValueError('context_not_object')
         source_url = snapshot['source_url']
-        identity = _page_identity(source_url)
+        identity = menu_page_identity(source_url)
         session = snapshot['session_id']
         if not isinstance(session, str) or not session or len(session) > 512:
             raise ValueError('session_missing')
@@ -242,11 +251,20 @@ def parse_context(snapshot):
             cache = json.JSONDecoder().raw_decode(snapshot['apollo_state'])[0]
             locations = [{'short_url': v.get('shortUrl'), 'restaurant_guid': v.get('externalId')}
                          for v in cache.values() if isinstance(v, dict) and v.get('__typename') == 'RestaurantLocation']
-        restaurants = {_guid(loc['restaurant_guid']) for loc in locations
-                       if loc.get('short_url') == identity[1]}
+        structure = menu_structure(source_url, snapshot['jsonld'], allow_root_order=not identity[1])
+        store = identity[1] or structure.get('item_store')
+        if store:
+            restaurants = {_guid(loc['restaurant_guid']) for loc in locations
+                           if loc.get('short_url') == store}
+        elif ordering:
+            # A slug-less branded /order page names no store, so the page's own
+            # ordering state must hold exactly one. Marketing locations don't count.
+            restaurants = {_guid(loc['restaurant_guid']) for loc in locations}
+        else:
+            raise ValueError('restaurant_identity_ambiguous')
         if len(restaurants) != 1:
             raise ValueError('restaurant_identity_ambiguous')
-        item_groups = menu_structure(source_url, snapshot['jsonld'])['item_groups']
+        item_groups = structure['item_groups']
         if not item_groups:
             raise ValueError('menu_item_inventory_missing')
         restaurant_guid = next(iter(restaurants))
@@ -295,11 +313,13 @@ def fetch_expression(context, target):
                'toast-graphql-operation': ','.join(name for name, _ in OPERATIONS),
                'toast-persistent-query-hash': ','.join(digest for _, digest in OPERATIONS)}
     args = {'url': ENDPOINT, 'headers': headers, 'body': request_body(target),
-            'origin': urlsplit(context.source_url).netloc.lower(), 'slug': _page_identity(context.source_url)[1]}
+            'origin': urlsplit(context.source_url).netloc.lower(), 'slug': menu_page_identity(context.source_url)[1]}
     return r'''(async args => {
       const match=location.pathname.match(/^\/(?:online|order)\/([^/]+)(?:\/|$)/);
-      if(location.protocol!=='https:' || location.host.toLowerCase()!==args.origin ||
-         !match || decodeURIComponent(match[1])!==args.slug) return {error:'source_changed'};
+      const samePage=args.slug ? match && decodeURIComponent(match[1])===args.slug
+        : /^\/order(?:\/?|\/item-[^/]+)$/.test(location.pathname);
+      if(location.protocol!=='https:' || location.host.toLowerCase()!==args.origin || !samePage)
+        return {error:'source_changed'};
       const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);
       try {
         const response=await fetch(args.url,{method:'POST',headers:args.headers,
@@ -384,8 +404,11 @@ def normalize_options(response, target):
                     raise ValueError('modifier_invalid')
                 item_id = _guid(modifier.get('itemGuid'))
                 price = modifier.get('price')
+                # INCLUDED groups can return null: no separate charge is stated. Keep null, not 0.
+                included = price is None and 'price' in modifier and value['pricingMode'] == 'INCLUDED'
                 if (not isinstance(modifier.get('name'), str) or item_id not in option_refs or
-                        isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price)):
+                        not included and (isinstance(price, bool) or not isinstance(price, (int, float))
+                                          or not math.isfinite(price))):
                     raise ValueError('modifier_identity_or_price_invalid')
                 if any(type(modifier.get(k)) is not bool for k in ('isDefault', 'selected', 'allowsDuplicates', 'outOfStock')):
                     raise ValueError('modifier_flags_missing')
