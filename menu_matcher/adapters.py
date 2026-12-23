@@ -103,6 +103,9 @@ def load_menu(path, restaurant_id, source, mode='unknown'):
         for dp_key in ('dayparts', 'observed_slices', 'daypart_variant', 'canonical_source_item_id'):
             if row.get(dp_key) is not None and dp_key not in attrs:
                 attrs[dp_key] = row[dp_key]
+        # DoorDash writes some descriptions itself; they are not the restaurant's words.
+        if row.get('description_ai_generated') or 'using ai' in str(header.get('secondaryDescription') or '').lower():
+            attrs['description_ai_generated'] = True
         item=Item(id=ident,restaurant_id=restaurant_id,source=source,name=name,
                          category=category,
                          description=row.get('description',row.get('ingredients_or_description',header.get('description',''))) or '',
