@@ -346,7 +346,7 @@ def prepare_capture(snapshot, source_url, *, include_options=True, schema_versio
                 raise CatalogNotReady('Unexpected Clover gift card')
             gift_seen = True
             continue
-        iid = href.rsplit('-', 1)[-1]
+        iid = urlsplit(href).path.rsplit('-', 1)[-1]  # links may carry ?menu=<active menu>
         if iid not in expected:raise CatalogNotReady('Rendered inventory differs from structured catalog')
         item = expected[iid]
         if card.get('name') != item['name'].strip():raise CatalogNotReady('Rendered item name differs from catalog')

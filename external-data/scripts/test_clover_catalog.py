@@ -32,6 +32,12 @@ def tiny_snapshot(*, catalog_change=None, merchant_change=None):
                 if menu['items'] else []}
 
 
+def test_item_links_may_carry_the_active_menu():
+    snapshot=tiny_snapshot()
+    snapshot['cards'][0]['href']+='?menu=lunch'
+    assert prepare_capture(snapshot,SOURCE)['coverage']['unique_items']==1
+
+
 def saved_snapshot(site):
     folder=ROOT/'artifacts/clover-structured-investigation-20261110'/site
     if not folder.parent.exists():
