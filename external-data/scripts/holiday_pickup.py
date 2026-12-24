@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import argparse
 import csv
-import ipaddress
 import json
+import re
 import sys
 from collections import Counter
 from dataclasses import dataclass
@@ -13,7 +13,13 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from ubereats_capture import post_read, save_json, store_id_from_url
+from menu_browser_interactions import page_challenge_signal
+from pickup_lookahead import verified_page
+from pickup_navigation import goto_storefront
+from ubereats_capture import (
+    BOOTSTRAP_JS, MODE_STATE_JS, CaptureReadError, bootstrap_context, post_read,
+    save_json, store_id_from_url,
+)
 
 LOCAL = ZoneInfo("America/Detroit")
 
@@ -30,20 +36,31 @@ class Observation:
     url: str
 
 
-def pickup_signal(data, day):
+def _matches_label(view, start):
+    text = (view.get("text") or {}).get("accessibilityText")
+    if not isinstance(text, str):
+        return False
+    match = re.fullmatch(r"(1[0-2]|[1-9]):([0-5]\d)\s*([AP]M)\s*[–-]\s*\d{1,2}:\d\d\s*[AP]M", text)
+    if not match:
+        return False
+    hour, minute, period = match.groups()
+    return ((int(hour) % 12) + (12 if period == "PM" else 0)) * 60 + int(minute) == start
+
+
+def pickup_slots(data, day):
     """Use the pickup picker, never recurring hours, delivery ranges or a group deadline."""
     picker = data.get("timeWindowPicker") or {}
     header = (picker.get("headerText") or {}).get("accessibilityText")
     if header != "Schedule pickup" or (data.get("scheduledOrderInfo") or {}).get("isSchedulable") is not True:
-        return "unknown", None, False
+        return "unknown", [], False
     dates = [row for row in picker.get("dates") or [] if row.get("date") == day.isoformat()]
     if len(dates) != 1:
-        return "unknown", None, False
+        return "unknown", [], False
     row = dates[0]
     if row.get("viewState") == "DISABLED" and row.get("listItems") == []:
-        return "disabled", 0, False
+        return "disabled", [], False
     if row.get("viewState") != "PRIMARY":
-        return "unknown", None, False
+        return "unknown", [], False
 
     starts = set()
     conflict = False
@@ -59,13 +76,22 @@ def pickup_signal(data, day):
             local = datetime.fromtimestamp(stamp, LOCAL)
             if local.date() != day or local.hour * 60 + local.minute != start:
                 conflict = True
-            # Never count a Christmas Eve or Boxing Day instant as Christmas pickup.
+            # Some sessions shift all timestamps one or two hours ahead. Preserve
+            # a late displayed start only when the label confirms the minute on
+            # this picker date. Never move a slot to the following day's list.
             if local.date() != day:
-                continue
+                delta = (local.date() - day).days * 1440 + local.hour * 60 + local.minute - start
+                if delta not in (60, 120) or not _matches_label(view, start):
+                    continue
         starts.add(start)
     if not starts:
-        return "unknown", None, conflict
-    return "offered", len(starts), conflict
+        return "unknown", [], conflict
+    return "offered", sorted(starts), conflict
+
+
+def pickup_signal(data, day):
+    signal, starts, conflict = pickup_slots(data, day)
+    return signal, None if signal == "unknown" else len(starts), conflict
 
 
 def read_receipt(path, day):
@@ -124,51 +150,128 @@ def report(previous, current, day, output):
     return counts
 
 
+# Reduce both sources inside the browser. Never transfer menus, customer
+# coordinates or the rest of the React query cache into a pickup receipt.
+CALENDAR_FIELDS = ("uuid", "title", "location", "hours", "timeWindowPicker",
+                   "scheduledOrderInfo", "closedMessage")
+CALENDAR_JS = """fields => {
+    let queries;
+    try {
+        queries = """ + BOOTSTRAP_JS + """;
+    } catch {
+        return [];
+    }
+    return (queries || []).map(({queryKey: [name, req, ctx], data}) => ({
+        queryKey: [name, {storeUuid:req?.storeUuid, diningMode:req?.diningMode,
+                          time:req?.time, cbType:req?.cbType},
+                         {diningMode:ctx?.diningMode, deliveryTime:ctx?.deliveryTime}],
+        data: Object.fromEntries(fields.map(k => [k, data?.[k]]))
+    }));
+}"""
+
+
 class BrowserRead:
-    """Use the existing read-only Uber API adapter in a dedicated Camoucat page."""
+    """Keep the existing read-only API fallback limited to scheduling fields."""
 
     @staticmethod
     def evaluate(page, expression):
-        return page.evaluate(expression)
+        return page.evaluate("""async fields => {
+            const result = await """ + expression + """;
+            const data = result.body?.data;
+            return {http_status: result.http_status, read_error: result.read_error,
+                    body: {status: result.body?.status,
+                           data: data && Object.fromEntries(fields.map(k => [k, data[k]]))}};
+        }""", CALENDAR_FIELDS)
 
 
-def refresh(observations, route, dest):
-    from camoucat.sync_api import Camoucat
-    from marketplace_discovery.engine import resolve_datacenter_proxy
+def _store_url(url, uid):
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or parts.netloc != "www.ubereats.com"
+            or store_id_from_url(url) != uid):
+        raise ValueError("Store URL mismatch")
+    return parts._replace(query="diningMode=PICKUP", fragment="").geturl()
 
-    proxy, meta = resolve_datacenter_proxy(route)
-    if meta["proxy_kind"] not in {"static", "datacenter"}:
-        raise ValueError("A static datacenter route is required")
-    expected = ipaddress.ip_address(urlsplit(proxy["server"]).hostname)
-    if any(urlsplit(row.url).scheme != "https" or urlsplit(row.url).netloc != "www.ubereats.com"
-           for row in observations.values()):
-        raise ValueError("Refresh requires verified store URLs on the saved snapshots")
-    dest.mkdir(parents=True, exist_ok=False)
-    with Camoucat(headless=True, humanize=True, os="windows", proxy=proxy, geoip=True) as browser:
-        page = browser.new_page(locale="en-US", timezone_id=LOCAL.key)
-        page.goto("https://api.ipify.org?format=json", timeout=18000)
-        actual = json.loads(page.locator("body").inner_text())["ip"]
-        if ipaddress.ip_address(actual) != expected:
-            raise RuntimeError("Datacenter egress mismatch")
-        first = next(iter(observations.values()))
-        response = page.goto(first.url.split("?")[0] + "?diningMode=PICKUP",
-                             wait_until="domcontentloaded", timeout=35000)
-        if (not response or not response.ok or urlsplit(page.url).netloc != "www.ubereats.com"
-                or store_id_from_url(page.url) != first.store_id):
-            raise RuntimeError("Store landing page not verified")
-        for uid, row in observations.items():
-            page.wait_for_timeout(2800)
-            doc = post_read(BrowserRead(), page, "getStoreV1", {
-                "storeUuid": uid, "diningMode": "PICKUP", "time": {"asap": True},
-                "cbType": "EATER_ENDORSED",
-            })
-            data = doc["response"]["body"]["data"]
-            if data.get("uuid") != uid:
-                raise RuntimeError(f"Unexpected store for {uid}")
-            doc["response"]["body"]["data"] = {
-                key: data.get(key) for key in ("uuid", "title", "location", "hours", "timeWindowPicker",
-                                               "scheduledOrderInfo", "closedMessage")
+
+def _embedded(queries, uid, day):
+    """Accept exactly one matching, unscheduled pickup query for this day."""
+    try:
+        context = bootstrap_context(queries, uid, "pickup")
+    except RuntimeError:
+        return None
+    request = context["request_body"]
+    if request["time"] != {"asap": True}:
+        return None
+    data = next(q["data"] for q in queries if q["queryKey"] is context["query_key"])
+    if not data.get("title") or not (data.get("location") or {}).get("address"):
+        return None
+    try:
+        signal, _, _ = pickup_signal(data, day)
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+        return None
+    if signal == "unknown":
+        return None
+    return request, data
+
+
+def capture_calendar(page, url, uid, day):
+    """Read one verified pickup storefront, with at most one supplementary read."""
+    target = _store_url(url, uid)
+    refusals = []
+
+    def observe(response):
+        if response.status in (403, 429) and urlsplit(response.url).path.endswith("/getStoreV1"):
+            refusals.append(response.status)
+
+    page.on("response", observe)
+    try:
+        response = goto_storefront(page, target, timeout=35000)
+        if not response or response.status != 200:
+            raise CaptureReadError("Store landing page not verified", kind="landing_failed",
+                                   http_status=response.status if response else None)
+        page.wait_for_timeout(2800)
+        _store_url(page.url, uid)
+        title = page.title()
+        if (page_challenge_signal(page.url, title)
+                or any(text in title.lower() for text in ("captcha", "too many requests", "are you a robot"))):
+            raise CaptureReadError("Store access interrupted", kind="challenge")
+        mode = page.evaluate(MODE_STATE_JS)
+        if ((mode["selected"] and mode["selected"] != ["PICKUP"])
+                or (mode["offered"] and "PICKUP" not in mode["offered"])):
+            raise CaptureReadError("Pickup mode unavailable", kind="wrong_mode")
+        embedded = _embedded(page.evaluate(CALENDAR_JS, CALENDAR_FIELDS), uid, day)
+        _store_url(page.url, uid)
+        if embedded:
+            request, data = embedded
+            # Normalize to the existing receipt shape. HTTP status here is the
+            # storefront document's status, not a second API transaction.
+            return {
+                "calendar_source": "storefront", "endpoint": "getStoreV1",
+                "request_body": request,
+                "response": {"http_status": response.status, "body": {"status": "success", "data": data}},
             }
+        if refusals:
+            raise CaptureReadError("Store request refused", kind="http_error",
+                                   http_status=429 if 429 in refusals else 403)
+        doc = post_read(BrowserRead(), page, "getStoreV1", {
+            "storeUuid": uid, "diningMode": "PICKUP", "time": {"asap": True},
+            "cbType": "EATER_ENDORSED",
+        })
+        _store_url(page.url, uid)
+        if doc["response"]["body"]["data"].get("uuid") != uid:
+            raise CaptureReadError("Unexpected store", kind="wrong_store")
+        doc["calendar_source"] = "api"
+        return doc
+    finally:
+        page.remove_listener("response", observe)
+
+
+def refresh(observations, route, dest, day):
+    for uid, row in observations.items():
+        _store_url(row.url, uid)
+    dest.mkdir(parents=True, exist_ok=False)
+    with verified_page(route) as page:
+        for uid, row in observations.items():
+            doc = capture_calendar(page, row.url, uid, day)
             doc.update(source_url=row.url, observed_at=datetime.now(timezone.utc).isoformat())
             save_json(dest / f"{uid}.ue.json", doc)
 
@@ -186,7 +289,7 @@ def main():
         parser.error("--route and --refresh-into must be supplied together")
     baseline = load(args.receipts, args.day)
     if args.refresh_into:
-        refresh(baseline, args.route, args.refresh_into)
+        refresh(baseline, args.route, args.refresh_into, args.day)
     later = args.refresh_into or args.compare_with
     if later:
         now = load(later.glob("*.ue.json"), args.day)

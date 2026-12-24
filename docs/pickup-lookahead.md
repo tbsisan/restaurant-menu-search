@@ -50,7 +50,25 @@ cannot establish a closure.
 .venv/bin/python external-data/scripts/holiday_pickup.py 2026-12-25 earlier/*.ue.json --compare-with later/
 ```
 
-Uber Eats refresh is opt-in with both `--refresh-into` and `--route`. It checks the supplied stores on a verified datacenter route. Saved fields include recurring hours for comparison. Only the dated pickup picker determines whether a time was offered.
+Uber Eats refresh requires both `--refresh-into` and `--route`. The reader opens
+each supplied storefront in pickup mode on a verified datacenter connection.
+It checks the store UUID, pickup context and requested date in the page's
+embedded calendar. A valid offer or an explicitly disabled day needs no extra
+request. If the page lacks usable calendar data, the reader can make one
+read-only `getStoreV1` request for that store. A wrong landing page, explicit
+delivery mode or access refusal prevents that fallback. Loading a storefront
+per restaurant may take longer than reusing one landing page across stores.
+
+New receipts record `calendar_source` as `storefront` or `api`. For a storefront
+receipt, the HTTP status belongs to the document and the request fields come
+from its embedded query. Both paths keep only store identity, hours and
+scheduling evidence. Weekly hours alone never establish availability.
+
+Some Uber Eats timestamps were one or two hours ahead of the dated picker.
+If that shift moves a start past midnight in Detroit, the reader keeps it on
+the displayed date only when the window date, start minute and visible time
+label agree. It retains `clock_conflict` and the original timestamp. The report
+describes displayed pickup times, without verifying order acceptance.
 
 ## Read a saved check
 

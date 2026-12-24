@@ -1,9 +1,10 @@
 import csv
 import io
 import json
+from contextlib import nullcontext
 from datetime import date, datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -11,6 +12,7 @@ import holiday_pickup as holiday
 
 DAY = date(2026, 12, 25)
 STORE = "12345678-1234-1234-1234-123456789012"
+URL = f"https://www.ubereats.com/store/diner/{STORE}"
 
 
 def slot(start=690, *, state="PRIMARY", day=DAY, stamp=None):
@@ -64,6 +66,22 @@ def test_clock_conflict_and_local_date_boundary():
     assert holiday.pickup_signal(calendar([slot(1380, stamp=stamp(5))]), DAY) == ("unknown", None, True)
 
 
+@pytest.mark.parametrize("offset,label,expected", [
+    (1, "11:30 PM–12:00 AM", [1410]),
+    (2, "11:30 PM–12:00 AM", [1410]),
+    (1, "11:30 AM–12:00 PM", []),
+    (1, "11:15 PM–11:45 PM", []),
+    (3, "11:30 PM–12:00 AM", []),
+])
+def test_displayed_late_starts_keep_clock_warning(offset, label, expected):
+    stamp = datetime(2026, 12, 26, 4 + offset, 30, tzinfo=timezone.utc)
+    item = slot(1410, stamp=int(stamp.timestamp()))
+    item["timeWindowViewModel"]["text"] = {"accessibilityText": label}
+    data = calendar([item, item])
+    assert holiday.pickup_slots(data, DAY) == ("offered" if expected else "unknown", expected, True)
+    assert holiday.pickup_signal(data, date(2026, 12, 26)) == ("unknown", None, False)
+
+
 def receipt(path: Path, data, **changes):
     request = {"diningMode": "PICKUP", "storeUuid": STORE, "time": {"asap": True}}
     doc = {"endpoint": "getStoreV1", "request_body": request | changes,
@@ -103,6 +121,117 @@ def test_no_live_mode_without_explicit_route():
         with pytest.raises(SystemExit) as exc:
             holiday.main()
     assert exc.value.code == 2
+
+
+def query(data, *, uid=STORE, mode="PICKUP", time=None):
+    time = time or {"asap": True}
+    return {"queryKey": ["getStoreV1", {"storeUuid": uid, "diningMode": mode, "time": time},
+                         {"diningMode": mode, "deliveryTime": time}], "data": data}
+
+
+@pytest.fixture
+def storefront(monkeypatch):
+    page = Mock(url=URL, queries=[], mode={"selected": ["PICKUP"], "offered": ["PICKUP"]})
+    page.title.return_value = "Diner"
+    page.evaluate.side_effect = lambda js, *args: page.mode if js == holiday.MODE_STATE_JS else page.queries
+    page.landing.return_value = Mock(status=200, ok=True)
+    monkeypatch.setattr(holiday, "goto_storefront", page.landing)
+    monkeypatch.setattr(holiday, "post_read", page.api)
+    return page
+
+
+@pytest.mark.parametrize("data,expected", [
+    (calendar([slot()]), "offered"), (calendar([], "DISABLED"), "disabled"),
+])
+def test_embedded_day_needs_no_request_or_visible_scheduler(storefront, tmp_path, data, expected):
+    storefront.queries = [query(calendar([slot()]), mode="DELIVERY"), query(data)]
+    doc = holiday.capture_calendar(storefront, URL + "?diningMode=DELIVERY#order", STORE, DAY)
+    storefront.landing.assert_called_once_with(storefront, URL + "?diningMode=PICKUP", timeout=35000)
+    storefront.api.assert_not_called()
+    storefront.remove_listener.assert_called_once_with(*storefront.on.call_args.args)
+    assert doc["calendar_source"] == "storefront"
+    doc.update(source_url=URL, observed_at="2026-12-24T11:00:00-05:00")
+    path = tmp_path / "pickup.ue.json"
+    path.write_text(json.dumps(doc))
+    assert holiday.read_receipt(path, DAY).signal == expected
+
+
+@pytest.mark.parametrize("queries", [
+    [], [query(calendar([]))], [query(calendar([slot()]), mode="DELIVERY")],
+    [query(calendar([slot()]), time={"scheduledAt": 123})],
+    [query(calendar([slot()]), uid="different")],
+    [query(dict(calendar([slot()]), uuid="different"))],
+    [query(calendar([slot()])), query(calendar([], "DISABLED"))],
+    [query(dict(calendar([slot()]), timeWindowPicker={"headerText": "malformed"}))],
+])
+def test_unusable_embed_falls_back_once_on_verified_pickup_page(storefront, queries):
+    storefront.queries = queries
+    storefront.api.return_value = {"response": {"body": {"data": calendar([slot()])}}}
+    doc = holiday.capture_calendar(storefront, URL, STORE, DAY)
+    assert doc["calendar_source"] == "api"
+    storefront.api.assert_called_once()
+    assert storefront.api.call_args.args[1:] == (
+        storefront, "getStoreV1", {"storeUuid": STORE, "time": {"asap": True},
+                                   "diningMode": "PICKUP", "cbType": "EATER_ENDORSED"})
+
+
+def test_fallback_rejects_wrong_store(storefront):
+    storefront.api.return_value = {"response": {"body": {"data": {"uuid": "different"}}}}
+    with pytest.raises(holiday.CaptureReadError, match="Unexpected store"):
+        holiday.capture_calendar(storefront, URL, STORE, DAY)
+
+
+@pytest.mark.parametrize("case", ["redirect", "delivery", "challenge", "refused", "missing"])
+def test_unverified_page_never_probes_again(storefront, case):
+    if case == "redirect":
+        storefront.url = URL[:-1] + "0"
+    elif case == "delivery":
+        storefront.mode = {"selected": ["DELIVERY"], "offered": ["DELIVERY"]}
+    elif case == "challenge":
+        storefront.title.return_value = "Verify you are human"
+    elif case == "refused":
+        storefront.landing.return_value = Mock(status=403, ok=False)
+    else:
+        storefront.landing.return_value = None
+    with pytest.raises((ValueError, holiday.CaptureReadError)):
+        holiday.capture_calendar(storefront, URL, STORE, DAY)
+    storefront.api.assert_not_called()
+    storefront.remove_listener.assert_called_once_with(*storefront.on.call_args.args)
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_native_refusal_prevents_fallback(storefront, status):
+    def refuse(*args):
+        callback = storefront.on.call_args.args[1]
+        callback(Mock(status=status, url="https://www.ubereats.com/_p/api/getStoreV1"))
+
+    storefront.wait_for_timeout.side_effect = refuse
+    with pytest.raises(holiday.CaptureReadError) as exc:
+        holiday.capture_calendar(storefront, URL, STORE, DAY)
+    assert exc.value.http_status == status
+    storefront.api.assert_not_called()
+
+
+def test_refresh_reads_each_store_and_checks_the_requested_date(storefront, tmp_path):
+    second = STORE[:-1] + "0"
+    urls = [URL, URL.replace(STORE, second)]
+    stores = {uid: Mock(url=url) for uid, url in zip([STORE, second], urls)}
+
+    def land(page, url, **options):
+        page.url = url
+        uid = holiday.store_id_from_url(url)
+        page.queries = [query(dict(calendar([slot()]), uuid=uid), uid=uid)]
+        return Mock(ok=True, status=200)
+
+    storefront.landing.side_effect = land
+    with patch.object(holiday, "verified_page", return_value=nullcontext(storefront)):
+        holiday.refresh(stores, "example", tmp_path / "new", DAY)
+    assert storefront.landing.call_count == 2
+    storefront.api.assert_not_called()
+    assert set(holiday.load((tmp_path / "new").glob("*.ue.json"), DAY)) == set(stores)
+    storefront.api.return_value = {"response": {"body": {"data": calendar([])}}}
+    holiday.capture_calendar(storefront, URL, STORE, date(2026, 12, 26))
+    storefront.api.assert_called_once()
 
 
 def test_offline_compare_uses_store_id_and_timestamp(tmp_path, capsys):
