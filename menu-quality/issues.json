@@ -2935,6 +2935,195 @@
         "resolved_at": null,
         "notes": null
       }
+    },
+    {
+      "id": "el-asador-steakhouse-detroit-lunch-missing-on-doordash",
+      "restaurant_id": "el-asador-steakhouse-detroit",
+      "restaurant_name": "El Asador Steakhouse (Detroit)",
+      "source": "doordash",
+      "source_url": "https://www.doordash.com/store/el-asador-detroit-41938193/",
+      "type": "section_missing_on_one_platform",
+      "summary": "Toast, Uber Eats and Grubhub each list the same 20 dishes under 'Lunch' and 'Tacos Lunch' (most $14.99 or $15.99). DoorDash pickup lists none of them, even for a Friday 12:40 PM order. Leaving them off DoorDash may be deliberate.",
+      "verification_status": "observed_on_live_page",
+      "issue_status": "needs_review",
+      "severity": "low",
+      "recorded_at": "2026-12-23T21:44:55-05:00",
+      "evidence": {
+        "captures": [
+          {
+            "source": "doordash",
+            "capture_path": "external-data/menu-scraping/doordash_spike/el-asador-steakhouse-detroit-pickup-poisson-incremental-harvest.json",
+            "capture_sha256": "3582d3dee5b3f75bab35fc374baf13647072db3dbde49ce2e23b92fe0c060669"
+          },
+          {
+            "source": "toast",
+            "capture_path": "external-data/menu-scraping/toast_spike/el-asador-steakhouse-detroit-takeout-incremental-harvest.json",
+            "capture_sha256": "42ac9308684fa77a383a45fbea8c6efd2622ba85ace0c30eb82d74fc666737a5"
+          },
+          {
+            "source": "ubereats",
+            "capture_path": "external-data/menu-scraping/el_asador_steakhouse_detroit/menus/pickup/ubereats-menu.json",
+            "capture_sha256": "7f2c5b6b2c36823b126377010962be63f21c97b0fe14b2e629ab655ca2628472"
+          },
+          {
+            "source": "grubhub",
+            "capture_path": "external-data/menu-scraping/el_asador_steakhouse_detroit/pickup/menus/grubhub-menu-el_asador_steakhouse_detroit.json",
+            "capture_sha256": "d54d0e9d1a7f3b48a614b05a8836dc96bc1626a2313fe4a3505ee8bddfde146b"
+          }
+        ],
+        "doordash_pickup_times_checked": [
+          "2026-12-24 18:30",
+          "2026-12-25 12:40",
+          "2026-12-25 15:40",
+          "2026-12-26 11:30",
+          "2026-12-27 12:40"
+        ],
+        "items_on_toast": [
+          {
+            "item_id": "83513e31-6bff-475c-8b1e-3a4806f0ee34",
+            "name": "Steak Quesadilla",
+            "category": "Lunch",
+            "price": "$15.99"
+          },
+          {
+            "item_id": "4344872e-6d0d-4884-82b8-e3aa24387c72",
+            "name": "Enchiladas Verdes",
+            "category": "Lunch",
+            "price": "$15.99"
+          },
+          {
+            "item_id": "189b5d58-c48e-48ca-88bc-64de8470a5a8",
+            "name": "Mole de Gallina",
+            "category": "Lunch",
+            "price": "$15.99"
+          },
+          {
+            "item_id": "eb00ed2e-2736-4e3b-9ee5-9a9ac6598b49",
+            "name": "Wet Burrito Shredded Chicken",
+            "category": "Lunch",
+            "price": "$15.99"
+          },
+          {
+            "item_id": "0d0b3fcb-e112-4778-a492-30633f19ca85",
+            "name": "Wet Burrito Ground Beef",
+            "category": "Lunch",
+            "price": "$15.99"
+          },
+          {
+            "item_id": "da6bb42a-ea22-4d98-b1b3-850be06e677e",
+            "name": "Enchiladas Rojas",
+            "category": "Lunch",
+            "price": "$15.99"
+          },
+          {
+            "item_id": "da88cdab-ed2b-4e5a-8681-476cf8f5a07a",
+            "name": "Fajita Burrito",
+            "category": "Lunch",
+            "price": "$15.99"
+          },
+          {
+            "item_id": "4236208d-d155-4a15-8178-29025fa12c13",
+            "name": "Chicken Flautas",
+            "category": "Lunch",
+            "price": "$15.99"
+          },
+          {
+            "item_id": "8d06101f-e0ad-46f5-a990-b47ed6ec028f",
+            "name": "Original Taco Lunch",
+            "category": "Lunch",
+            "price": "$15.99"
+          },
+          {
+            "item_id": "255d691a-e9ee-4210-aac4-1cab39692315",
+            "name": "Chicken Quesadilla lunch",
+            "category": "Lunch",
+            "price": "$15.99"
+          },
+          {
+            "item_id": "38073b64-6bfe-44ef-835d-95f482fe8de0",
+            "name": "Shrimp Diabla Taco Lunch",
+            "category": "Tacos Lunch",
+            "price": "$14.99"
+          },
+          {
+            "item_id": "156b8d2d-aafa-4091-bb70-d88384551479",
+            "name": "Mahi Mahi Taco Lunch",
+            "category": "Tacos Lunch",
+            "price": "$14.99"
+          },
+          {
+            "item_id": "e981a5d1-3422-4a44-b609-96b14e72029c",
+            "name": "Steak Taco Lunch",
+            "category": "Tacos Lunch",
+            "price": "$14.99"
+          },
+          {
+            "item_id": "fd56d54f-6abd-4f0a-a890-30f90508750d",
+            "name": "Chicken Street Taco Lunch",
+            "category": "Tacos Lunch",
+            "price": "$14.99"
+          },
+          {
+            "item_id": "20bf61e4-a173-413f-a118-62d76837192d",
+            "name": "Taco Fajita Steak Lunch",
+            "category": "Tacos Lunch",
+            "price": "$14.99"
+          },
+          {
+            "item_id": "a7102ad5-fadf-4ec3-8354-0a7618c3aa5c",
+            "name": "Original Taco Beef Lunch",
+            "category": "Tacos Lunch",
+            "price": "$15.99"
+          },
+          {
+            "item_id": "c22df9c8-bb53-4479-b959-f94f25406a27",
+            "name": "Original Chicken Taco Lunch",
+            "category": "Tacos Lunch",
+            "price": "$15.99"
+          },
+          {
+            "item_id": "aad5025b-7918-4a4f-be84-4208e6eeb683",
+            "name": "Taco Chorizo y Papa Lunch",
+            "category": "Tacos Lunch",
+            "price": "$15.99"
+          },
+          {
+            "item_id": "d8ad3261-dfed-4cf4-9794-89bc2699186e",
+            "name": "Small Kids Quesadiila",
+            "category": "Tacos Lunch",
+            "price": null
+          },
+          {
+            "item_id": "0a7ac851-bf78-421c-ae51-dbd30b8a9558",
+            "name": "Large Quesadilla A LA Cart",
+            "category": "Tacos Lunch",
+            "price": null
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-23T21:44:55-05:00",
+          "method": "scheduled_pickup_menu_reads",
+          "finding": "DoorDash showed the same 94 dishes at all five scheduled pickup times on December 24 to 27, with no lunch section."
+        }
+      ],
+      "unknowns": [
+        "Whether the restaurant left lunch off DoorDash on purpose.",
+        "What DoorDash shows on a Wednesday; its calendar did not reach one."
+      ],
+      "suggested_followup": "Recheck a midweek lunch time on DoorDash before any outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "angle": "The lunch menu is missing from DoorDash but is on the other three sites.",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
     }
   ]
 }
