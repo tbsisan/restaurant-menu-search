@@ -457,6 +457,15 @@ def test_doordash_day_checks_use_the_nearest_slot_and_skip_earlier_work():
     assert [w["window_id"] for w in later["runnable"]] == ["wednesday_special"]
 
 
+def test_doordash_after_midnight_slots_do_not_count_as_the_next_day():
+    # Level Zero stays open until 1:30 AM, so its calendar ends with a few Sunday-night slots dated Monday.
+    now = datetime(2026, 12, 24, 2, 50, tzinfo=timezone.utc)  # Wed 9:50 PM EST
+    res = _resolve(_calendar({"2026-12-27": ("11:00", "23:40"), "2026-12-28": ("00:00", "01:40")}), now=now)
+    assert {w["weekday"] for w in res["runnable"]} == {"Sunday"}
+    monday = next(w for w in res["deferred_horizon"] if w["window_id"] == "monday_special")
+    assert (monday["target_date"], monday["next_eligible_date"]) == ("2026-12-28", "2026-12-24")
+
+
 def test_doordash_todays_past_slots_are_deferred_and_a_missing_calendar_rules_nothing_out():
     night = datetime(2026, 12, 23, 3, 0, tzinfo=timezone.utc)  # Tue 10:00 PM EST
     res = _resolve(_calendar({"2026-12-22": ("11:00", "21:00"), "2026-12-23": ("11:00", "21:00")}), now=night)

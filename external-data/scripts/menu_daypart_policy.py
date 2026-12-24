@@ -144,6 +144,8 @@ DOORDASH_CHECKS: tuple[CanonicalWindowSpec, ...] = (
 )
 # A time-of-day check may use a pickup slot starting this close to its target.
 DOORDASH_SLOT_TOLERANCE_MINUTES = 20
+# Pickup slots before this hour finish the previous evening, so they say nothing about their own date.
+DOORDASH_DAY_STARTS_HOUR = 5
 
 
 @dataclass
@@ -947,7 +949,12 @@ def resolve_canonical_doordash_windows(
     earliest = now_local + timedelta(minutes=policy.min_lead_minutes)
     today = now_local.date()
     days = [today + timedelta(days=i) for i in range(policy.doordash_horizon_days + 1)]
-    if pickup_calendar:
+    if pickup_calendar is not None:
+        by_day = {
+            day: [x for x in slots if x[0].astimezone(tz).hour >= DOORDASH_DAY_STARTS_HOUR]
+            for day, slots in pickup_calendar.items()
+        }
+        pickup_calendar = {day: slots for day, slots in by_day.items() if slots}
         days += [d for d in sorted(pickup_calendar) if d > days[-1]]
 
     def find_slot(day: date, minute: int, tolerance: int | None) -> tuple[datetime, datetime] | None:
