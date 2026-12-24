@@ -49,6 +49,14 @@ class IOTests(unittest.TestCase):
             items=load_menu(p,'r','a')
             self.assertEqual(len(items),2);self.assertEqual(items[0].price_cents,250)
             self.assertNotEqual(items[0].id,items[1].id)
+    def test_grubhub_price_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'menu.json';p.write_text(json.dumps({'menu':{'sections':[{'name':'Lunch','items':[
+                {'platform_item_id':'1','name':'Burrito','price_text':'$15.99'},
+                {'platform_item_id':'2','name':'Hummus','price_text':'$14.19+'},
+                {'platform_item_id':'3','name':'Catering','price_text':'Ask'}]}]}}))
+            self.assertEqual([(i.price_cents,i.price_basis) for i in load_menu(p,'r','grubhub')],
+                             [(1599,'base'),(1419,'required_minimum'),(None,'base')])
     def test_conflicting_duplicate_native_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/'menu.json';p.write_text(json.dumps([{'id':'1','name':'Fries','price':'$2'},{'id':'1','name':'Fries','price':'$3'}]))

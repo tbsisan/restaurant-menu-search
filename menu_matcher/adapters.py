@@ -14,6 +14,17 @@ def cents(value):
     return int(Decimal(match[1])*100) if match else None
 
 
+def row_price(row, header):
+    """Return (cents, basis). Grubhub shows "$14.19+" when a required choice sets the price."""
+    price=row.get('price_cents',row.get('price_minor_units',header.get('unitAmount')))
+    if price is None:price=cents(row.get('price',row.get('card_price')))
+    basis=row.get('price_basis','base')
+    if price is None and isinstance(row.get('price_text'),str):
+        price=cents(row['price_text'])
+        if row['price_text'].strip().endswith('+'):basis='required_minimum'
+    return price,basis
+
+
 def clean_options(value):
     if isinstance(value,list):
         return [clean_options(x) for x in value if not (isinstance(x,dict) and x.get('type')=='item')]
@@ -82,13 +93,10 @@ def load_menu(path, restaurant_id, source, mode='unknown'):
         if ident in items and not shelf_only:
             # Only repeated source IDs can be deduplicated. Different names/prices are ambiguous.
             old=items[ident]
-            candidate_price=row.get('price_cents',row.get('price_minor_units',header.get('unitAmount')))
-            if candidate_price is None:candidate_price=cents(row.get('price',row.get('card_price')))
-            if old.name != name or old.price_cents != candidate_price:raise ValueError(f'Conflicting duplicate ID {ident}')
+            if old.name != name or old.price_cents != row_price(row,header)[0]:raise ValueError(f'Conflicting duplicate ID {ident}')
             if shelf is None:
                 continue
-        price=row.get('price_cents',row.get('price_minor_units',header.get('unitAmount')))
-        if price is None:price=cents(row.get('price',row.get('card_price')))
+        price,price_basis=row_price(row,header)
         if price is not None and (not isinstance(price,int) or isinstance(price,bool) or price<0):raise ValueError('price_cents must be a nonnegative integer')
         raw_options = row.get('options')
         if raw_options is None:
@@ -111,7 +119,7 @@ def load_menu(path, restaurant_id, source, mode='unknown'):
                          description=row.get('description',row.get('ingredients_or_description',header.get('description',''))) or '',
                          options=clean_options(raw_options or []),
                          price_cents=price,currency=row.get('currency',header.get('currency','USD')),
-                         price_basis=row.get('price_basis','base'),fulfillment=row.get('fulfillment',mode),
+                         price_basis=price_basis,fulfillment=row.get('fulfillment',mode),
                          promotion=bool(row.get('promotion',row.get('on_promotion',False))),
                          attributes=attrs,
                          provenance=dict(path=str(path),sha256=digest,row=i,id_scope='source' if source_id is not None else 'snapshot'))
