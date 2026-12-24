@@ -6,6 +6,13 @@ from urllib.parse import urlsplit
 # Playwright's actionability trial. No time selection, confirmation or cart.
 _OPENER = re.compile(r"^(?:pick ?up now|schedule (?:a )?pickup|schedule for later|pick ?up later)$", re.I)
 _DIALOG = '[role="dialog"]:visible, [aria-modal="true"]:visible'
+_PASSIVE_NOTICE = """el => {
+    const panel = el.closest('#privacy-cookie-banners-root');
+    return !!panel && getComputedStyle(panel).position === 'fixed' &&
+        !el.closest('[aria-modal="true"], dialog[open]') &&
+        !!panel.querySelector('button[data-tracking-name="cookie-preferences-sloo-opt-in"]') &&
+        !!panel.querySelector('button[data-tracking-name="cookie-preferences-sloo-opt-out"]');
+}"""
 _DATE = '[role="tab"]:visible, [role="radio"]:visible, button[aria-pressed]:visible'
 _SELECTED = '[aria-selected="true"], [aria-checked="true"], [aria-pressed="true"]'
 _OPTION = '[role="radio"]:visible, [role="option"]:visible, button:visible, label:visible'
@@ -62,14 +69,22 @@ def check_picker(page, uid, day, options, check_page):
         return True
 
     def inspect():
-        nonlocal opened
+        nonlocal opened, dialog
         if not safe():
             return
         result["timezone"] = page.evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone")
         if result["timezone"] != "America/Detroit":
             return "timezone_unverified"
         if dialog.count():
-            return "existing_dialog"
+            # The US cookie panel is labeled as a dialog. Leave both choices
+            # untouched. Normal Playwright hit testing still blocks overlap.
+            if dialog.count() != 1 or not dialog.evaluate(_PASSIVE_NOTICE, timeout=_WAIT):
+                return "existing_dialog"
+            result["passive_notice"] = True
+            dialog = page.locator('[role="dialog"]:visible:not(#privacy-cookie-banners-root)'
+                                  ':not(#privacy-cookie-banners-root *), [aria-modal="true"]:visible')
+            if dialog.count():
+                return "existing_dialog"
         result["ready"] = True
         opener = page.locator('button:visible, a:visible, [role="button"]:visible').filter(has_text=_OPENER)
         if not opener.count():

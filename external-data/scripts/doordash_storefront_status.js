@@ -16,9 +16,25 @@
     if (channel && selected) modes.add(disabled ? 'disabled' : channel.toLowerCase().replace(/[ -]/g,''));
     if (controls.length < 12) controls.push({id, label:label.slice(0,100), selected, disabled});
   }
-  const status = new Set(all('[data-testid^="storeAvailability"], [role=alert], [role=status]')
-    .map(e => text(e.innerText)).filter(s => s && s.length <= 180));
-  for (const line of (document.body?.innerText || '').slice(0,2000).split('\n').map(text)) {
+  // An inactive listing can still show a pickup address and a loaded map.
+  // Its notice can be mounted separately from the first screen of body text.
+  const inactive = /\bis not active[.!]?$|\bnot available on DoorDash right now\b/i;
+  const status = new Set();
+  for (const el of all('[role=dialog], [aria-modal=true], [data-testid^="LAYER-MANAGER-"], h1, h2, h3, [role=heading]')) {
+    for (const s of el.innerText.split('\n').map(text)) {
+      if (s.length <= 180 && inactive.test(s)) status.add(s);
+    }
+  }
+  for (const el of all('[data-testid^="storeAvailability"], [role=alert], [role=status]')) {
+    const s = text(el.innerText);
+    if (s && s.length <= 180) status.add(s);
+  }
+  const header = (document.body?.innerText || '').slice(0,2000);
+  // Only keep the gate itself, never address values or suggestions.
+  if (/\benter (?:your )?address\s+to see delivery time\b/i.test(header))
+    status.add('Enter address to see delivery time');
+  for (const line of header.split('\n').map(text)) {
+    if (line.length <= 180 && inactive.test(line)) status.add(line);
     if (line.length <= 180 && /^(?:temporarily closed|closed|open now|(?:re)?opens? |unavailable|not accepting|this store is |(?:delivery|pickup)(?: only)?$|delivery time$|ready for pickup$|order for later$)/i.test(line))
       status.add(line);
   }

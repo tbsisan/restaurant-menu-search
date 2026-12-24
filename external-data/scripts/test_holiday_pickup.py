@@ -410,3 +410,25 @@ def test_picker_flags_require_explicit_refresh(args):
     with pytest.raises(ValueError):
         holiday.refresh({STORE: Mock(), "other": Mock()}, "route", Path("."), DAY,
                         verify_picker=True, compare_layout=True)
+
+
+@pytest.mark.parametrize("passive,expected", [(True, "missing_opener"), (False, "existing_dialog")])
+def test_picker_leaves_privacy_choices_and_unrelated_dialogs_untouched(storefront, passive, expected):
+    pytest.importorskip("playwright.sync_api")
+    storefront.queries = [query(pending_calendar())]
+    storefront.evaluate.side_effect = lambda js, *args: (
+        storefront.mode if js == holiday.MODE_STATE_JS else
+        "America/Detroit" if "resolvedOptions" in js else storefront.queries)
+    notice, dialogs, opener = Mock(), Mock(), Mock()
+    notice.count.return_value = 1
+    notice.evaluate.return_value = passive
+    dialogs.count.return_value = 0
+    opener.filter.return_value.count.return_value = 0
+    storefront.locator.side_effect = [notice, dialogs, opener]
+    storefront.get_by_text.return_value.filter.return_value.count.return_value = 0
+    doc = holiday.capture_calendar(storefront, URL, STORE, DAY, verify_picker=True)
+    assert doc["picker_validation"]["status"] == expected
+    assert holiday.missing_controls(doc, DAY) is passive
+    assert holiday.inspect_calendar(doc, DAY)["signal"] == "unknown"
+    notice.click.assert_not_called()
+    storefront.keyboard.press.assert_not_called()

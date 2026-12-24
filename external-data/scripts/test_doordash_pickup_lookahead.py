@@ -203,6 +203,9 @@ def test_comparisons_keep_all_selected_days_in_one_read():
     (view(None, offers_pickup=False), "pickup_not_supported"),
     (view("pickup", offers_pickup=False), "pickup_not_supported"),
     (view(None, status=["Unavailable"]), "ordering_unavailable"),
+    (view(None, status=["Carters Gourmet Popcorn is not active"]), "inactive_listing"),
+    (view("pickup", status=["This restaurant you are trying to reach is not available on DoorDash right now."]),
+     "inactive_listing"),
     (view(None, status=["Opens Dec 26"]), "dated_reopening"),
     (view(None, offers_scheduling=False), "scheduling_not_supported"),
     (view("delivery"), "mode_mismatch"),
@@ -321,6 +324,20 @@ def test_visible_solo_method_requires_matching_store_and_support():
     other = storefront({**header, "id": "7"}, lines="Delivery")
     assert other["mode"] is None and other["store_id"] is None
     assert storefront(header)["mode"] is None
+
+
+def test_inactive_listing_stops_before_rechecking_a_labeled_pickup_address():
+    msg = "Boston Market Catering is not active"
+    snapshot = storefront({"id": "42"}, lines="Pick up this order at:\n" + msg)
+    assert msg in snapshot["status"]
+    assert dd._control_error(snapshot, "pickup") == "inactive_listing"
+
+
+def test_delivery_address_prompt_has_no_bearing_on_pickup():
+    snap = storefront({"id": "42"}, lines="Enter address\nto see delivery time",
+                      controls=[{"name": "Pickup", "aria-checked": "true"}])
+    assert dd._control_error(snap, "delivery") == "delivery_address_required"
+    assert dd._control_error(snap, "pickup") is None
 
 
 def test_convenience_selected_method_and_ambiguous_label():

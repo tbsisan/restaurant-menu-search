@@ -103,6 +103,7 @@ def _compact(days, target, comparison_days=()):
 
 _REOPENS = re.compile(r"\b(?:re)?opens?\s+(?:on\s+)?([a-z]{3,9})\.?\s+(\d{1,2})\b(?:,?\s+(\d{4}))?", re.I)
 _UNAVAILABLE = re.compile(r"\b(?:unavailable|not accepting|temporarily closed|no longer available)\b", re.I)
+_INACTIVE = re.compile(r"\bis not active[.!]?$|\bnot available on DoorDash right now\b", re.I)
 
 
 def _reopens_on(view):
@@ -130,10 +131,14 @@ def _control_error(view, mode):
         return "challenge"
     if view.get("ready") is not True:
         return "storefront_not_ready"
+    if any(_INACTIVE.search(line) for line in view.get("status", [])):
+        return "inactive_listing"
     if view.get("offers_" + mode) is False:
         return mode + "_not_supported"
     if view.get("offers_scheduling") is False:
         return "scheduling_not_supported"
+    if mode == "delivery" and "Enter address to see delivery time" in view.get("status", []):
+        return "delivery_address_required"
     if view.get("mode") == mode:
         return None
     if _reopens_on(view):
