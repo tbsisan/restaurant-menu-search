@@ -491,7 +491,7 @@ def test_doordash_policy_checks_every_store_and_caches_finished_checks():
     )
     assert plan_tier_b["action"] == "probe_canonical_windows"
 
-    # Case 3: Uber Eats having no timed menus says nothing about DoorDash -> still checked
+    # Case 3: Fresh Tier-A (Uber Eats single-menu weekly hours) proves no_dayparting -> SHORT-CIRCUITS!
     ue_no_dp = assess_ubereats_dayparting(
         store_data={"hours": [{"dayRange": "Monday - Sunday", "sectionHours": [{"startTime": 660, "endTime": 1260, "sectionTitle": "Menu"}]}]},
         observed_at="2026-12-20T18:00:00Z",
@@ -501,7 +501,20 @@ def test_doordash_policy_checks_every_store_and_caches_finished_checks():
         base_url=base_url, reference_now=now, doordash_assessment=dd_unknown,
         paired_assessments=[ue_no_dp], menu_list=[{"id": "1", "name": "Full Menu"}],
     )
-    assert plan_skip["action"] == "probe_canonical_windows"
+    assert plan_skip["action"] == "skip_proven_no_dayparting"
+    assert plan_skip["proof_providers"] == ["ubereats"]
+
+    # Case 4: Same Tier-A proof is EXPIRED (>30d old) -> MUST recheck canonical windows!
+    ue_stale = assess_ubereats_dayparting(
+        store_data={"hours": [{"dayRange": "Monday - Sunday", "sectionHours": [{"startTime": 660, "endTime": 1260, "sectionTitle": "Menu"}]}]},
+        observed_at="2026-11-01T18:00:00Z",
+    )
+    plan_expired = plan_doordash_daypart_probes(
+        base_url=base_url, reference_now=now, doordash_assessment=dd_unknown,
+        paired_assessments=[ue_stale], menu_list=[{"id": "1", "name": "Full Menu"}],
+    )
+    assert plan_expired["action"] == "probe_canonical_windows"
+    assert "expired" in plan_expired["reason"]
 
     # Case 5: Tier-A says no_dayparting BUT Tier-B POS (BeyondMenu) has "Lunch Specials" -> positive signal WINS!
     bm_pos = assess_generic_pos_dayparting("beyondmenu", section_names=["Appetizers", "Lunch Specials"], observed_at="2026-12-21T18:00:00Z")
@@ -511,6 +524,14 @@ def test_doordash_policy_checks_every_store_and_caches_finished_checks():
     )
     assert plan_conflict["action"] == "probe_canonical_windows"
     assert "beyondmenu" in plan_conflict["reason"]
+
+    # Case 5b: Toast offers a menu only on Tuesdays (Level Zero's "$10 Tuesday") -> positive signal WINS too
+    toast_pos = assess_generic_pos_dayparting("toast", section_names=["$10 meal"], timed_menus=["$10 Tuesday"])
+    plan_toast = plan_doordash_daypart_probes(
+        base_url=base_url, reference_now=now, doordash_assessment=dd_unknown,
+        paired_assessments=[ue_no_dp, toast_pos], menu_list=[{"id": "1", "name": "Full Menu"}],
+    )
+    assert plan_toast["action"] == "probe_canonical_windows" and "toast" in plan_toast["reason"]
 
     # Case 6: Cached DD canonical probe within recheck TTL -> skips unless deferred window entered horizon!
     cached = {
@@ -970,6 +991,17 @@ def test_doordash_sweep_checks_offered_days_remembers_them_and_runs_multimenu(tm
             restaurant_slug="plain-burger-taylor", menu_scraping_root=scraping_root,
         )
 
+    # Uber Eats alone exempts the store...
+    skipped = sweep(Page())
+    assert skipped["action"] == "skip_proven_no_dayparting" and nav_urls == []
+
+    # ...until Toast is seen offering a menu only on some days.
+    toast = scraping_root / "toast_spike"
+    toast.mkdir()
+    (toast / "plain-burger-taylor-harvest.json").write_text(json.dumps({"result": [{"name": "Burger", "category": "Burgers"}]}))
+    (toast / "plain-burger-taylor-harvest.json.dayparts.json").write_text(json.dumps({
+        "probe_state": {"timed_menus": {"$10 Tuesday": ["Tuesday 12:45"]}}}))
+
     # A failed calendar read is reported, and its unconfirmed times do not count as checked.
     broken = Page()
     broken.calendar = {"error": "calendar_unavailable", "status": 503}
@@ -977,7 +1009,7 @@ def test_doordash_sweep_checks_offered_days_remembers_them_and_runs_multimenu(tm
     assert nav_urls and blind["probed_window_ids"] == [] and blind["pickup_calendar"] is None
     assert blind["errors"][0]["reason"].startswith("pickup_calendar_unavailable")
 
-    # Uber Eats showing one all-day menu does not exempt DoorDash; both offered days are visited.
+    # Both offered days are visited.
     checked = sweep(Page())
     assert checked["errors"] == [] and set(checked["pickup_calendar"]) == {str(tomorrow), str(next_day)}
     seen_days = {f"{d:%A}".lower() + "_special" for d in (tomorrow, next_day)}

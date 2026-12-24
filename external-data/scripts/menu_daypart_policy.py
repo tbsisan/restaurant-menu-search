@@ -8,12 +8,16 @@ Policy overview (all numeric defaults are configurable and recorded in
    - DoorDash exposes multi-menu stores via ``menuBook.menuList`` (every ``menu_id``
      is always traversed), *and* hides timed categories inside single-menu stores
      without exposing category-level hours.
-   - Every DoorDash store gets one check per time of day (6 weekday times plus
+   - Default policy: every DoorDash store gets one check per time of day (6 weekday times plus
      weekend brunch) and at least one check on every weekday. Times come from the
      store's own dated pickup calendar, which reaches about 4 days ahead. The hours
      printed on the page describe a single day, so they never rule a time out.
    - Weekdays beyond the calendar are deferred to a later visit.
-   - Another provider's menu never exempts a store: each site has its own hours.
+   - Short-circuit: Skip DoorDash canonical probing ONLY when DoorDash itself has
+     a single menu, zero providers/histories report positive dayparting, and at
+     least one fresh Tier-A paired provider (Uber Eats ``store.hours``, Grubhub
+     ``hideUnavailableMenuItems=false``, Square category hours, or Slice
+     ``daypart_rules_present``) demonstrates ``no_dayparting``.
 
 2. Recheck policy:
    - Stores classified ``no_dayparting`` recheck every ``no_dayparting_recheck_days``
@@ -839,8 +843,12 @@ def assess_generic_pos_dayparting(
     section_names: list[str] | None = None,
     history: dict[str, Any] | None = None,
     observed_at: str | None = None,
+    timed_menus: list[str] | None = None,
 ) -> DaypartAssessment:
-    """Tier-B supporting assessor (Toast/Clover/BeyondMenu): signals positive dayparting only."""
+    """Tier-B supporting assessor (Toast/Clover/BeyondMenu): signals positive dayparting only.
+
+    ``timed_menus`` names menus a provider was seen offering only at some times.
+    """
     daypart_cats = sorted({
         str(n).strip() for n in (section_names or []) if isinstance(n, str) and is_daypart_label(n)
     })
@@ -850,6 +858,8 @@ def assess_generic_pos_dayparting(
         reasons.append(f"{provider}_daypart_section_names:{','.join(daypart_cats[:5])}")
     if drift:
         reasons.append(f"{provider}_history_daypart_drift:{','.join(drift[:5])}")
+    if timed_menus:
+        reasons.append(f"{provider}_timed_menus:{','.join(timed_menus[:5])}")
     if reasons:
         return DaypartAssessment(
             provider=provider,
@@ -1049,13 +1059,41 @@ def plan_doordash_daypart_probes(
     # 2. Check positive daypart signals across ALL providers (Tier A or B)
     positive = [a for a in all_assessments if a.verdict == "confirmed_dayparting"]
 
+    # 3. Check fresh Tier-A paired proofs of NO dayparting
+    fresh_tier_a_no_daypart: list[DaypartAssessment] = []
+    stale_tier_a_no_daypart: list[DaypartAssessment] = []
+    for a in paired:
+        if a.tier == "A" and a.verdict == "no_dayparting":
+            obs = parse_utc(a.observed_at)
+            if obs is not None and (now_utc - obs) <= timedelta(days=policy.no_dayparting_recheck_days):
+                fresh_tier_a_no_daypart.append(a)
+            else:
+                stale_tier_a_no_daypart.append(a)
+
+    # Short-circuit ONLY when single-menu DD + zero positive signals + >=1 fresh Tier-A no_dayparting proof
+    if len(menu_targets) <= 1 and not positive and fresh_tier_a_no_daypart:
+        newest_proof = max(
+            (parse_utc(a.observed_at) for a in fresh_tier_a_no_daypart if parse_utc(a.observed_at)),
+            default=now_utc,
+        )
+        next_recheck = newest_proof + timedelta(days=policy.no_dayparting_recheck_days)
+        return {
+            "action": "skip_proven_no_dayparting",
+            "reason": "paired_tier_a_demonstrates_no_dayparting",
+            "proof_providers": [a.provider for a in fresh_tier_a_no_daypart],
+            "menu_targets": menu_targets,
+            "canonical_windows": {"runnable": [], "pruned_closed": [], "deferred_horizon": []},
+            "next_recheck_at": format_utc(next_recheck),
+            "policy": policy.to_dict(),
+        }
+
     def resolve(already_checked: set[str]) -> dict[str, Any]:
         return resolve_canonical_doordash_windows(
             base_url=base_url, reference_now=now_utc, timezone_name=timezone_name,
             pickup_calendar=pickup_calendar, already_checked=already_checked, policy=policy,
         )
 
-    # 3. Within the recheck period, only run checks that earlier visits could not do.
+    # 4. Within the recheck period, only run checks that earlier visits could not do.
 
     if isinstance(cached_probe_state, dict):
         last_probed = parse_utc(cached_probe_state.get("last_probed_at"))
@@ -1089,9 +1127,12 @@ def plan_doordash_daypart_probes(
             }
 
     recheck_days = policy.dayparting_recheck_days if positive else policy.no_dayparting_recheck_days
-    reason = "every_store_is_checked"
     if positive:
         reason = "positive_daypart_signal:" + ",".join(sorted({a.provider for a in positive}))
+    elif stale_tier_a_no_daypart:
+        reason = "paired_no_dayparting_proof_expired"
+    else:
+        reason = "default_canonical_probe_no_tier_a_exemption"
 
     return {
         "action": "probe_canonical_windows",
@@ -1236,8 +1277,11 @@ def collect_paired_daypart_assessments(
                         secs.append(it["category"])
             hist_path = matches[-1].with_name(matches[-1].stem + ".discovery-history.json")
             hist = _load_json_safe(hist_path) if hist_path.exists() else None
+            # Toast's all-menus read records which menus it offers only at some times.
+            ledger = _load_json_safe(matches[-1].with_name(matches[-1].name + ".dayparts.json"))
+            timed = ((ledger or {}).get("probe_state") or {}).get("timed_menus") or {}
             assessments.append(assess_generic_pos_dayparting(
-                prov, section_names=secs, history=hist, observed_at=doc.get("captured_at"),
+                prov, section_names=secs, history=hist, observed_at=doc.get("captured_at"), timed_menus=sorted(timed),
             ))
 
     return assessments
