@@ -48,6 +48,14 @@ viewport and relevant status lines in `evidence.storefront`. An explicit reopeni
 can supply `reopens_on`. A calendar starting beyond the target can supply
 `first_available`. Neither field alone establishes closure on a missing date.
 
+For a DoorDash store with a single service, the reader can verify the mode
+from its displayed label and the matching store's support flags. It reads
+the header across script boundaries and skips embedded text by its UTF-8
+byte count. If the store asks for a delivery address, the standalone check
+leaves that prompt untouched. A store-wide unavailability dialog can explain
+missing controls even when the page has no header. Earlier receipts without
+the original page data cannot recover missing header fields through replay.
+
 For a DoorDash or Toast **pickup** check, `--compare-layout` starts at 1280 × 800.
 Only an otherwise verified page missing an expected control can trigger one
 isolated 415 × 835 check. The first browser closes before the second verifies

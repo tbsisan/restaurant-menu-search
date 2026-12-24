@@ -103,7 +103,8 @@ def _compact(days, target, comparison_days=()):
 
 _REOPENS = re.compile(r"\b(?:re)?opens?\s+(?:on\s+)?([a-z]{3,9})\.?\s+(\d{1,2})\b(?:,?\s+(\d{4}))?", re.I)
 _UNAVAILABLE = re.compile(r"\b(?:unavailable|not accepting|temporarily closed|no longer available)\b", re.I)
-_INACTIVE = re.compile(r"\bis not active[.!]?$|\bnot available on DoorDash right now\b", re.I)
+_INACTIVE = re.compile(
+    r"\bis not active[.!]?$|\bnot available on DoorDash right now\b|^this store isn['’]t available[.!]?$", re.I)
 
 
 def _reopens_on(view):

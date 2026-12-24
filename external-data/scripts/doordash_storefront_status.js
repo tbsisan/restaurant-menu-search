@@ -18,7 +18,7 @@
   }
   // An inactive listing can still show a pickup address and a loaded map.
   // Its notice can be mounted separately from the first screen of body text.
-  const inactive = /\bis not active[.!]?$|\bnot available on DoorDash right now\b/i;
+  const inactive = /\bis not active[.!]?$|\bnot available on DoorDash right now\b|^this store isn['’]t available[.!]?$/i;
   const status = new Set();
   for (const el of all('[role=dialog], [aria-modal=true], [data-testid^="LAYER-MANAGER-"], h1, h2, h3, [role=heading]')) {
     for (const s of el.innerText.split('\n').map(text)) {
@@ -48,13 +48,44 @@
     if (!src.startsWith('self.__next_f.push(')) continue;
     try {
       const [kind, chunk] = JSON.parse(src.slice(src.indexOf('(')+1,src.lastIndexOf(')')));
-      if (kind === 1) chunks.push(chunk);
+      if (kind === 1 && typeof chunk === 'string') chunks.push(chunk);
     } catch {}
   }
-  for (const line of chunks.join('').split('\n')) {
-    if (!line.includes('platformProps') || !line.includes('storepageFeed')) continue;
+  // Flight records can span scripts. A T record ends after its declared
+  // UTF-8 bytes, even when the next JSON record follows without a newline.
+  function* flightRows(stream) {
+    let pos = 0;
+    while (pos < stream.length) {
+      const separator = stream.indexOf(':', pos);
+      if (separator < 0) return;
+      pos = separator + 1;
+      if (stream[pos] === 'T') {
+        const end = stream.indexOf(',', pos + 1);
+        if (end < 0) return;
+        const hex = stream.slice(pos + 1, end);
+        if (!/^[0-9a-f]+$/i.test(hex)) return;
+        let remaining = parseInt(hex, 16);
+        pos = end + 1;
+        // Firefox's isolated evaluation context cannot read TextEncoder's
+        // typed array. Count UTF-8 bytes while advancing over UTF-16 units.
+        while (remaining > 0 && pos < stream.length) {
+          const cp = stream.codePointAt(pos);
+          remaining -= cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+          pos += cp < 0x10000 ? 1 : 2;
+        }
+        if (remaining !== 0) return;
+        continue;
+      }
+      const end = stream.indexOf('\n', pos);
+      yield stream.slice(pos, end < 0 ? stream.length : end);
+      if (end < 0) return;
+      pos = end + 1;
+    }
+  }
+  for (const row of flightRows(chunks.join(''))) {
+    if (!row.includes('platformProps') || !row.includes('storepageFeed')) continue;
     try {
-      const props = JSON.parse(line.slice(line.indexOf(':')+1))?.[0]?.[3]?.platformProps;
+      const props = JSON.parse(row)?.[0]?.[3]?.platformProps;
       for (const q of props?.additionalPlatformProps?.apolloCacheData || []) {
         const h = q.data?.storepageFeed?.storeHeader;
         if (!h) continue;

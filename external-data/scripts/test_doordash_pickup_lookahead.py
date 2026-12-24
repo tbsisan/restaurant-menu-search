@@ -277,7 +277,7 @@ def test_no_delivery_request_without_unambiguous_delivery(selected):
     page.evaluate.assert_called_once_with(dd._STOREFRONT, "42")
 
 
-def storefront(header, *, lines="", controls=(), convenience=False):
+def storefront(header, *, lines="", controls=(), convenience=False, frame=None, dialog=""):
     """Exercise the production snapshot with reduced DoorDash UI and Flight data."""
     if convenience:
         query = {"queryKey": ["storepageFeed"], "state": {"data": {"page_metadata": header}}}
@@ -286,17 +286,18 @@ def storefront(header, *, lines="", controls=(), convenience=False):
         query = {"variables": {"storeId": "42", "fulfillmentType": "Pickup"},
                  "data": {"storepageFeed": {"storeHeader": header}}}
         props = {"additionalPlatformProps": {"apolloCacheData": [query]}}
-    fixture = {"record": [[None, None, None, {"platformProps": props}]], "text": lines,
+    record = "4:" + json.dumps([[None, None, None, {"platformProps": props}]]) + "\n"
+    fixture = {"chunks": frame(record) if frame else [record], "text": lines, "dialog": dialog,
                "controls": controls, "path": "/convenience/store/42/" if convenience else "/store/42/"}
     harness = r"""
     const f = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-    const stream = '4:' + JSON.stringify(f.record) + '\n';
     const innerWidth=415, innerHeight=835, location={pathname:f.path};
     const getComputedStyle = e => ({visibility:'visible'});
     const document = {
       readyState:'complete', title:'Test Store', body:{innerText:f.text}, querySelector:()=>null,
-      scripts:[{textContent:'self.__next_f.push(' + JSON.stringify([1,stream]) + ')'}],
-      querySelectorAll: s => s.includes('Toggle') ? f.controls.map(c => ({
+      scripts:f.chunks.map(c=>({textContent:'self.__next_f.push(' + JSON.stringify([1,c]) + ')'})),
+      querySelectorAll: s => s.includes('role=dialog') && f.dialog ?
+        [{getClientRects:()=>[{}], innerText:f.dialog}] : s.includes('Toggle') ? f.controls.map(c => ({
         getClientRects:()=>[{}], innerText:c.name,
         getAttribute:k=>c[k] || null
       })) : []
@@ -304,6 +305,44 @@ def storefront(header, *, lines="", controls=(), convenience=False):
     console.log(JSON.stringify((""" + dd._STOREFRONT + """)('42')));
     """
     return json.loads(subprocess.check_output(["node", "-e", harness], input=json.dumps(fixture), text=True))
+
+
+def flight_text(value):
+    return f"7c:T{len(value.encode('utf-8')):x},{value}"
+
+
+def test_delivery_header_after_length_prefixed_text_without_newline():
+    header = dict(id="42", name="Cake Slice", offersDelivery=True, offersPickup=False,
+                  offersScheduling=True)
+    info = storefront(header, lines="delivery time",
+                      frame=lambda row: [flight_text("Café 🥧\nhttps://example.org/location"), row])
+    assert info["name"] == "Cake Slice" and info["mode"] == "delivery"
+    assert info["offers_scheduling"] is True
+    assert dd._control_error(info, "delivery") is None
+    assert dd._control_error(info, "pickup") == "pickup_not_supported"
+
+
+def test_split_mosaic_header_and_text_in_same_chunk():
+    def frame(row):
+        text = flight_text("hello")
+        return [text[:4], text[4:] + row[:35], row[35:]]
+
+    info = storefront({"store_id": "42", "store_name": "Store", "offers_scheduling": False,
+                       "selected_fulfillment_method": "FULFILLMENT_METHOD_PICKUP"},
+                      convenience=True, frame=frame)
+    assert info["name"] == "Store" and info["mode"] == "pickup"
+    assert dd._control_error(info, "pickup") == "scheduling_not_supported"
+
+
+@pytest.mark.parametrize("frame", [
+    lambda row: [flight_text("description\n" + row + "footer")],
+    lambda row: ["7c:Tffff,partial\n", row],
+])
+def test_text_is_never_treated_as_a_store_header(frame):
+    info = storefront(dict(id="42", name="Fake", offersDelivery=True, offersPickup=False),
+                      lines="delivery time", frame=frame)
+    assert info["name"] == "" and info["mode"] is None
+    assert info["offers_delivery"] is None
 
 
 def test_visible_toggle_beats_requested_mode_and_ambiguous_modes_stop():
@@ -331,6 +370,13 @@ def test_inactive_listing_stops_before_rechecking_a_labeled_pickup_address():
     snapshot = storefront({"id": "42"}, lines="Pick up this order at:\n" + msg)
     assert msg in snapshot["status"]
     assert dd._control_error(snapshot, "pickup") == "inactive_listing"
+
+
+def test_unavailable_store_dialog_without_header_or_controls():
+    snapshot = storefront({}, frame=lambda row: [], dialog="This store isn't available\nBrowse other stores")
+    assert dd._control_error(snapshot, "pickup") == "inactive_listing"
+    assert dd._control_error(snapshot, "delivery") == "inactive_listing"
+    assert not dd._INACTIVE.search("This store isn't available for delivery")
 
 
 def test_delivery_address_prompt_has_no_bearing_on_pickup():
