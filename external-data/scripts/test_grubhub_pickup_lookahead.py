@@ -1,6 +1,10 @@
 """Offline Grubhub checks using the browser timepicker's response shape."""
+import json
+import shutil
+import subprocess
 from datetime import date
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -123,3 +127,129 @@ def test_no_retargeting_a_receipt_or_using_a_default_preorder(evidence):
     evidence["error"] = "challenge"
     assert gh.interpret(evidence, STORE, DAY)["signal"] == "unknown"
     assert gh.interpret({"day": TARGET, "preorder": "Dec 25 at 12:15pm"}, STORE, DAY)["signal"] == "unknown"
+
+
+def test_stop_before_interacting_after_branch_redirect():
+    pytest.importorskip("playwright.sync_api")
+    page = MagicMock(url=URL.replace(STORE, "123"))
+    assert gh.capture(page, URL, STORE, DAY)["error"] == "wrong_store"
+    page.wait_for_function.assert_not_called()
+    assert page.on.call_count == 2
+    assert page.remove_listener.call_args_list == page.on.call_args_list[::-1]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Requires Node for offline picker state")
+def test_distance_warning_behind_pickup_dialog_does_not_hide_later():
+    script = """
+    const visible = {getClientRects: () => [1], getBoundingClientRect: () => ({}),
+        classList: {contains: () => false}, getAttribute: () => null};
+    const controls = {'out-of-delivery-switch-pickup': visible};
+    const document = {
+        title: '', querySelector: () => null, elementFromPoint: () => null,
+        querySelectorAll: selector => [controls[selector.split('"')[1]]].filter(Boolean)
+    };
+    const before = next([]);
+    controls['when-for-header'] = visible;
+    controls['apply-when-for'] = {...visible, innerText: 'Pickup'};
+    controls['when-for-tab-later'] = visible;
+    const after = next([before.click]);
+    console.log(JSON.stringify([before, after]));
+    """
+    result = subprocess.check_output(["node", "-e", "const next = " + gh._NEXT + ";\n" + script], text=True)
+    assert json.loads(result) == [{"click": "out-of-delivery-switch-pickup"}, {"click": "when-for-tab-later"}]
+
+
+def _steps(*states):
+    return [SimpleNamespace(json_value=lambda value=state: value) for state in states]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_automatic_modal_displaces_order_method_before_click(evidence, interrupted):
+    timeout = pytest.importorskip("playwright.sync_api").TimeoutError
+    page = MagicMock(url=URL)
+    radio, later = MagicMock(), MagicMock()
+    page.locator.side_effect = [radio, later]
+    first = {"click": "order-method-radio-option-PICKUP"}
+    second = {"click": "when-for-tab-later"}
+    page.wait_for_function.side_effect = _steps(first, first, second, evidence["calendar"])
+    if interrupted:
+        radio.hover.side_effect = timeout("covered")
+    page.evaluate.side_effect = [second, second]
+    trace = {"actions": []}
+    assert gh._open_calendar(page, STORE, trace) == evidence["calendar"]
+    assert trace["displaced"] == [first["click"]]
+    assert trace["actions"] == [second["click"]]
+    radio.click.assert_not_called()
+    later.click.assert_called_once()
+
+
+def test_never_reissues_ambiguous_click_or_clicks_after_redirect():
+    timeout = pytest.importorskip("playwright.sync_api").TimeoutError
+    page = MagicMock(url=URL)
+    first = {"click": "schedule-order-button"}
+    page.wait_for_function.side_effect = _steps(first, first, first)
+    page.evaluate.side_effect = [first, False]
+    page.locator.return_value.click.side_effect = timeout("interrupted")
+    assert gh._open_calendar(page, STORE, {"actions": []}) == {"error": "unstable_picker"}
+    page.locator.return_value.click.assert_called_once()
+    page = MagicMock(url=URL)
+    page.wait_for_function.side_effect = _steps(first, first)
+    page.locator.return_value.hover.side_effect = lambda **kw: setattr(page, "url", URL.replace(STORE, "55"))
+    assert gh._open_calendar(page, STORE, {"actions": []}) == {"error": "wrong_store"}
+    page.locator.return_value.click.assert_not_called()
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Requires Node for offline picker state")
+@pytest.mark.parametrize("ack,controls,reason", [
+    (STORE, [], "closed_now_no_preorder"),
+    ("2345", [], "picker_unavailable"),
+    (STORE, ["schedule-order-button"], "picker_unavailable"),
+    (STORE, ["order-method-radio-option-PICKUP"], "pickup_no_schedule_control"),
+])
+def test_missing_preorder_does_not_disable_a_date(monkeypatch, ack, controls, reason):
+    timeout = pytest.importorskip("playwright.sync_api").TimeoutError
+    script = """
+    const el = {getClientRects: () => [1], innerText: 'Closed'};
+    const getComputedStyle = () => ({visibility: 'visible'});
+    const ids = controls.length ? controls : ['restaurant-order-settings'];
+    const document = {
+        readyState: 'complete', querySelector: () => ({value:'PICKUP'}),
+        querySelectorAll: sel => ids.includes(sel.split('"')[1]) ? [el] : []
+    };
+    const performance = {getEntriesByType: () => [
+        {name:'https://api-gtm.grubhub.com/restaurants/'+ack+'?location=private'}
+    ]};
+    console.log(JSON.stringify(inspect(store)));
+    """
+    params = json.dumps([ack, controls, STORE])
+    js = f"const [ack, controls, store] = {params}; const inspect = " + gh._CONTROLS + ";\n" + script
+    page = MagicMock(url=URL)
+    page.evaluate.return_value = json.loads(subprocess.check_output(["node", "-e", js], text=True))
+    monkeypatch.setattr(gh, "goto_storefront", lambda *a, **kw: SimpleNamespace(ok=True))
+    page.wait_for_function.side_effect = timeout("initial control")
+    captured = gh.capture(page, URL, STORE, DAY)
+    assert captured["stage"] == "initial_control"
+    assert captured["failure"] == "TimeoutError" and "private" not in json.dumps(captured)
+    assert gh.interpret(captured, STORE, DAY) == {"reason": reason, "signal": "unknown", "starts": []}
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Requires Node for offline picker state")
+def test_do_not_reopen_delivery_when_pickup_selector_is_absent():
+    script = """
+    const button = {getClientRects: () => [1], getBoundingClientRect: () => ({}),
+        classList: {contains: () => false}, getAttribute: () => null};
+    const controls = {'cart-edit-modal': button, 'whenfor-launcher': button};
+    const document = {
+        title: '', querySelector: () => null, elementFromPoint: () => null,
+        querySelectorAll: selector => [controls[selector.split('"')[1]]].filter(Boolean)
+    };
+    const used = ['close-cart-edit-modal'];
+    const initial = next(used);
+    controls['single-order-method-available-header'] = {...button, innerText:'Delivery only'};
+    const delivery = next(used);
+    controls.togglePickup = button;
+    console.log(JSON.stringify([initial, delivery, next(used)]));
+    """
+    result = subprocess.check_output(["node", "-e", "const next = " + gh._NEXT + ";\n" + script], text=True)
+    assert json.loads(result) == [{"unavailable": "no_pickup_selector"},
+                                  {"unavailable": "delivery_only"}, {"click": "togglePickup"}]

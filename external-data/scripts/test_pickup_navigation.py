@@ -1,9 +1,11 @@
 """Offline storefront transitions. The test clock advances without sleeping."""
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+import doordash_pickup_lookahead as dd
 import menu_browser_interactions as interactions
 from pickup_navigation import goto_storefront
 
@@ -71,6 +73,15 @@ def test_hard_refusals_do_not_wait_or_continue(browser, status, title):
     assert browser.clock.seconds == 0
 
 
+def test_persistent_check_times_out_and_never_reads_calendar(browser):
+    evidence = dd.capture(browser, URL, "42", date(2026, 12, 25))
+    assert browser.clock.seconds == 30
+    assert evidence["navigation_wait"]["outcome"] == "timeout"
+    assert dd.interpret(evidence, "42", date(2026, 12, 25))["signal"] == "unknown"
+    browser.evaluate.assert_not_called()
+    browser.goto.assert_called_once()
+
+
 def test_embedded_frame_cannot_clear_a_document_refusal(browser):
     transition(browser, 4, main=False, title="Just a moment...")
     assert goto_storefront(browser, URL, timeout=4000) is None
@@ -81,3 +92,11 @@ def test_follow_up_rate_limit_stops_the_wait(browser):
     transition(browser, 5, status=429)
     assert goto_storefront(browser, URL, timeout=4000) is None
     assert browser.clock.seconds == 5
+
+
+def test_cleared_wrong_branch_still_fails_identity_check(browser):
+    transition(browser, 8, url=URL.replace("42", "43"))
+    browser.wait_for_function.return_value.json_value.return_value = "pickup"
+    evidence = dd.capture(browser, URL, "42", date(2026, 12, 25))
+    assert evidence["error"] == "store_mismatch"
+    browser.evaluate.assert_called_once_with("document.readyState")

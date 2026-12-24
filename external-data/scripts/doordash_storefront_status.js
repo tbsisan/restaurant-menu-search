@@ -1,0 +1,86 @@
+// Only project the storefront identity, service controls and short status lines.
+// A requested fulfillmentType or URL query alone does not establish selected mode.
+(storeId) => {
+  const text = s => (s || '').trim().replace(/\s+/g, ' ');
+  const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+  const all = selector => [...document.querySelectorAll(selector)].filter(visible);
+  const controls = [], modes = new Set();
+  for (const e of all('[data-testid^="MenuOrderMethodToggle"], [role=radio], [role=tab], button, [aria-pressed]')) {
+    const id = e.getAttribute('data-testid') || '';
+    const label = text(e.getAttribute('aria-label') || e.innerText);
+    const channel = id.match(/^MenuOrderMethodToggle(Pickup|Delivery)$/i)?.[1] ||
+      label.match(/^(pick[ -]?up|delivery)$/i)?.[1];
+    if (!channel && !/^(?:order for later|schedule|opens the schedule picker|asap|choose delivery time)/i.test(label)) continue;
+    const selected = ['aria-checked','aria-selected','aria-pressed'].some(k => e.getAttribute(k) === 'true');
+    const disabled = e.disabled === true || e.getAttribute('aria-disabled') === 'true';
+    if (channel && selected) modes.add(disabled ? 'disabled' : channel.toLowerCase().replace(/[ -]/g,''));
+    if (controls.length < 12) controls.push({id, label:label.slice(0,100), selected, disabled});
+  }
+  const status = new Set(all('[data-testid^="storeAvailability"], [role=alert], [role=status]')
+    .map(e => text(e.innerText)).filter(s => s && s.length <= 180));
+  for (const line of (document.body?.innerText || '').slice(0,2000).split('\n').map(text)) {
+    if (line.length <= 180 && /^(?:temporarily closed|closed|open now|(?:re)?opens? |unavailable|not accepting|this store is |(?:delivery|pickup)(?: only)?$|delivery time$|ready for pickup$|order for later$)/i.test(line))
+      status.add(line);
+  }
+
+  // DoorDash serves Apollo and Mosaic layouts. Read only the matched store's
+  // header from the JSON chunks. Never execute scripts or retain menu data.
+  const chunks = [], headers = [];
+  let otherStore = false;
+  for (const el of document.scripts) {
+    const src = el.textContent.trim();
+    if (!src.startsWith('self.__next_f.push(')) continue;
+    try {
+      const [kind, chunk] = JSON.parse(src.slice(src.indexOf('(')+1,src.lastIndexOf(')')));
+      if (kind === 1) chunks.push(chunk);
+    } catch {}
+  }
+  for (const line of chunks.join('').split('\n')) {
+    if (!line.includes('platformProps') || !line.includes('storepageFeed')) continue;
+    try {
+      const props = JSON.parse(line.slice(line.indexOf(':')+1))?.[0]?.[3]?.platformProps;
+      for (const q of props?.additionalPlatformProps?.apolloCacheData || []) {
+        const h = q.data?.storepageFeed?.storeHeader;
+        if (!h) continue;
+        if (String(q.variables?.storeId) === storeId && String(h.id) === storeId) headers.push(h);
+        else if (h.id != null) otherStore = true;
+      }
+      for (const q of props?.initialReactQueryState?.queries || []) {
+        if (q.queryKey?.[0] !== 'storepageFeed') continue;
+        const h = q.state?.data?.page_metadata;
+        if (String(h?.store_id) !== storeId) {
+          if (h?.store_id != null) otherStore = true;
+          continue;
+        }
+        headers.push(h);
+        const selected = h.selected_fulfillment_method?.match(/^(?:FULFILLMENT_METHOD_)?(PICKUP|DELIVERY)$/i);
+        if (selected) modes.add(selected[1].toLowerCase());
+      }
+    } catch {}
+  }
+  const flag = (a,b) => {
+    const values = headers.map(h => h[a] ?? h[b]);
+    return values.includes(false) ? false : values.includes(true) ? true : null;
+  };
+  const name = text(headers.find(h => h.name)?.name ||
+    headers.find(h => h.store_name)?.store_name || all('h1')[0]?.innerText).slice(0,160);
+  const blocked = /just a moment|access denied|verify you are human|captcha|attention required|too many requests/i.test(document.title)
+    || !!document.querySelector('iframe[src*="challenges.cloudflare.com"], #challenge-form');
+  const pickup = flag('offersPickup','offers_pickup'), delivery = flag('offersDelivery','offers_delivery');
+  // A page with just one method may show a service label instead of a toggle.
+  // Require both the displayed service and matching same-store support flags.
+  if (!modes.size && !controls.some(c => /^(?:pickup|delivery)$/i.test(c.label))) {
+    const labels = [...status];
+    const hasPickup = labels.some(s => /^(?:pickup(?: only)?|ready for pickup)$/i.test(s));
+    const hasDelivery = labels.some(s => /^delivery(?: only| time)?$/i.test(s));
+    if (hasPickup && !hasDelivery && pickup === true && delivery === false) modes.add('pickup');
+    if (hasDelivery && !hasPickup && delivery === true && pickup === false) modes.add('delivery');
+  }
+  return {store_id:otherStore && !headers.length ? null : storeId, name,
+    layout:location.pathname.includes('/convenience/') ? 'convenience' : 'restaurant',
+    ready:document.readyState !== 'loading' && !!(name || controls.length || status.size),
+    blocked, viewport:[innerWidth,innerHeight], controls, status:[...status].slice(0,12),
+    mode:modes.size > 1 ? 'ambiguous' : [...modes][0] || null,
+    offers_pickup:pickup, offers_delivery:delivery,
+    offers_scheduling:flag('offersScheduling','offers_scheduling')};
+}

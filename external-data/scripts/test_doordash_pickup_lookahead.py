@@ -1,6 +1,8 @@
-"""Offline examples of the DoorDash pickup schedule response."""
-from datetime import date
-from unittest.mock import Mock
+"""Offline DoorDash scheduling and storefront status checks."""
+import json
+import subprocess
+from datetime import date, datetime
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -30,6 +32,12 @@ def evidence(*days):
 
 def result(*days):
     return dd.interpret(evidence(*days), "42", DAY)
+
+
+def view(mode="pickup", **overrides):
+    return {"mode": mode, "ready": True, "store_id": "42", "name": "Test store",
+            "offers_pickup": True, "offers_delivery": True, "status": [],
+            "observed_at": "2026-12-24T15:30:00-05:00", **overrides}
 
 
 @pytest.mark.parametrize("url", [
@@ -123,16 +131,21 @@ def test_malformed_wrong_date_or_wrong_zone(item):
 def test_capture_makes_one_pickup_read_and_limits_evidence():
     page = Mock(url=STORE + "?pickup=true&tracking=ignored")
     page.wait_for_function.return_value.json_value.return_value = "pickup"
-    page.evaluate.return_value = {
+    page.evaluate.side_effect = [view(), {
         "schedule_url": CALENDAR, "status": 200, "available_days": [
             row(ASAP, slot(24), slot(24), day=24), row(slot(extra="ignore"), slot()),
         ],
-    }
+    }]
     data = dd.capture(page, STORE, "42", DAY)
     page.goto.assert_called_once_with(STORE + "?pickup=true", wait_until="domcontentloaded",
                                       timeout=36000)
-    page.evaluate.assert_called_once_with(dd._SCHEDULE_READ, {"store": page.url, "url": CALENDAR})
-    assert data == evidence(row(slot(24), day=24), row(slot(), slot()))
+    assert page.evaluate.call_args_list == [
+        call(dd._STOREFRONT, "42"), call(dd._SCHEDULE_READ, {"store": page.url, "url": CALENDAR})]
+    assert data["mode"] == "pickup"
+    assert datetime.fromisoformat(data["storefront"]["observed_at"]).tzinfo is not None
+    assert data == {**evidence(row(slot(24), day=24), row(slot(), slot())),
+                    "mode": "pickup", "storefront": data["storefront"]}
+    assert dd.interpret(data, "42", DAY)["starts"] == ["08:00"]
 
 
 def test_stops_before_calendar_at_challenge_or_wrong_store():
@@ -149,6 +162,170 @@ def test_no_missing_state_or_network_failure_is_a_closure():
 
     page = Mock(url=STORE)
     page.wait_for_function.side_effect = PlaywrightTimeout("absent pickup control")
+    page.evaluate.return_value = view(None)
     data = dd.capture(page, STORE, "42", DAY)
     assert dd.interpret(data, "42", DAY)["signal"] == "unknown"
-    page.evaluate.assert_not_called()
+    page.evaluate.assert_called_once_with(dd._STOREFRONT, "42")
+    assert dd.should_compare_layout(data)
+    assert not dd.should_compare_layout({**data, "navigation_wait": {"initial_status": 403}})
+
+
+def test_comparisons_keep_all_selected_days_in_one_read():
+    page = Mock(url=STORE)
+    page.wait_for_function.return_value.json_value.return_value = "pickup"
+    page.evaluate.side_effect = [view(), {
+        "schedule_url": CALENDAR, "status": 200, "available_days": [
+            row(slot(n), slot(n, "13:10", "13:20", "8:10 AM-8:20 AM"), day=n)
+            for n in (24, 26, 28)
+        ],
+    }]
+    thursday, monday = date(2026, 12, 24), date(2026, 12, 28)
+    data = dd.capture(page, STORE, "42", DAY, comparison_days=(monday, thursday, monday),
+                      pickup_timeout_ms=28000)
+    page.goto.assert_called_once()
+    assert page.evaluate.call_args_list == [
+        call(dd._STOREFRONT, "42"), call(dd._SCHEDULE_READ, {"store": STORE, "url": CALENDAR})]
+    page.wait_for_function.assert_called_once_with(dd._PICKUP_READY, timeout=28000)
+    assert data["comparison_days"] == ["2026-12-24", "2026-12-28"]
+    assert dd.interpret(data, "42", DAY)["signal"] == "not_listed"
+    for day in (thursday, monday):
+        assert dd.interpret(data, "42", day)["starts"] == ["08:00", "08:10"]
+    assert len(data["available_days"][1]["time_windows"]) == 1
+    assert dd.interpret(data, "42", date(2026, 12, 26))["reason"] == "date_mismatch"
+    for changes in ({"comparison_days": None}, {"comparison_days": "2026-12-24"},
+                    {"comparison_days": []}):
+        assert dd.interpret({**data, **changes}, "42", thursday)["signal"] == "unknown"
+
+
+@pytest.mark.parametrize("snapshot, reason", [
+    (view(None, ready=False), "storefront_not_ready"),
+    (view(None, blocked=True), "challenge"),
+    (view(None, offers_pickup=False), "pickup_not_supported"),
+    (view("pickup", offers_pickup=False), "pickup_not_supported"),
+    (view(None, status=["Unavailable"]), "ordering_unavailable"),
+    (view(None, status=["Opens Dec 26"]), "dated_reopening"),
+    (view(None, offers_scheduling=False), "scheduling_not_supported"),
+    (view("delivery"), "mode_mismatch"),
+    (view("ambiguous"), "mode_mismatch"),
+    (view("pickup", store_id="99"), "store_mismatch"),
+])
+def test_explained_missing_controls_do_not_trigger_profile_retry(snapshot, reason):
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+    page = Mock(url=STORE)
+    page.wait_for_function.side_effect = PlaywrightTimeout("control missing")
+    page.evaluate.return_value = snapshot
+    data = dd.capture(page, STORE, "42", DAY)
+    page.evaluate.assert_called_once_with(dd._STOREFRONT, "42")
+    assert data["error"] == reason
+    assert dd.interpret(data, "42", DAY)["signal"] == "unknown"
+    assert not dd.should_compare_layout(data)
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("Opens Dec 26", "2026-12-26"), ("Reopens on January 20", "2027-01-20"),
+    ("Opens Jan 20, 2028", "2028-01-20"), ("Opens 7 PM", None), ("Opens Feb 30", None),
+])
+def test_dated_reopening_retained_without_asserting_closure(line, expected):
+    data = {**evidence(row(slot(26), day=26)), "storefront": view(status=["Closed", line]),
+            "mode": "pickup"}
+    out = dd.interpret(data, "42", DAY)
+    assert out["reason"] == "outside_pickup_horizon" and out["signal"] == "unknown"
+    assert out["first_available"] == "2026-12-26" and out.get("reopens_on") == expected
+    assert out["storefront_status"] == ["Closed", line]
+
+
+def test_delivery_is_explicit_and_cannot_be_replayed_as_pickup():
+    page = Mock(url=STORE)
+    url = CALENDAR.replace("PICKUP", "DELIVERY")
+    page.wait_for_function.return_value.json_value.return_value = "delivery"
+    page.evaluate.side_effect = [view("delivery", offers_pickup=False),
+                                 {"schedule_url": url, "status": 200,
+                                  "available_days": [row(slot(), slot(start="15:00", end="15:10",
+                                                                      label="10:00 AM-10:10 AM"))]}]
+    data = dd.capture(page, STORE, "42", DAY, mode="delivery")
+    page.goto.assert_called_once_with(STORE, wait_until="domcontentloaded", timeout=36000)
+    page.evaluate.assert_called_with(dd._SCHEDULE_READ, {"store": STORE, "url": url})
+    assert data["mode"] == "delivery" and "pickup_selected" not in data
+    assert dd.interpret(data, "42", DAY)["signal"] == "unknown"
+    with pytest.raises(ValueError, match="pickup"):
+        dd.pickup_slots(data)
+    with pytest.raises(ValueError, match="pickup"):
+        dd.pickup_slots({"schedule_url": url, "available_days": data["available_days"]})
+    report = dd.interpret(data, "42", DAY, mode="delivery")
+    assert report["signal"] == "offered" and report["starts"] == ["08:00", "10:00"]
+    assert len(report["windows"]) == 2 and report["mode"] == "delivery" and report["advisory"]
+    days = [row(slot(i), day=i) for i in (24, 26)]
+    gap = dd.interpret({**data, "available_days": days}, "42", DAY, mode="delivery")
+    assert gap["reason"] == "gap_in_delivery_calendar" and gap["signal"] == "not_listed"
+    for change in ({"mode": "pickup"}, {"pickup_selected": True}, {"schedule_url": CALENDAR},
+                   {"storefront": view("pickup")}, {"storefront": None},
+                   {"storefront": view("delivery", offers_delivery=False)}):
+        assert dd.interpret({**data, **change}, "42", DAY, mode="delivery")["signal"] == "unknown"
+    assert dd.interpret(evidence(row(slot())), "42", DAY, mode="delivery")["signal"] == "unknown"
+
+
+@pytest.mark.parametrize("selected", [None, "ambiguous", "pickup"])
+def test_no_delivery_request_without_unambiguous_delivery(selected):
+    page = Mock(url=STORE)
+    page.evaluate.return_value = view(selected)
+    data = dd.capture(page, STORE, "42", DAY, mode="delivery")
+    assert data["mode"] == "delivery" and "schedule_url" not in data
+    page.evaluate.assert_called_once_with(dd._STOREFRONT, "42")
+
+
+def storefront(header, *, lines="", controls=(), convenience=False):
+    """Exercise the production snapshot with reduced DoorDash UI and Flight data."""
+    if convenience:
+        query = {"queryKey": ["storepageFeed"], "state": {"data": {"page_metadata": header}}}
+        props = {"initialReactQueryState": {"queries": [query]}}
+    else:
+        query = {"variables": {"storeId": "42", "fulfillmentType": "Pickup"},
+                 "data": {"storepageFeed": {"storeHeader": header}}}
+        props = {"additionalPlatformProps": {"apolloCacheData": [query]}}
+    fixture = {"record": [[None, None, None, {"platformProps": props}]], "text": lines,
+               "controls": controls, "path": "/convenience/store/42/" if convenience else "/store/42/"}
+    harness = r"""
+    const f = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+    const stream = '4:' + JSON.stringify(f.record) + '\n';
+    const innerWidth=415, innerHeight=835, location={pathname:f.path};
+    const getComputedStyle = e => ({visibility:'visible'});
+    const document = {
+      readyState:'complete', title:'Test Store', body:{innerText:f.text}, querySelector:()=>null,
+      scripts:[{textContent:'self.__next_f.push(' + JSON.stringify([1,stream]) + ')'}],
+      querySelectorAll: s => s.includes('Toggle') ? f.controls.map(c => ({
+        getClientRects:()=>[{}], innerText:c.name,
+        getAttribute:k=>c[k] || null
+      })) : []
+    };
+    console.log(JSON.stringify((""" + dd._STOREFRONT + """)('42')));
+    """
+    return json.loads(subprocess.check_output(["node", "-e", harness], input=json.dumps(fixture), text=True))
+
+
+def test_visible_toggle_beats_requested_mode_and_ambiguous_modes_stop():
+    header = dict(id="42", name="Store", offersDelivery=True, offersPickup=True)
+    delivery = {"name": "Delivery", "aria-checked": "true"}
+    pickup = {"name": "Pickup", "aria-checked": "true"}
+    info = storefront(header, controls=[delivery], lines="Closed\nOpens Dec 26\nOrder for later")
+    assert info["name"] == "Store" and info["mode"] == "delivery" and info["viewport"] == [415, 835]
+    assert "Opens Dec 26" in info["status"]
+    assert storefront(header, controls=[pickup, delivery])["mode"] == "ambiguous"
+    assert storefront(header)["mode"] is None
+
+
+def test_visible_solo_method_requires_matching_store_and_support():
+    header = dict(id="42", name="Store", offersDelivery=True, offersPickup=False)
+    assert storefront(header, lines="Delivery")["mode"] == "delivery"
+    assert storefront(header, lines="Delivery\nPickup")["mode"] is None
+    other = storefront({**header, "id": "7"}, lines="Delivery")
+    assert other["mode"] is None and other["store_id"] is None
+    assert storefront(header)["mode"] is None
+
+
+def test_convenience_selected_method_and_ambiguous_label():
+    info = storefront({"store_id": "42", "selected_fulfillment_method": "FULFILLMENT_METHOD_PICKUP",
+                       "store_name": "Corner shop"}, convenience=True, lines="Unavailable")
+    assert info["layout"] == "convenience" and info["mode"] == "pickup"
+    assert info["status"] == ["Unavailable"]
+    assert storefront({}, convenience=True, lines="delivery time")["mode"] is None

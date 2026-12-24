@@ -87,13 +87,13 @@ _STATE = r"""() => {
                 slug: m.slug, street, timezone: m.timezone, name: text(header).slice(0,150),
                 pickup: pickups.length === 1 ? pickups[0].enabled : null,
                 online: m.onlineServices?.ONLINE_ORDERING?.enabled,
-                checkout: chain.find(p => p?.value?.isAcceptingOrders !== undefined)?.value.isAcceptingOrders,
                 advance: m.scheduledOrdering?.enabled, max_days: m.scheduledOrdering?.maxDays
             },
             legacy: {
                 dialog: !!panel, notice: message.slice(0,600) || null,
                 street_matches: !!street && text(header?.parentElement).toUpperCase().includes(street.toUpperCase()),
-                delivery: mode?.isDelivery, dine_in: mode?.isDineIn,
+                accepting_orders: chain.find(p => p?.value?.isAcceptingOrders !== undefined)?.value.isAcceptingOrders,
+                delivery: mode?.isDelivery, delivery_chosen: mode?.isDeliveryChosen, dine_in: mode?.isDineIn,
                 other_service: services.some(s => s.enabled && !['PICKUP','DINE_IN','DELIVERY'].includes(s.type)),
                 date_enabled: enabled(d), time_enabled: enabled(t),
                 choices: buttons.filter(b => b !== d && b !== t && b.value && b.value === text(b))
@@ -289,7 +289,8 @@ def interpret(evidence: dict, store_id: str, day: date) -> dict:
     zone = m.get("timezone")
     if zone not in (_LOCAL.key, _EASTERN.key):
         return _unknown("timezone_mismatch")
-    if not all(m.get(k) is True for k in ("online", "checkout", "pickup", "advance")):
+    if (not all(m.get(k) is True for k in ("online", "pickup", "advance"))
+            or (not legacy and m.get("checkout") is not True)):
         return _unknown("scheduled_pickup_unverified")
     observed = _local(evidence.get("observed_at"))
     if not observed or observed.date() > day:
@@ -298,15 +299,25 @@ def interpret(evidence: dict, store_id: str, day: date) -> dict:
     # Clover includes today when computing the calendar from maxDays.
     if type(days) is not int or days < 1:
         return _unknown("scheduled_pickup_unverified")
+    offset = (day - observed.date()).days
     if legacy:
-        if not legacy.get("dialog") or evidence.get("picker_timeout"):
-            return _unknown("no_advance_picker")
         if (legacy.get("delivery") is not False or legacy.get("dine_in") is not False
+                or legacy.get("delivery_chosen") is True or ("mode" in evidence and evidence["mode"] != "PICKUP")
                 or legacy.get("other_service") is not False):
             return _unknown("pickup_mode_unverified")
+        # Older captures saved isAcceptingOrders as merchant.checkout. It is
+        # a current ordering flag, separate from enabled pickup and maxDays.
+        accepting = legacy.get("accepting_orders", m.get("checkout"))
+        if not legacy.get("dialog") and offset >= days:
+            return _unknown("outside_horizon")
+        if accepting is False:
+            return _unknown("ordering_unavailable")
+        if not legacy.get("dialog") or evidence.get("picker_timeout"):
+            return _unknown("no_advance_picker")
+        if accepting is not True:
+            return _unknown("scheduled_pickup_unverified")
         if legacy.get("date_enabled") is not True:
             return _unknown("schedule_control_disabled")
-    offset = (day - observed.date()).days
     if offset >= days:
         return _unknown("outside_horizon")
     if zone == _EASTERN.key and not _same_offsets(observed.date(), day):
@@ -458,13 +469,17 @@ def _settled(evidence, store_id, day):
     merchant = evidence.get("merchant")
     if not merchant:
         return False
-    unsupported = any(merchant.get(k) is False for k in ("online", "checkout", "pickup", "advance"))
     if evidence.get("legacy"):
         controls = evidence.get("controls", {})
-        if unsupported and controls.get("document") == "complete":
-            return interpret(evidence, store_id, day)["reason"] == "scheduled_pickup_unverified"
+        if (controls.get("document") == "complete" and controls.get("dialog") is False
+                and not evidence["legacy"].get("dialog")):
+            reason = interpret(evidence, store_id, day)["reason"]
+            if reason in ("outside_horizon", "ordering_unavailable"):
+                return True
+            if reason == "scheduled_pickup_unverified":
+                return any(merchant.get(k) is False for k in ("online", "pickup", "advance"))
         return bool(controls.get("date") and controls.get("time") and evidence.get("displayed"))
-    if unsupported:
+    if any(merchant.get(k) is False for k in ("online", "checkout", "pickup", "advance")):
         return True
     if evidence.get("selected") and (not evidence.get("timezone") or not evidence.get("timezone_times")):
         return False

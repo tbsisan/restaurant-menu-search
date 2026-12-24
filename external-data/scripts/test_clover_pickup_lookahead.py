@@ -293,6 +293,7 @@ def older(displayed="Today", choices=(), **changes):
 
 @pytest.mark.parametrize("changes", [
     {"dine_in": True}, {"delivery": True}, {"delivery": None}, {"other_service": True},
+    {"delivery_chosen": True}, {"accepting_orders": False}, {"accepting_orders": None},
     {"street_matches": False}, {"dialog": False}, {"date_enabled": False}, {"time_enabled": False},
     {"date_options": []}, {"date_options": [TOMORROW, TOMORROW]},
     {"date_options": [{**TOMORROW, "enabled": False}]}, {"choices": [{**NOON, "enabled": False}]},
@@ -331,6 +332,40 @@ def test_legacy_banner_and_verified_unsupported_service_need_no_picker():
     page.locator.assert_not_called()
     assert not clover._settled({**current, "merchant": None}, SLUG, DAY)
     assert not clover._settled({**current, "controls": {"document": "loading"}}, SLUG, DAY)
+
+
+@pytest.mark.parametrize("archived", [True, False])
+@pytest.mark.parametrize("accepting", [False, True])
+def test_legacy_same_day_only_without_picker_separates_current_acceptance(archived, accepting):
+    pytest.importorskip("playwright.sync_api")
+    # The same one-day limit appeared with either value of isAcceptingOrders.
+    # The older reader stored it under merchant.checkout on this storefront.
+    page = Mock()
+    state = older(displayed=None, dialog=False, date_enabled=False, time_enabled=False)
+    state["controls"] = {"document": "complete", "dialog": False, "date": False, "time": False}
+    state["merchant"]["max_days"] = 1
+    if archived:
+        state["merchant"]["checkout"] = accepting
+    else:
+        del state["merchant"]["checkout"]
+        state["legacy"]["accepting_orders"] = accepting
+    page.evaluate.return_value = state
+    evidence = clover.capture(page, LEGACY, MID, DAY)
+    assert clover.interpret(evidence, MID, DAY) == {
+        "signal": "unknown", "starts": [], "reason": "outside_horizon"}
+    assert "picker_timeout" not in evidence
+    page.evaluate.assert_called_once_with(clover._STATE)
+    page.locator.assert_not_called()
+    today = DAY - timedelta(days=1)
+    same_day = {**evidence, "day": today.isoformat()}
+    assert clover.interpret(same_day, MID, today)["reason"] == (
+        "no_advance_picker" if accepting else "ordering_unavailable")
+    assert not clover._settled({**state, "controls": {"document": "loading", "dialog": False}}, MID, DAY)
+    assert not clover._settled({**state, "merchant": {**state["merchant"], "max_days": None}}, MID, DAY)
+    for change, reason in [({"mode": "DELIVERY"}, "pickup_mode_unverified"),
+                           ({"url": STORE}, "merchant_mismatch"),
+                           ({"day": today.isoformat()}, "date_mismatch")]:
+        assert clover.interpret({**state, **change}, MID, DAY)["reason"] == reason
 
 
 def test_legacy_one_day_horizon_preserves_today_and_can_read_its_times():
@@ -397,7 +432,7 @@ def test_legacy_state_reads_only_visible_options_and_distinguishes_standalone_ba
       address:{address1:'123 MAIN ST'}, services:[{type:'PICKUP',enabled:true}],
       onlineServices:{ONLINE_ORDERING:{enabled:true}}, scheduledOrdering:{enabled:true,maxDays:2}};
     const fiber = {memoizedProps:{merchantUuid:merchant.merchantUuid},return:{memoizedProps:{
-      value:{merchant,isAcceptingOrders:true,isDineIn:false,isDelivery:false}}}};
+      value:{merchant,isAcceptingOrders:true,isDineIn:false,isDelivery:false,isDeliveryChosen:false}}}};
     const button = (id,innerText,value='',disabled=false) => ({
       __reactInternalInstance$fixture:fiber, innerText, value, getClientRects:()=>[1],
       getAttribute:k=>k==='data-testid'?id:null, closest:()=>disabled?{}:null
@@ -420,6 +455,8 @@ def test_legacy_state_reads_only_visible_options_and_distinguishes_standalone_ba
     console.log(JSON.stringify([withPicker,snapshot()]));
     """
     picker, banner = json.loads(subprocess.check_output(["node", "-e", js], text=True))
+    assert picker["legacy"]["accepting_orders"] is True and "checkout" not in picker["merchant"]
+    assert picker["legacy"]["delivery_chosen"] is False
     assert picker["legacy"]["choices"] == [NOON, {"label": "3:00 PM", "enabled": False}]
     assert picker["legacy"]["notice"] == banner["ordering_banner"] == "Unavailable right now"
     assert clover.interpret(banner, SLUG, DAY)["reason"] == "ordering_unavailable"

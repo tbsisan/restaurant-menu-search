@@ -146,7 +146,7 @@ def storefront(monkeypatch):
 def test_embedded_day_needs_no_request_or_visible_scheduler(storefront, tmp_path, data, expected):
     storefront.queries = [query(calendar([slot()]), mode="DELIVERY"), query(data)]
     doc = holiday.capture_calendar(storefront, URL + "?diningMode=DELIVERY#order", STORE, DAY)
-    storefront.landing.assert_called_once_with(storefront, URL + "?diningMode=PICKUP", timeout=35000)
+    storefront.landing.assert_called_once_with(storefront, URL + "?diningMode=PICKUP", timeout=35000, evidence={})
     storefront.api.assert_not_called()
     storefront.remove_listener.assert_called_once_with(*storefront.on.call_args.args)
     assert doc["calendar_source"] == "storefront"
@@ -254,3 +254,159 @@ def test_offline_compare_uses_store_id_and_timestamp(tmp_path, capsys):
     newer.write_text(json.dumps(doc))
     with pytest.raises(ValueError, match="URL mismatch"):
         holiday.read_receipt(newer, DAY)
+
+
+def pending_calendar():
+    items = []
+    for minute, label in [(660, "11:00 AM–11:30 AM"), (675, "11:15 AM–11:45 AM")]:
+        item = slot(minute)
+        item["timeWindowViewModel"]["text"] = {"accessibilityText": label}
+        items.append(item)
+    data = calendar(items)
+    data["timeWindowPicker"]["dates"][0]["secondaryText"] = {"accessibilityText": "Dec 25"}
+    data["scheduledOrderInfo"]["isSchedulable"] = None
+    return data
+
+
+def ui_proof(**changes):
+    return dict(status="actionable", store_id=STORE, ready=True, mode="PICKUP", timezone="America/Detroit",
+                day=DAY.isoformat(), date_label="Dec 25", option="11:00AM-11:30AM", dismissed=True) | changes
+
+
+def test_unset_flag_needs_an_actionable_matching_option(tmp_path):
+    path = receipt(tmp_path / "20261224T120000000000Z" / "store-end.json", pending_calendar())
+    doc = json.loads(path.read_text())
+    result = holiday.inspect_calendar(doc, DAY)
+    assert (result["signal"], result["reason"], result["pending_starts"]) == (
+        "unknown", "scheduling_flag_unset", 2)
+    assert not result["starts"] and not holiday.missing_controls(doc, DAY)
+    doc["picker_validation"] = ui_proof()
+    assert holiday.inspect_calendar(doc, DAY)["starts"] == ["11:00"]
+    path.write_text(json.dumps(doc))
+    actual = holiday.read_receipt(path, DAY)
+    assert (actual.signal, actual.slots) == ("offered", 1)
+
+
+@pytest.mark.parametrize("change", [
+    {"mode": "DELIVERY"}, {"store_id": "other"}, {"day": "2026-12-26"},
+    {"date_label": "Dec 26"}, {"timezone": "America/Chicago"}, {"dismissed": False},
+    {"status": "disabled_option"}, {"option": "11:00AM-11:45AM"}, {"ready": False},
+])
+def test_unverified_ui_cannot_enable_raw_times(tmp_path, change):
+    doc = json.loads(receipt(tmp_path / "test" / "data.json", pending_calendar()).read_text())
+    doc["picker_validation"] = ui_proof(**change)
+    assert holiday.inspect_calendar(doc, DAY)["signal"] == "unknown"
+
+
+def test_day_disabled_current_outage_and_no_picker_are_distinct(tmp_path):
+    doc = json.loads(receipt(tmp_path / "test" / "data.json", calendar([], "DISABLED")).read_text())
+    data = doc["response"]["body"]["data"]
+    data["closedMessage"] = "Currently unavailable"
+    result = holiday.inspect_calendar(doc, DAY)
+    assert result["reason"] == "disabled_in_picker"
+    assert result["current_message"] == "Currently unavailable"
+    data["timeWindowPicker"] = None
+    assert holiday.inspect_calendar(doc, DAY)["reason"] == "current_outage"
+    del data["closedMessage"]
+    assert holiday.inspect_calendar(doc, DAY)["reason"] == "missing_picker"
+
+
+@pytest.mark.parametrize("case", ["blocked", "wrong_label", "restricted", "explicit_false", "delivery"])
+def test_do_not_open_unverified_or_restricted_picker(storefront, case):
+    data = pending_calendar()
+    if case == "blocked":
+        data["closedMessage"] = "Not accepting orders right now"
+    elif case == "wrong_label":
+        data["timeWindowPicker"]["dates"][0]["secondaryText"]["accessibilityText"] = "Dec 26"
+    elif case == "restricted":
+        storefront.mode["ordering_banner"] = "Not accepting orders"
+    elif case == "explicit_false":
+        data["scheduledOrderInfo"]["isSchedulable"] = False
+    else:
+        data["timeWindowPicker"]["headerText"]["accessibilityText"] = "Schedule delivery"
+    storefront.queries = [query(data)]
+    request = storefront.queries[0]["queryKey"][1]
+    storefront.api.return_value = {
+        "endpoint": "getStoreV1", "request_body": request,
+        "response": {"http_status": 200, "body": {"status": "success", "data": data}},
+    }
+    with patch.object(holiday, "check_picker") as check:
+        doc = holiday.capture_calendar(storefront, URL, STORE, DAY, verify_picker=True)
+        check.assert_not_called()
+    assert holiday.inspect_calendar(doc, DAY)["signal"] == "unknown"
+    assert not holiday.missing_controls(doc, DAY)
+
+
+@pytest.mark.parametrize("outcome", ["actionable", "disabled_option", "dismiss_failed"])
+def test_guarded_ui_uses_a_trial_then_escapes_without_selecting_time(storefront, outcome):
+    playwright = pytest.importorskip("playwright.sync_api")
+    storefront.queries = [query(pending_calendar())]
+    storefront.evaluate.side_effect = lambda js, *args: (
+        storefront.mode if js == holiday.MODE_STATE_JS else
+        "America/Detroit" if "resolvedOptions" in js else storefront.queries)
+    dialog, opener, tab, time = Mock(), Mock(), Mock(), Mock()
+    dialog.count.side_effect = [0, 1, 1]
+    storefront.locator.side_effect = [dialog, Mock(filter=Mock(return_value=opener)), Mock()]
+    storefront.get_by_text.return_value.filter.return_value.count.return_value = 0
+    dialog.get_by_text.return_value.filter.return_value.count.return_value = 1
+    dialog.locator.side_effect = [Mock(filter=Mock(return_value=tab)), Mock(filter=Mock(return_value=Mock(first=time, count=Mock(return_value=1))))]
+    for control in [opener, tab]:
+        control.count.return_value = 1
+        control.evaluate.return_value = False
+        control.get_attribute.return_value = None
+    tab.and_.return_value.count.side_effect = [0, 1]
+    time.inner_text.return_value = "11:00 AM – 11:30 AM"
+    time.evaluate.return_value = outcome == "disabled_option"
+    if outcome == "dismiss_failed":
+        dialog.wait_for.side_effect = playwright.TimeoutError("still visible")
+    doc = holiday.capture_calendar(storefront, URL, STORE, DAY, verify_picker=True)
+    result = holiday.inspect_calendar(doc, DAY)
+    assert result["picker_status"] == outcome
+    assert result["starts"] == (["11:00"] if outcome == "actionable" else [])
+    storefront.api.assert_not_called()
+    opener.click.assert_called_once()
+    tab.click.assert_called_once()
+    if outcome == "disabled_option":
+        time.click.assert_not_called()
+    else:
+        time.click.assert_called_once()
+        assert time.click.call_args.kwargs["trial"] is True
+    storefront.keyboard.press.assert_called_once_with("Escape")
+
+
+@pytest.mark.parametrize("status,retry", [
+    ("missing_opener", True), ("missing_option", True), ("missing_date", True),
+    ("disabled_option", False), ("restricted", False), ("existing_dialog", False),
+    ("picker_timeout", False), ("actionable", False),
+])
+def test_compare_layout_only_for_missing_controls(tmp_path, status, retry):
+    doc = json.loads(receipt(tmp_path / "test" / "data.json", pending_calendar()).read_text())
+    doc["picker_validation"] = ui_proof(status=status)
+    assert not holiday.missing_controls({**doc, "navigation_wait": {"initial_status": 403}}, DAY)
+    paths = tmp_path / "fresh"
+    from contextlib import contextmanager
+    visits = []
+
+    @contextmanager
+    def browser(route, *, viewport):
+        assert route == "test-route"
+        assert not visits or visits[-1] == "closed"
+        visits.append(viewport)
+        yield Mock()
+        visits.append("closed")
+
+    with patch.object(holiday, "verified_page", browser), patch.object(holiday, "capture_calendar", return_value=doc):
+        holiday.refresh({STORE: Mock(url=URL)}, "test-route", paths, DAY, verify_picker=True, compare_layout=True)
+    assert visits == [(1280, 800), "closed"] + ([(415, 835), "closed"] if retry else [])
+    assert len(list(paths.glob("*.ue.json"))) == 1
+    assert len(list((paths / "narrow").glob("*.ue.json"))) == int(retry)
+
+
+@pytest.mark.parametrize("args", [["--verify-picker"], ["--compare-layout"]])
+def test_picker_flags_require_explicit_refresh(args):
+    with patch("sys.argv", ["holiday_pickup", DAY.isoformat(), "old.json", *args]):
+        with pytest.raises(SystemExit):
+            holiday.main()
+    with pytest.raises(ValueError):
+        holiday.refresh({STORE: Mock(), "other": Mock()}, "route", Path("."), DAY,
+                        verify_picker=True, compare_layout=True)

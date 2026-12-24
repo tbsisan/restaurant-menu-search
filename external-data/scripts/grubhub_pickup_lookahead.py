@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import re
+import time
 from datetime import date
 from urllib.parse import parse_qs, urlsplit
+
+from pickup_navigation import goto_storefront
 
 
 def store_id_from_url(url: str) -> str:
@@ -59,13 +62,24 @@ _NEXT = r"""used => {
     if (document.querySelector('#px-captcha,iframe[src*="captcha"]') ||
         /access denied|verify you are human|are you a (robot|human)|just a moment/i.test(document.title))
         return {error: 'challenge'};
-    if (get('out-of-delivery-switch-pickup')) return click('out-of-delivery-switch-pickup');
-    if ([...document.querySelectorAll('[role="dialog"] button')]
+    // The distance warning can stay mounted behind the active pickup dialog.
+    if (!get('when-for-header') && get('out-of-delivery-switch-pickup'))
+        return click('out-of-delivery-switch-pickup');
+    if (!get('when-for-header') && [...document.querySelectorAll('[role="dialog"] button')]
         .some(el => visible(el) && el.innerText.trim() === 'Switch to pickup'))
         return !used.includes('switch') && {click: 'switch'};
+    const pickup = get('togglePickup') || get('order-method-radio-option-PICKUP');
+    if (!pickup && (/^Delivery only\b/i.test(get('single-order-method-available-header')?.innerText.trim() || '') ||
+        [...document.querySelectorAll('[role="dialog"]')]
+            .some(el => visible(el) && /^This location is delivery[- ]only\b/i.test(el.innerText.trim()))))
+        return {unavailable: 'delivery_only'};
     if (get('when-for-header')) {
         const mode = get('apply-when-for')?.innerText.trim().toLowerCase();
-        if (mode === 'delivery') return click('close-cart-edit-modal');
+        if (mode === 'delivery') {
+            if (used.includes('close-cart-edit-modal') && !pickup)
+                return {unavailable: 'no_pickup_selector'};
+            return click('close-cart-edit-modal');
+        }
         if (mode !== 'pickup') return false;
         if (!selected(get('when-for-tab-later'))) return click('when-for-tab-later');
         const calendar = get('ghs-datepicker');
@@ -86,6 +100,9 @@ _NEXT = r"""used => {
     }
     if (get('cart-edit-modal')) {
         if (get('togglePickup') && !selected(get('togglePickup'))) return click('togglePickup');
+        // Reopening the same delivery schedule cannot verify pickup.
+        if (used.includes('close-cart-edit-modal') && !pickup && get('whenfor-launcher'))
+            return {unavailable: 'no_pickup_selector'};
         return click('whenfor-launcher');
     }
     if (get('modal-backdrop')) return false;
@@ -96,7 +113,34 @@ _NEXT = r"""used => {
 }"""
 
 
-def _open_calendar(page, store_id, actions):
+# Retain only the UI state needed to explain a timeout. A Closed badge
+# describes the current channel. It is never a reason to disable a date.
+_CONTROLS = r"""storeId => {
+    const shown = id => [...document.querySelectorAll('[data-testid="' + id + '"]')]
+        .find(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+    const mode = shown('apply-when-for')?.innerText.trim().toLowerCase();
+    return {
+        document: document.readyState,
+        restaurant_request: performance.getEntriesByType('resource').some(entry => {
+            const url = new URL(entry.name);
+            return url.origin === 'https://api-gtm.grubhub.com' &&
+                   url.pathname === '/restaurants/' + storeId;
+        }),
+        pickup_selected: document.querySelector('input[name="orderMethod"]:checked')?.value === 'PICKUP',
+        closed_now: /^closed\b/i.test(shown('restaurant-order-settings')?.innerText.trim() || ''),
+        mode: ['pickup', 'delivery'].includes(mode) ? mode : null,
+        controls: ['order-method-radio-option-PICKUP','togglePickup','schedule-order-button',
+          'whenfor-launcher','when-for-header','when-for-tab-later','ghs-datepicker',
+          'out-of-delivery-switch-pickup','modal-backdrop'].filter(shown)
+    };
+}"""
+
+
+def _open_calendar(page, store_id, evidence):
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+    actions = evidence["actions"]
+    evidence["stage"] = "initial_control"
     # A distance warning can mount just after the radio buttons. Start the
     # settling time at the first control, since initial page load varies.
     initial = page.wait_for_function(_NEXT, arg=actions, timeout=20000).json_value()
@@ -105,30 +149,53 @@ def _open_calendar(page, store_id, actions):
     page.wait_for_timeout(1900)
     # Each known control can be clicked at most once. Wait for the next
     # distinct UI state instead of trying dates or retrying a failed click.
+    changed = set()
+    attempted = set()
     while True:
+        evidence["stage"] = "next_control"
         if store_id_from_url(page.url) != store_id:
             return {"error": "wrong_store"}
         state = page.wait_for_function(_NEXT, arg=actions, timeout=12000).json_value()
         if "click" not in state:
             return state
         control = state["click"]
+        if control in attempted:
+            return {"error": "unstable_picker"}
         button = (page.locator('[role="dialog"]').get_by_role("button", name="Switch to pickup", exact=True)
                   if control == "switch" else page.locator(f'[data-testid="{control}"]:visible'))
-        button.hover(timeout=5000)
-        page.wait_for_timeout(410)
-        button.click(timeout=5000)
-        actions.append(control)
-        # Changing the order method can trigger an automatic preorder
-        # modal after a short-lived, actionable storefront appears.
-        page.wait_for_timeout(1900)
+        # The automatic scheduling modal can replace the storefront between
+        # choosing a button and reaching it. Follow a *different* active
+        # control once per displaced target. Never repeat a completed click.
+        evidence["control"] = control
+        evidence["stage"] = "hover"
+        try:
+            button.hover(timeout=5000)
+            page.wait_for_timeout(410)
+            evidence["stage"] = "click"
+            if store_id_from_url(page.url) != store_id:
+                return {"error": "wrong_store"}
+            if page.evaluate(_NEXT, actions) == state:
+                attempted.add(control)
+                button.click(timeout=5000)
+                actions.append(control)
+                page.wait_for_timeout(1900)
+                continue
+        except PlaywrightTimeout:
+            if page.evaluate(_NEXT, actions) == state:
+                raise
+        if control in changed:
+            return {"error": "unstable_picker"}
+        changed.add(control)
+        evidence.setdefault("displaced", []).append(control)
 
 
 def capture(page, url: str, store_id: str, day: date) -> dict:
-    from playwright.sync_api import Error as PlaywrightError
+    from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
 
     if store_id_from_url(url) != store_id:
         raise ValueError("Grubhub store mismatch")
-    evidence = {"day": day.isoformat(), "actions": []}
+    evidence = {"day": day.isoformat(), "actions": [], "stage": "navigation"}
+    start = time.monotonic()
     responses = []
 
     def observe(response):
@@ -138,25 +205,55 @@ def capture(page, url: str, store_id: str, day: date) -> dict:
 
     page.on("response", observe)
     try:
-        navigation = page.goto(url, wait_until="domcontentloaded", timeout=44000)
+        navigation = goto_storefront(page, url, timeout=44000, evidence=evidence)
+        evidence["navigation_s"] = round(time.monotonic() - start, 2)
         if not navigation or not navigation.ok:
-            return {**evidence, "error": "navigation_failed"}
-        state = _open_calendar(page, store_id, evidence["actions"])
-        if "error" in state:
-            return {**evidence, **state}
+            evidence["error"] = "navigation_failed"
+            return evidence
         evidence["store_id"] = store_id_from_url(page.url)
+        if evidence["store_id"] != store_id:
+            evidence["error"] = "wrong_store"
+            return evidence
+        state = _open_calendar(page, store_id, evidence)
+        evidence["store_id"] = store_id_from_url(page.url)
+        if evidence["store_id"] != store_id:
+            evidence["error"] = "wrong_store"
+            return evidence
+        if "error" in state or "unavailable" in state:
+            evidence.update(state)
+            return evidence
+        evidence["stage"] = "response"
         evidence["calendar"] = state
         if responses:
             source, response = responses[-1]
             evidence["source"] = source
             if source["status"] == 200 and source["pickup"] and source["standard"]:
                 evidence.update(_schedule(response.json()))
-    except PlaywrightError:
+                evidence["stage"] = "complete"
+    except PlaywrightError as exc:
         evidence["error"] = "picker_unavailable"
+        evidence["failure"] = type(exc).__name__
+        try:
+            ui = page.evaluate(_CONTROLS, store_id)
+            evidence["picker_state"] = ui
+            if (isinstance(exc, PlaywrightTimeout) and evidence["stage"] in ("initial_control", "next_control")
+                    and ui["document"] == "complete" and ui["restaurant_request"]
+                    and store_id_from_url(page.url) == store_id and not responses):
+                if ui["closed_now"] and not ui["controls"]:
+                    evidence["unavailable"] = "closed_now_no_preorder"
+                elif ui["pickup_selected"] and ui["controls"] == ["order-method-radio-option-PICKUP"]:
+                    evidence["unavailable"] = "pickup_no_schedule_control"
+                if "unavailable" in evidence:
+                    evidence.pop("error")
+        except (PlaywrightError, ValueError):
+            pass
     except (ValueError, KeyError, TypeError, AttributeError):
         evidence["error"] = "unexpected_response"
     finally:
         page.remove_listener("response", observe)
+        evidence["elapsed_s"] = round(time.monotonic() - start, 2)
+        if responses:
+            evidence["picker_sources"] = [s for s, _ in responses]
     return evidence
 
 
@@ -184,6 +281,8 @@ def interpret(evidence: dict, store_id: str, day: date) -> dict:
         return unknown("wrong_date")
     if evidence.get("error"):
         return unknown(evidence["error"])
+    if evidence.get("unavailable"):
+        return unknown(evidence["unavailable"])
     try:
         ui, source = evidence["calendar"], evidence["source"]
         if source["status"] != 200:

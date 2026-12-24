@@ -1,11 +1,14 @@
-"""Read a single DoorDash store's pickup calendar without harvesting its menu."""
+"""Read one DoorDash pickup or explicitly requested delivery calendar."""
 from __future__ import annotations
 
 import json
 import re
 from datetime import date, datetime
-from urllib.parse import urlsplit
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
+
+from pickup_navigation import goto_storefront
 
 LOCAL = ZoneInfo("America/Detroit")
 ORIGIN = "https://www.doordash.com"
@@ -24,23 +27,25 @@ def store_id_from_url(url: str) -> str:
     return match[1]
 
 
-def _calendar_url(store_id):
+def _calendar_url(store_id, mode="pickup"):
     # The schedule picker can request DELIVERY even with the pickup radio checked.
-    # Keep its empty menu filter and ASAP estimate, but bind the request to pickup.
+    # Keep its empty menu filter and ASAP estimate, but bind the request to the selected mode.
+    if mode not in ("pickup", "delivery"):
+        raise ValueError("Unknown DoorDash fulfillment mode")
     return (f"{SCHEDULE}?store_id={store_id}&menu_id=&asap_minutes_estimate=30"
-            "&fulfillment_type=PICKUP")
+            f"&fulfillment_type={mode.upper()}")
 
 
-_PICKUP_READY = """() => {
+_READY = """() => {
     if (/just a moment|access denied|verify you are human|captcha/i.test(document.title)
         || document.querySelector('iframe[src*="challenges.cloudflare.com"], #challenge-form'))
         return 'challenge';
-    if (document.querySelector('[data-testid="MenuOrderMethodToggleDelivery"][aria-checked="true"]'))
-        return false;
-    if (document.querySelector('[data-testid="MenuOrderMethodTogglePickup"][aria-checked="true"]'))
-        return 'pickup';
-    return false;
+    const selected = document.querySelector('[data-testid="MenuOrderMethodToggle%s"][aria-checked="true"]');
+    return selected?.getClientRects().length ? '%s' : false;
 }"""
+_PICKUP_READY = _READY % ("Pickup", "pickup")
+_DELIVERY_READY = _READY % ("Delivery", "delivery")
+_STOREFRONT = Path(__file__).with_name("doordash_storefront_status.js").read_text(encoding="utf-8")
 
 _SCHEDULE_READ = """async ({store, url}) => {
     if (location.href !== store) return {error: 'store_changed'};
@@ -75,8 +80,8 @@ def _selectable(item):
     return not disabled and not _asap(item)
 
 
-def _compact(days, target):
-    """Keep all target intervals and one supporting interval per other date."""
+def _compact(days, target, comparison_days=()):
+    """Keep requested days in full and one supporting interval per other date."""
     if not isinstance(days, list):
         raise ValueError("Missing calendar")
     result = []
@@ -85,7 +90,7 @@ def _compact(days, target):
         windows = row["time_windows"]
         if not isinstance(windows, list):
             raise ValueError("Invalid pickup windows")
-        if stamp != target:
+        if stamp != target and stamp not in comparison_days:
             windows = [item for item in windows if _selectable(item)][:1]
         fields = ("display_string", "range_min", "range_max", "is_disabled")
         result.append({
@@ -96,34 +101,107 @@ def _compact(days, target):
     return result
 
 
-def capture(page, url: str, store_id: str, day: date) -> dict:
+_REOPENS = re.compile(r"\b(?:re)?opens?\s+(?:on\s+)?([a-z]{3,9})\.?\s+(\d{1,2})\b(?:,?\s+(\d{4}))?", re.I)
+_UNAVAILABLE = re.compile(r"\b(?:unavailable|not accepting|temporarily closed|no longer available)\b", re.I)
+
+
+def _reopens_on(view):
+    """Use the local observation date, never the replay date, for a yearless banner."""
+    for line in view.get("status", []):
+        match = _REOPENS.search(line)
+        if not match:
+            continue
+        try:
+            observed = datetime.fromisoformat(view["observed_at"])
+            if observed.tzinfo is None:
+                return None
+            today = observed.astimezone(LOCAL).date()
+            name, number, year = match.groups()
+            month = datetime.strptime(name, "%b" if len(name) == 3 else "%B").month
+            year = int(year) if year else today.year + ((month, int(number)) < (today.month, today.day))
+            return date(year, month, int(number)).isoformat()
+        except (KeyError, ValueError, TypeError):
+            continue
+    return None
+
+
+def _control_error(view, mode):
+    if view.get("blocked"):
+        return "challenge"
+    if view.get("ready") is not True:
+        return "storefront_not_ready"
+    if view.get("offers_" + mode) is False:
+        return mode + "_not_supported"
+    if view.get("offers_scheduling") is False:
+        return "scheduling_not_supported"
+    if view.get("mode") == mode:
+        return None
+    if _reopens_on(view):
+        return "dated_reopening"
+    if any(_UNAVAILABLE.search(s) for s in view.get("status", [])):
+        return "ordering_unavailable"
+    return "mode_mismatch" if view.get("mode") else mode + "_ui_unavailable"
+
+
+def should_compare_layout(evidence):
+    """Only compare profiles for a loaded store with unexplained missing controls."""
+    mode = evidence.get("mode")
+    view = evidence.get("storefront") or {}
+    if (mode not in ("pickup", "delivery") or evidence.get("navigation_wait")
+            or evidence.get("error") != mode + "_ui_unavailable"
+            or _control_error(view, mode) != evidence["error"]):
+        return False
+    try:
+        return store_id_from_url(evidence["store_url"]) == view["store_id"]
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+def capture(page, url: str, store_id: str, day: date, *, mode: str = "pickup",
+            comparison_days: tuple[date, ...] = (), pickup_timeout_ms: int = 12000) -> dict:
     """Use a public storefront's anonymous browser session for one calendar read."""
-    from playwright.sync_api import Error as PlaywrightError
+    from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
 
     if store_id_from_url(url) != store_id:
         raise ValueError("DoorDash store ID mismatch")
-    evidence = {"day": day.isoformat()}
+    schedule = _calendar_url(store_id, mode)
+    evidence = {"day": day.isoformat(), "mode": mode}
+    if comparison_days:
+        evidence["comparison_days"] = sorted({d.isoformat() for d in comparison_days if d != day})
     try:
         prefix = "/convenience" if "/convenience/store/" in urlsplit(url).path else ""
-        response = page.goto(f"{ORIGIN}{prefix}/store/{store_id}/?pickup=true",
-                             wait_until="domcontentloaded", timeout=36000)
+        target = f"{ORIGIN}{prefix}/store/{store_id}/" + ("?pickup=true" if mode == "pickup" else "")
+        response = goto_storefront(page, target, timeout=36000, evidence=evidence)
         if not response or not response.ok:
             return {**evidence, "error": "store_unavailable"}
-        ready = page.wait_for_function(_PICKUP_READY, timeout=12000).json_value()
-        if ready != "pickup":
-            return {**evidence, "error": "challenge"}
+        try:
+            ready = _PICKUP_READY if mode == "pickup" else _DELIVERY_READY
+            if page.wait_for_function(ready, timeout=pickup_timeout_ms).json_value() == "challenge":
+                return {**evidence, "error": "challenge"}
+        except PlaywrightTimeout:
+            # Single-mode and convenience pages may lack the standard radio group.
+            pass
         resolved = page.url
         if store_id_from_url(resolved) != store_id or not resolved.startswith(ORIGIN + "/"):
             return {**evidence, "error": "store_mismatch"}
-        evidence.update(store_url=resolved.split("?")[0].split("#")[0], pickup_selected=True)
-        calendar = page.evaluate(_SCHEDULE_READ, {"store": resolved, "url": _calendar_url(store_id)})
+        evidence["store_url"] = resolved.split("?")[0].split("#")[0]
+        view = page.evaluate(_STOREFRONT, store_id)
+        view["observed_at"] = datetime.now(LOCAL).isoformat()
+        evidence["storefront"] = view
+        if page.url != resolved or view.get("store_id") != store_id:
+            return {**evidence, "error": "store_mismatch"}
+        error = _control_error(view, mode)
+        if error:
+            return {**evidence, "error": error}
+        evidence[mode + "_selected"] = True
+        calendar = page.evaluate(_SCHEDULE_READ, {"store": resolved, "url": schedule})
         if "error" in calendar:
             return {**evidence, **calendar}
-        calendar["available_days"] = _compact(calendar["available_days"], day)
+        calendar["available_days"] = _compact(calendar["available_days"], day, comparison_days)
         return {**evidence, **calendar}
     except PlaywrightError:
-        return {**evidence, "error": "calendar_unavailable" if "store_url" in evidence
-                else "pickup_ui_unavailable"}
+        return {**evidence, "error": "calendar_unavailable" if evidence.get(mode + "_selected")
+                else "storefront_not_ready"}
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         return {**evidence, "error": "invalid_store_or_calendar"}
 
@@ -135,6 +213,12 @@ def schedule_expression(page_url: str, store_id: str) -> str:
 
 def pickup_slots(calendar: dict) -> dict[date, list[tuple[datetime, datetime]]]:
     """Every dated pickup slot in a full calendar response, in Detroit time."""
+    if calendar.get("mode", "pickup") != "pickup" or calendar.get("delivery_selected"):
+        raise ValueError("Expected a pickup calendar")
+    if "schedule_url" in calendar:
+        params = parse_qs(urlsplit(calendar["schedule_url"]).query, keep_blank_values=True)
+        if params.get("fulfillment_type") != ["PICKUP"]:
+            raise ValueError("Expected a pickup schedule URL")
     if calendar.get("error") or not isinstance(calendar.get("available_days"), list):
         raise ValueError(f"Pickup calendar unavailable: {calendar.get('error') or 'no days'}")
     slots = {}
@@ -180,42 +264,68 @@ def _empty(reason, signal="unknown"):
     return {"signal": signal, "reason": reason, "starts": [], "windows": []}
 
 
-def interpret(evidence: dict, store_id: str, day: date) -> dict:
-    """Recheck the storefront, pickup request and dated intervals on every replay."""
+def interpret(evidence: dict, store_id: str, day: date, *, mode: str = "pickup") -> dict:
+    """Recheck the storefront, fulfillment mode and dated intervals on every replay."""
+    if mode not in ("pickup", "delivery"):
+        raise ValueError("Unknown DoorDash fulfillment mode")
+    if evidence.get("mode", "pickup") != mode:
+        return _empty("mode_mismatch")
+    summary = {"mode": mode, "advisory": True} if mode == "delivery" else {}
     try:
-        if evidence["day"] != day.isoformat():
-            return _empty("date_mismatch")
+        comparisons = evidence.get("comparison_days", [])
+        if evidence["day"] != day.isoformat() and (
+                not isinstance(comparisons, list) or day.isoformat() not in comparisons):
+            return {**summary, **_empty("date_mismatch")}
+        # Legacy pickup receipts have no mode field or diagnostic snapshot.
+        view = evidence.get("storefront")
+        if view is not None:
+            if view["store_id"] != store_id or store_id_from_url(evidence["store_url"]) != store_id:
+                return {**summary, **_empty("store_mismatch")}
+            if opened := _reopens_on(view):
+                summary["reopens_on"] = opened
+            if view.get("status"):
+                summary["storefront_status"] = view["status"]
         if isinstance(evidence.get("error"), str) and evidence["error"]:
-            return _empty(evidence["error"])
+            return {**summary, **_empty(evidence["error"])}
         if store_id_from_url(evidence["store_url"]) != store_id:
-            return _empty("store_mismatch")
-        if (evidence["pickup_selected"] is not True or evidence["status"] != 200
-                or evidence["schedule_url"] != _calendar_url(store_id)):
-            return _empty("unverified_pickup_calendar")
-        calendar = {}
-        target_disabled = False
-        for row in evidence["available_days"]:
-            stamp, disabled, windows = _stamp(row), row["is_disabled"], row["time_windows"]
-            if (stamp in calendar or not isinstance(windows, list)
-                    or (disabled is not None and type(disabled) is not bool)):
-                return _empty("invalid_calendar")
-            periods = [_period(item, stamp) for item in windows if _selectable(item)]
-            if periods and disabled:
-                return _empty("conflicting_pickup_status")
-            if stamp == day:
-                target_disabled = disabled
-            calendar[stamp] = periods
-        if target_disabled:
-            return _empty("pickup_day_disabled", "disabled")
-        if day not in calendar:
-            offered = [stamp for stamp, periods in calendar.items() if periods]
-            if offered and min(offered) < day < max(offered):
-                return _empty("gap_in_pickup_calendar", "not_listed")
-            return _empty("outside_pickup_horizon" if offered else "empty_calendar")
-        if not calendar[day]:
-            return _empty("no_verified_times")
-        return {"signal": "offered", "reason": "pickup_windows",
-                "starts": sorted({start.strftime("%H:%M") for start, _ in calendar[day]}),
-                "windows": _ranges(calendar[day], day)}
+            return {**summary, **_empty("store_mismatch")}
+        opposite = "pickup" if mode == "delivery" else "delivery"
+        if (evidence.get(mode + "_selected") is not True or evidence.get(opposite + "_selected")
+                or (("mode" in evidence or view is not None) and (not view or _control_error(view, mode)))
+                or evidence["status"] != 200 or evidence["schedule_url"] != _calendar_url(store_id, mode)):
+            return {**summary, **_empty(f"unverified_{mode}_calendar")}
+        return {**summary, **_calendar_result(evidence["available_days"], day, mode)}
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return {**summary, **_empty("invalid_calendar")}
+
+
+def _calendar_result(rows, day, mode):
+    if not isinstance(rows, list):
         return _empty("invalid_calendar")
+    calendar = {}
+    target_disabled = False
+    for row in rows:
+        stamp, disabled, windows = _stamp(row), row["is_disabled"], row["time_windows"]
+        if (stamp in calendar or not isinstance(windows, list)
+                or (disabled is not None and type(disabled) is not bool)):
+            return _empty("invalid_calendar")
+        periods = [_period(item, stamp) for item in windows if _selectable(item)]
+        if periods and disabled:
+            return _empty(f"conflicting_{mode}_status")
+        if stamp == day:
+            target_disabled = disabled
+        calendar[stamp] = periods
+    if target_disabled:
+        return _empty(f"{mode}_day_disabled", "disabled")
+    if day not in calendar:
+        offered = [stamp for stamp, periods in calendar.items() if periods]
+        if not offered:
+            return _empty("empty_calendar")
+        if min(offered) < day < max(offered):
+            return _empty(f"gap_in_{mode}_calendar", "not_listed")
+        return {**_empty(f"outside_{mode}_horizon"), "first_available": min(offered).isoformat()}
+    if not calendar[day]:
+        return _empty("no_verified_times")
+    return {"signal": "offered", "reason": f"{mode}_windows",
+            "starts": sorted({start.strftime("%H:%M") for start, _ in calendar[day]}),
+            "windows": _ranges(calendar[day], day)}
