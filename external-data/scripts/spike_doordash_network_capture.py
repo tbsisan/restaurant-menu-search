@@ -79,6 +79,7 @@ from menu_daypart_policy import (
     DEFAULT_POLICY, assess_doordash_dayparting, collect_paired_daypart_assessments,
     format_utc, plan_doordash_daypart_probes,
 )
+from doordash_pickup_lookahead import pickup_slots, schedule_expression
 from menu_observation_history import (
     new_history, make_observation, record_observation, read_history,
 )
@@ -2619,6 +2620,14 @@ def _navigate_and_read_doordash_feed(
     return items, evidence
 
 
+def read_pickup_calendar(client: CamoufoxRestClient, tab_id: str, store_id: str):
+    """Read the open store page's dated pickup slots with one same-page request."""
+    href = client.evaluate(tab_id, "location.href")
+    if store_id_from_url(href) != str(store_id):
+        raise ValueError("Pickup calendar requires the store's own page")
+    return pickup_slots(client.evaluate(tab_id, schedule_expression(href, str(store_id))))
+
+
 def _infer_slug_from_doordash_output(output_path: Path, explicit_slug: str | None) -> str | None:
     if explicit_slug and explicit_slug.strip():
         return explicit_slug.strip()
@@ -2654,14 +2663,12 @@ def sweep_doordash_dayparts(
     menu_scraping_root: Path | None = None,
     policy=DEFAULT_POLICY,
 ) -> dict[str, Any]:
-    """Traverse extra DoorDash menuList menus and run canonical scheduled-window probes.
+    """Read every listed DoorDash menu, then the menu at other times and weekdays.
 
     Policy:
     - Always traverses every extra ``menu_id`` in ``menuBook.menuList`` (e.g. Dinner Schedule).
-    - Runs canonical scheduled-window Flight probes by default, skipping ONLY when
-      a fresh Tier-A paired provider (Uber Eats, Grubhub full-catalog, Square, Slice)
-      proves ``no_dayparting`` with zero positive signals, or when DoorDash's own cached
-      probe is within its recheck TTL.
+    - Loads the menu at each time of day and on each weekday the store's pickup
+      calendar offers, except checks already done within the recheck period.
     - Fetches ``itemPage`` options ONLY for newly discovered or price-differing items,
       reusing existing receipts for all shared items, and merges each slice cleanly via
       ``publish_merged_slice``.
@@ -2669,7 +2676,6 @@ def sweep_doordash_dayparts(
     scope = {"provider": "doordash", "restaurant_id": str(store_id), "order_mode": fulfillment_type.lower()}
     structured = discovery.get("structured") if isinstance(discovery.get("structured"), dict) else {}
     menu_list = structured.get("menu_list") if isinstance(structured.get("menu_list"), list) else []
-    display_open_hours = structured.get("display_open_hours")
     active_menu_id = str(structured.get("menu_id") or "")
 
     hist = read_discovery_history(discovery_history_path(output_path))
@@ -2691,13 +2697,19 @@ def sweep_doordash_dayparts(
     existing_slices = (existing_ledger or {}).get("slices") or {}
 
     now_utc = dt.datetime.now(dt.timezone.utc)
+    errors: list[dict[str, Any]] = []
+    calendar = None
+    try:
+        calendar = read_pickup_calendar(client, tab_id, store_id)
+    except (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        errors.append({"reason": f"pickup_calendar_unavailable:{type(exc).__name__}: {exc}"})
     plan = plan_doordash_daypart_probes(
         base_url=canonical_store_url(store_url),
         reference_now=now_utc,
         doordash_assessment=dd_assessment,
         paired_assessments=paired,
         menu_list=menu_list,
-        display_open_hours=display_open_hours,
+        pickup_calendar=calendar,
         cached_probe_state=cached_probe,
         timezone_name=timezone_name,
         policy=policy,
@@ -2788,9 +2800,11 @@ def sweep_doordash_dayparts(
         return all_ok, new_fetched
 
     menus_captured: list[str] = []
-    windows_probed: list[str] = list((cached_probe or {}).get("probed_window_ids") or []) if plan["action"] == "probe_deferred_horizon_windows" else []
-    windows_with_delta: list[str] = list((cached_probe or {}).get("windows_with_delta") or []) if plan["action"] == "probe_deferred_horizon_windows" else []
-    errors: list[dict[str, Any]] = []
+    # Within the recheck period, add to what earlier visits checked.
+    earlier = (cached_probe or {}) if plan["action"] != "probe_canonical_windows" else {}
+    windows_probed: list[str] = list(earlier.get("probed_window_ids") or [])
+    windows_with_delta: list[str] = list(earlier.get("windows_with_delta") or [])
+    times_checked: list[dict[str, Any]] = list(earlier.get("times_checked") or [])
 
     # Phase A: Traverse every extra menu_id advertised in menuBook.menuList
     for target in plan["menu_targets"]:
@@ -2829,8 +2843,12 @@ def sweep_doordash_dayparts(
                 if not w_items:
                     errors.append({"window_id": wid, "reason": w_ev.get("error") or "empty_window"})
                     continue
-                if wid not in windows_probed:
-                    windows_probed.append(wid)
+                times_checked.append({
+                    "window_id": wid, "local_date": win["local_date"], "local_start": win["local_start"],
+                    "items": len(w_items), "on_pickup_calendar": calendar is not None,
+                })
+                if calendar is not None:  # An unconfirmed time is tried again next visit.
+                    windows_probed.extend([wid, *win["also_covers"]])
                 delta = [
                     it for it in w_items
                     if (str(it["item_id"]), str(it.get("name") or ""), it.get("card_price")) not in seen_signatures
@@ -2849,9 +2867,9 @@ def sweep_doordash_dayparts(
                     )
                     if ok and wid not in windows_with_delta:
                         windows_with_delta.append(wid)
-                    print(f"  DoorDash canonical window {wid}: +{len(delta)} delta items ({n_new} fetched, ok={ok})")
+                    print(f"  DoorDash {win['label']} ({wid}): +{len(delta)} delta items ({n_new} fetched, ok={ok})")
                 else:
-                    print(f"  DoorDash canonical window {wid}: 0 delta items ({len(w_items)} matched existing)")
+                    print(f"  DoorDash {win['label']} ({wid}): 0 delta items ({len(w_items)} matched existing)")
             except (requests.RequestException, RuntimeError, ValueError) as exc:
                 errors.append({"window_id": wid, "reason": f"{type(exc).__name__}: {exc}"})
 
@@ -2872,6 +2890,11 @@ def sweep_doordash_dayparts(
         "menus_captured": menus_captured,
         "probed_window_ids": sorted(set(windows_probed)),
         "windows_with_delta": sorted(set(windows_with_delta)),
+        "times_checked": times_checked,
+        "pickup_calendar": {
+            d.isoformat(): f"{x[0][0]:%H:%M}-{x[-1][1]:%H:%M}" for d, x in calendar.items()
+        } if calendar is not None else None,
+        "not_offered": plan["canonical_windows"]["pruned_closed"],
         "deferred_horizon": plan["canonical_windows"]["deferred_horizon"],
         "next_recheck_at": format_utc(now_utc + dt.timedelta(days=recheck_days)),
         "paired_summary": [{"provider": a.provider, "tier": a.tier, "verdict": a.verdict, "observed_at": a.observed_at} for a in paired],
@@ -2960,7 +2983,7 @@ def main() -> None:
     p_harvest.add_argument("--daypart-slice-label", default=None,
                            help="Optional human label for this daypart slice")
     p_harvest.add_argument("--sweep-dayparts", action=argparse.BooleanOptionalAction, default=True,
-                           help="Traverse menuBook.menuList and run canonical scheduled-window probes unless exempted by a fresh Tier-A paired provider (default: on)")
+                           help="Read every listed menu, then check the menu at each time of day and weekday the pickup calendar offers (default: on)")
     p_harvest.add_argument("--restaurant-slug", default=None,
                            help="Optional restaurant slug for looking up paired-provider daypart assessments")
     p_harvest.add_argument("--menu-scraping-root", type=Path, default=None,

@@ -1,6 +1,7 @@
 """Read a single DoorDash store's pickup calendar without harvesting its menu."""
 from __future__ import annotations
 
+import json
 import re
 from datetime import date, datetime
 from urllib.parse import urlsplit
@@ -125,6 +126,27 @@ def capture(page, url: str, store_id: str, day: date) -> dict:
                 else "pickup_ui_unavailable"}
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         return {**evidence, "error": "invalid_store_or_calendar"}
+
+
+def schedule_expression(page_url: str, store_id: str) -> str:
+    """JavaScript that reads this store's pickup calendar inside its open page."""
+    return f"({_SCHEDULE_READ})({json.dumps({'store': page_url, 'url': _calendar_url(store_id)})})"
+
+
+def pickup_slots(calendar: dict) -> dict[date, list[tuple[datetime, datetime]]]:
+    """Every dated pickup slot in a full calendar response, in Detroit time."""
+    if calendar.get("error") or not isinstance(calendar.get("available_days"), list):
+        raise ValueError(f"Pickup calendar unavailable: {calendar.get('error') or 'no days'}")
+    slots = {}
+    for row in calendar["available_days"]:
+        day = _stamp(row)
+        periods = [] if row.get("is_disabled") else [
+            _period(item, day) for item in row["time_windows"] if _selectable(item)]
+        if periods:
+            slots[day] = sorted(periods)
+    if not slots:
+        raise ValueError("Pickup calendar offers no times")
+    return slots
 
 
 def _local_time(value):

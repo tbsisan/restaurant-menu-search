@@ -1,11 +1,12 @@
 """Offline tests for shared daypart slice merging, DoorDash canonical probes, and recheck policies."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import subprocess
 import sys
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -28,7 +29,7 @@ from menu_daypart_merge import (
     upsert_slice,
 )
 from menu_daypart_policy import (
-    CANONICAL_DOORDASH_WINDOWS,
+    DOORDASH_CHECKS,
     DEFAULT_POLICY,
     DaypartAssessment,
     RecheckPolicy,
@@ -404,34 +405,70 @@ def test_slice_recheck_stale_and_expiration_and_authoritative_removal(tmp_path: 
 # 3. DoorDash canonical window grid, horizon handling, short-circuit & recheck policy
 # ---------------------------------------------------------------------------
 
-def test_canonical_doordash_windows_prune_hours_and_defer_outside_4day_horizon():
-    # Wednesday 2026-12-23 at 10:00 AM EST: 4-day horizon covers Wed..Sun (so Weekend Brunch IS runnable,
-    # while Tuesday Dec 29 is 6 days away -> deferred_until_horizon!)
-    now = datetime(2026, 12, 23, 15, 0, tzinfo=timezone.utc)  # 10:00 AM EST
-    res = resolve_canonical_doordash_windows(
+def _calendar(hours):
+    """{"2026-12-23": ("15:00", "21:00")} -> 20-minute Detroit pickup slots by date."""
+    tz = ZoneInfo("America/Detroit")
+    out = {}
+    for day, (first, last) in hours.items():
+        at, end = (datetime.fromisoformat(f"{day}T{t}").replace(tzinfo=tz) for t in (first, last))
+        slots = []
+        while at < end:
+            slots.append((at, at + timedelta(minutes=20)))
+            at += timedelta(minutes=20)
+        out[date.fromisoformat(day)] = slots
+    return out
+
+
+def _resolve(calendar, now=datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc), **kw):  # Tue 10:00 AM EST
+    return resolve_canonical_doordash_windows(
         base_url="https://www.doordash.com/store/test-123/456/?pickup=true",
-        reference_now=now,
-        timezone_name="America/Detroit",
-        display_open_hours="11:00 AM - 9:00 PM",
+        reference_now=now, pickup_calendar=calendar, **kw,
     )
-    runnable_ids = [w["window_id"] for w in res["runnable"]]
-    pruned_ids = [w["window_id"] for w in res["pruned_closed"]]
-    deferred_ids = [w["window_id"] for w in res["deferred_horizon"]]
-
-    assert "weekday_early_breakfast" in pruned_ids
-    assert "weekday_late_breakfast" in pruned_ids
-    assert "weekday_late_night" in pruned_ids
-    assert {"weekday_lunch", "weekday_afternoon", "weekday_dinner", "weekend_brunch"}.issubset(set(runnable_ids))
-    assert deferred_ids == ["tuesday_special"]
-    assert res["deferred_horizon"][0]["target_date"] == "2026-12-29"
-    assert res["deferred_horizon"][0]["next_eligible_date"] == "2026-12-25"
-    # Verify exact DoorDash UTC query format
-    lunch_w = next(w for w in res["runnable"] if w["window_id"] == "weekday_lunch")
-    assert "scheduled_min_time_utc=2026-12-23T17%3A45%3A00.000Z" in lunch_w["url"]
-    assert "scheduled_max_time_utc=2026-12-23T18%3A05%3A00.000Z" in lunch_w["url"]
 
 
-def test_doordash_policy_runs_canonical_by_default_and_short_circuits_only_on_fresh_tier_a_proof():
+def test_doordash_late_tuesday_opening_does_not_hide_lunch_on_other_days():
+    # El Asador opens at 4 PM on Tuesday and 11 AM Wednesday to Saturday.
+    late, normal = ("16:00", "20:40"), ("11:00", "21:00")
+    res = _resolve(_calendar({"2026-12-22": late, "2026-12-23": normal, "2026-12-24": normal, "2026-12-26": normal}))
+    by_id = {w["window_id"]: w for w in res["runnable"]}
+    assert by_id["weekday_lunch"]["local_date"] == "2026-12-23"
+    assert by_id["weekday_lunch"]["label"] == "Wednesday 12:40"
+    # The request uses the exact slot the store offers.
+    assert "scheduled_min_time_utc=2026-12-23T17%3A40%3A00.000Z" in by_id["weekday_lunch"]["url"]
+    assert "scheduled_max_time_utc=2026-12-23T18%3A00%3A00.000Z" in by_id["weekday_lunch"]["url"]
+    assert by_id["weekend_brunch"]["label"] == "Saturday 11:20"
+    # Every offered weekday is visited; closed Friday and the days past the calendar are recorded.
+    assert {w["weekday"] for w in res["runnable"]} == {"Tuesday", "Wednesday", "Thursday", "Saturday"}
+    closed = {w["window_id"]: w["dates_seen"] for w in res["pruned_closed"]}
+    assert closed["friday_special"] == ["2026-12-25"]
+    assert "weekday_early_breakfast" in closed and "weekday_late_night" in closed
+    assert {w["window_id"]: w["next_eligible_date"] for w in res["deferred_horizon"]} == {
+        "monday_special": "2026-12-24", "sunday_special": "2026-12-23"}
+
+
+def test_doordash_day_checks_use_the_nearest_slot_and_skip_earlier_work():
+    dinner = _calendar({"2026-12-22": ("17:00", "20:00"), "2026-12-23": ("17:00", "20:00")})
+    res = _resolve(dinner)
+    assert [(w["window_id"], w["label"], w["also_covers"]) for w in res["runnable"]] == [
+        ("weekday_dinner", "Tuesday 18:20", ["tuesday_special"]),
+        ("wednesday_special", "Wednesday 17:00", []),
+    ]
+    later = _resolve(dinner, already_checked={"weekday_dinner", "tuesday_special"})
+    assert [w["window_id"] for w in later["runnable"]] == ["wednesday_special"]
+
+
+def test_doordash_todays_past_slots_are_deferred_and_a_missing_calendar_rules_nothing_out():
+    night = datetime(2026, 12, 23, 3, 0, tzinfo=timezone.utc)  # Tue 10:00 PM EST
+    res = _resolve(_calendar({"2026-12-22": ("11:00", "21:00"), "2026-12-23": ("11:00", "21:00")}), now=night)
+    assert {w["weekday"] for w in res["runnable"]} == {"Wednesday"}
+    tuesday = next(w for w in res["deferred_horizon"] if w["window_id"] == "tuesday_special")
+    assert tuesday["target_date"] == "2026-12-29"
+    blind = _resolve(None, now=night)
+    assert blind["pruned_closed"] == []
+    assert {"weekday_early_breakfast", "weekday_lunch", "weekend_brunch"} <= {w["window_id"] for w in blind["runnable"]}
+
+
+def test_doordash_policy_checks_every_store_and_caches_finished_checks():
     now = datetime(2026, 12, 21, 19, 30, tzinfo=timezone.utc)  # Mon 2:30 PM EST
     dd_unknown = assess_doordash_dayparting(
         menu_list=[{"id": "1", "name": "Full Menu"}], section_names=["Appetizers", "Burgers"],
@@ -454,7 +491,7 @@ def test_doordash_policy_runs_canonical_by_default_and_short_circuits_only_on_fr
     )
     assert plan_tier_b["action"] == "probe_canonical_windows"
 
-    # Case 3: Fresh Tier-A (Uber Eats single-menu weekly hours) proves no_dayparting -> SHORT-CIRCUITS!
+    # Case 3: Uber Eats having no timed menus says nothing about DoorDash -> still checked
     ue_no_dp = assess_ubereats_dayparting(
         store_data={"hours": [{"dayRange": "Monday - Sunday", "sectionHours": [{"startTime": 660, "endTime": 1260, "sectionTitle": "Menu"}]}]},
         observed_at="2026-12-20T18:00:00Z",
@@ -464,20 +501,7 @@ def test_doordash_policy_runs_canonical_by_default_and_short_circuits_only_on_fr
         base_url=base_url, reference_now=now, doordash_assessment=dd_unknown,
         paired_assessments=[ue_no_dp], menu_list=[{"id": "1", "name": "Full Menu"}],
     )
-    assert plan_skip["action"] == "skip_proven_no_dayparting"
-    assert plan_skip["proof_providers"] == ["ubereats"]
-
-    # Case 4: Same Tier-A proof is EXPIRED (>30d old) -> MUST recheck canonical windows!
-    ue_stale = assess_ubereats_dayparting(
-        store_data={"hours": [{"dayRange": "Monday - Sunday", "sectionHours": [{"startTime": 660, "endTime": 1260, "sectionTitle": "Menu"}]}]},
-        observed_at="2026-11-01T18:00:00Z",
-    )
-    plan_expired = plan_doordash_daypart_probes(
-        base_url=base_url, reference_now=now, doordash_assessment=dd_unknown,
-        paired_assessments=[ue_stale], menu_list=[{"id": "1", "name": "Full Menu"}],
-    )
-    assert plan_expired["action"] == "probe_canonical_windows"
-    assert "expired" in plan_expired["reason"]
+    assert plan_skip["action"] == "probe_canonical_windows"
 
     # Case 5: Tier-A says no_dayparting BUT Tier-B POS (BeyondMenu) has "Lunch Specials" -> positive signal WINS!
     bm_pos = assess_generic_pos_dayparting("beyondmenu", section_names=["Appetizers", "Lunch Specials"], observed_at="2026-12-21T18:00:00Z")
@@ -492,7 +516,7 @@ def test_doordash_policy_runs_canonical_by_default_and_short_circuits_only_on_fr
     cached = {
         "last_probed_at": "2026-12-19T18:00:00Z",
         "has_dayparting": False,
-        "probed_window_ids": [w.window_id for w in CANONICAL_DOORDASH_WINDOWS],
+        "probed_window_ids": [w.window_id for w in DOORDASH_CHECKS],
     }
     plan_cached = plan_doordash_daypart_probes(
         base_url=base_url, reference_now=now, doordash_assessment=dd_unknown,
@@ -505,7 +529,7 @@ def test_doordash_policy_runs_canonical_by_default_and_short_circuits_only_on_fr
     cached_partial = {
         "last_probed_at": "2026-12-18T18:00:00Z",
         "has_dayparting": False,
-        "probed_window_ids": [w.window_id for w in CANONICAL_DOORDASH_WINDOWS if w.window_id != "tuesday_special"],
+        "probed_window_ids": [w.window_id for w in DOORDASH_CHECKS if w.window_id != "tuesday_special"],
     }
     plan_deferred = plan_doordash_daypart_probes(
         base_url=base_url, reference_now=now, doordash_assessment=dd_unknown,
@@ -520,7 +544,7 @@ def test_doordash_policy_runs_canonical_by_default_and_short_circuits_only_on_fr
     cached_missing_weekend = {
         "last_probed_at": "2026-12-22T04:30:00Z",
         "has_dayparting": False,
-        "probed_window_ids": [w.window_id for w in CANONICAL_DOORDASH_WINDOWS if w.window_id != "weekend_brunch"],
+        "probed_window_ids": [w.window_id for w in DOORDASH_CHECKS if w.window_id != "weekend_brunch"],
     }
     plan_weekend = plan_doordash_daypart_probes(
         base_url=base_url, reference_now=tue_afternoon, doordash_assessment=dd_unknown,
@@ -885,11 +909,11 @@ def test_ubereats_scheduled_daypart_sweep_unlocks_and_merges_hidden_menus(tmp_pa
     assert {it.id for it in loaded} == {"it-1", "it-tt"}
 
 
-def test_doordash_sweep_respects_tier_a_short_circuit_and_runs_multimenu_and_canonical_probes(tmp_path: Path, monkeypatch):
+def test_doordash_sweep_checks_offered_days_remembers_them_and_runs_multimenu(tmp_path: Path, monkeypatch):
     import spike_doordash_network_capture as dd
     from menu_capture_control import Pacing
 
-    # 1. Setup a fake menu-scraping root with a fresh Tier-A Uber Eats "no_dayparting" assessment -> DD MUST SKIP!
+    # 1. Setup a fake menu-scraping root where Uber Eats has no timed menus
     scraping_root = tmp_path / "menu-scraping"
     ue_dir = scraping_root / "plain_burger_taylor/menus/pickup"
     ue_dir.mkdir(parents=True)
@@ -908,23 +932,63 @@ def test_doordash_sweep_respects_tier_a_short_circuit_and_runs_multimenu_and_can
         slices_dir=tmp_path / "skip-slices",
     )
 
-    nav_urls = []
-    def fail_if_navigated(*a, **kw):
-        nav_urls.append(a)
-        raise AssertionError("Should not navigate when exempted by fresh Tier-A no_dayparting")
-    monkeypatch.setattr(dd, "_navigate_and_read_doordash_feed", fail_if_navigated)
+    def slot(day, start, end):
+        at = [datetime.fromisoformat(f"{day}T{t}").replace(tzinfo=ZoneInfo("America/Detroit")) for t in (start, end)]
+        return {"display_string": "-".join(f"{t:%I:%M %p}".lstrip("0") for t in at),
+                "range_min": at[0].isoformat(), "range_max": at[1].isoformat()}
 
-    probe_skip = dd.sweep_doordash_dayparts(
-        client=type("C", (), {"route_verified": True})(), tab_id="t1",
-        output_path=out_skip, store_url="https://www.doordash.com/store/plain-burger-555/99/?pickup=true",
-        live_url="https://www.doordash.com/store/plain-burger-555/99/?pickup=true",
-        store_id="555", fulfillment_type="Pickup",
-        discovery={"observed_sections": {"Burgers": 1}, "structured": {"menu_id": "99", "menu_list": [{"id": "99", "name": "Full Menu"}], "display_open_hours": "11:00 AM - 9:00 PM"}},
-        results_by_id={"1": base_item}, query="q", pacer=Pacing({}),
-        restaurant_slug="plain-burger-taylor", menu_scraping_root=scraping_root,
-    )
-    assert probe_skip["action"] == "skip_proven_no_dayparting"
-    assert nav_urls == []
+    tomorrow, next_day = ((datetime.now(ZoneInfo("America/Detroit")) + timedelta(days=i)).date() for i in (1, 2))
+    days = [{"day_timestamp": {"year": d.year, "month": d.month, "day": d.day},
+             "time_windows": [slot(d, "12:40", "13:00"), slot(d, "18:20", "18:40")]} for d in (tomorrow, next_day)]
+
+    class Page:
+        route_verified = True
+        calendar = {"available_days": days}
+
+        def evaluate(self, tab_id, expression):
+            if expression == "location.href":
+                return "https://www.doordash.com/store/plain-burger-555/99/?pickup=true"
+            assert "store_id=555" in expression and "fulfillment_type=PICKUP" in expression
+            return self.calendar
+
+    nav_urls = []
+    def same_menu(client, tab_id, target_url, store_id):
+        nav_urls.append(target_url)
+        return [{"item_id": "1", "name": "Burger", "card_price": "$10.00", "section": "Burgers", "sections": ["Burgers"]}], {}
+    monkeypatch.setattr(dd, "_navigate_and_read_doordash_feed", same_menu)
+    monkeypatch.setattr(dd, "fetch_item_page", lambda *a, **kw: pytest.fail("Nothing new to fetch"))
+
+    def sweep(client):
+        nav_urls.clear()
+        return dd.sweep_doordash_dayparts(
+            client=client, tab_id="t1",
+            output_path=out_skip, store_url="https://www.doordash.com/store/plain-burger-555/99/?pickup=true",
+            live_url="https://www.doordash.com/store/plain-burger-555/99/?pickup=true",
+            store_id="555", fulfillment_type="Pickup",
+            discovery={"observed_sections": {"Burgers": 1}, "structured": {"menu_id": "99", "menu_list": [{"id": "99", "name": "Full Menu"}], "display_open_hours": "4:00 PM - 9:00 PM"}},
+            results_by_id={"1": base_item}, query="q", pacer=Pacing({}),
+            restaurant_slug="plain-burger-taylor", menu_scraping_root=scraping_root,
+        )
+
+    # A failed calendar read is reported, and its unconfirmed times do not count as checked.
+    broken = Page()
+    broken.calendar = {"error": "calendar_unavailable", "status": 503}
+    blind = sweep(broken)
+    assert nav_urls and blind["probed_window_ids"] == [] and blind["pickup_calendar"] is None
+    assert blind["errors"][0]["reason"].startswith("pickup_calendar_unavailable")
+
+    # Uber Eats showing one all-day menu does not exempt DoorDash; both offered days are visited.
+    checked = sweep(Page())
+    assert checked["errors"] == [] and set(checked["pickup_calendar"]) == {str(tomorrow), str(next_day)}
+    seen_days = {f"{d:%A}".lower() + "_special" for d in (tomorrow, next_day)}
+    assert seen_days <= set(checked["probed_window_ids"])
+    assert {t["local_date"] for t in checked["times_checked"]} >= {str(tomorrow), str(next_day)}
+
+    # A second visit repeats nothing and remembers what the first one did.
+    again = sweep(Page())
+    assert nav_urls == [] and again["action"] == "fresh_probe_cached"
+    assert again["probed_window_ids"] == checked["probed_window_ids"]
+    assert again["times_checked"] == checked["times_checked"]
 
     # 2. Multi-menu + canonical probe test (Eve's Sushi / La Jali style): no Tier-A exemption -> traverses extra menu AND canonical windows, fetching itemPage ONLY for delta items!
     out_multi = tmp_path / "eves-sushi-pickup-poisson-incremental-harvest.json"
@@ -962,7 +1026,7 @@ def test_doordash_sweep_respects_tier_a_short_circuit_and_runs_multimenu_and_can
     monkeypatch.setattr(dd, "fetch_item_page", fake_fetch_item)
 
     probe_multi = dd.sweep_doordash_dayparts(
-        client=type("C", (), {"route_verified": True})(), tab_id="t1",
+        client=broken, tab_id="t1",
         output_path=out_multi, store_url="https://www.doordash.com/store/eves-sushi-25157501/109680146/?pickup=true",
         live_url="https://www.doordash.com/store/eves-sushi-25157501/109680146/?pickup=true",
         store_id="25157501", fulfillment_type="Pickup",

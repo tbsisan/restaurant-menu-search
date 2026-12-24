@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Daypart discovery policy, DoorDash canonical windows, cross-provider short-circuit, and recheck TTLs.
+"""Daypart discovery policy, DoorDash check times, cross-provider evidence, and recheck TTLs.
 
 Policy overview (all numeric defaults are configurable and recorded in
 ``external-data/menu-scraping/scraper-policy-review.md`` as pending review):
@@ -8,15 +8,12 @@ Policy overview (all numeric defaults are configurable and recorded in
    - DoorDash exposes multi-menu stores via ``menuBook.menuList`` (every ``menu_id``
      is always traversed), *and* hides timed categories inside single-menu stores
      without exposing category-level hours.
-   - Default policy for single-menu DoorDash stores is to probe a comprehensive
-     grid of 8 canonical windows (6 time-of-day weekday slots + Tuesday special +
-     weekend brunch, auto-pruned to store operating hours and DoorDash's observed
-     4-day advance schedule horizon).
-   - Short-circuit: Skip DoorDash canonical probing ONLY when DoorDash itself has
-     a single menu, zero providers/histories report positive dayparting, and at
-     least one fresh Tier-A paired provider (Uber Eats ``store.hours``, Grubhub
-     ``hideUnavailableMenuItems=false``, Square category hours, or Slice
-     ``daypart_rules_present``) demonstrates ``no_dayparting``.
+   - Every DoorDash store gets one check per time of day (6 weekday times plus
+     weekend brunch) and at least one check on every weekday. Times come from the
+     store's own dated pickup calendar, which reaches about 4 days ahead. The hours
+     printed on the page describe a single day, so they never rule a time out.
+   - Weekdays beyond the calendar are deferred to a later visit.
+   - Another provider's menu never exempts a store: each site has its own hours.
 
 2. Recheck policy:
    - Stores classified ``no_dayparting`` recheck every ``no_dayparting_recheck_days``
@@ -132,6 +129,17 @@ CANONICAL_DOORDASH_WINDOWS: tuple[CanonicalWindowSpec, ...] = (
     ),
     CanonicalWindowSpec("weekend_brunch", "Weekend Brunch (Sat/Sun 11:30)", (5, 6), 11 * 60 + 30),
 )
+
+# DoorDash: each time of day once, then every weekday once, so a one-day special is seen too.
+DOORDASH_CHECKS: tuple[CanonicalWindowSpec, ...] = (
+    *(w for w in CANONICAL_DOORDASH_WINDOWS if w.window_id != "tuesday_special"),
+    *(
+        CanonicalWindowSpec(f"{day.lower()}_special", f"{day} (12:45 or nearest)", (i,), 12 * 60 + 45)
+        for i, day in enumerate(WEEKDAY_NAMES)
+    ),
+)
+# A time-of-day check may use a pickup slot starting this close to its target.
+DOORDASH_SLOT_TOLERANCE_MINUTES = 20
 
 
 @dataclass
@@ -906,7 +914,7 @@ def assess_doordash_dayparting(
 
 
 # ---------------------------------------------------------------------------
-# DoorDash Canonical Window Planner + Cross-Provider Short-Circuit + Recheck
+# DoorDash Check Planner + Recheck
 # ---------------------------------------------------------------------------
 
 def resolve_canonical_doordash_windows(
@@ -914,77 +922,93 @@ def resolve_canonical_doordash_windows(
     base_url: str,
     reference_now: datetime,
     timezone_name: str = "America/Detroit",
-    display_open_hours: str | None = None,
-    windows: tuple[CanonicalWindowSpec, ...] = CANONICAL_DOORDASH_WINDOWS,
+    pickup_calendar: dict[date, list[tuple[datetime, datetime]]] | None = None,
+    already_checked: set[str] | frozenset[str] = frozenset(),
+    windows: tuple[CanonicalWindowSpec, ...] = DOORDASH_CHECKS,
     policy: RecheckPolicy = DEFAULT_POLICY,
 ) -> dict[str, Any]:
-    """Resolve DoorDash's canonical windows into runnable URLs, pruned slots, and horizon-deferred slots."""
+    """Choose DoorDash check times from the store's dated pickup calendar.
+
+    ``pickup_calendar`` maps each local date to the pickup slots offered that day.
+    Without it every time is still tried, because opening hours are then unknown.
+    """
     tz = ZoneInfo(timezone_name)
     now_local = reference_now.astimezone(tz)
-    earliest_local = now_local + timedelta(minutes=policy.min_lead_minutes)
-    open_span = parse_open_hours_span(display_open_hours)
+    earliest = now_local + timedelta(minutes=policy.min_lead_minutes)
+    today = now_local.date()
+    days = [today + timedelta(days=i) for i in range(policy.doordash_horizon_days + 1)]
+    if pickup_calendar:
+        days += [d for d in sorted(pickup_calendar) if d > days[-1]]
+
+    def find_slot(day: date, minute: int, tolerance: int | None) -> tuple[datetime, datetime] | None:
+        target = datetime.combine(day, dt_time(minute // 60, minute % 60), tzinfo=tz)
+        if pickup_calendar is None:
+            return (target, target + timedelta(minutes=20)) if target >= earliest else None
+        open_slots = [x for x in pickup_calendar.get(day, []) if x[0] >= earliest]
+        inside = [x for x in open_slots if x[0] <= target < x[1]]
+        if inside:
+            return inside[0]
+        best = min(open_slots, key=lambda x: abs(x[0] - target), default=None)
+        if best and (tolerance is None or abs(best[0] - target) <= timedelta(minutes=tolerance)):
+            return best
+        return None
 
     runnable: list[dict[str, Any]] = []
     pruned_closed: list[dict[str, Any]] = []
     deferred_horizon: list[dict[str, Any]] = []
+    checks_on: dict[date, list[dict[str, Any]]] = {}
 
     for spec in windows:
-        chosen_minute = spec.start_minute
-        if spec.optional_hours_gated and open_span is not None and not _minute_in_span(chosen_minute, open_span):
-            if spec.fallback_start_minute is not None and _minute_in_span(spec.fallback_start_minute, open_span):
-                chosen_minute = spec.fallback_start_minute
-            else:
-                pruned_closed.append({
-                    "window_id": spec.window_id,
-                    "label": spec.label,
-                    "reason": "outside_store_open_hours",
-                    "display_open_hours": display_open_hours,
-                })
-                continue
-
-        # Find nearest date within [0 .. doordash_horizon_days] matching spec.weekdays
-        found_dt = None
-        for offset in range(0, policy.doordash_horizon_days + 1):
-            cand_date = (now_local + timedelta(days=offset)).date()
-            if cand_date.weekday() not in spec.weekdays:
-                continue
-            cand_dt = datetime.combine(cand_date, dt_time(chosen_minute // 60, chosen_minute % 60), tzinfo=tz)
-            if cand_dt >= earliest_local:
-                found_dt = cand_dt
-                break
-
-        if found_dt is not None:
-            end_dt = found_dt + timedelta(minutes=spec.duration_minutes)
-            min_utc = found_dt.astimezone(timezone.utc)
-            max_utc = end_dt.astimezone(timezone.utc)
-            runnable.append({
+        if spec.window_id in already_checked:
+            continue
+        one_day = len(spec.weekdays) == 1
+        matching = [d for d in days if d.weekday() in spec.weekdays]
+        if one_day and any(d in checks_on for d in matching):
+            # A time-of-day check already visits this weekday.
+            checks_on[next(d for d in matching if d in checks_on)][0]["also_covers"].append(spec.window_id)
+            continue
+        found = [
+            (day, slot) for day in matching
+            if (slot := find_slot(day, spec.start_minute, None if one_day else DOORDASH_SLOT_TOLERANCE_MINUTES))
+        ]
+        if found:
+            # Spread the times of day over different dates to see more weekdays per visit.
+            day, (start, end) = min(found, key=lambda x: (len(checks_on.get(x[0], ())), x[0]))
+            local_start = start.astimezone(tz)
+            window = {
                 "window_id": spec.window_id,
                 "slice_id": f"window:{spec.window_id}",
-                "label": spec.label,
-                "local_date": found_dt.date().isoformat(),
-                "weekday": WEEKDAY_NAMES[found_dt.weekday()],
-                "local_start": found_dt.strftime("%H:%M"),
+                "label": f"{WEEKDAY_NAMES[day.weekday()]} {local_start:%H:%M}",
+                "local_date": day.isoformat(),
+                "weekday": WEEKDAY_NAMES[day.weekday()],
+                "local_start": local_start.strftime("%H:%M"),
                 "timezone": timezone_name,
-                "scheduled_min_time_utc": format_doordash_utc(min_utc),
-                "scheduled_max_time_utc": format_doordash_utc(max_utc),
-                "url": build_doordash_scheduled_url(base_url, min_utc, max_utc),
+                "also_covers": [],
+                "scheduled_min_time_utc": format_doordash_utc(start.astimezone(timezone.utc)),
+                "scheduled_max_time_utc": format_doordash_utc(end.astimezone(timezone.utc)),
+                "url": build_doordash_scheduled_url(
+                    base_url, start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+                ),
+            }
+            runnable.append(window)
+            checks_on.setdefault(day, []).append(window)
+            continue
+        # Today no longer counts as seen once its slots have passed.
+        seen = [d for d in matching if d != today]
+        entry = {"window_id": spec.window_id, "slice_id": f"window:{spec.window_id}", "label": spec.label}
+        if seen and pickup_calendar is not None:
+            pruned_closed.append({
+                **entry, "reason": "not_on_pickup_calendar", "dates_seen": [d.isoformat() for d in seen],
             })
         else:
-            # Find next date outside the 4-day horizon when this weekday becomes schedulable
-            next_date = None
-            for offset in range(policy.doordash_horizon_days + 1, 14):
-                cand_date = (now_local + timedelta(days=offset)).date()
-                if cand_date.weekday() in spec.weekdays:
-                    next_date = cand_date
-                    break
-            eligible_date = (next_date - timedelta(days=policy.doordash_horizon_days)) if next_date else None
+            target = next(
+                d for d in (days[-1] + timedelta(days=i) for i in range(1, 8)) if d.weekday() in spec.weekdays
+            )
             deferred_horizon.append({
-                "window_id": spec.window_id,
-                "slice_id": f"window:{spec.window_id}",
-                "label": spec.label,
+                **entry,
                 "reason": "beyond_doordash_schedule_horizon",
-                "target_date": next_date.isoformat() if next_date else None,
-                "next_eligible_date": eligible_date.isoformat() if eligible_date else None,
+                "target_date": target.isoformat(),
+                "next_eligible_date": (target - timedelta(days=policy.doordash_horizon_days)).isoformat(),
             })
 
     return {
@@ -1001,7 +1025,7 @@ def plan_doordash_daypart_probes(
     doordash_assessment: DaypartAssessment,
     paired_assessments: list[DaypartAssessment] | None = None,
     menu_list: list[dict[str, Any]] | None = None,
-    display_open_hours: str | None = None,
+    pickup_calendar: dict[date, list[tuple[datetime, datetime]]] | None = None,
     cached_probe_state: dict[str, Any] | None = None,
     timezone_name: str = "America/Detroit",
     policy: RecheckPolicy = DEFAULT_POLICY,
@@ -1025,50 +1049,19 @@ def plan_doordash_daypart_probes(
     # 2. Check positive daypart signals across ALL providers (Tier A or B)
     positive = [a for a in all_assessments if a.verdict == "confirmed_dayparting"]
 
-    # 3. Check fresh Tier-A paired proofs of NO dayparting
-    fresh_tier_a_no_daypart: list[DaypartAssessment] = []
-    stale_tier_a_no_daypart: list[DaypartAssessment] = []
-    for a in paired:
-        if a.tier == "A" and a.verdict == "no_dayparting":
-            obs = parse_utc(a.observed_at)
-            if obs is not None and (now_utc - obs) <= timedelta(days=policy.no_dayparting_recheck_days):
-                fresh_tier_a_no_daypart.append(a)
-            else:
-                stale_tier_a_no_daypart.append(a)
-
-    # Short-circuit ONLY when single-menu DD + zero positive signals + >=1 fresh Tier-A no_dayparting proof
-    if len(menu_targets) <= 1 and not positive and fresh_tier_a_no_daypart:
-        newest_proof = max(
-            (parse_utc(a.observed_at) for a in fresh_tier_a_no_daypart if parse_utc(a.observed_at)),
-            default=now_utc,
+    def resolve(already_checked: set[str]) -> dict[str, Any]:
+        return resolve_canonical_doordash_windows(
+            base_url=base_url, reference_now=now_utc, timezone_name=timezone_name,
+            pickup_calendar=pickup_calendar, already_checked=already_checked, policy=policy,
         )
-        next_recheck = newest_proof + timedelta(days=policy.no_dayparting_recheck_days)
-        return {
-            "action": "skip_proven_no_dayparting",
-            "reason": "paired_tier_a_demonstrates_no_dayparting",
-            "proof_providers": [a.provider for a in fresh_tier_a_no_daypart],
-            "menu_targets": menu_targets,
-            "canonical_windows": {"runnable": [], "pruned_closed": [], "deferred_horizon": []},
-            "next_recheck_at": format_utc(next_recheck),
-            "policy": policy.to_dict(),
-        }
 
-    # Check if cached DoorDash canonical probe verdict is still fresh (and not invalidated by new positive drift)
-    resolved = resolve_canonical_doordash_windows(
-        base_url=base_url,
-        reference_now=now_utc,
-        timezone_name=timezone_name,
-        display_open_hours=display_open_hours,
-        policy=policy,
-    )
+    # 3. Within the recheck period, only run checks that earlier visits could not do.
 
     if isinstance(cached_probe_state, dict):
         last_probed = parse_utc(cached_probe_state.get("last_probed_at"))
         cached_has_dp = bool(cached_probe_state.get("has_dayparting"))
         recheck_days = policy.dayparting_recheck_days if (cached_has_dp or positive) else policy.no_dayparting_recheck_days
-        probed_ids = set(cached_probe_state.get("probed_window_ids") or [])
-        newly_eligible = [w for w in resolved["runnable"] if w["window_id"] not in probed_ids]
-        remaining_deferred = [d for d in resolved["deferred_horizon"] if d["window_id"] not in probed_ids]
+        resolved = resolve(set(cached_probe_state.get("probed_window_ids") or []))
         # Invalidate cache if a paired provider discovered dayparting AFTER last_probed
         newer_positive = any(
             (parse_utc(a.observed_at) or now_utc) > last_probed
@@ -1077,43 +1070,34 @@ def plan_doordash_daypart_probes(
         ) if not cached_has_dp else False
 
         if last_probed is not None and not newer_positive and (now_utc - last_probed) < timedelta(days=recheck_days):
-            if not newly_eligible:
+            if not resolved["runnable"]:
                 return {
                     "action": "fresh_probe_cached",
                     "reason": "canonical_windows_within_recheck_ttl",
                     "menu_targets": menu_targets,
-                    "canonical_windows": {"runnable": [], "pruned_closed": resolved["pruned_closed"], "deferred_horizon": remaining_deferred},
+                    "canonical_windows": resolved,
                     "next_recheck_at": format_utc(last_probed + timedelta(days=recheck_days)),
                     "policy": policy.to_dict(),
                 }
-            # Only run the newly horizon-eligible deferred windows (e.g. Tuesday/weekend entered 4-day horizon!)
             return {
                 "action": "probe_deferred_horizon_windows",
                 "reason": "previously_deferred_windows_now_within_horizon",
                 "menu_targets": menu_targets,
-                "canonical_windows": {
-                    "runnable": newly_eligible,
-                    "pruned_closed": resolved["pruned_closed"],
-                    "deferred_horizon": remaining_deferred,
-                },
+                "canonical_windows": resolved,
                 "next_recheck_at": format_utc(last_probed + timedelta(days=recheck_days)),
                 "policy": policy.to_dict(),
             }
 
     recheck_days = policy.dayparting_recheck_days if positive else policy.no_dayparting_recheck_days
-    reason_bits = []
+    reason = "every_store_is_checked"
     if positive:
-        reason_bits.append("positive_daypart_signal:" + ",".join(sorted({a.provider for a in positive})))
-    elif stale_tier_a_no_daypart:
-        reason_bits.append("paired_no_dayparting_proof_expired")
-    else:
-        reason_bits.append("default_canonical_probe_no_tier_a_exemption")
+        reason = "positive_daypart_signal:" + ",".join(sorted({a.provider for a in positive}))
 
     return {
         "action": "probe_canonical_windows",
-        "reason": ";".join(reason_bits),
+        "reason": reason,
         "menu_targets": menu_targets,
-        "canonical_windows": resolved,
+        "canonical_windows": resolve(set()),
         "next_recheck_at": format_utc(now_utc + timedelta(days=recheck_days)),
         "policy": policy.to_dict(),
     }
