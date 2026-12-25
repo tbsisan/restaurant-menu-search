@@ -49,7 +49,7 @@ def transition(page, at, *, status=200, title="Restaurant", main=True, url=URL):
     return document
 
 
-@pytest.mark.parametrize("seconds", [17, 18, 30])
+@pytest.mark.parametrize("seconds", [17, 18, 30, 33, 45, 51, 59, 75])
 def test_one_navigation_gets_a_separate_wait_budget(browser, seconds):
     final = transition(browser, seconds, url=URL.replace("42", "name-42"))
     evidence = {}
@@ -74,8 +74,9 @@ def test_hard_refusals_do_not_wait_or_continue(browser, status, title):
 
 
 def test_persistent_check_times_out_and_never_reads_calendar(browser):
+    transition(browser, 76)
     evidence = dd.capture(browser, URL, "42", date(2026, 12, 25))
-    assert browser.clock.seconds == 30
+    assert browser.clock.seconds == 75
     assert evidence["navigation_wait"]["outcome"] == "timeout"
     assert dd.interpret(evidence, "42", date(2026, 12, 25))["signal"] == "unknown"
     browser.evaluate.assert_not_called()
@@ -85,13 +86,14 @@ def test_persistent_check_times_out_and_never_reads_calendar(browser):
 def test_embedded_frame_cannot_clear_a_document_refusal(browser):
     transition(browser, 4, main=False, title="Just a moment...")
     assert goto_storefront(browser, URL, timeout=4000) is None
-    assert browser.clock.seconds == 30
+    assert browser.clock.seconds == 75
 
 
-def test_follow_up_rate_limit_stops_the_wait(browser):
-    transition(browser, 5, status=429)
+@pytest.mark.parametrize("seconds", [5, 52])
+def test_follow_up_rate_limit_stops_the_wait(browser, seconds):
+    transition(browser, seconds, status=429)
     assert goto_storefront(browser, URL, timeout=4000) is None
-    assert browser.clock.seconds == 5
+    assert browser.clock.seconds == seconds
 
 
 def test_cleared_wrong_branch_still_fails_identity_check(browser):

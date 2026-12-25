@@ -4,7 +4,7 @@ from __future__ import annotations
 from menu_browser_interactions import page_challenge_signal, wait_for_page_challenge
 
 
-PICKUP_CHALLENGE_SECONDS = 30.0
+PICKUP_CHALLENGE_SECONDS = 75.0
 
 
 def _state(response, url, title):
