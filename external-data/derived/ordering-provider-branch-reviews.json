@@ -1,0 +1,275 @@
+[
+  {
+    "listing_id": "0x883b36435157c62b:0x3b1ae36b80b8869f",
+    "restaurant": "Angelina's Mexican Restaurant",
+    "address": "8425 Allen Rd, Allen Park, MI 48101",
+    "provider": "Owner",
+    "verified_on": "2026-12-23",
+    "ordering_url": "https://angelinasfreshmex.com/menu",
+    "location_id": "a4pp8wNsfYme",
+    "evidence": "external-data/raw-untracked/owner-offhours-probe-20261223/survey/angelinasfreshmex_com_menu.props.json"
+  },
+  {
+    "listing_id": "0x883b3766830c6aab:0x7c6214beba3372fc",
+    "restaurant": "Angelina's Mexican Restaurant",
+    "address": "13665 Eureka Rd, Southgate, MI 48195",
+    "provider": "Owner",
+    "verified_on": "2026-12-23",
+    "ordering_url": "https://angelinasfreshmex.com/menu",
+    "location_id": "AloC6ECvqbLJ",
+    "evidence": "external-data/raw-untracked/owner-offhours-probe-20261223/survey/angelinasfreshmex_com_menu.props.json"
+  },
+  {
+    "listing_id": "0x883b49c9a2cc9c5f:0x7c72ac01c8b72368",
+    "restaurant": "Karl's Place Pizza",
+    "address": "9054 Telegraph Rd, Taylor, MI 48180",
+    "provider": "Owner",
+    "verified_on": "2026-12-23",
+    "ordering_url": "https://karlspizzataylor.com/menu",
+    "location_id": "ZdYzLzNnLd0i",
+    "evidence": "external-data/raw-untracked/owner-offhours-probe-20261223/survey/karlspizzataylor_com_menu.props.json"
+  },
+  {
+    "listing_id": "0x883b349eb8d30d79:0xb2850b941dac7194",
+    "restaurant": "La Shish",
+    "address": "12918 Michigan Ave, Dearborn, MI 48126",
+    "provider": "Owner",
+    "verified_on": "2026-12-23",
+    "ordering_url": "https://lashishdearborn.com/menu",
+    "location_id": "RolNlZacmmRZ",
+    "evidence": "external-data/raw-untracked/owner-offhours-probe-20261223/survey/lashishdearborn_com_menu.props.json"
+  },
+  {
+    "listing_id": "0x883b481ecff88917:0xea0d8a52ce8b9788",
+    "restaurant": "Mancino's of Taylor",
+    "address": "22765 Northline Rd, Taylor, MI 48180",
+    "provider": "Owner",
+    "verified_on": "2026-12-23",
+    "ordering_url": "https://mancinosoftaylor.com/menu",
+    "location_id": "elPtMHC0FDiW",
+    "evidence": "external-data/raw-untracked/owner-offhours-probe-20261223/survey/mancinosoftaylor_com_menu.props.json"
+  },
+  {
+    "listing_id": "0x883b35004838b0ab:0xa29cb6530f155ac6",
+    "restaurant": "Mezcal Express Dearborn",
+    "address": "946 Howard St, Dearborn, MI 48124, United States",
+    "provider": "Owner",
+    "verified_on": "2026-12-23",
+    "ordering_url": "https://mezcalexpress.com/menu",
+    "location_id": "kiUnbopVwGEn",
+    "evidence": "external-data/raw-untracked/owner-offhours-probe-20261223/survey/mezcalexpress_com_menu.props.json"
+  },
+  {
+    "listing_id": "0x883b331d190c914b:0x85d36586d6338d1c",
+    "restaurant": "Taqueria Mi Pueblo",
+    "address": "7278 Dix St, Detroit, MI 48209",
+    "provider": "Owner",
+    "verified_on": "2026-12-23",
+    "ordering_url": "https://mipueblorestaurant.com/menu",
+    "location_id": "rZYplXUwBCkY",
+    "evidence": "external-data/raw-untracked/owner-offhours-probe-20261223/survey/mipueblorestaurant_com_menu.props.json"
+  },
+  {
+    "listing_id": "0x883b33ad0b7308f3:0x47d40b9d5bd11fef",
+    "restaurant": "Mi Pueblo Express",
+    "address": "7271 Dix St, Detroit, MI 48209",
+    "provider": "Owner",
+    "verified_on": "2026-12-23",
+    "ordering_url": "https://mipueblorestaurant.com/menu",
+    "location_id": "ShQ7iHleVmnB",
+    "evidence": "external-data/raw-untracked/owner-offhours-probe-20261223/survey/mipueblorestaurant_com_menu.props.json"
+  },
+  {
+    "listing_id": "0x883b3324995e1a37:0x2affe7387f9edd3e",
+    "restaurant": "Jordan's Family Restaurant",
+    "address": "7031 Michigan Ave, Detroit, MI 48210",
+    "provider": "Owner",
+    "verified_on": "2026-12-23",
+    "ordering_url": "https://mipueblorestaurant.com/menu",
+    "location_id": "quY9aRMRby1n",
+    "evidence": "external-data/raw-untracked/owner-offhours-probe-20261223/survey/mipueblorestaurant_com_menu.props.json"
+  },
+  {
+    "listing_id": "0x883b373cab495345:0x75961f96e4842aa0",
+    "restaurant": "MT's Pizza King",
+    "address": "1231 Fort St, Wyandotte, MI 48192, United States",
+    "provider": "Owner",
+    "verified_on": "2026-12-23",
+    "ordering_url": "https://mtspizzaking.com/menu",
+    "location_id": "RFRbdCrs9KVH",
+    "evidence": "external-data/raw-untracked/owner-offhours-probe-20261223/survey/mtspizzaking_com_menu.props.json"
+  },
+  {
+    "listing_id": "0x883b396e337e92a5:0x64315c28dc8fabcb",
+    "restaurant": "Round House BBQ",
+    "address": "2760 W Jefferson Ave, Trenton, MI 48183",
+    "provider": "Owner",
+    "verified_on": "2026-12-23",
+    "ordering_url": "https://roundhousebbq.com/menu",
+    "location_id": "MkYWoK7YVhHG",
+    "evidence": "external-data/raw-untracked/owner-offhours-probe-20261223/survey/roundhousebbq_com_menu.props.json"
+  },
+  {
+    "listing_id": "0x883b4b70487e3377:0xb89cc898bc8cc6d",
+    "restaurant": "Taj Cuisine Indian Pak food",
+    "address": "28544 Ford Rd, Garden City, MI 48135, United States",
+    "provider": "Owner",
+    "verified_on": "2026-12-23",
+    "ordering_url": "https://tajcuisinemi.com/menu",
+    "location_id": "Tixp09i9eM7a",
+    "evidence": "external-data/raw-untracked/owner-offhours-probe-20261223/survey/tajcuisinemi_com_menu.props.json"
+  },
+  {
+    "listing_id": "0x883b3663e77bc011:0x6850ba5deb32144e",
+    "restaurant": "Ted's Coney Island",
+    "address": "6790 Allen Rd, Allen Park, MI 48101",
+    "provider": "Owner",
+    "verified_on": "2026-12-23",
+    "ordering_url": "https://teds-allenpark.com/menu",
+    "location_id": "tVA8pXD8p3Wp",
+    "evidence": "external-data/raw-untracked/owner-offhours-probe-20261223/survey/teds_allenpark_com_menu.props.json"
+  },
+  {
+    "listing_id": "0x883b336fd849e38d:0xa10090de745e5a1b",
+    "restaurant": "zizo's pizza",
+    "address": "7801 Michigan Ave, Detroit, MI 48210",
+    "provider": "Owner",
+    "verified_on": "2026-12-23",
+    "ordering_url": "https://zizospizza.us/menu",
+    "location_id": "3qQiB8ZH1DGM",
+    "evidence": "external-data/raw-untracked/owner-offhours-probe-20261223/survey/zizospizza_us_menu.props.json"
+  },
+  {
+    "listing_id": "0x883b36c83011ee65:0xf341d49cb86d7ce1",
+    "restaurant": "Pizza Connect & Grill",
+    "address": "1077 Southfield Rd, Lincoln Park, MI 48146",
+    "provider": "Owner",
+    "verified_on": "2026-11-19",
+    "ordering_url": "https://pizzaconnectandgrill.com/menu",
+    "location_id": "PxBeIFcN6Z66",
+    "evidence": "external-data/scripts/fixtures/owner-v1/pizza-connect.json.gz"
+  },
+  {
+    "listing_id": "0x883b31661bae143b:0xb750e01f983b9d5d",
+    "restaurant": "Hurry Back Bar",
+    "address": "3764 W Jefferson Ave, Ecorse, MI 48229",
+    "provider": "owner",
+    "hold": "Order link points to Tacos La Pachanga at another address."
+  },
+  {
+    "listing_id": "0x883b31661bae143b:0xb750e01f983b9d5d",
+    "restaurant": "Hurry Back Bar",
+    "address": "3764 W Jefferson Ave, Ecorse, MI 48229",
+    "provider": "merchant_website",
+    "hold": "Order link points to Tacos La Pachanga at another address."
+  },
+  {
+    "listing_id": "0x883b3195ff3c088b:0x9124f74c73ecd268",
+    "restaurant": "Poppy's Bar",
+    "address": "3733 10th St, Ecorse, MI 48229",
+    "provider": "wix",
+    "hold": "Dec 13 review found a different business, Poppy’s Coffee Bar."
+  },
+  {
+    "listing_id": "0x883b4c3bdd5d7cd5:0xc9699ac1f44be683",
+    "restaurant": "Westland seafood and chicken",
+    "address": "1912 S Venoy Rd, Westland, MI 48186",
+    "provider": "toast",
+    "hold": "Dec 13 review found the link leads to The Westland."
+  },
+  {
+    "listing_id": "0x883b3324995e1a37:0x2affe7387f9edd3e",
+    "restaurant": "Jordan's Family Restaurant",
+    "address": "7031 Michigan Ave, Detroit, MI 48210",
+    "provider": "toast",
+    "hold": "Dec 13 review found a profile without ordering."
+  },
+  {
+    "listing_id": "0x883b356bf0b2c345:0x7deba724266a13b6",
+    "restaurant": "Nami Sushi",
+    "address": "720 Town Center Dr, Dearborn, MI 48126",
+    "provider": "clover",
+    "hold": "Dec 13 review found a different Nami Sushi location."
+  },
+  {
+    "listing_id": "0x883b3785f960ba11:0x8ae874499fac5f17",
+    "restaurant": "Black Pine Tree Sushi Bar",
+    "address": "18700 Eureka Rd, Southgate, MI 48195",
+    "provider": "grubhub",
+    "hold": "Dec 13 review found a reviews page only."
+  },
+  {
+    "listing_id": "0x883b343ce15c845d:0xcf52c5bdbe9df1c7",
+    "restaurant": "CATERING Kitchen",
+    "address": "4105 Oakwood, Melvindale, MI 48122",
+    "provider": "owner",
+    "hold": "Town Kitchen site shared across businesses. Verify the Oakwood branch."
+  },
+  {
+    "listing_id": "0x883b35000621bc95:0x2063a79bdcfb0521",
+    "restaurant": "Mario’s Italian Cuisine",
+    "address": "5649 Greenview Ave, Detroit, MI 48228",
+    "provider": "owner",
+    "hold": "Mario’s Detroit website needs confirmation for 5649 Greenview."
+  },
+  {
+    "listing_id": "0x883b39377f576d4b:0xcaf16928341076df",
+    "restaurant": "Bangin Burger & More",
+    "address": "13680 Pennsylvania Rd, Southgate, MI 48195",
+    "provider": "Cash App",
+    "ordering_url": "https://cash.app/$banginburgermore/l/CALL_CAESDUxSWDg2TTNDVjdLQzQ/pickup?a=OWG",
+    "evidence": "external-data/menu-scraping/cashapp-target-supplements.json"
+  },
+  {
+    "listing_id": "0x883b37607bbbeff7:0x14818e6224812ca8",
+    "restaurant": "Middle Eats",
+    "address": "15067 Eureka Rd, Southgate, MI 48195",
+    "provider": "Appfront",
+    "ordering_url": "https://order.middleeats.com/order/?branchId=6838857e094e693f2557f898&branchName=Southgate&servingOptionType=pickup",
+    "evidence": "external-data/menu-scraping/appfront-target-supplements.json",
+    "location_id": "6838857e094e693f2557f898"
+  },
+  {
+    "listing_id": "0x883b39289c8e5653:0x43204304cc2c6c0e",
+    "restaurant": "Savvy Sliders",
+    "address": "17800 Fort St, Riverview, MI 48193",
+    "provider": "Appfront",
+    "ordering_url": "https://savvysliders.appfront.app/order/?branchId=62dff1df51e66238960ed48f&branchName=Riverview&servingOptionType=pickup",
+    "evidence": "external-data/menu-scraping/appfront-target-supplements.json",
+    "location_id": "62dff1df51e66238960ed48f"
+  },
+  {
+    "listing_id": "0x883b377796126f9d:0x70e05b0d8feb4378",
+    "restaurant": "Bene’s",
+    "address": "15612 Fort St, Southgate, MI 48195",
+    "provider": "Dinevate",
+    "ordering_url": "https://www.onlineorderforrestaurants.com/restaurants/o6lm0p5l4hkf1zelpifcemcw/pages/breakfast-curbside-pickup-southgate/",
+    "evidence": "external-data/menu-scraping/dinevate-target-supplements.json"
+  },
+  {
+    "listing_id": "0x883b35f6acb100ef:0x6c35a7e193f85890",
+    "restaurant": "Crafty Crab Allen Park",
+    "address": "23075 Outer Dr W, Allen Park, MI 48101",
+    "provider": "EzOrderNow",
+    "ordering_url": "https://www.ezordernow.com/allen-park-seafood-crafty-crab-allen-park-801884",
+    "evidence": "external-data/menu-scraping/ezordernow-target-supplements.json"
+  },
+  {
+    "listing_id": "0x883b4b940d8fa117:0xc6b8c247c516ca0a",
+    "restaurant": "Sukhothai of Dearborn Heights",
+    "address": "25240 Ford Rd, Dearborn Heights, MI 48127, United States",
+    "provider": "Blizzfull",
+    "ordering_url": "https://sukhothai.blizzfull.com/",
+    "evidence": "external-data/menu-scraping/blizzfull-target-supplements.json",
+    "location_id": "1"
+  },
+  {
+    "listing_id": "0x883b4bc815b2a615:0xd2dfb719ca5c9aff",
+    "restaurant": "KG’s African - American & Caribbean",
+    "address": "465 Inkster Rd, Garden City, MI 48135",
+    "provider": "Square",
+    "ordering_url": "https://kgs-aa-grill.square.site/",
+    "evidence": "external-data/menu-scraping/square-target-supplements.json",
+    "location_id": "WPQNKHBDAAFEP"
+  }
+]

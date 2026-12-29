@@ -26,12 +26,16 @@ from .closures import (
     classify_overture_closure,
 )
 from .models import SourceRecord, in_downriver_bbox, is_ontario_border_city
+from .discovery import attach_history, attach_maps_discovery, canonical_provider_slug, storefront_url
 
 
 DEFAULT_PATHS: dict[str, Path] = {
     "google": SOURCE_FILES["google"],
     "google_maps_cleaned": ROOT / "external-data/derived-untracked/ordering-provider-comparison/maps-cleaned.jsonl",
     "google_fleet_results": ROOT / "external-data/raw-untracked/google-maps-provider-discovery/results",
+    "provider_history": ROOT / "external-data/menu-scraping/provider-discovery-state.jsonl",
+    "provider_reviews": ROOT / "external-data/derived/ordering-provider-branch-reviews.json",
+    "provider_confirmations": ROOT / "external-data/derived/maps-ordering-provider-confirmations.json",
     "overture_food": SOURCE_FILES["overture"],
     "overture_restaurants": ROOT / "external-data/derived/downriver-overture-restaurants.jsonl",
     "osm_comparison": SOURCE_FILES["osm"],
@@ -41,58 +45,6 @@ DEFAULT_PATHS: dict[str, Path] = {
     "chains_dir": DEFAULT_CHAINS_DIR,
     "branch_model": ROOT / "artifacts/restaurant-branch-probabilities/model.json",
 }
-
-MAPS_PROVIDER_CANONICAL: dict[str, str] = {
-    "doordash": "doordash",
-    "caviar": "doordash",
-    "uber eats": "ubereats",
-    "ubereats": "ubereats",
-    "grubhub": "grubhub",
-    "seamless": "grubhub",
-    "toast": "toast",
-    "clover": "clover",
-    "activemenus": "activemenus",
-    "fivestar": "activemenus",
-    "five star": "activemenus",
-    "takeoutstar": "activemenus",
-    "square": "square",
-    "slice": "slice",
-    "beyondmenu": "beyondmenu",
-    "beyond menu": "beyondmenu",
-    "hungerrush": "hungerrush",
-    "spoton": "spoton",
-    "menufy": "menufy",
-    "cash app": "cashapp",
-    "cashapp": "cashapp",
-    "skytab": "skytab",
-    "chownow": "chownow",
-    "eatstreet": "eatstreet",
-    "paytronix": "paytronix",
-    "appfront": "appfront",
-    "fromtherestaurant": "fromtherestaurant",
-    "allset": "allset",
-    "mealkeyway": "mealkeyway",
-    "blizzfull": "blizzfull",
-    "ezordernow": "ezordernow",
-    "olo": "olo",
-    "heartland restaurant": "heartland",
-    "heartland": "heartland",
-    "go halal food": "gohalalfood",
-    "gohalalfood": "gohalalfood",
-    "owner": "owner",
-    "dinevate": "dinevate",
-    "kwickpos": "kwickpos",
-    "priority commerce": "priority_commerce",
-    "rezku": "rezku",
-}
-
-
-def canonical_provider_slug(label: str) -> str:
-    low = (label or "").strip().lower()
-    if low in MAPS_PROVIDER_CANONICAL:
-        return MAPS_PROVIDER_CANONICAL[low]
-    return re.sub(r"[^a-z0-9]+", "_", low).strip("_")
-
 
 # Known Downriver / Metro Detroit locality suffixes that marketplaces append to store names
 _TRAILING_CITY_SUFFIX_RE = re.compile(
@@ -263,7 +215,7 @@ def load_google_records(paths: dict[str, Path] = DEFAULT_PATHS) -> list[SourceRe
                 continue
             fleet_providers[slug] = {
                 "provider_label": str(label),
-                "url": urls_by_p.get(slug) or None,
+                "url": storefront_url(slug, urls_by_p.get(slug)) or None,
                 "source": "maps_provider_fleet",
             }
         # Capture restaurant's own website ordering if present in other_channels and non-empty
@@ -302,12 +254,14 @@ def load_google_records(paths: dict[str, Path] = DEFAULT_PATHS) -> list[SourceRe
                 review_count=int(row["review_count"]) if row.get("review_count") is not None else None,
                 maps_fleet_providers=fleet_providers,
                 extra={
+                    "listing_address": addr,
                     "primary_category": row.get("primary_category"),
                     "website": website or None,
                     "fleet_outcome": fleet_result,
                 },
             )
         )
+    attach_maps_discovery(records, paths)
     return records
 
 
@@ -779,6 +733,7 @@ def load_all_sources(
     osm = load_osm_records(paths)
     foursquare = load_foursquare_records(paths)
     marketplaces, hybrids = load_marketplace_records(paths)
+    attach_history(osm + overture, paths.get("provider_history"))
 
     all_main = google + marketplaces + overture + osm + foursquare
     tag_chains_on_records(all_main, chains_dir=paths["chains_dir"])

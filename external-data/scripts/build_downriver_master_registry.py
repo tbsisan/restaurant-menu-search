@@ -67,6 +67,8 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         "best_harvest_channel",
         "has_direct_pos_channel",
         "ordering_channels",
+        "provider_discovery_checks",
+        "provider_review_candidates",
         "sources_present",
         "co_located_group_id",
         "closure_disagreements",
@@ -94,6 +96,11 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
                     "best_harvest_channel": r["best_harvest_channel"] or "",
                     "has_direct_pos_channel": r["has_direct_pos_channel"],
                     "ordering_channels": "; ".join(r["harvest_priority_order"]),
+                    "provider_discovery_checks": len(r["provider_discovery"]),
+                    "provider_review_candidates": "; ".join(sorted({
+                        f["channel"] for c in r["provider_discovery"] for f in c["findings"]
+                        if f.get("review") and f["channel"] and f["channel"] not in r["ordering_channels"]
+                    })),
                     "sources_present": "; ".join(r["sources_present"]),
                     "co_located_group_id": r["co_located_group_id"] or "",
                     "closure_disagreements": "; ".join(r["closure_disagreements"]),
@@ -127,7 +134,7 @@ def _render_report(result: dict[str, Any]) -> str:
         "|---|---:|---|",
     ]
     tier_desc = {
-        "tier1_online_ordering": "Active with ≥1 confirmed active online ordering channel (11 marketplaces or Maps fleet)",
+        "tier1_online_ordering": "At least one ordering channel identified from catalog or discovery evidence. Live availability may change.",
         "tier1_dark_menu_google": "Open restaurant/eatery in Google Maps sweep with zero online ordering found yet (prime dark-menu targets)",
         "tier2_multi_catalog_probable": "No Google/marketplace match yet, corroborated by ≥2 independent non-closed spatial catalogs",
         "tier3_single_catalog_unverified": "Single spatial catalog only (mostly historical Foursquare, Overture-only, or OSM-only)",
@@ -229,6 +236,16 @@ def _render_report(result: dict[str, Any]) -> str:
                 f"↔ **{a['right_name']}** (`{a['right_source']}`, {a['right_address'] or 'no addr'})"
             )
 
+    discovery = s["provider_discovery"]
+    lines += [
+        "", "## Provider discovery", "",
+        f"Matched {discovery['observations']:,} observations to {discovery['venues_with_checks']:,} venues.",
+        "The JSONL keeps individual searches, outcomes, methods and review reasons under `provider_discovery`.",
+        "Review candidates in the CSV have no accepted channel for that provider.", "",
+        "| Input | Matched observations |", "|---|---:|",
+    ]
+    for run, count in discovery["receipts_by_run"].items():
+        lines.append(f"| `{run}` | {count:,} |")
     return "\n".join(lines) + "\n"
 
 

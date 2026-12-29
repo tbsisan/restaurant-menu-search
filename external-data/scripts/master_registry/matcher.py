@@ -29,6 +29,7 @@ from branch_probability_model import bin_values, measures, probability
 from restaurant_address_matching import compare_streets
 
 from .decision_panel import canonical_pair_key
+from .discovery import merge_discovery
 from .loaders import DEFAULT_PATHS
 from .models import (
     DIRECT_POS_CHANNELS,
@@ -942,11 +943,13 @@ def build_master_registry(
     canonical_rows: list[dict[str, Any]] = []
     active_addr_groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)
     all_addr_groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    catalog_stores = {(m.source, m.source_id) for cl in clusters if cl.idx in alive_cluster_ids
+                      for m in cl.members if m.source in MARKETPLACE_SOURCES}
 
     for cl in clusters:
         if cl.idx not in alive_cluster_ids:
             continue
-        row = _finalize_cluster(cl)
+        row = _finalize_cluster(cl, catalog_stores)
         canonical_rows.append(row)
         idx = len(canonical_rows) - 1
         ak = row.pop("_address_group_key", None)
@@ -1016,6 +1019,14 @@ def build_master_registry(
     closure_conflicts = [r for r in canonical_rows if r["closure_disagreements"]]
 
     summary = {
+        "provider_discovery": {
+            "venues_with_checks": sum(bool(r["provider_discovery"]) for r in canonical_rows),
+            "observations": sum(len(r["provider_discovery"]) for r in canonical_rows),
+            "receipts_by_run": dict(sorted(Counter(
+                c["receipt"].split("/")[0].split(":")[0]
+                for r in canonical_rows for c in r["provider_discovery"]
+            ).items())),
+        },
         "input_record_counts": {k: len(v) for k, v in loaded.items()},
         "canonical_venue_count": len(canonical_rows),
         "evidence_tier_counts": dict(tier_counts),
@@ -1057,7 +1068,7 @@ def build_master_registry(
     }
 
 
-def _finalize_cluster(cl: _VenueCluster) -> dict[str, Any]:
+def _finalize_cluster(cl: _VenueCluster, catalog_stores=None) -> dict[str, Any]:
     """Assemble the canonical venue dict from a resolved _VenueCluster."""
     members = cl.members
 
@@ -1135,6 +1146,13 @@ def _finalize_cluster(cl: _VenueCluster) -> dict[str, Any]:
                         "promoted_hybrid": False,
                     }
 
+    google_members = [m for m in members if m.source == "google"]
+    retail_only = bool(google_members) and not ordering_channels and not any(
+        _google_member_is_restaurant(m) for m in google_members
+    )
+    checks = merge_discovery(members, ordering_channels, inactive_ordering_channels,
+                             catalog_stores, retail_only=retail_only)
+
     # Rank harvest channels (direct POS first, Big-3 fallback)
     prio_rank = {ch: i for i, ch in enumerate(HARVEST_CHANNEL_PRIORITY)}
     harvest_priority = sorted(ordering_channels.keys(), key=lambda ch: (prio_rank.get(ch, 500), ch))
@@ -1144,7 +1162,6 @@ def _finalize_cluster(cl: _VenueCluster) -> dict[str, Any]:
     # Operating status & closure disagreements across all sources
     has_live_marketplace = any(m.source in MARKETPLACE_SOURCES and m.closure_status == "open" for m in members)
     has_inactive_marketplace = any(m.source in MARKETPLACE_SOURCES and m.closure_status == "inactive_on_platform" for m in members)
-    google_members = [m for m in members if m.source == "google"]
     google_status = google_members[0].closure_status if google_members else None
 
     per_source_closure = {
@@ -1265,6 +1282,7 @@ def _finalize_cluster(cl: _VenueCluster) -> dict[str, Any]:
         "independent_spatial_catalog_count": len(non_closed_spatial),
         "sources_present": sorted(cl.sources),
         "ordering_channels": ordering_channels,
+        "provider_discovery": checks,
         "inactive_ordering_channels": inactive_ordering_channels,
         "best_harvest_channel": best_harvest,
         "has_direct_pos_channel": has_direct_pos,

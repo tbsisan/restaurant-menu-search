@@ -158,6 +158,7 @@ class SourceRecord:
     review_count: int | None = None
     hybrid_food_counter_candidate: bool = False
     maps_fleet_providers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    discovery_checks: list[dict[str, Any]] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
 
     name_key: str = field(init=False, default="")
