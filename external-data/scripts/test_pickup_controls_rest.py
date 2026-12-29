@@ -1,9 +1,36 @@
 """Native controls observed during breakfast discovery, replayed on about:blank."""
 import json
 
+import doordash_pickup_lookahead as dd
 import grubhub_order_mode as gh
 import ubereats_menu_navigation as ue
 from test_menu_browser_interactions_rest import browser, install, page
+
+
+def test_doordash_mosaic_schedule_ignores_hidden_duplicate_controls(page):
+    client, tab = page
+    query = {"queryKey": ["storepageFeed", "42", "FULFILLMENT_METHOD_PICKUP"],
+             "state": {"data": {"page_metadata": {"selected_fulfillment_method": "FULFILLMENT_METHOD_PICKUP"}}}}
+    props = {"initialReactQueryState": {"queries": [query]}}
+    row = "2:" + json.dumps([[None, None, None, {"platformProps": props}]]) + "\n"
+    script = "self.__next_f.push(" + json.dumps([1, row]) + ")"
+    install(client, tab, """
+        <body><span data-testid="store-name">Test Grill</span>
+        <div hidden data-testid="scheduling-container">
+          <div role="button" data-testid="pickup-section" aria-pressed="true">Pickup</div>
+          <div role="button" data-testid="delivery-section" aria-pressed="true">Delivery</div>
+        </div>
+        <div data-testid="scheduling-container">
+          <div role="button" data-testid="delivery-section" aria-label="Delivery, Schedule"
+               aria-pressed="false">Delivery<br>Schedule</div>
+          <div role="button" data-testid="pickup-section" aria-label="Pickup, Schedule"
+               aria-pressed="true">Pickup<br>Schedule</div>
+        </div><script>""" + script + "</script></body>")
+    assert client.evaluate(tab, f"({dd._PICKUP_READY})()") == "pickup"
+    assert client.evaluate(tab, f"({dd._DELIVERY_READY})()") is False
+    info = client.evaluate(tab, f"({dd._STOREFRONT})('42')")
+    assert info["name"] == "Test Grill" and info["mode"] == "pickup"
+    assert len(info["controls"]) == 2
 
 
 def test_grubhub_pickup_only_dialog_and_request(page, monkeypatch):

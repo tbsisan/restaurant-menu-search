@@ -4,16 +4,28 @@
   const text = s => (s || '').trim().replace(/\s+/g, ' ');
   const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
   const all = selector => [...document.querySelectorAll(selector)].filter(visible);
-  const controls = [], modes = new Set();
+  const controls = [], modes = new Set(), sectionModes = new Set();
+  let hasSections = false;
   for (const e of all('[data-testid^="MenuOrderMethodToggle"], [role=radio], [role=tab], button, [aria-pressed]')) {
     const id = e.getAttribute('data-testid') || '';
     const label = text(e.getAttribute('aria-label') || e.innerText);
-    const channel = id.match(/^MenuOrderMethodToggle(Pickup|Delivery)$/i)?.[1] ||
+    // Mosaic labels include the timing subtitle, e.g. "Pickup, Schedule".
+    const section = id.match(/^(pickup|delivery)-section$/)?.[1];
+    if (section) {
+      if (e.getAttribute('role') !== 'button' || !e.closest('[data-testid="scheduling-container"]')) continue;
+      hasSections = true;
+    }
+    const channel = section || id.match(/^MenuOrderMethodToggle(Pickup|Delivery)$/i)?.[1] ||
       label.match(/^(pick[ -]?up|delivery)$/i)?.[1];
     if (!channel && !/^(?:order for later|schedule|opens the schedule picker|asap|choose delivery time)/i.test(label)) continue;
-    const selected = ['aria-checked','aria-selected','aria-pressed'].some(k => e.getAttribute(k) === 'true');
+    const selected = section ? e.getAttribute('aria-pressed') === 'true' :
+      ['aria-checked','aria-selected','aria-pressed'].some(k => e.getAttribute(k) === 'true');
     const disabled = e.disabled === true || e.getAttribute('aria-disabled') === 'true';
-    if (channel && selected) modes.add(disabled ? 'disabled' : channel.toLowerCase().replace(/[ -]/g,''));
+    if (channel && selected) {
+      const mode = disabled ? 'disabled' : channel.toLowerCase().replace(/[ -]/g,'');
+      if (section) sectionModes.add(mode);
+      else modes.add(mode);
+    }
     if (controls.length < 12) controls.push({id, label:label.slice(0,100), selected, disabled});
   }
   // An inactive listing can still show a pickup address and a loaded map.
@@ -95,28 +107,45 @@
       for (const q of props?.initialReactQueryState?.queries || []) {
         if (q.queryKey?.[0] !== 'storepageFeed') continue;
         const h = q.state?.data?.page_metadata;
-        if (String(h?.store_id) !== storeId) {
-          if (h?.store_id != null) otherStore = true;
+        if (!h) continue;
+        // Restaurant Mosaic keeps the ID in the query key. The requested
+        // fulfillment method in that key is never evidence of selection.
+        const keyId = ['string', 'number'].includes(typeof q.queryKey[1]) && /^\d+$/.test(q.queryKey[1])
+          ? String(q.queryKey[1]) : null;
+        const id = h.store_id == null ? keyId : String(h.store_id);
+        if (id !== storeId || (keyId && keyId !== storeId)) {
+          if (id != null) otherStore = true;
           continue;
         }
+        // Require the visible pressed section and selected metadata to
+        // agree. Older headers containing their own ID can stand alone.
+        if (h.store_id == null && !sectionModes.size) continue;
         headers.push(h);
         const selected = h.selected_fulfillment_method?.match(/^(?:FULFILLMENT_METHOD_)?(PICKUP|DELIVERY)$/i);
-        if (selected) modes.add(selected[1].toLowerCase());
+        if (selected && (!hasSections || sectionModes.size)) {
+          modes.add(selected[1].toLowerCase());
+          for (const mode of sectionModes) modes.add(mode);
+        }
       }
     } catch {}
   }
-  const flag = (a,b) => {
-    const values = headers.map(h => h[a] ?? h[b]);
+  const flag = (a,b,method) => {
+    const values = headers.map(h => {
+      const offered = h.offered_fulfillment_methods;
+      return h[a] ?? h[b] ?? (method && Array.isArray(offered) && offered.length
+        ? offered.includes('FULFILLMENT_METHOD_' + method) : null);
+    });
     return values.includes(false) ? false : values.includes(true) ? true : null;
   };
   const name = text(headers.find(h => h.name)?.name ||
-    headers.find(h => h.store_name)?.store_name || all('h1')[0]?.innerText).slice(0,160);
+    headers.find(h => h.store_name)?.store_name || all('[data-testid="store-name"], h1')[0]?.innerText).slice(0,160);
   const blocked = /just a moment|access denied|verify you are human|captcha|attention required|too many requests/i.test(document.title)
     || !!document.querySelector('iframe[src*="challenges.cloudflare.com"], #challenge-form');
-  const pickup = flag('offersPickup','offers_pickup'), delivery = flag('offersDelivery','offers_delivery');
+  const pickup = flag('offersPickup','offers_pickup','PICKUP');
+  const delivery = flag('offersDelivery','offers_delivery','DELIVERY');
   // A page with just one method may show a service label instead of a toggle.
   // Require both the displayed service and matching same-store support flags.
-  if (!modes.size && !controls.some(c => /^(?:pickup|delivery)$/i.test(c.label))) {
+  if (!hasSections && !modes.size && !controls.some(c => /^(?:pickup|delivery)$/i.test(c.label))) {
     const labels = [...status];
     const hasPickup = labels.some(s => /^(?:pickup(?: only)?|ready for pickup)$/i.test(s));
     const hasDelivery = labels.some(s => /^delivery(?: only| time)?$/i.test(s));

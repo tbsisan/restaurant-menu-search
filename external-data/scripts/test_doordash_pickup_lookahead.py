@@ -277,10 +277,10 @@ def test_no_delivery_request_without_unambiguous_delivery(selected):
     page.evaluate.assert_called_once_with(dd._STOREFRONT, "42")
 
 
-def storefront(header, *, lines="", controls=(), convenience=False, frame=None, dialog=""):
+def storefront(header, *, lines="", controls=(), convenience=False, frame=None, dialog="", query_key=None):
     """Exercise the production snapshot with reduced DoorDash UI and Flight data."""
-    if convenience:
-        query = {"queryKey": ["storepageFeed"], "state": {"data": {"page_metadata": header}}}
+    if convenience or query_key is not None:
+        query = {"queryKey": query_key or ["storepageFeed"], "state": {"data": {"page_metadata": header}}}
         props = {"initialReactQueryState": {"queries": [query]}}
     else:
         query = {"variables": {"storeId": "42", "fulfillmentType": "Pickup"},
@@ -298,7 +298,8 @@ def storefront(header, *, lines="", controls=(), convenience=False, frame=None, 
       scripts:f.chunks.map(c=>({textContent:'self.__next_f.push(' + JSON.stringify([1,c]) + ')'})),
       querySelectorAll: s => s.includes('role=dialog') && f.dialog ?
         [{getClientRects:()=>[{}], innerText:f.dialog}] : s.includes('Toggle') ? f.controls.map(c => ({
-        getClientRects:()=>[{}], innerText:c.name,
+        getClientRects:()=>c.hidden ? [] : [{}], innerText:c.name,
+        closest:s=>!c.outside && s==='[data-testid="scheduling-container"]',
         getAttribute:k=>c[k] || null
       })) : []
     };
@@ -354,6 +355,61 @@ def test_visible_toggle_beats_requested_mode_and_ambiguous_modes_stop():
     assert "Opens Dec 26" in info["status"]
     assert storefront(header, controls=[pickup, delivery])["mode"] == "ambiguous"
     assert storefront(header)["mode"] is None
+
+
+def section(mode, pressed=True, **attrs):
+    return {"role": "button", "data-testid": mode + "-section", "aria-pressed": str(pressed).lower(),
+            "aria-label": mode.title() + ", Schedule", "name": mode.title() + "\nSchedule", **attrs}
+
+
+def schedule(controls, *, store="42", selected="PICKUP"):
+    # Mosaic omits page_metadata.store_id. The query key also contains the *requested* mode.
+    header = {"offered_fulfillment_methods": ["FULFILLMENT_METHOD_PICKUP", "FULFILLMENT_METHOD_DELIVERY"]}
+    if selected:
+        header["selected_fulfillment_method"] = "FULFILLMENT_METHOD_" + selected
+    return storefront(header, controls=controls, lines="Delivery\nSchedule\nPickup\nSchedule",
+                      query_key=["storepageFeed", store, "FULFILLMENT_METHOD_PICKUP"])
+
+
+@pytest.mark.parametrize("mode", ["pickup", "delivery"])
+def test_mosaic_schedule_uses_visible_pressed_section_and_matching_store(mode):
+    other = "delivery" if mode == "pickup" else "pickup"
+    controls = [section(other, hidden=True), section(mode, hidden=True), section(other, False), section(mode)]
+    info = schedule(controls, selected=mode.upper())
+    assert info["mode"] == mode and info["store_id"] == "42"
+    assert info["offers_pickup"] is True and info["offers_delivery"] is True
+    assert [c["id"] for c in info["controls"] if c["selected"]] == [mode + "-section"]
+    assert dd._control_error(info, mode) is None
+    assert dd._control_error(info, other) == "mode_mismatch"
+
+
+def test_mosaic_schedule_rejects_conflicts_and_missing_proof():
+    pickup = section("pickup")
+    assert schedule([pickup], store="99")["store_id"] is None
+    assert schedule([pickup], selected="DELIVERY")["mode"] == "ambiguous"
+    assert schedule([pickup, section("delivery")])["mode"] == "ambiguous"
+    for controls in ([], [section("pickup", False)], [section("pickup", hidden=True)],
+                     [section("pickup", outside=True)], [section("pickup", **{"aria-disabled": "true"})]):
+        assert dd._control_error(schedule(controls), "pickup") is not None
+    assert schedule([pickup], selected=None)["mode"] is None
+
+
+def test_mosaic_cannot_use_single_method_fallback_without_pressed_section():
+    header = {"offered_fulfillment_methods": ["FULFILLMENT_METHOD_PICKUP"],
+              "selected_fulfillment_method": "FULFILLMENT_METHOD_PICKUP"}
+    info = storefront(header, lines="Pickup", query_key=["storepageFeed", "42"],
+                      controls=[section("pickup", hidden=True)])
+    assert info["mode"] is None
+
+
+def test_mosaic_schedule_respects_unsupported_service_and_conflicting_store_id():
+    header = {"offered_fulfillment_methods": ["FULFILLMENT_METHOD_DELIVERY"],
+              "selected_fulfillment_method": "FULFILLMENT_METHOD_PICKUP"}
+    controls = [section("pickup")]
+    info = storefront(header, controls=controls, query_key=["storepageFeed", "42"])
+    assert dd._control_error(info, "pickup") == "pickup_not_supported"
+    info = storefront({**header, "store_id": "42"}, controls=controls, query_key=["storepageFeed", "99"])
+    assert info["store_id"] is None
 
 
 def test_visible_solo_method_requires_matching_store_and_support():

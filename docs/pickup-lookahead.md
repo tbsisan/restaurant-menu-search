@@ -51,7 +51,12 @@ can supply `reopens_on`. A calendar starting beyond the target can supply
 For a DoorDash store with a single service, the reader can verify the mode
 from its displayed label and the matching store's support flags. It reads
 the header across script boundaries and skips embedded text by its UTF-8
-byte count. If the store asks for a delivery address, the standalone check
+byte count. On the Mosaic layout with separate Pickup and Delivery schedule
+buttons, the visible pressed button must agree with the selected method
+in the store's page metadata. The store ID can come from the `storepageFeed`
+query key. The requested method in that key cannot establish selection.
+A current “Temporarily closed” notice can coexist with future pickup slots.
+If the store asks for a delivery address, the standalone check
 leaves that prompt untouched. A store-wide unavailability dialog can explain
 missing controls even when the page has no header. Earlier receipts without
 the original page data cannot recover missing header fields through replay.

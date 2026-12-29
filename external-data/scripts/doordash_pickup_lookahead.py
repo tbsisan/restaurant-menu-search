@@ -40,11 +40,15 @@ _READY = """() => {
     if (/just a moment|access denied|verify you are human|captcha/i.test(document.title)
         || document.querySelector('iframe[src*="challenges.cloudflare.com"], #challenge-form'))
         return 'challenge';
-    const selected = document.querySelector('[data-testid="MenuOrderMethodToggle%s"][aria-checked="true"]');
-    return selected?.getClientRects().length ? '%s' : false;
+    const selected = document.querySelectorAll(
+        '[data-testid="MenuOrderMethodToggle%(title)s"][aria-checked="true"], ' +
+        '[data-testid="scheduling-container"] [role="button"][data-testid="%(mode)s-section"][aria-pressed="true"]'
+    );
+    return [...selected].some(e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden')
+        ? '%(mode)s' : false;
 }"""
-_PICKUP_READY = _READY % ("Pickup", "pickup")
-_DELIVERY_READY = _READY % ("Delivery", "delivery")
+_PICKUP_READY = _READY % {"title": "Pickup", "mode": "pickup"}
+_DELIVERY_READY = _READY % {"title": "Delivery", "mode": "delivery"}
 _STOREFRONT = Path(__file__).with_name("doordash_storefront_status.js").read_text(encoding="utf-8")
 
 _SCHEDULE_READ = """async ({store, url}) => {
