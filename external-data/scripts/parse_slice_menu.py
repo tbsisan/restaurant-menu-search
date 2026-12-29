@@ -314,6 +314,7 @@ def parse_slice_capture(
         "schema_version": 1,
         "provider": "slice",
         "source": source,
+        "restaurant": expanded.get("restaurant"),
         "counts": {
             "categories": len(sections_raw),
             "hidden_categories": len(hidden_raw),

@@ -104,7 +104,10 @@ def _normalize_slice_shop(obj: dict[str, Any], *, surface_label: str) -> Discove
     rinfo = obj.get("rating_info") if isinstance(obj.get("rating_info"), dict) else {}
     rcount = _parse_int(rinfo.get("count"))
     rval = _parse_float(rinfo.get("value") if rinfo.get("value") is not None else rinfo.get("display"))
-    rating = round(rval, 2) if (rval is not None and (rcount is None or rcount > 0) and rval > 0) else None
+    visible = rinfo.get("should_display")
+    rating = round(rval, 2) if (rval is not None and (rcount is None or rcount > 0) and 0 < rval <= 5) else None
+    if visible is False:
+        rating = None
 
     # Delivery / pickup availability & fee
     dinfo = obj.get("delivery_info") if isinstance(obj.get("delivery_info"), dict) else {}
@@ -170,6 +173,7 @@ def _normalize_slice_shop(obj: dict[str, Any], *, surface_label: str) -> Discove
         first_seen_at=ts,
         last_seen_at=ts,
         raw_extra={
+            "rating_should_display": visible if isinstance(visible, bool) else None,
             "shop_id": _parse_int(obj.get("shop_id")),
             "slug": slug or None,
             "web_slug": web_slug or None,

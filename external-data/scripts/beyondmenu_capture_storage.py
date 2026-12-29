@@ -249,7 +249,8 @@ def validate_inventory(document,source_url,mode):
         raise ValueError('Invalid inventory response')
     verify_context(metadata.get('fulfillment_before'),fulfillment)
     verify_context(metadata.get('fulfillment_after'),fulfillment)
-    catalog=parse_catalog(read_artifact(proof['source_artifact']).decode(),metadata['response_url'],source_url)
+    catalog=parse_catalog(read_artifact(proof['source_artifact']).decode(),metadata['response_url'],source_url,
+                          observed_at=metadata.get('rating_observed_at'), include_ratings='rating_observed_at' in metadata)
     verify_context(catalog['fulfillment_state'],fulfillment,source=True)
     trace=proof['traversal'];observations=proof['observations'];policy=proof['policy']
     minimum,maximum=policy.get('min_observations'),policy.get('max_observations')

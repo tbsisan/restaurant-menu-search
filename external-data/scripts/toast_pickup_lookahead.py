@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from pickup_navigation import goto_storefront
 from toast_daypart import extract_ordering_state_schedule
+from toast_browser_interactions import ORDERING_STATE_JS
 
 
 def store_id_from_url(url: str) -> str:
@@ -28,30 +29,7 @@ def store_id_from_url(url: str) -> str:
 # Project takeout dates and visible ordering controls without returning the menu.
 # The storefront may remove the global after hydration, so also read its JSON initializer.
 CALENDAR_JS = r"""() => {
-  let state = window.__OO_STATE__;
-  if (!state?.ROOT_QUERY) {
-    for (const script of document.scripts) {
-      const text = script.textContent || '';
-      const match = text.match(/^\s*window\.__OO_STATE__\s*=\s*/m);
-      if (!match) continue;
-      const json = text.slice(match.index + match[0].length);
-      // More assignments can follow on the same script. Find the end
-      // of the JSON object without evaluating the page's code.
-      let depth = 0, quoted = false;
-      for (let i = 0; i < json.length; i++) {
-        const c = json[i];
-        if (quoted && c === '\\') { i++; continue; }
-        if (c === '"') quoted = !quoted;
-        if (quoted) continue;
-        if (c === '{') depth++;
-        if (c === '}' && --depth === 0) {
-          try { state = JSON.parse(json.slice(0, i + 1)); } catch {}
-          break;
-        }
-      }
-      break;
-    }
-  }
+  const state = __ORDERING_STATE__;
   const root = {};
   for (const [k, v] of Object.entries(state?.ROOT_QUERY || {})) {
     if (k.startsWith('restaurantV2(') || k.startsWith('restaurantV2ByShortUrl(')) {
@@ -84,7 +62,7 @@ CALENDAR_JS = r"""() => {
                     .test((document.title || '') + '\n' + header),
     viewport: [window.innerWidth, window.innerHeight]
   }};
-}"""
+}""".replace("__ORDERING_STATE__", ORDERING_STATE_JS)
 
 
 def _ordering_ui(surface: dict) -> dict:

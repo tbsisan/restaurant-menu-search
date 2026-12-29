@@ -56,3 +56,24 @@ def test_featured_card_cannot_certify_ordinary_category_coverage(page, tmp_path)
         discovery.discover_menu(client, tab, expression, tmp_path/'menu.json', SOURCE, SOURCE,
                                 policy={'min_observations': 3, 'max_observations': 5})
     assert client.evaluate(tab, 'fixtureEvents') == [] and client.evaluate(tab, 'scrollY') == 0
+
+
+def test_restaurant_guid_survives_hydration_without_saving_unrelated_state(page, tmp_path):
+    client, tab, expression = fixture(page)
+    guid = '776d1081-7709-455a-aca9-03b5008bf140'
+    state = {'ROOT_QUERY': {'restaurantV2({})': {'__ref': 'Restaurant:here'},
+                            'restaurants({})': [{'guid': 'nearby'}]},
+             'Restaurant:here': {'__typename': 'Restaurant', 'shortUrl': 'menu', 'guid': guid,
+                                 'description': 'A } inside a string'}}
+    script = 'window.__OO_STATE__ = ' + json.dumps(state) + ';window.unrelated="not for the receipt";'
+    client.evaluate(tab, '''(() => {
+        const s = document.createElement('script');
+        s.type = 'text/plain';
+        s.textContent = %s;
+        document.head.append(s);
+    })()''' % json.dumps(script))
+    _, proof = discovery.discover_menu(client, tab, expression, tmp_path/'menu.json', SOURCE, SOURCE)
+    assert proof['restaurant_guid'] == guid
+    saved = (tmp_path/'menu.json.discovery.json').read_text()
+    assert json.loads(saved)['snapshot']['restaurants'] == [{'guid': guid, 'short_url': 'menu'}]
+    assert 'not for the receipt' not in saved and 'nearby' not in saved

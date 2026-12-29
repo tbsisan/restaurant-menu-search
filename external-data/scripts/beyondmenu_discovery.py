@@ -1,5 +1,6 @@
 """One browser-session HTML request plus shared static inventory validation."""
 from pathlib import Path
+from datetime import datetime, timezone
 import time
 
 import requests
@@ -65,6 +66,7 @@ def _discover_catalog(client, tab, source_url, output, *, before_read, policy, s
     report_path = Path(str(output)+'.catalog.json')
     document = client.evaluate(tab, guarded_expression(DOCUMENT_JS,fulfillment), timeout=45)
     metadata = {key:value for key,value in document.items() if key!='html'} if isinstance(document, dict) else {'error':'invalid_document_response'}
+    metadata['rating_observed_at'] = datetime.now(timezone.utc).isoformat()
     html = document.get('html') if isinstance(document, dict) else None
     source_artifact = archive(output, 'source', html) if isinstance(html, str) else None
     metadata_artifact = archive(output, 'document', metadata)
@@ -84,7 +86,7 @@ def _discover_catalog(client, tab, source_url, output, *, before_read, policy, s
         if (not isinstance(document, dict) or document.get('status') != 200 or
                 'text/html' not in str(document.get('content_type', '')).lower()):
             raise CatalogError('BeyondMenu document request did not return HTML successfully')
-        catalog = parse_catalog(html, document.get('response_url'), source_url)
+        catalog = parse_catalog(html, document.get('response_url'), source_url, observed_at=metadata['rating_observed_at'])
         state['catalog']=catalog
         if fulfillment is not None:
             verify_context(document.get('fulfillment_before'),fulfillment)

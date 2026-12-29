@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bs4 import BeautifulSoup
 
+from menu_ratings import slice_restaurant_rating
 from slice_contract import (CAPTURE_SCHEMA_VERSION, SOURCE_SCHEMA, SliceContractError,
                             canonical_url, stable_id, validate_identity, web_slug)
 
@@ -323,7 +324,8 @@ def _apply_menu_state(product, row):
         variant.update(_availability(current))
 
 
-def parse_catalog(html, response_url, *, requested_url=None, expected_shop_id=None):
+def parse_catalog(html, response_url, *, requested_url=None, expected_shop_id=None,
+                  observed_at=None, include_ratings=True):
     """Extract the observed served document and check raw/normalized/DOM/JSON-LD.
 
     Hidden rows survive separately; no unknown schema falls back to JSON-LD.
@@ -359,6 +361,8 @@ def parse_catalog(html, response_url, *, requested_url=None, expected_shop_id=No
                       'name': text(shop['name']), 'street_address': text(location['address']), 'city': text(location['city']),
                       'state': text(location['shopState']), 'postal_code': text(location['zipcode'])}
         validate_identity(restaurant, source_url, expected_shop_id=expected_shop_id)
+        if include_ratings:
+            restaurant.update(slice_restaurant_rating(state, identifiers, observed_at))
         zone = shop['timezoneIdentifier']
         ZoneInfo(zone)
         raw_categories = index(raw_record['value']['categories'])

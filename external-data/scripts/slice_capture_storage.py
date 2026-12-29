@@ -284,7 +284,8 @@ def validate_legacy_capture(capture, *, run_id=None):
         raise SliceContractError('invalid_egress_evidence')
     source = read(evidence['catalog'], run_id)
     validate_packet(source, context, capture['source_url'], api=False)
-    catalog = parse_catalog(source['body'], source['url'], requested_url=capture['source_url'], expected_shop_id=ident['shop_id'])
+    catalog = parse_catalog(source['body'], source['url'], requested_url=capture['source_url'],
+                            expected_shop_id=ident['shop_id'], include_ratings=False)
     # SSR's initial default is unbound metadata. A committed contradictory mode
     # is different and cannot be accepted as pickup.
     validate_catalog_context(catalog)
@@ -417,7 +418,9 @@ def read_inventory(reference, *, cache=None, clock=None):
         raise SliceContractError('invalid_egress_evidence')
     prepared = read(evidence['fulfillment'], run_id); observation(context, prepared)
     packet = read(evidence['catalog'], run_id); validate_packet(packet, context, source_url, api=False)
-    catalog = parse_catalog(packet['body'], packet['url'], requested_url=source_url, expected_shop_id=context['shop_id'])
+    # Historical proofs predate ratings, even when the raw page contained a score.
+    catalog = parse_catalog(packet['body'], packet['url'], requested_url=source_url, expected_shop_id=context['shop_id'],
+                            observed_at=packet['context_before']['observed_at'], include_ratings=value.get('include_ratings') is True)
     validate_catalog_context(catalog)
     if catalog['restaurant']['web_slug'] != context['web_slug'] or catalog['timezone'] != context['timezone']:
         raise SliceContractError('inventory_context_changed')

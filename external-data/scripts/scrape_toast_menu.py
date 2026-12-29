@@ -67,6 +67,7 @@ from camoufox_rest_health import read_proxy_environment as proxy_from_environmen
 from menu_capture_storage import atomic_json, capture_lock, read_artifact, CaptureLockedError, CheckpointError
 from menu_capture_control import Pacing, run_capture
 from menu_observation_history import read_history
+from menu_ratings import toast_restaurant
 from toast_capture_control import (
     Pacer, ToastBatchError, CONTROL_DELAYS, MAX_OPEN_ATTEMPTS, MAX_CAPTURE_ATTEMPTS,
     operation_attempt, detail_attempt, describe_attempt,
@@ -494,6 +495,7 @@ def write_checkpoint(
     options_captured: bool = True,
     harvest: dict[str, Any] | None = None,
     *,
+    restaurant: dict[str, Any] | None = None,
     daypart_coverage: dict[str, Any] | None = None,
     daypart_assessment: dict[str, Any] | None = None,
 ) -> dict[str, str]:
@@ -518,6 +520,8 @@ def write_checkpoint(
     identified = [entry for entry in entries if entry.get('item_id')]
     document['option_trees_complete'] = bool(identified) and all(
         entry.get('option_tree_complete') is True for entry in identified)
+    if restaurant:
+        document["restaurant"] = restaurant
     if harvest is not None:
         document["harvest"] = harvest
     if daypart_coverage is not None:
@@ -661,6 +665,7 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
     journal_path = Path(str(args.output.resolve()) + '.attempts.json')
     tab_id = None
     frozen_entries = None
+    restaurant = {}
     harvest = None
     atomic_json(journal_path,journal)
 
@@ -678,7 +683,7 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
             if harvest is not None:
                 harvest['control_stages'] = copy.deepcopy(journal['stages'])
                 write_checkpoint(args.output, args.url, final_url, entries, complete=False,
-                                 options_captured=capture_options, harvest=harvest)
+                                 options_captured=capture_options, restaurant=restaurant, harvest=harvest)
             atomic_json(journal_path, journal)
         def attempt_stage():
             packet = operation_attempt(operation)
@@ -740,6 +745,7 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
                                  policy=getattr(args, 'discovery_policy', None),on_observation=observed)
         entries, discovery_proof = stage('inventory', inspect_inventory)
         frozen_entries = entries
+        restaurant = toast_restaurant(discovery_proof.get('restaurant_guid'))
         final_url = stage('initial_url', lambda: client.evaluate(tab_id, 'location.href')) or args.url
 
         # A failed/empty inventory must not retire every saved item as absent.
@@ -832,7 +838,7 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
         # In incremental mode this also durably records the active batch before
         # its first modal is opened, so an interruption can replay it exactly.
         write_checkpoint(args.output, args.url, final_url, entries, complete=False,
-                         options_captured=capture_options, harvest=harvest)
+                         options_captured=capture_options, restaurant=restaurant, harvest=harvest)
 
         def checkpoint_modal(item_id: str, modal: dict[str, Any]) -> None:
             if item_id in revisit_ids and modal_outcome(modal) not in (MODAL_CAPTURED, MODAL_CONFIRMED_OPTIONLESS):
@@ -847,7 +853,7 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
                 prior_failures[item_id] = modal
             refresh_harvest()
             write_checkpoint(args.output, args.url, final_url, entries, complete=False,
-                             options_captured=capture_options, harvest=harvest)
+                             options_captured=capture_options, restaurant=restaurant, harvest=harvest)
 
         pacer = Pacer(args.pacing, long_breaks=not args.no_long_breaks,
                       delays=getattr(args, 'delay_overrides', None))
@@ -896,7 +902,7 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
                         duplicate.update(metadata)
                     refresh_harvest()
                     write_checkpoint(args.output, args.url, final_url, entries, complete=False,
-                                     options_captured=capture_options, harvest=harvest)
+                                     options_captured=capture_options, restaurant=restaurant, harvest=harvest)
 
             result = run_capture(attempt_detail, describe_attempt, checkpoint_attempt,
                                  max_attempts=MAX_CAPTURE_ATTEMPTS, pacing=timing, recover=restore)
@@ -950,6 +956,7 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
                 expanded['result'],
                 complete=bool(merged_doc.get('complete', False)),
                 options_captured=bool(merged_doc.get('options_captured', True)),
+                restaurant=restaurant,
                 harvest=expanded.get('harvest'),
                 daypart_coverage=merged_doc.get('daypart_coverage'),
                 daypart_assessment=merged_doc.get('daypart_assessment'),
@@ -999,7 +1006,7 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
                     'complete': True,
                     'options_captured': capture_options,
                     'result': entries,
-                    'harvest': harvest,
+                    'harvest': harvest, **({'restaurant': restaurant} if restaurant else {}),
                 }
                 publish_merged_toast_slice(
                     args.output,
@@ -1092,7 +1099,7 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
                 'complete': True,
                 'options_captured': capture_options,
                 'result': entries,
-                'harvest': harvest,
+                'harvest': harvest, **({'restaurant': restaurant} if restaurant else {}),
             }
             publish_merged_toast_slice(
                 args.output,
@@ -1109,7 +1116,7 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
             )
         else:
             write_checkpoint(args.output, args.url, final_url, entries, complete=complete,
-                             options_captured=capture_options, harvest=harvest,
+                             options_captured=capture_options, restaurant=restaurant, harvest=harvest,
                              daypart_assessment=assessment_dict)
     journal.update(status='complete',finished_at=datetime.now(timezone.utc).isoformat())
     atomic_json(journal_path,journal)

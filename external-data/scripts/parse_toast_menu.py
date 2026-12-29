@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Parse a Toast Online Ordering menu DOM extraction and tag "Featured Items".
 
-Toast (toasttab.com, and the same app embedded on a restaurant's own domain
-under /order) has no ratings/reviews, only a "Featured Items" rollup section
-at the top of the menu - the same duplicate-category pattern as Uber Eats'
-carousel, DoorDash's "Most Ordered", and Grubhub's "Best Sellers".
+Restaurant scores come from Toast Local discovery. The ordering page has
+a "Featured Items" rollup section at the top of the menu.
 
 Unlike Grubhub's badge, Toast doesn't mark the item card itself when it's
 featured; the only signal is which items appear inside the
@@ -34,9 +32,21 @@ from pathlib import Path
 from typing import Any
 
 from menu_capture_storage import atomic_json, CheckpointError
+from menu_ratings import toast_restaurant
 from toast_capture_storage import read_toast_checkpoint
 
 FEATURED_ITEMS = "Featured Items"
+
+
+def restaurant_metadata(response):
+    """Preserve the original observation. Older captures can have GUIDs on detail receipts."""
+    if response.get("restaurant"):
+        return response["restaurant"]
+    sources = {response.get("source_url"), response.get("final_url")} - {None}
+    guids = {context["restaurant_guid"] for item in response.get("result", [])
+             if isinstance(context := item.get("request_context"), dict)
+             and context.get("source_url") in sources and isinstance(context.get("restaurant_guid"), str)}
+    return toast_restaurant(guids.pop()) if len(guids) == 1 else {}
 
 
 def captured_options(entry: dict[str, Any], options_captured: bool) -> list[dict[str, Any]] | None:
@@ -117,6 +127,9 @@ def main() -> None:
         "source": {"response_path": str(args.input), "options_captured": options_captured},
         "menu_sections": [{"section": name, "items": sections[name]} for name in order],
     }
+    restaurant = restaurant_metadata(response)
+    if restaurant:
+        output["restaurant"] = restaurant
     for key in ('option_capture_methods', 'option_trees_complete'):
         if key in response:
             output['source'][key] = response[key]

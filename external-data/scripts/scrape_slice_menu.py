@@ -195,6 +195,7 @@ def scrape(args, client=None):
             def initial_discovery(state):
                 state['packet'], state['reference'] = stage('catalog_get', lambda: browser.get('catalog-response', source_url), retry=True)
                 state['catalog'] = stage('catalog_parse', lambda: parse_catalog(state['packet']['body'], state['packet']['url'],
+                    observed_at=state['packet']['context_before']['observed_at'],
                     requested_url=source_url, expected_shop_id=args.expected_shop_id or context['shop_id']), reference=state['reference'])
                 stage('catalog_context', lambda: validate_catalog_context(state['catalog']), reference=state['reference'])
                 if state['catalog']['restaurant']['shop_id'] != context['shop_id']:
@@ -202,7 +203,7 @@ def scrape(args, client=None):
             catalog, source, catalog_ref, initial_observation = discover('initial', initial_discovery)
             inventory_proof = save('inventory-proof', {'schema_version': 1, 'kind': 'verified_inventory',
                 'context': context, 'source_url': source_url, 'started_at': report['started_at'],
-                'observation': initial_observation, 'observation_system': True,
+                'observation': initial_observation, 'observation_system': True, 'include_ratings': True,
                 'evidence': {'backend': backend_ref, 'egress': egress_ref, 'fulfillment': fulfillment_ref, 'catalog': catalog_ref}})
             work.update(context=context, catalog=catalog_ref, inventory=inventory_proof)
             tasks = {detail_task(p, context)['key']: p for p in catalog['result']}

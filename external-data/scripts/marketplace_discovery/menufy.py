@@ -92,17 +92,11 @@ def _normalize_menufy_location(
                 seen_c.add(cs.lower())
                 cuisines.append(cs)
 
-    # Prefer GoogleReviewsRating (0-5 scale); fallback to Menufy percentage Rating / 20
+    # Only Google supplies stars. The separate Menufy vote is an approval percentage.
     g_rating = _parse_float(obj.get("GoogleReviewsRating"))
     g_count = _parse_int(obj.get("GoogleReviewsCount"))
-    if g_rating is not None and g_rating > 0:
-        rating = round(g_rating, 2)
-        rating_count = g_count
-    else:
-        m_pct = _parse_float(obj.get("Rating"))
-        m_votes = _parse_int(obj.get("TotalVotes"))
-        rating = round(m_pct / 20.0, 2) if (m_pct is not None and m_pct > 0 and (m_votes is None or m_votes > 0)) else None
-        rating_count = m_votes
+    rating = round(g_rating, 2) if g_rating is not None and 0 < g_rating <= 5 and (g_count is None or g_count > 0) else None
+    rating_count = g_count if rating is not None else None
 
     fee_str = str(obj.get("DeliveryFee") or "").strip() or None
     fee_amt = _parse_float(obj.get("DeliveryFeeDecimal"))
@@ -148,6 +142,7 @@ def _normalize_menufy_location(
         last_seen_at=ts,
         raw_extra={
             "domain": domain or None,
+            "rating_source": "google" if rating is not None else None,
             "google_place_id": str(obj.get("GooglePlaceId") or "").strip() or None,
             "delivery_minimum": _parse_float(obj.get("DeliveryMinimum")),
             "within_delivery": bool(obj.get("WithinDelivery")) if obj.get("WithinDelivery") is not None else None,

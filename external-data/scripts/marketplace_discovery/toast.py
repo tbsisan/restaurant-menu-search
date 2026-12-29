@@ -278,6 +278,7 @@ def _normalize_toast_restaurant(obj: dict[str, Any], *, surface_label: str) -> D
         raw_extra={
             "short_url": short_url,
             "toast_order_url": toast_order_url,
+            "rating_observed_at": ts if "aggregatedExperienceRatingForDisplay" in obj or "rating" in obj else None,
             "online_ordering_enabled": obj.get("onlineOrderingEnabled"),
             "minimum_delivery_time": min_del,
             "minimum_takeout_time": min_take,

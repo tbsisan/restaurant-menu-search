@@ -10,6 +10,7 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 from beyondmenu_fulfillment import PUBLIC_STATE_JS, html_state
+from menu_ratings import beyondmenu_restaurant_rating
 
 
 class CatalogError(ValueError):
@@ -72,7 +73,12 @@ def _identity(values, requested_url):
             'canonical_url': values['canonical_url']}
 
 
-def parse_catalog(html, response_url, requested_url):
+def restaurant_identity(restaurant):
+    """Only stable identity fields participate in source and rendered inventory checks."""
+    return {key: restaurant[key] for key in ('restaurant_id', 'name', 'address', 'canonical_url')}
+
+
+def parse_catalog(html, response_url, requested_url, *, observed_at=None, include_ratings=True):
     """Read IDs, fields and category membership from one complete document."""
     if not isinstance(html, str) or not re.search(r'</html\s*>', html, re.I):
         raise CatalogError('BeyondMenu source is not a complete HTML document')
@@ -88,6 +94,8 @@ def parse_catalog(html, response_url, requested_url):
         'form_url': urljoin(response_url, forms[0].get('action', '')),
         'restaurant_url': urljoin(response_url, cart[0].get('href', '')),
         'name': text(names[0]), 'cart_name': text(cart[0]), 'address': text(address[0])}, requested_url)
+    if include_ratings:
+        identity.update(beyondmenu_restaurant_rating(soup, observed_at))
     groups, items, seen = [], [], set()
     containers = soup.select('.menu-groupitem-wrapper')
     for group in containers:
@@ -136,7 +144,7 @@ def validate_rendered(catalog, snapshot, requested_url):
     if not isinstance(snapshot, dict) or not isinstance(snapshot.get('restaurant'), dict):
         raise CatalogError('Invalid BeyondMenu rendered snapshot')
     identity = _identity(snapshot['restaurant'], requested_url)
-    if identity != catalog['restaurant']:
+    if identity != restaurant_identity(catalog['restaurant']):
         raise CatalogError('BeyondMenu source/rendered restaurant identity disagrees')
     if type(snapshot.get('closed_now_visible')) is not bool:
         raise CatalogError('Cannot inspect BeyondMenu blocker state')
@@ -186,7 +194,7 @@ def validate_rendered(catalog, snapshot, requested_url):
         if actual.get('name') != group['name']:
             raise CatalogNotReady('BeyondMenu source/rendered category names differ')
         sections.append({**group, 'is_displayed': actual['is_displayed']})
-    return {'restaurant': identity, 'sections': sections, 'result': items,
+    return {'restaurant': dict(catalog['restaurant']), 'sections': sections, 'result': items,
         'inventory': {'scope': 'served_document', 'inventory_complete': True,
             'item_count': len({i['item_id'] for i in items}), 'item_occurrence_count': len(items),
             'category_count': len(sections), 'unpriced_item_ids': sorted({i['item_id'] for i in items if i['price'] is None}),

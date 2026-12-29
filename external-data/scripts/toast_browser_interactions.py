@@ -12,6 +12,36 @@ def wait_for_toast_challenge(read, challenged, initial, *, timeout_s=None):
     return wait_for_page_challenge(read, challenged, initial, provider='Toast', timeout_s=timeout_s)
 
 
+# Toast may remove its global after hydration. Both menu and pickup checks
+# can still read the embedded initializer without executing arbitrary scripts.
+ORDERING_STATE_JS = r"""(() => {
+  let state = window.__OO_STATE__;
+  if (!state?.ROOT_QUERY) {
+    for (const script of document.scripts) {
+      const text = script.textContent || '';
+      const match = text.match(/^\s*window\.__OO_STATE__\s*=\s*/m);
+      if (!match) continue;
+      const json = text.slice(match.index + match[0].length);
+      // More assignments can follow on the same script. Find the end
+      // of the JSON object without evaluating the page's code.
+      let depth = 0, quoted = false;
+      for (let i = 0; i < json.length; i++) {
+        const c = json[i];
+        if (quoted && c === '\\') { i++; continue; }
+        if (c === '"') quoted = !quoted;
+        if (quoted) continue;
+        if (c === '{') depth++;
+        if (c === '}' && --depth === 0) {
+          try { state = JSON.parse(json.slice(0, i + 1)); } catch {}
+          break;
+        }
+      }
+      break;
+    }
+  }
+  return state;
+})()"""
+
 ANY_DIALOG_OPEN_JS = "Boolean(document.querySelector('[role=dialog]'))"
 ITEM_DIALOG_SELECTOR = '[role="dialog"].itemModalWrapper, [role="dialog"][aria-labelledby="menu-item-modal-header"]'
 OWNED_DIALOG_ATTRIBUTE = 'data-toast-scraper-dialog'

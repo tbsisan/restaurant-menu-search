@@ -11,7 +11,7 @@ import requests
 from menu_browser_interactions import (
     PAGE_CHALLENGE_TIMEOUT_S, InteractionError, page_challenge_signal,
 )
-from toast_browser_interactions import wait_for_toast_challenge
+from toast_browser_interactions import ORDERING_STATE_JS, wait_for_toast_challenge
 from menu_capture_control import Pacing
 from menu_capture_storage import atomic_json, atomic_write, read_artifact, validate_object
 from menu_options_storage import expand_toast_document
@@ -27,10 +27,18 @@ CARD_FIELDS = ('item_id', 'section', 'section_id', 'name', 'description', 'price
 def snapshot_expression(menu_expression, signature_expression):
     return r'''(() => { /* toast-inventory-snapshot */
       const {cards, headings}=__MENU__, signature=__SIGNATURE__;
-      return {source_url:location.href, cards, headings,
+      const state = __ORDERING_STATE__, restaurants = [];
+      for (const [key, value] of Object.entries(state?.ROOT_QUERY || {})) {
+        if (!/^restaurantV2(?:ByShortUrl)?\(/.test(key)) continue;
+        const r = value?.__ref ? state[value.__ref] : value;
+        if (r?.__typename === 'Restaurant' && r.guid)
+          restaurants.push({guid:r.guid, short_url:r.shortUrl});
+      }
+      return {source_url:location.href, cards, headings, restaurants,
         signature:typeof signature==='string'?JSON.parse(signature):signature,
         jsonld:[...document.querySelectorAll('script[type="application/ld+json"]')].map(s=>s.textContent)};
-    })()'''.replace('__MENU__', menu_expression).replace('__SIGNATURE__', signature_expression)
+    })()'''.replace('__MENU__', menu_expression).replace('__SIGNATURE__', signature_expression).replace(
+        '__ORDERING_STATE__', ORDERING_STATE_JS)
 
 
 def _clean(value):
@@ -312,6 +320,12 @@ def discover_menu(client, tab, expression, output, requested, resolved, *, polic
     artifact = _archive(output,accepted)
     atomic_json(progress_path, {**accepted, 'observed_items': result.items, 'accepted_artifact': artifact})
     proof={'schema_version':1,'method':METHOD,'complete':True,'artifact':artifact}
+    # The currently selected branch is distinct from suggested nearby locations.
+    slug = menu_page_identity(latest['source_url'])[1] or menu_page_identity(requested)[1]
+    guids = {r['guid'] for r in latest.get('restaurants', []) if isinstance(r, dict)
+             and isinstance(r.get('guid'), str) and (not slug or r.get('short_url') == slug)}
+    if len(guids) == 1:
+        proof['restaurant_guid'] = guids.pop()
     cards = inventory_cards(latest, checks)
     if on_observation is not None:proof['observation']=on_observation(accepted,artifact,cards)
     return cards,proof

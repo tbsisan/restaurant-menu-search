@@ -13,6 +13,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 from menu_capture_storage import read_artifact
+from menu_ratings import menufy_approval
 from menu_detail_queue import plan_batch,sample_categories
 from menufy_contract import MenufyContractError,detail_task,context_key,completion_summary,validate_context
 from menufy_data import parse_catalog,validate_rendered
@@ -62,7 +63,8 @@ def inventory(reference,*,cache=None):
     saved=envelope(reference);run=saved['run_id'];value=read(reference,run)
     if value.get('kind')!='verified_inventory':raise MenufyContractError('missing_inventory_proof')
     context=validate_context(value['context']);evidence=value['evidence']
-    identity=identity_from_state(read(evidence['identity'],run),expected_location_id=context['location_id'])
+    state=read(evidence['identity'],run)
+    identity=identity_from_state(state,expected_location_id=context['location_id'])
     if identity['source_url']!=context['source_url']:raise MenufyContractError('identity_mismatch')
     backend=read(evidence['backend'],run);egress=read(evidence['egress'],run)
     if backend.get('backend')!='official-camoufox' or backend.get('verified') is not True:
@@ -84,6 +86,8 @@ def inventory(reference,*,cache=None):
     times=[instant(s) for s in stamps]
     if times!=sorted(times):raise MenufyContractError('invalid_evidence_timeline')
     result={'catalog':catalog,'context':context,'run_id':run,'finished_at':stamps[-1],'packet':packet,'native':native,'value':value}
+    if value.get('include_ratings') is True:
+        result['approval']=menufy_approval(state)
     if cache is not None:cache[token]=result
     return result
 
@@ -170,8 +174,11 @@ def progress(catalog,context,selection,results,baseline=()):
     return value
 
 
-def publication(catalog,context,run,evidence,pointers,inventory_ref,selection,results,baseline,max_age_hours):
+def publication(catalog,context,run,evidence,pointers,inventory_ref,selection,results,baseline,max_age_hours,*,approval=None):
     result=copy.deepcopy(catalog);sections={s['section_id']:s for s in catalog['sections']}
+    # Feedback can change without changing restaurant identity or invalidating option receipts.
+    if approval:
+        result['restaurant'].update(approval)
     for row in result['result']:
         value=results.get(detail_task(row,sections[row['section_id']],context)['key']) if row['detail_eligible'] else None
         if value:
@@ -239,7 +246,8 @@ def validate_publication(capture,*,run_id=None,clock=None,max_age_hours=None):
     stamps.append(run['finished_at'])
     times=[instant(t) for t in stamps]
     if times!=sorted(times):raise MenufyContractError('invalid_evidence_timeline')
-    expected=publication(catalog,context,run,evidence,capture['discovery_observations'],capture['inventory_proof'],selection,results,baseline,age)
+    expected=publication(catalog,context,run,evidence,capture['discovery_observations'],capture['inventory_proof'],
+                         selection,results,baseline,age,approval=inv.get('approval'))
     if expected!=capture:raise MenufyContractError('capture_normalization_mismatch')
     if clock is not None:
         limit=age if max_age_hours is None else max_age_hours

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import uuid
 
-from beyondmenu_catalog import restaurant_id, parse_catalog, validate_rendered
+from beyondmenu_catalog import restaurant_id, restaurant_identity, parse_catalog, validate_rendered
 from beyondmenu_fulfillment import verify_context, FulfillmentError
 from beyondmenu_capture_storage import archive, json_artifact
 from menu_capture_storage import atomic_json, capture_lock, load_checkpoint, CheckpointError, read_artifact
@@ -87,7 +87,8 @@ def source_matches(catalog, capture):
     def items(rows):
         return sorted(({key:item.get(key) for key in fields} for item in rows),
             key=lambda i:(i['section_id'],i['item_id']))
-    return (capture['restaurant']==catalog['restaurant'] and sections(capture['sections'])==sections(catalog['sections'])
+    return (restaurant_identity(capture['restaurant'])==restaurant_identity(catalog['restaurant'])
+            and sections(capture['sections'])==sections(catalog['sections'])
             and items(capture['result'])==items(catalog['items']))
 
 
@@ -179,7 +180,8 @@ def read_capture(reference):
     if document.get('method')!=INDEX_METHOD:return document
     metadata=document['metadata'];proof=json_artifact(metadata['completion']['artifact'])
     source=proof['source_url'];response=json_artifact(proof['document_artifact'])
-    catalog=parse_catalog(read_artifact(proof['source_artifact']).decode(),response['response_url'],source)
+    catalog=parse_catalog(read_artifact(proof['source_artifact']).decode(),response['response_url'],source,
+                          observed_at=response.get('rating_observed_at'), include_ratings='rating_observed_at' in response)
     capture=validate_rendered(catalog,json_artifact(proof['observations'][-1]['artifact']),source)
     capture.update(metadata)
     for item in capture['result']:

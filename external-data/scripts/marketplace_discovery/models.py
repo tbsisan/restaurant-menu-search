@@ -271,6 +271,24 @@ def merge_store_records(existing: dict[str, Any], incoming: dict[str, Any]) -> d
     for k, v in (incoming.get("raw_extra") or {}).items():
         if k not in ex_extra or ex_extra[k] in (None, "", []):
             ex_extra[k] = v
+    # A storefront score and its denominator belong to one observation. In
+    # particular a newly hidden Slice score must not survive from an older row.
+    platform = incoming.get("platform")
+    extra = incoming.get("raw_extra") or {}
+    observed = (incoming.get("rating") is not None or incoming.get("rating_count") is not None
+                or (platform == "slice" and extra.get("rating_should_display") is False)
+                or (platform == "menufy" and "rating_source" in extra)
+                or (platform == "toast" and extra.get("rating_observed_at")))
+    if platform in ("slice", "menufy", "toast", "beyondmenu") and observed:
+        merged["rating"] = incoming.get("rating")
+        merged["rating_count"] = incoming.get("rating_count")
+        for key in ("rating_should_display", "rating_source", "menufy_rating_pct", "menufy_votes"):
+            if key in extra:
+                ex_extra[key] = extra[key]
+    if platform == "toast":
+        # A second card without a rating field cannot refresh the age of the first.
+        source = incoming if observed else existing
+        ex_extra["rating_observed_at"] = (source.get("raw_extra") or {}).get("rating_observed_at") or source.get("last_seen_at")
     merged["raw_extra"] = ex_extra
     return merged
 

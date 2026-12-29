@@ -14,6 +14,7 @@ import requests
 from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
 from menu_browser_interactions import InteractionError
 from menu_capture_control import Pacing, run_capture
+from menu_ratings import menufy_approval
 from menu_capture_storage import atomic_json, capture_lock, CheckpointError, CaptureLockedError
 from scrape_network_policy import require_capture_proxy
 from menufy_contract import MenufyContractError, canonical_url, stable_id, require_supported, detail_task
@@ -141,7 +142,8 @@ def scrape(args,client=None,*,browser_class=MenufyBrowser):
             egress_ref=save('egress',client.egress_evidence)
             browser=browser_class(client,tab,save,pacing,expected_location_id=args.expected_location_id)
             prepared=stage('fulfillment',lambda:browser.prepare_pickup(args.pickup_at));context=browser.context
-            identity_ref=save('identity-confirmed',browser.state());fulfillment_ref=save('fulfillment',prepared)
+            state=browser.state()
+            identity_ref=save('identity-confirmed',state);fulfillment_ref=save('fulfillment',prepared)
             evidence={'backend':backend_ref,'egress':egress_ref,'identity':identity_ref,'fulfillment':fulfillment_ref}
             pointers={}
             def discover(label):
@@ -163,7 +165,7 @@ def scrape(args,client=None,*,browser_class=MenufyBrowser):
             evidence.update(initial_catalog=catalog_ref,initial_rendered=rendered_ref)
             work['observations']=copy.deepcopy(pointers);persist()
             from menufy_capture_storage import read
-            inventory_ref=save('inventory-proof',{'kind':'verified_inventory','context':context,'started_at':report['started_at'],
+            inventory_ref=save('inventory-proof',{'kind':'verified_inventory','context':context,'include_ratings':True,'started_at':report['started_at'],
                 'observation':pointers['initial'],'evidence':{**{k:evidence[k] for k in ('backend','egress','identity','fulfillment')},
                     'catalog':catalog_ref,'rendered':rendered_ref}})
             work.update(workflow_version=2,context=context,inventory=inventory_ref,inventory_reference=catalog_ref,max_age_hours=args.max_age_hours)
@@ -211,7 +213,8 @@ def scrape(args,client=None,*,browser_class=MenufyBrowser):
             stage('cleanup',cleanup)
             run={'run_id':run_id,'started_at':report['started_at'],'finished_at':now(),'status':'success',
                  'backend':'official-camoufox','proxy_verified':True,'cleanup_verified':True}
-            capture=lifecycle.publication(catalog,context,run,evidence,pointers,inventory_ref,work['selection'],results,baseline,args.max_age_hours)
+            capture=lifecycle.publication(catalog,context,run,evidence,pointers,inventory_ref,work['selection'],results,
+                                          baseline,args.max_age_hours,approval=menufy_approval(state))
             stage('capture_validation',lambda:validate_capture(capture,run_id=run_id))
             immutable=save('capture',capture);atomic_json(output,capture)
             work['captures'].append(immutable);work['status']=capture['status']
