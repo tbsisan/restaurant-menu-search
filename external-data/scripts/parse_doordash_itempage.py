@@ -66,6 +66,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from menu_options_storage import compact_parsed_menu, expand_doordash_harvest
+from menu_ratings import FEEDBACK_FIELDS, card_feedback
 
 # Groups DoorDash marks as `item` are upsells pointing at other menu items,
 # not modifiers of this one.
@@ -281,8 +282,9 @@ def parse_item(entry: dict[str, Any]) -> dict[str, Any] | None:
         item["dayparts"] = list(entry["dayparts"])
     if isinstance(entry.get("observed_slices"), list) and entry["observed_slices"]:
         item["observed_slices"] = list(entry["observed_slices"])
-    if entry.get("shelf_positions"):
-        item["shelf_positions"] = entry["shelf_positions"]
+    for key in FEEDBACK_FIELDS:
+        if entry.get(key) is not None:
+            item[key] = entry[key]
     if cross_sell:
         item["cross_sell"] = cross_sell
     badges = build_dietary_badges(option_index, f"{title} {description}")
@@ -324,7 +326,7 @@ def merge_card_ratings(entries: list[dict[str, Any]], ratings: list[dict[str, An
         rating = ratings_by_id.get(str(item_id)) if item_id is not None else None
         if not rating:
             continue
-        for field in ("like_percent", "like_review_count"):
+        for field in FEEDBACK_FIELDS:
             if rating.get(field) is not None:
                 entry[field] = rating[field]
     return merged
@@ -337,7 +339,7 @@ def main() -> None:
     parser.add_argument(
         "--ratings",
         type=Path,
-        help="Optional raw card collection from the same store, matched by item_id for like ratings.",
+        help="Optional same-store card array or complete matching .discovery.json, matched by item_id.",
     )
     parser.add_argument(
         "--restaurant-ratings",
@@ -358,11 +360,25 @@ def main() -> None:
 
     payload = expand_doordash_harvest(json.loads(args.input.read_text()))
     entries, source_url = load_entries(payload)
+    feedback = dict(payload.get("item_feedback") or card_feedback(entries))
+    restaurant = payload.get("restaurant") or (payload.get("discovery") or {}).get("restaurant")
     if args.ratings:
         ratings = json.loads(args.ratings.read_text(encoding="utf-8"))
+        if isinstance(ratings, dict):
+            if (not source_url or ratings.get("source_url") != source_url
+                    or not payload.get("store_id") or str(ratings.get("store_id")) != str(payload["store_id"])
+                    or (ratings.get("discovery") or {}).get("status") != "complete"):
+                raise ValueError("Expected complete DoorDash discovery for this store and menu URL")
+            restaurant = ratings["discovery"].get("restaurant") or restaurant
+            ratings = ratings.get("items")
+            # Historical harvests can contain retired or other-daypart details.
+            # A complete supplied inventory defines the scope of the card index.
+            feedback = {}
         if not isinstance(ratings, list):
             raise ValueError("--ratings must contain a JSON array of item-card observations")
         entries = merge_card_ratings(entries, ratings)
+        for key, observation in card_feedback(ratings).items():
+            feedback.setdefault(key, {}).update(observation)
 
     sections: dict[str, list[dict[str, Any]]] = {}
     order: list[str] = []
@@ -397,6 +413,10 @@ def main() -> None:
         },
         "menu_sections": [{"section": name, "items": sections[name]} for name in order],
     }
+    if feedback:
+        output["item_feedback"] = feedback
+    if restaurant:
+        output["restaurant"] = restaurant
     if args.restaurant_ratings:
         output["restaurant"] = json.loads(args.restaurant_ratings.read_text(encoding="utf-8"))
     if isinstance(payload.get("daypart_coverage"), dict):

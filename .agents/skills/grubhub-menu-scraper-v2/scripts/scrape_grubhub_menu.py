@@ -37,6 +37,7 @@ from grubhub_harvest_batch import read_batch, select_batch, progress as batch_pr
 from grubhub_observation_history import prepare_history, history_path, missing_category_tabs
 from menu_capture_storage import atomic_json, capture_lock, CheckpointError, CaptureLockedError
 from menu_daypart_merge import infer_live_window_slice, publish_merged_slice
+from menu_ratings import grubhub_restaurant_rating, stamp_feedback
 from menu_browser_interactions import dismiss_blockers, InteractionError, poll_until
 from menu_capture_control import Pacing, run_capture
 from grubhub_capture_control import capture_attempt, describe_attempt, recover_detail_context, restaurant_identity
@@ -66,6 +67,8 @@ JSON.stringify(Array.from(document.querySelectorAll('article.restaurant-menu-ite
     name: name,
     description: (article.querySelector('[data-testid="menu-item-description"]') || {}).innerText || '',
     button_text: text,
+    is_best_seller: categorySegment === 'popularItems' || /^best seller$/im.test(text),
+    is_popular: /^popular$/im.test(text),
     price: (article.querySelector('[data-testid="menu-item-price"]') || {}).innerText
       || (text.match(/\$[\d.]+\+?/) || [''])[0],
   };
@@ -104,7 +107,21 @@ def viewport_from_scroll_state(value: dict[str, Any]) -> Viewport:
     return base
 
 CATEGORY_TABS_JS = r"""
-JSON.stringify(Array.from(document.querySelectorAll('li[role="tab"]')).map(el => (el.innerText || '').trim()).filter(Boolean))
+(() => {
+  const tabs = Array.from(document.querySelectorAll('li[role="tab"]')).map(el => (el.innerText || '').trim()).filter(Boolean);
+  const stores = [];
+  for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+    let data;
+    try { data = JSON.parse(script.textContent); } catch { continue; }
+    for (const obj of [data].flat()) {
+      for (const entry of [obj, ...(Array.isArray(obj?.['@graph']) ? obj['@graph'] : [])]) {
+        if (entry?.['@type'] === 'Restaurant' && entry.aggregateRating) stores.push(entry);
+      }
+    }
+  }
+  const store = stores.length === 1 ? stores[0] : null;
+  return JSON.stringify({tabs, url:location.href, store_url:store?.url, rating:store?.aggregateRating});
+})()
 """.strip()
 
 SCHEDULE_MODAL_VISIBLE_JS = r"""
@@ -203,6 +220,43 @@ def dedupe_key(item: dict[str, Any]) -> tuple[str, str, str, str]:
     return (category_key, item.get("id", ""), item.get("name", ""), item.get("price", ""))
 
 
+def read_store_header(client, tab_id, restaurant_id):
+    """Keep the rating tied to the visited branch. A missing rating never blocks a menu."""
+    header = client.evaluate(tab_id, CATEGORY_TABS_JS)
+    if isinstance(header, list):  # legacy tabs-only browser response
+        return header, {}
+    if not isinstance(header, dict):
+        return None, {}
+    tabs = header.get('tabs')
+    if not restaurant_id or restaurant_identity(header.get('url') or '') != restaurant_id:
+        return tabs, {}
+    store_url = header.get('store_url')
+    linked = restaurant_identity(store_url) if isinstance(store_url, str) else None
+    if linked and linked != restaurant_id:
+        return tabs, {}
+    return tabs, grubhub_restaurant_rating(header.get('rating'), datetime.now(timezone.utc).isoformat())
+
+
+def item_badges(items, observed_at):
+    """Carry a badge across pinned and regular placements only for the same native ID."""
+    by_id = {}
+    for item in items:
+        if not item.get("id"):
+            continue
+        labels = {s.strip().casefold() for s in (item.get("button_text") or "").splitlines()}
+        best = item.get("is_best_seller") or item.get("category_id") == "popularItems" or "best seller" in labels
+        popular = item.get("is_popular") or "popular" in labels
+        if best or popular:
+            fields = by_id.setdefault(str(item["id"]), {})
+            if best:
+                fields["is_best_seller"] = True
+            if popular:
+                fields["is_popular"] = True
+    for fields in by_id.values():
+        stamp_feedback(fields, "grubhub.menu", observed_at)
+    return by_id
+
+
 def scrape(args: argparse.Namespace) -> None:
     client = CamoufoxRestClient(args.server, args.user or f"grubhub-{args.restaurant_slug}")
     require_capture_proxy(getattr(client, "proxy", None), "Grubhub full capture")
@@ -294,11 +348,11 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         if shot:
             (raw_dir / f"grubhub-{args.restaurant_slug}-evidence.png").write_bytes(shot)
 
-        tabs_read=poll_until(lambda:client.evaluate(tab_id,CATEGORY_TABS_JS),
-            ready=lambda value:isinstance(value,list) and all(isinstance(tab,str) for tab in value),
+        tabs_read=poll_until(lambda:read_store_header(client, tab_id, rest_id_for_catalog),
+            ready=lambda value:isinstance(value[0],list) and all(isinstance(tab,str) for tab in value[0]),
             timeout_s=2,poll_s=.3,max_attempts=3)
         if not tabs_read.ready:raise RuntimeError('Cannot inspect Grubhub category tabs')
-        category_tabs=tabs_read.value
+        category_tabs, store_rating=tabs_read.value
 
         def capture_item(key,item):
             pacing.pause('item')
@@ -467,6 +521,10 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
 
                 existing_pairs = {dedupe_key(it) for it in discovered_items}
                 existing_ids = {str(it.get('id')) for it in discovered_items if it.get('id') is not None}
+                popular_ids = {str(it['id']) for it in fc['items'] if it.get('id') and it.get('is_popular')}
+                for it in discovered_items:
+                    if str(it.get('id')) in popular_ids:
+                        it['is_popular'] = True
                 existing_cat_item_pairs = {
                     (_norm_cat(it.get('category_name') or it.get('category_id')), str(it.get('id')))
                     for it in discovered_items
@@ -599,7 +657,9 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
     capture = {"complete":complete,"stop_reason":"closed_store_full_catalog" if full_catalog_closed_fallback else ("max_scrolls" if traversal.progress["stop_reason"]=="scroll_limit_reached" else traversal.progress["stop_reason"]),"traversal":traversal.progress, "missing_categories":missing_tabs,"item_count":len(raw_items),"scroll_stops":stop,"menu_complete":menu_complete,"options_captured":collect_options,"options_complete":options_complete,"options_scope":option_scope,"option_capture_methods":option_methods,"conditional_options_captured":bool(options_complete),"conditional_choices_explored":False,"option_items_attempted_this_run":option_attempts,"option_items_pending":len(unique_option_keys)-option_successes if collect_options else None,"backend":"official-camoufox","run_id":run_id,"order_mode":expected_mode,"order_mode_verified":bool(expected_mode and options_complete),"incremental_batch":batch_mode,"closed_store_preorder":bool((mode_context or {}).get("closed_store_preorder")),"full_catalog_closed_fallback":full_catalog_closed_fallback}
     capture['overlap_review_required']=traversal.progress['overlap_review_required']
     capture['observation']=discovery_evidence['observation']
-    atomic_json(raw_path,{"items":raw_items,"category_tabs":category_tabs,"capture":capture})
+    badges = item_badges(raw_items, discovery_started_at)
+    atomic_json(raw_path,{"items":raw_items,"category_tabs":category_tabs,"capture":capture,
+                          "restaurant":store_rating})
 
     sections: dict[str, dict[str, Any]] = {}
     for item in raw_items:
@@ -615,6 +675,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 "price_text": clean(item.get("price")),
                 "raw_text": clean(item.get("button_text")),
                 "source_category_id": clean(item.get("category_id") or item.get("category_name")),
+                **badges.get(str(item.get('id')), {}),
             }
         outcome = item.get('option_capture')
         if outcome:
@@ -664,6 +725,8 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             "platform_name": args.restaurant_name,
             "url": url,
             "address": args.address or "",
+            "platform_restaurant_id": rest_id_for_catalog,
+            **store_rating,
         },
         "menu": {"sections": list(sections.values())},
         "raw_artifacts": raw_artifacts,

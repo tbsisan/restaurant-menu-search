@@ -19,7 +19,7 @@ def evaluate(expression,meta='same',offscreen=False):
         compareDocumentPosition:card=>index<=card.category?4:2}));
       const window=input.meta==='missing'?{}:{__ddCollectionMeta:{url:input.meta==='same'?url:'other-store'}};
       const context={window,innerWidth:1000,innerHeight:800,location:{href:url},Node:{DOCUMENT_POSITION_FOLLOWING:4},
-        document:{readyState:'complete',title:'Fixture',body:{innerText:'Taco menu'},
+        document:{readyState:'complete',title:'Fixture',body:{innerText:'Taco menu\n4.4\n(4k+)\nFull Menu\n4.8 (500)'},
           querySelectorAll:selector=>selector==='h2'?heads:selector.includes('MenuItem')?cards:[]},
         getComputedStyle:()=>({display:'block',visibility:'visible'})};
       context.window.getComputedStyle=context.getComputedStyle;
@@ -36,6 +36,7 @@ def test_readiness_probe_executes_and_counts_eligible_ids():
     state=evaluate(dd.DISCOVERY_PAGE_STATE_JS)['first']
     assert state['rendered_menu_card_count']==1 and state['visible_menu_card_count']==1
     assert state['category_headings']==['Most Ordered','Main'] and not state['problem_signals']
+    assert state['store_rating']=={'score':'4.4','count':'4k+'}
 
 
 def test_pure_frame_extraction_retains_duplicate_memberships_and_ratings():

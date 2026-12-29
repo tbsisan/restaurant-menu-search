@@ -56,7 +56,10 @@
       display_open_hours: decode(m.displayOpenHours) || null,
     }));
     const display_open_hours = decode(menuBook.displayOpenHours) || null;
+    const ratings = storeHeader.ratings;
     return {store_id:String(storeHeader.id), menu_id:String(menuBook.id), menu_name:text(menuBook.name),
+            store_rating:ratings && {score:ratings.averageRating, count:ratings.numRatings,
+                                     display:ratings.numRatingsDisplayString},
             display_open_hours, menu_list, mode:fulfillmentType, groups};
   }
 
@@ -139,11 +142,31 @@
     return {store_id:store, menu_id:menu, display_open_hours, menu_list, mode, groups, rendered_cards:rendered.length};
   }
 
+  // Featured tiles may have no native item ID on the DOM node. Require a
+  // unique feed ID for the exact title/price pair before attaching a rank.
+  function attachVisibleRanks(groups) {
+    const lines = (document.body?.innerText || '').split('\n').map(clean).filter(Boolean);
+    const cards = groups.flatMap(g => g.items);
+    for (const [i, line] of lines.entries()) {
+      const rank = line.match(/^#(\d+)\s+most liked$/i);
+      if (!rank) continue;
+      let price = i - 1;
+      if (/^\d+%\s*\([\d,]+\+?\)$/.test(lines[price])) price--;
+      if (lines[price] === '•') price--;
+      if (price < 1 || !lines[price].startsWith('$')) continue;
+      const matches = cards.filter(c => c.name === lines[price-1] && c.card_price === lines[price]);
+      if (new Set(matches.map(c => c.item_id)).size === 1) {
+        for (const card of matches) card.featured_rank = Number(rank[1]);
+      }
+    }
+  }
+
   try {
     readFeeds();
     check(feeds.length === 1, feeds.length ? 'ambiguous_feed' : 'feed_missing');
     layout = feeds[0].layout;
     const menu = layout === 'apollo' ? apollo(feeds[0].query) : mosaic(feeds[0].query);
+    attachVisibleRanks(menu.groups);
     return {url:location.href, layout, ...menu};
   } catch (error) {
     // Do not leak script snippets from JSON parser errors.

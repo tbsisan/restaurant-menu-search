@@ -44,6 +44,7 @@ from menu_capture_storage import (
     validate_object,
 )
 from menu_daypart_policy import DEFAULT_POLICY, RecheckPolicy, format_utc, parse_utc
+from menu_ratings import FEEDBACK_FIELDS
 from menu_options_storage import (
     compact_doordash_harvest,
     compact_ubereats_menu,
@@ -404,6 +405,29 @@ def _build_coverage_summary(
 # DoorDash Merger
 # ---------------------------------------------------------------------------
 
+def _retain_store_rating(document, ordered):
+    """An extra daypart can lack the live header. Keep one intact score/count observation."""
+    if (document.get("restaurant") or {}).get("rating") is not None:
+        return
+    for _, other in ordered:
+        store = other.get("restaurant") or {}
+        if store.get("rating") is not None:
+            target = document.setdefault("restaurant", {})
+            for key in ("rating", "rating_count", "rating_count_kind", "rating_count_text",
+                        "review_count", "rating_source", "rating_observed_at"):
+                if key in store:
+                    target[key] = store[key]
+            return
+
+
+def _retain_item_feedback(target, other):
+    """Use the other card's dated observation if this placement has no feedback."""
+    if not target.get("feedback_source") and target.get("like_percent") is None:
+        for key in FEEDBACK_FIELDS:
+            if other.get(key) is not None:
+                target[key] = other[key]
+
+
 def merge_doordash_slices(
     slices: list[tuple[dict[str, Any], dict[str, Any]]],
     *,
@@ -482,6 +506,7 @@ def merge_doordash_slices(
             existing_rec, existing_name, existing_price = canonical_meta[source_id]
 
             if existing_name == name and existing_price == price:
+                _retain_item_feedback(existing, item)
                 # Identical item across multiple dayparts -> merge memberships & keep best options
                 existing["sections"] = _merge_string_list(existing.get("sections") or [], item_sections)
                 if not existing.get("section") and existing["sections"]:
@@ -539,6 +564,13 @@ def merge_doordash_slices(
 
     merged_doc = copy.deepcopy(primary_expanded)
     merged_doc["items"] = final_items
+    _retain_store_rating(merged_doc, ordered)
+    # Retain cards without a detail page, respecting synthetic IDs for price variants.
+    variants = {(v["variant_slice"], v["source_item_id"]): v["variant_id"] for v in price_variants}
+    for record, doc in ordered:
+        for item_id, feedback in (doc.get("item_feedback") or {}).items():
+            key = variants.get((record["slice_id"], item_id), item_id)
+            merged_doc.setdefault("item_feedback", {}).setdefault(key, copy.deepcopy(feedback))
     merged_doc["daypart_coverage"] = coverage
     all_have_options = bool(final_items) and all(isinstance(it.get("item_page"), dict) for it in final_items)
     merged_doc["complete"] = bool(coverage["all_slices_complete"] and all_have_options)
@@ -716,6 +748,7 @@ def merge_sectioned_slices(
                     bucket[effective_id] = item
                 else:
                     existing = bucket[effective_id]
+                    _retain_item_feedback(existing, item)
                     existing["observed_slices"] = _merge_string_list(existing.get("observed_slices") or [], [sid])
                     existing["dayparts"] = _merge_string_list(existing.get("dayparts") or [], [label])
                     if not _item_has_complete_options(provider, existing) and _item_has_complete_options(provider, item):
@@ -747,6 +780,7 @@ def merge_sectioned_slices(
 
     merged_doc = copy.deepcopy(primary_expanded)
     merged_doc.setdefault("menu", {})["sections"] = final_sections
+    _retain_store_rating(merged_doc, ordered)
     merged_doc["daypart_coverage"] = coverage
     if isinstance(merged_doc.get("extraction_notes"), dict):
         notes = copy.deepcopy(merged_doc["extraction_notes"])

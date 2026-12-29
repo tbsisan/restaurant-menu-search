@@ -18,7 +18,7 @@ gh = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gh)
 
 
-def run_fake(tmp_path, monkeypatch, max_scrolls=20, tabs=None, category='Tacos'):
+def run_fake(tmp_path, monkeypatch, max_scrolls=20, tabs=None, category='Tacos', badge=False):
     class Client:
         proxy={'host':'proxy.test','port':8000,'username':'fixture','password':'fixture'}
         calls = []
@@ -37,7 +37,8 @@ def run_fake(tmp_path, monkeypatch, max_scrolls=20, tabs=None, category='Tacos')
             if js==gh.SCROLL_STATE_JS:return {'y':min(step*700,3500),'height':1000,'total':4500}
             if js==gh.EXTRACT_JS:
                 # A long initial flatline must not stop before reaching late items.
-                return [] if step<4 else [{'id':'1','name':'Taco','category_id':'t','category_name':category,'price':'$5.00+'}]
+                return [] if step<4 else [{'id':'1','name':'Taco','category_id':'t','category_name':category,
+                                           'button_text':'Taco\nBest Seller\n$5.00+' if badge else '', 'price':'$5.00+'}]
             raise AssertionError(js)
     monkeypatch.setattr(gh,'CamoufoxRestClient',Client)
     monkeypatch.setattr(gh,'ROOT',tmp_path)
@@ -53,6 +54,21 @@ def test_late_items_wait_for_bottom_and_preserve_price(tmp_path,monkeypatch):
     assert result['extraction_notes']['complete']
     assert result['menu']['sections'][0]['items'][0]['price_text']=='$5.00+'
     assert result['extraction_notes']['options_captured'] is False
+
+
+@pytest.mark.parametrize('branch', ['1','2'])
+def test_grubhub_header_must_belong_to_branch_and_badge_is_not_a_score(tmp_path,monkeypatch,branch):
+    tabs = {'tabs':['Tacos'], 'url':f'https://www.grubhub.com/restaurant/test/{branch}',
+            'rating':{'ratingValue':'4.3', 'ratingCount':'1224', 'reviewCount':290}}
+    menu = run_fake(tmp_path,monkeypatch,tabs=tabs,badge=True)
+    store = menu['restaurant']
+    if branch == '1':
+        assert (store['rating'], store['rating_count'], store['review_count']) == (4.3, 1224, 290)
+        assert store['rating_count_kind'] == 'exact' and store['rating_observed_at']
+    else:
+        assert 'rating' not in store
+    item = menu['menu']['sections'][0]['items'][0]
+    assert item['is_best_seller'] and 'like_percent' not in item and item['feedback_observed_at']
 
 
 def test_capture_lock_covers_raw_and_final_menu_publication(tmp_path,monkeypatch):

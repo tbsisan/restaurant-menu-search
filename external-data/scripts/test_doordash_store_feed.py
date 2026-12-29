@@ -71,6 +71,7 @@ def extract(props, **overrides):
       ? {dataset:{ccComponent:p.key}, textContent:p.name}
       : {textContent:s.includes('dollar') ? '8' : p.cents}};
     const document = {
+      body: {innerText:p.text},
       scripts: p.scripts.map(textContent => ({textContent})),
       querySelectorAll: s => {
         if (s === 'h2') return ['Most Ordered','Pizza'].map(textContent => ({textContent}));
@@ -248,3 +249,70 @@ def test_delivery_feed_uses_the_same_inventory_checks():
     assert [i["item_id"] for i in dd.store_feed_items(feed, url)] == ["12", "34"]
     with pytest.raises(ValueError, match="feed_identity_mismatch"):
         dd.store_feed_items(feed, URL)
+
+
+def test_eligible_rating_and_rank_survive_partial_harvest_and_parser(tmp_path, monkeypatch):
+    props = apollo()
+    feed = props["additionalPlatformProps"]["apolloCacheData"][0]["data"]["storepageFeed"]
+    feed["storeHeader"]["ratings"] = dict(averageRating=4.1, numRatings=34215,
+                                         numRatingsDisplayString="(30k+)")
+    browser = Browser(extract(props, text="Pie\n$8.50+\n•\n96% (1,230)\n#2 Most liked"))
+    items, discovery = dd.collect_items(browser, "tab")
+    assert items[0]["featured_rank"] == 2
+    assert items[0]["shelf_positions"] == {"Most Ordered": 1}
+    assert items[0]["feedback_source"] == "doordash.apollo.menu_card"
+    assert items[0]["like_review_count_text"] == "1,230"
+    assert items[0]["like_review_count_kind"] == "exact"
+    assert items[0]["feedback_observed_at"].endswith("Z")
+    assert discovery["restaurant"]["rating_count"] == 34215
+    assert discovery["restaurant"]["rating_count_text"] == "(30k+)"
+    assert discovery["restaurant"]["rating_count_kind"] == "exact"
+
+    src, dst = tmp_path/"harvest.json", tmp_path/"parsed.json"
+    dd.write_harvest(src, URL, "42", [], selected_items=[], discovery=discovery,
+                     selection={}, finished=False, item_feedback=dd.card_feedback(items))
+    monkeypatch.setattr("sys.argv", ["parse", str(src), str(dst)])
+    parser.main()
+    parsed = json.loads(dst.read_text())
+    assert parsed["restaurant"]["rating"] == 4.1
+    assert parsed["item_feedback"]["12"]["like_review_count"] == 1230
+    assert parsed["item_feedback"]["12"]["featured_rank"] == 2
+    assert parsed["menu_sections"] == []  # no made-up option pages or prices
+
+
+def test_mosaic_falls_back_to_header_and_ignores_ambiguous_rank():
+    browser = Browser(extract(mosaic(), text="Pie\n$8.50+\n#3 Most liked"), mosaic_count=1)
+    browser.state["store_rating"] = {"score": "4.4", "count": "4k+"}
+    items, discovery = dd.collect_items(browser, "tab")
+    assert discovery["restaurant"]["rating_count_kind"] == "lower_bound"
+    assert discovery["restaurant"]["rating_count"] == 4000
+    assert items[0]["feedback_source"] == "doordash.mosaic.menu_card"
+    assert items[0]["featured_rank"] == 3
+    assert "featured_rank" not in items[1]
+    alike = json.loads(json.dumps(mosaic()).replace("Special", "Pie"))
+    blocks = alike["initialReactQueryState"]["queries"][1]["state"]["data"]["mosaic_page_response"]["components"]
+    blocks[0]["content"]["elements"][0]["data"]["items.children"][0]["data"]["price-slot.children"] = [
+        {"data": {"dollar.content": "8", "cent.content": "50+"}}]
+    assert all("featured_rank" not in it for it in dd.store_feed_items(
+        extract(alike, text="Pie\n$8.50+\n#3 Most liked"), URL))
+
+
+def test_discovery_replay_is_branch_and_menu_bound(tmp_path, monkeypatch):
+    src, dst = tmp_path / "harvest.json", tmp_path / "parsed.json"
+    sidecar = dd.discovery_checkpoint_path(src)
+    src.write_text(json.dumps(dict(store_id="42", source_url=URL, items=[
+        dict(item_id="OLD", name="Old dish", like_percent=80, like_review_count=20)])))
+    items, discovery = dd.collect_items(Browser(extract(apollo())), "tab")
+    monkeypatch.setattr("sys.argv", ["parse", str(src), str(dst), "--ratings", str(sidecar)])
+    for store, url in [("43", URL), ("42", URL.replace("78", "99"))]:
+        dd.write_discovery_checkpoint(sidecar, store_url=url, store_id=store,
+                                      items=items, discovery=discovery, state="complete")
+        with pytest.raises(ValueError, match="complete DoorDash discovery"):
+            parser.main()
+    assert not dst.exists()
+    dd.write_discovery_checkpoint(sidecar, store_url=URL, store_id="42",
+                                  items=items, discovery=discovery, state="complete")
+    parser.main()
+    result = json.loads(dst.read_text())
+    assert set(result["item_feedback"]) == {"12"}
+    assert result["item_feedback"]["12"]["like_percent"] == 96

@@ -62,12 +62,17 @@ def merge_id_ratings(entries: list[dict[str, Any]]) -> dict[str, Any]:
     rated = [e for e in entries if e.get('like_percent') is not None]
     if rated:
         chosen = max(rated, key=lambda e: e.get('like_review_count') or 0)
-        for key in ('like_percent', 'like_review_count'):
+        for key in ('like_percent', 'like_review_count', 'like_review_count_text', 'like_review_count_kind'):
             merged[key] = chosen.get(key)
+    for key in ('feedback_source', 'feedback_observed_at'):
+        if value := next((e[key] for e in entries if e.get(key)), None):
+            merged[key] = value
     merged['in_featured_carousel'] = any(e.get('in_featured_carousel') for e in entries)
     merged['is_popular'] = any(e.get('is_popular') for e in entries)
-    merged['featured_rank'] = next((e['featured_rank'] for e in entries
-                                    if e.get('in_featured_carousel') and e.get('featured_rank') is not None), None)
+    ranked = [e for e in entries if e.get('featured_rank') is not None]
+    if ranked:
+        merged['featured_rank'] = next((e['featured_rank'] for e in ranked
+                                        if e.get('in_featured_carousel')), ranked[0]['featured_rank'])
     return merged
 
 
@@ -146,6 +151,10 @@ def parse_menu(menu: dict[str, Any], ratings_by_name: dict[str, dict[str, Any]],
                     parsed_item["like_review_count"] = rating.get("like_review_count")
                 if rating.get("is_popular"):
                     parsed_item["popular"] = True
+                for key in ("featured_rank", "like_review_count_text", "like_review_count_kind",
+                            "feedback_source", "feedback_observed_at"):
+                    if rating.get(key) is not None:
+                        parsed_item[key] = rating[key]
             items.append(parsed_item)
         parsed_sections.append({"section": html.unescape(section.get("name") or ""), "items": items})
     return parsed_sections

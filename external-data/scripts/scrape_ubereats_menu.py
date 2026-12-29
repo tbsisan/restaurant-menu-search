@@ -28,6 +28,7 @@ import requests
 from camoufox_rest_client import BrowserProfileError, CamoufoxRestClient, run_capture_cli
 from menu_capture_storage import atomic_write
 from menu_options_storage import compact_ubereats_menu
+from menu_ratings import stamp_feedback, uber_restaurant_rating
 from menu_daypart_merge import infer_live_window_slice, ledger_path, publish_merged_slice, read_ledger
 from menu_daypart_policy import assess_ubereats_dayparting, ubereats_missing_menu_windows
 from urllib.parse import parse_qs, urlsplit
@@ -68,14 +69,16 @@ EXTRACT_RATINGS_JS = r"""
     let price = null;
     let likePercent = null;
     let likeReviewCount = null;
+    let likeCountText = null;
     for (const span of richTextSpans.slice(1)) {
       const text = span.textContent.trim();
       const priceMatch = text.match(/^\$([\d.,]+)/);
       if (priceMatch) price = priceMatch[1];
-      const ratingMatch = text.match(/(\d+)%\s*\((\d+)\)/);
+      const ratingMatch = text.match(/\b(100|[1-9]?\d)%\s*\((\d{1,3}(?:,\d{3})+|\d+)(\+?)\)/);
       if (ratingMatch) {
         likePercent = parseInt(ratingMatch[1], 10);
-        likeReviewCount = parseInt(ratingMatch[2], 10);
+        likeCountText = ratingMatch[2] + ratingMatch[3];
+        likeReviewCount = Number(ratingMatch[2].replace(/,/g, ''));
       }
     }
 
@@ -84,7 +87,7 @@ EXTRACT_RATINGS_JS = r"""
     const leafDivs = Array.from(card.querySelectorAll('div')).filter(function(d) { return d.children.length === 0; });
     for (const div of leafDivs) {
       const text = div.textContent.trim();
-      const rankMatch = text.match(/^#(\d+) most liked$/);
+      const rankMatch = text.match(/^#(\d+)\s+most liked$/i);
       if (rankMatch) featuredRank = parseInt(rankMatch[1], 10);
       if (text === 'Popular') isPopular = true;
     }
@@ -100,6 +103,7 @@ EXTRACT_RATINGS_JS = r"""
       featured_rank: featuredRank,
       like_percent: likePercent,
       like_review_count: likeReviewCount,
+      like_review_count_text: likeCountText,
       is_popular: isPopular,
     };
   }).filter(function(entry) { return entry.name; }));
@@ -233,7 +237,11 @@ def card_discovery_key(card):
 
 def merge_card_observation(previous,current):
     """Retain available ratings across sparse rerenders; preserve zero/false."""
-    return {**previous,**{key:value for key,value in current.items() if value is not None}}
+    merged = {**previous, **{key:value for key,value in current.items() if value is not None}}
+    if previous.get('is_popular') and not merged.get('is_popular'):
+        # Keep the latest DOM state and the positive sighting during this visit.
+        merged['popular_seen'] = True
+    return merged
 
 
 def scroll_until_stable(client: CamoufoxRestClient, tab_id: str, max_passes: int = 80,
@@ -472,6 +480,7 @@ def _scrape_locked(args, client):
             raise inventory_error
         # Record authoritative Tier-A daypart assessment from weekly store.hours
         # so paired DoorDash captures can short-circuit canonical probes when no dayparting exists.
+        store_rating = uber_restaurant_rating(store, checkpoints.now())
         ue_assessment = assess_ubereats_dayparting(store_data=store, observed_at=notes['captured_at'])
         notes['daypart_assessment'] = ue_assessment.to_dict()
         capture.save_json(menu_path.parent / 'ubereats-daypart-assessment.json', notes['daypart_assessment'])
@@ -547,6 +556,11 @@ def _scrape_locked(args, client):
                                  on_progress=checkpoint_discovery,
                                  skip_menu_uuids=inventory_checks.get('declaration_only_menu_candidates'))
         ratings=traversal.pop('items')
+        cards_at = checkpoints.now()
+        for card in ratings:
+            if card.pop('popular_seen', False):
+                card['is_popular'] = True
+            stamp_feedback(card, 'ubereats.menu_card', cards_at)
         coverage = menu_coverage(sections, ratings)
         notes.update(traversal=traversal, dom_coverage=coverage)
         if not coverage['complete'] or not inventory_checks['complete']:
@@ -555,7 +569,7 @@ def _scrape_locked(args, client):
         capture.attach_ratings(sections, ratings)
         notes['inventory_complete'] = True
         jsonld_scripts = client.evaluate(tab_id, JSONLD_JS) or []
-        artifact_context = {'capture_id': capture_id, 'order_mode': mode,
+        artifact_context = {'capture_id': capture_id, 'order_mode': mode, 'restaurant': store_rating,
                             'request_context': context, 'order_mode_verified': True}
         capture.save_json(ratings_path, {'result': ratings, 'capture': artifact_context})
         # JSON-LD may be a mode-independent SEO menu. Never certify its prices
@@ -720,11 +734,13 @@ def _scrape_locked(args, client):
                      completeness_scope='menu_inventory_and_returned_option_trees' if options_complete else 'menu_inventory_only')
         menu = {'source': 'ubereats', 'capture_id': capture_id, 'captured_at': notes['captured_at'],
                 'restaurant': {'name': store['title'], 'platform_restaurant_id': store['uuid'], 'url': args.url,
-                               'location': store.get('location'), 'currency': store.get('currencyCode')},
+                               'location': store.get('location'), 'currency': store.get('currencyCode'),
+                               **store_rating},
                 'order_mode': mode, 'order_mode_verified': True, 'request_context': context,
                 'menu': {'sections': sections}, 'extraction_notes': dict(notes),
                 'raw_artifacts': [store_artifact, final_artifact]}
         discovery = {**discovery_document,'complete': True, 'context': context,'traversal':traversal,
+                     'restaurant': store_rating,
                      'store_start': store_artifact, 'store_end': final_artifact,
                      'inventory_checks': inventory_checks, 'dom_coverage': coverage}
         state['accepted_discovery'] = capture.save_json(raw_dir / 'accepted-discovery.json', discovery)
@@ -884,6 +900,7 @@ def sweep_scheduled_dayparts(client, tab_id, store, context, mode, menu_path, st
             pacing.pause('item')
             sched_raw = capture.post_read(client, tab_id, 'getStoreV1', sched_req_body)
             sched_store = sched_raw['response']['body']['data']
+            scheduled_rating = uber_restaurant_rating(sched_store, checkpoints.now())
             if sched_store.get('uuid') != store['uuid']:
                 raise RuntimeError('Scheduled store response identity mismatch')
             sched_sections, sched_checks = capture.inventory(sched_store, mode)
@@ -945,6 +962,7 @@ def sweep_scheduled_dayparts(client, tab_id, store, context, mode, menu_path, st
                         'url': source_url,
                         'location': sched_store.get('location') or store.get('location'),
                         'currency': sched_store.get('currencyCode') or store.get('currencyCode'),
+                        **scheduled_rating,
                     },
                     'order_mode': mode,
                     'order_mode_verified': True,

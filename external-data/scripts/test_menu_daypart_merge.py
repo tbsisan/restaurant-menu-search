@@ -156,6 +156,11 @@ def test_doordash_lunch_and_dinner_merge_preserves_both_and_dedups_shared(tmp_pa
         _dd_item("100", "Edamame", 650, "Appetizers"),
         _dd_item("300", "Steak Hibachi", 2795, "Hibachi"),
     ])
+    lunch_doc['restaurant'] = dict(rating=4.1, rating_count=34215, rating_count_kind='exact',
+                                   rating_observed_at='2026-12-21T17:30:00Z')
+    lunch_doc['item_feedback'] = {'100': {'like_percent': 89, 'like_review_count': 81}}
+    lunch_doc['items'][0].update(lunch_doc['item_feedback']['100'])
+    dinner_doc['item_feedback'] = {'300': {'like_percent': 91, 'like_review_count': 10}}
 
     publish_merged_slice(
         out, scope=scope, slice_id="menu:109680146", kind="menu", label="Lunch Schedule",
@@ -189,6 +194,9 @@ def test_doordash_lunch_and_dinner_merge_preserves_both_and_dedups_shared(tmp_pa
         check=True, capture_output=True, text=True,
     )
     parsed = json.loads(parsed_path.read_text())
+    assert parsed['restaurant'] == lunch_doc['restaurant']
+    assert set(parsed['item_feedback']) == {'100', '300'}
+    assert by_id['100']['like_percent'] == 89
     assert parsed["daypart_coverage"]["slice_count"] == 2
     loaded = load_menu(parsed_path, "eves", "doordash", "pickup")
     assert {it.id for it in loaded} == {"100", "200", "300"}

@@ -273,6 +273,7 @@ def normalize_full_catalog_payload(payload, restaurant_id, expected_mode=None):
                 'category_id': cat_id or cat_name,
                 'category_name': cat_name or cat_id,
                 'button_text': '',
+                'is_popular': raw_item.get('popular') is True,
                 'available': raw_item.get('available'),
                 'category_available': cat_avail,
             })

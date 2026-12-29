@@ -61,6 +61,45 @@ def install(client, tab, html, behavior=''):
     })()'''.replace('__FIXTURE_HTML__', json.dumps(html)).replace('__FIXTURE_BEHAVIOR__', behavior))
 
 
+def test_ubereats_vote_count_and_rank_from_rendered_card(page):
+    client, tab = page
+    install(client, tab, '''<body><li data-testid="store-desktop-catalog-section-carousel">
+      <div data-testid="store-item-7">
+        <div>#2 Most liked</div><span data-testid="rich-text">Egg Roll</span>
+        <span data-testid="rich-text">$2.65</span>
+        <span data-testid="rich-text">84%&nbsp;(1,558+)</span><div>Popular</div>
+      </div>
+    </li></body>''')
+    card, = client.evaluate(tab, uber.EXTRACT_RATINGS_JS)
+    assert card['like_percent'] == 84 and card['like_review_count'] == 1558
+    assert card['like_review_count_text'] == '1,558+'
+    assert card['featured_rank'] == 2 and card['is_popular']
+
+
+def test_grubhub_jsonld_and_best_seller_badge_from_rendered_card(page):
+    from test_grubhub_menu import gh
+    client, tab = page
+    install(client, tab, '''<head>
+      <script type="application/ld+json">invalid</script>
+      <script type="application/ld+json">{"@graph":[
+        {"@type":"Product","aggregateRating":{"ratingValue":5,"ratingCount":17}},
+        {"@type":"Restaurant","aggregateRating":{"ratingValue":"4.3","ratingCount":"1224","reviewCount":290}}
+      ]}</script>
+    </head><body>
+      <li role="tab">Appetizers</li>
+      <article class="restaurant-menu-item">
+        <button class="restaurant-menu-item__button" impressionid="42">
+          <h3>Egg Roll</h3><div>Best Seller</div><div>$2.60</div>
+        </button>
+      </article>
+    </body>''')
+    header = client.evaluate(tab, gh.CATEGORY_TABS_JS)
+    assert header['tabs'] == ['Appetizers']
+    assert header['rating'] == {'ratingValue':'4.3', 'ratingCount':'1224', 'reviewCount':290}
+    card, = client.evaluate(tab, gh.EXTRACT_JS)
+    assert card['id'] == '42' and card['is_best_seller'] and not card['is_popular']
+
+
 def test_doordash_blocker_and_category_use_verified_native_input(page):
     client, tab = page
     install(client, tab, '''<head><style>

@@ -72,6 +72,7 @@ from menu_capture_storage import (
     validate_object, CheckpointError, CaptureLockedError,
 )
 from menu_options_storage import compact_doordash_harvest, expand_doordash_harvest
+from menu_ratings import card_feedback, restaurant_rating, stamp_feedback
 from menu_daypart_merge import (
     infer_live_window_slice, ledger_path, publish_merged_slice, read_ledger,
 )
@@ -233,7 +234,8 @@ COLLECT_STEP_JS = r"""
     // have enough ratings. Keep it independent from the itemPage response,
     // which supplies modifiers but not card-level popularity data.
     var cardText = (card.innerText || '').replace(/\s+/g, ' ').trim();
-    var ratingMatch = cardText.match(/\b(\d{1,3})%\s*\((\d[\d,]*)\)/);
+    var ratingMatch = cardText.match(/\b(100|[1-9]?\d)%\s*\((\d{1,3}(?:,\d{3})+|\d+)(\+?)\)/);
+    var rank = cardText.match(/#(\d+)\s+most liked\b/i);
     var rect = card.getBoundingClientRect();
     var inViewport = rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < innerHeight &&
       rect.right > 0 && rect.left < innerWidth && window.getComputedStyle(card).visibility !== 'hidden';
@@ -242,6 +244,8 @@ COLLECT_STEP_JS = r"""
       name: nameEl ? nameEl.textContent.trim() : null,
       card_price: priceEl ? priceEl.textContent.trim() : null,
       like_percent: ratingMatch ? Number(ratingMatch[1]) : null,
+      like_review_count_text: ratingMatch ? ratingMatch[2] + ratingMatch[3] : null,
+      featured_rank: rank ? Number(rank[1]) : null,
       like_review_count: ratingMatch ? Number(ratingMatch[2].replace(/,/g, '')) : null};
   });
   return JSON.stringify({
@@ -331,7 +335,12 @@ DISCOVERY_PAGE_STATE_JS = r"""
     'this store is closed'
   ];
   var problems = phrases.filter(function(phrase) { return text.indexOf(phrase) !== -1; });
+  // The store header precedes menu cards. Never use Restaurant JSON-LD here:
+  // DoorDash has returned ratingCount=50 even for stores with 30k+ ratings.
+  var header = text.split(/\b(?:featured items|most ordered|full menu)\b/, 1)[0];
+  var stars = header.match(/(?:^|\s)([1-5]\.\d{1,2})\s*(?:★\s*)?\(([\d,.]+[km]?\+?)\)/);
   return JSON.stringify({
+    store_rating: stars ? {score:stars[1],count:stars[2]} : null,
     ready_state: document.readyState,
     feed_candidate: !!document.scripts && document.scripts.length > 0,
     mosaic_card_count: mosaicCards.length,
@@ -812,7 +821,7 @@ def item_section_memberships(item: dict[str, Any]) -> list[str]:
 def merge_discovery_item(previous, current):
     """Keep first useful card fields and every observed DoorDash membership."""
     merged={**previous}
-    for field in ('name','card_price','like_percent','like_review_count'):
+    for field in ('name','card_price','like_percent','like_review_count','like_review_count_text','featured_rank'):
         if merged.get(field) is None or merged.get(field)=='':
             merged[field]=current.get(field)
     sections=[]
@@ -914,7 +923,9 @@ def store_feed_items(feed: dict[str, Any], url: str) -> list[dict[str, Any]]:
             key = card["item_id"]
             if not isinstance(key, str) or not key.isdecimal() or not card["name"]:
                 raise ValueError("invalid_card")
-            rating = re.search(r"\b(\d{1,3})%\s*\(([\d,]+)\)", card.get("rating") or "")
+            callout = card.get("rating") or ""
+            rating = re.search(r"\b(100|[1-9]?\d)%\s*\((\d{1,3}(?:,\d{3})+|\d+)(\+?)\)", callout)
+            rank_badge = re.search(r"#(\d+)\s+most liked\b", callout, re.I)
             item = by_id.setdefault(key, {
                 "item_id": key, "name": card["name"], "description": None,
                 "card_price": None, "like_percent": None, "like_review_count": None,
@@ -926,6 +937,11 @@ def store_feed_items(feed: dict[str, Any], url: str) -> list[dict[str, Any]]:
             if rating and item["like_percent"] is None:
                 item["like_percent"] = int(rating[1])
                 item["like_review_count"] = int(rating[2].replace(",", ""))
+                item["like_review_count_text"] = rating[2] + rating[3]
+            if card.get("featured_rank"):
+                item["featured_rank"] = card["featured_rank"]
+            elif rank_badge:
+                item["featured_rank"] = int(rank_badge[1])
             if group["shelf"]:
                 item["shelf_positions"].setdefault(section, rank)
             else:
@@ -966,6 +982,11 @@ def read_store_feed(client, tab_id, url, initial_page):
                 match = by_id.get(str(card["item_id"]))
                 if not match or any(card.get(k) and card[k] != match[k] for k in ("name", "card_price")):
                     raise ValueError("rendered_card_mismatch")
+                if card.get("featured_rank"):
+                    match["featured_rank"] = card["featured_rank"]
+                if match.get("like_percent") is None and card.get("like_percent") is not None:
+                    for field in ("like_percent", "like_review_count", "like_review_count_text"):
+                        match[field] = card.get(field)
             evidence["rendered_cards"] = len(step["items"])
         elif feed["layout"] == "mosaic" and feed["rendered_cards"] > 0:
             evidence["rendered_cards"] = feed["rendered_cards"]
@@ -980,6 +1001,19 @@ def read_store_feed(client, tab_id, url, initial_page):
             evidence["display_open_hours"] = feed["display_open_hours"]
         if feed.get("menu_name"):
             evidence["menu_name"] = feed["menu_name"]
+        observed_at = utc_timestamp()
+        rating = feed.get("store_rating") or {}
+        restaurant = restaurant_rating(rating.get("score"), rating.get("count"),
+                                       "doordash.storeHeader.ratings", observed_at,
+                                       display=rating.get("display"))
+        if not restaurant:
+            header = initial_page.get("store_rating") or {}
+            restaurant = restaurant_rating(header.get("score"), header.get("count"),
+                                           "doordash.store_header", observed_at)
+        if restaurant:
+            evidence["restaurant"] = restaurant
+        for item in items:
+            stamp_feedback(item, "doordash." + feed["layout"] + ".menu_card", observed_at)
         return items, evidence
     except StopDiscovery:
         raise
@@ -1111,6 +1145,18 @@ def collect_items(
         discovery['initial_scroll_budget'] = DISCOVERY_SCROLL_BUDGET
     if structured is not None:
         discovery["structured"] = structured
+    if discovery["status"] == "complete":
+        restaurant = (structured or {}).get("restaurant")
+        if not restaurant:
+            header = final_page.get("store_rating") or initial_page.get("store_rating") or {}
+            restaurant = restaurant_rating(header.get("score"), header.get("count"),
+                                           "doordash.store_header", utc_timestamp())
+        if restaurant:
+            discovery["restaurant"] = restaurant
+        if reason != "structured_verified":
+            observed_at = utc_timestamp()
+            for item in items:
+                stamp_feedback(item, "doordash.menu_card", observed_at)
     discovery['traversal']=progress
     discovery['overlap_review_required']=progress.get('overlap_review_required',False)
     if any(retries.values()):discovery['transient_evaluation_retries']={k:v for k,v in retries.items() if v}
@@ -1213,6 +1259,7 @@ def write_harvest(
     discovery: dict[str, Any],
     selection: dict[str, Any],
     finished: bool,
+    item_feedback: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Checkpoint. Called periodically during the run, not just at the end - a
     143-item harvest is ~25 minutes and the browser has been observed dying
@@ -1234,6 +1281,8 @@ def write_harvest(
         # never supplied by a caller as an optimistic assertion.
         "complete": harvest["state"] == "complete",
         "harvest": harvest,
+        "item_feedback": item_feedback if item_feedback is not None else card_feedback(selected_items),
+        **({"restaurant": discovery["restaurant"]} if discovery.get("restaurant") else {}),
         "items": ordered,
     }))
     return harvest
@@ -2130,6 +2179,12 @@ def _cmd_items_locked(client: CamoufoxRestClient, args: argparse.Namespace) -> N
     print(f"Discovery: {discovery['status']} ({discovery['stop_reason']})")
     if args.output:
         write_json_checkpoint(args.output, items)
+        url = (discovery.get("collection_state") or {}).get("url")
+        store_id = store_id_from_url(url) if url else None
+        if store_id and discovery.get("status") == "complete":
+            write_discovery_checkpoint(discovery_checkpoint_path(args.output), store_url=url,
+                                       store_id=store_id, items=items, discovery=discovery,
+                                       state=discovery["status"])
         print(f"Wrote {args.output}")
 
 
@@ -2248,6 +2303,8 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
             sys.exit("DoorDash page challenge timed out during menu discovery.")
 
     all_items = items
+    # Keep the card data independent of --limit, sampling, failures and the resume queue.
+    feedback = card_feedback(all_items)
     results_by_id: dict[str, dict[str, Any]] = {}
     active_batch_ids: list[str] = []
     active_batch_seed: int | None = None
@@ -2426,6 +2483,7 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
     # Persist the exact queue/seed before pacing, browsing or the first request.
     write_harvest(
         args.output, store_url, store_id, ordered_capture_results(results_by_id),
+        item_feedback=feedback,
         selected_items=status_items, discovery=discovery, selection=selection, finished=False,
     )
     failures = 0
@@ -2454,6 +2512,7 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
             upsert_capture_result(results_by_id, entry)
             write_harvest(
                 args.output, store_url, store_id, ordered_capture_results(results_by_id),
+                item_feedback=feedback,
                 selected_items=status_items, discovery=discovery, selection=selection, finished=False,
             )
 
@@ -2501,6 +2560,7 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
 
     harvest = write_harvest(
         args.output, store_url, store_id, results,
+        item_feedback=feedback,
         selected_items=status_items, discovery=discovery, selection=selection, finished=True,
     )
     if harvest["state"] == "complete" and not args.items_file:
@@ -2540,6 +2600,8 @@ def _cmd_harvest_locked(client: CamoufoxRestClient, args: argparse.Namespace) ->
             "complete": True,
             "harvest": harvest,
             "items": slice_items,
+            "item_feedback": feedback,
+            **({"restaurant": discovery["restaurant"]} if discovery.get("restaurant") else {}),
         }
         scheduled_for = (
             {"scheduled_min_time_utc": sched_min, "scheduled_max_time_utc": sched_max}
@@ -2722,7 +2784,7 @@ def sweep_doordash_dayparts(
         if isinstance(entry.get("item_page"), dict):
             seen_signatures.add((str(iid), str(entry.get("name") or ""), entry.get("card_price")))
 
-    def _capture_slice_delta(slice_items: list[dict[str, Any]], *, slice_id: str, kind: str,
+    def _capture_slice_delta(slice_items: list[dict[str, Any]], evidence: dict[str, Any], *, slice_id: str, kind: str,
                              label: str, scheduled_for: dict[str, Any] | None, menu_ids: list[str]) -> tuple[bool, int]:
         slice_results: list[dict[str, Any]] = []
         new_fetched = 0
@@ -2780,6 +2842,8 @@ def sweep_doordash_dayparts(
                 "complete": True,
                 "harvest": slice_harvest,
                 "items": slice_results,
+                "item_feedback": card_feedback(slice_items),
+                **({"restaurant": evidence["restaurant"]} if evidence.get("restaurant") else {}),
             }
             publish_merged_slice(
                 output_path,
@@ -2822,7 +2886,7 @@ def sweep_doordash_dayparts(
                 errors.append({"slice_id": sid, "reason": m_ev.get("error") or "empty_menu"})
                 continue
             ok, n_new = _capture_slice_delta(
-                m_items, slice_id=sid, kind="menu", label=target["name"],
+                m_items, m_ev, slice_id=sid, kind="menu", label=target["name"],
                 scheduled_for=None, menu_ids=[mid],
             )
             if ok:
@@ -2855,7 +2919,7 @@ def sweep_doordash_dayparts(
                 ]
                 if delta:
                     ok, n_new = _capture_slice_delta(
-                        w_items, slice_id=sid, kind="window", label=win["label"],
+                        w_items, w_ev, slice_id=sid, kind="window", label=win["label"],
                         scheduled_for={
                             "scheduled_min_time_utc": win["scheduled_min_time_utc"],
                             "scheduled_max_time_utc": win["scheduled_max_time_utc"],

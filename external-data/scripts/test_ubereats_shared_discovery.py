@@ -62,6 +62,7 @@ def test_category_and_carousel_occurrences_are_preserved_and_sparse_ratings_merg
     assert len(by_key)==3
     assert by_key[('1','Featured',True)]['like_percent']==90
     assert by_key[('1','Featured',True)]['is_popular'] is False
+    assert by_key[('1','Featured',True)]['popular_seen'] is True
     assert by_key[('1','Main',False)]['like_review_count']==20
 
 

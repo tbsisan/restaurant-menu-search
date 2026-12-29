@@ -642,7 +642,8 @@ def attach_ratings(sections, cards):
             copies = by_id.get(item['platform_item_id'])
             if not copies:continue
             rating = merge_id_ratings(copies)
-            for key in ('like_percent', 'like_review_count', 'featured_rank'):
+            for key in ('like_percent', 'like_review_count', 'like_review_count_text',
+                        'like_review_count_kind', 'featured_rank', 'feedback_source', 'feedback_observed_at'):
                 if rating.get(key) is not None:item[key] = rating[key]
             item['is_popular'] = bool(rating.get('is_popular'))
             item['in_featured_carousel'] = bool(rating.get('in_featured_carousel'))

@@ -272,6 +272,36 @@ def test_complete_is_false_for_inventory_only_even_with_successful_menu_coverage
     assert not d['extraction_notes']['options_complete']
 
 
+@pytest.mark.parametrize('no_options', [True, False])
+def test_store_and_card_feedback_survive_menu_publication(tmp_path, monkeypatch, no_options):
+    args, client = run_capture(tmp_path, monkeypatch)
+    args.no_options = no_options
+    original = cap.verified_context
+    def rated_store(*params):
+        ctx, receipt = original(*params)
+        receipt['response']['body']['data']['rating'] = {'ratingValue': 4.2, 'reviewCount': '4,000+'}
+        return ctx, receipt
+    monkeypatch.setattr(cap, 'verified_context', rated_store)
+    read = client.evaluate.side_effect
+    def rated_cards(tab, js):
+        rows = read(tab, js)
+        if js == uber.EXTRACT_RATINGS_JS:
+            return [dict(row, like_percent=84, like_review_count=1558, like_review_count_text='1,558',
+                         is_popular=True, featured_rank=2) for row in rows]
+        return rows
+    client.evaluate.side_effect = rated_cards
+    uber.scrape(args)
+    path = 'menu-inventory.json' if no_options else 'menu.json'
+    menu = json.loads((tmp_path/'pickup'/path).read_text())
+    store = menu['restaurant']
+    assert (store['rating'], store['rating_count'], store['rating_count_text']) == (4.2, 4000, '4,000+')
+    assert store['rating_count_kind'] == 'lower_bound' and store['rating_observed_at']
+    item = menu['menu']['sections'][0]['items'][0]
+    assert (item['like_percent'], item['like_review_count'], item['like_review_count_text']) == (84, 1558, '1,558')
+    assert item['featured_rank'] == 2 and item['is_popular']
+    assert item['feedback_source'] == 'ubereats.menu_card' and item['feedback_observed_at']
+
+
 def test_item_response_canonical_context_must_belong_to_same_known_id(monkeypatch):
     raw=saved_payload('ubereats-options-api', 'camino-corn')
     body=raw['request'];data=raw['response']['body']['data']
