@@ -109,3 +109,104 @@ def test_shallow_clover_requires_fresh_verified_pickup(cli, tmp_path, monkeypatc
     monkeypatch.setattr(shallow_clover.subprocess, "run", altered)
     with pytest.raises(ValueError, match="stale|pickup not verified|differs from source payload"):
         shallow_clover.capture(TARGET, tmp_path, "test-profile")
+
+
+@pytest.fixture
+def failed_selection(cli, monkeypatch):
+    """Run real discovery and the failure checkpoint, with a simulated UI step."""
+    from contextlib import contextmanager
+    from clover_capture_storage import archive
+    from clover_fulfillment import FulfillmentError
+
+    snap = tiny_snapshot()
+    snap["fulfillment_state"].update(cart_items=[], cart_open=False, labels=[], scheduled=None)
+    cli.evaluate.return_value = snap
+
+    @contextmanager
+    def fail(client, tab, mode, url, output, *, label, pacing, on_observation, **kwargs):
+        scrape_clover_menu.wait_for_catalog(client, tab, url, output=output, pacing=pacing,
+                                            label=label+"-bootstrap", on_observation=on_observation)
+        archive(output, label+"-mode-cleanup", snap["fulfillment_state"])
+        raise FulfillmentError("Clover UI did not become ready")
+        yield
+
+    monkeypatch.setattr(scrape_clover_menu, "select_order_mode", fail)
+    return cli
+
+
+def test_stable_menu_before_failed_pickup_is_searchable_only(failed_selection, tmp_path):
+    import shallow_harvest as sh
+
+    work = tmp_path / "attempts" / "current"
+    work.mkdir(parents=True)
+    menu = shallow_clover.capture(TARGET, work, "test-profile")
+    assert menu["review_flags"] == ["pickup_unverified", "fulfillment_unverified"]
+    assert "pickup_status" not in menu and "option_groups" not in menu["items"][0]
+    assert not (work / "clover.json").exists()
+    failed_selection.open_tab.assert_called_once()
+    failed_selection.click.assert_not_called()
+    failed_selection.navigate.assert_not_called()
+    assert sh.publish(work, TARGET, menu, 10, sh.iso())
+    assert menu["scope"] == "catalog_only" and not menu["order_mode_verified"]
+    assert menu["items"][0]["available"] is None and menu["items"][0]["catalog_available"] is True
+    assert sh.completed(tmp_path / "menu.json", TARGET)
+    assert not sh.unverified_catalog(menu, {**TARGET, "store_id": "wrong"})
+    menu["restaurant"]["slug"] = "other"
+    assert not sh.unverified_catalog(menu, TARGET)
+    (tmp_path / "menu.json").write_text(json.dumps(menu))
+    assert not sh.completed(tmp_path / "menu.json", TARGET)
+
+
+@pytest.mark.parametrize("change", ["stale", "earlier", "denied", "rate_limit", "missing_cleanup",
+                                   "cart", "mismatch", "unstable", "tampered", "missing_frame"])
+def test_failed_pickup_replay_requires_the_same_stable_attempt(failed_selection, tmp_path, change):
+    from clover_capture_storage import archive, read_json_artifact
+
+    shallow_clover.capture(TARGET, tmp_path, "test-profile")
+    output = tmp_path / "clover.json"
+    path = tmp_path / "clover.json.attempts.json"
+    report = json.loads(path.read_text())
+    run = report["run_id"]
+    last = report["attempts"][-1]
+    proof = read_json_artifact(last["evidence"])
+    if change == "stale":
+        run = "previous"
+    elif change == "earlier":
+        report["attempts"].append(last.copy())
+    elif change == "denied":
+        last["kind"] = "browser_access_denied"
+    elif change == "rate_limit":
+        last.update(kind="browser_transport_error", http_status=429)
+    elif change in ("missing_cleanup", "cart"):
+        next(tmp_path.rglob("*-mode-cleanup-*.json")).unlink()
+        if change == "cart":
+            archive(output, run+"-attempt-1-mode-cleanup", {"cart_items": [{"id": "soup"}], "cart_open": False})
+    elif change == "mismatch":
+        report["observation"]["inventory_id"] = "other"
+    elif change == "unstable":
+        proof["traversal"]["stop_reason"] = "timeout"
+        last["evidence"] = archive(output, "partial", proof)
+    elif change == "tampered":
+        Path(proof["observations"][-1]["artifact"]["path"]).write_text("{}")
+    elif change == "missing_frame":
+        proof["observations"].pop()
+        last["evidence"] = archive(output, "broken", proof)
+    path.write_text(json.dumps(report))
+    if change in ("tampered", "mismatch", "missing_frame"):
+        with pytest.raises(ValueError):
+            shallow_clover.bootstrap_catalog(TARGET, output, run)
+    else:
+        assert shallow_clover.bootstrap_catalog(TARGET, output, run) is None
+
+
+def test_explicit_catalog_check_does_not_imply_pickup(cli, tmp_path, monkeypatch):
+    run = "catalog"
+    output = tmp_path / "clover.json"
+    cli.evaluate.return_value["fulfillment_state"].update(cart_items=[], cart_open=False, labels=[], scheduled=None)
+    monkeypatch.setattr(sys, "argv", ["scrape_clover_menu.py", SOURCE, str(output), "--user", "test-profile",
+                                      "--run-id", run, "--order-mode", "catalog_only", "--no-options"])
+    scrape_clover_menu.main()
+    result = shallow_clover.read_inventory(TARGET, output, run, mode="catalog_only")
+    assert result["ordering_status"] == "pickup_unverified" and "pickup_status" not in result
+    with pytest.raises(ValueError, match="notice"):
+        shallow_clover.read_inventory(TARGET, output, run, mode="catalog_only", require_notice=True)

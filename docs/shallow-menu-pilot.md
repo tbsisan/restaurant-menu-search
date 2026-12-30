@@ -66,11 +66,10 @@ report against the original full manifest so all prior attempts are counted.
 ## Interpreting the exports
 
 - A `complete` row means pickup was verified at capture time. A `catalog_only`
-  row means the provider displayed a menu while explicitly disabling online
-  ordering. Include both in dish searches. Filter to `ordering_status =
-  pickup_verified` for comparisons of pickup offers. The provider notice
-  applies to that store on that service at that time. It says nothing about
-  dine-in service or another provider.
+  row means the menu passed inventory checks but pickup was unverified or
+  online ordering was explicitly disabled. Include both in dish searches.
+  Filter to `ordering_status = pickup_verified` for comparisons of pickup
+  offers. A provider notice applies only to that store, service and time.
 - Grubhub can open a separate category view from “View more items.” Its
   cards omit section labels. The shallow scraper matches that view to the
   original restaurant, category ID and heading, reads only missing item IDs
@@ -115,8 +114,20 @@ report against the original full manifest so all prior attempts are counted.
   structured menu with the rendered item IDs, names and prices. It stores
   the evidence in `clover.legacy-unavailable.json`. These rows have
   `price_type_unknown` in the review flags and never qualify as pickup.
-- Each catalog-only item has `available=false` and
-  `ordering_status=ordering_unavailable`. Its original item flag stays in
+- When the storefront disables ordering, each catalog item has
+  `available=false` and `ordering_status=ordering_unavailable`. An explicit
+  Uber Eats banner may also establish unavailability without a menu. An
+  absent pickup switch alone provides no such evidence.
+- When pickup cannot be verified, a complete Toast or Clover catalog can
+  have `available=null` and `ordering_status=pickup_unverified`. Toast
+  requires a matching branch GUID and stable, complete menu evidence.
+  Clover can use a standalone catalog check or the stable menu recorded
+  before opening the cart. The latter requires matching hashed snapshots,
+  a matching observation from the final attempt, and confirmed cart cleanup
+  after an unverified pickup selection or browser service 504. Review flags
+  retain the cause. These menus do not support claims about pickup prices,
+  holiday hours or closure.
+- Both kinds of catalog retain the original item flag in
   `catalog_available` when present. The dish CSV carries the ordering status,
   the notice and any additional item-level restriction, including hidden
   sections. Listed prices and weekly hours may be stale.

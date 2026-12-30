@@ -101,28 +101,8 @@ def validate_payload(document, *, source_url=None):
     return expected
 
 
-def validate_inventory_proof(document, *, source_url=None):
-    """Rebuild the stable tail from hashed payloads; do not trust progress counts."""
-    expected = validate_payload(document, source_url=source_url)
-    completion = document.get('completion')
-    validate_object(completion, schema_version=1, fields={'method':str, 'artifact':dict})
-    if completion['method'] != DISCOVERY_METHOD or completion.get('scope') != 'catalog':
-        raise ValueError('Unsupported Clover completion method/scope')
-    proof = read_json_artifact(completion['artifact'])
-    validate_object(proof, schema_version=1,
-                    fields={'policy':dict, 'traversal':dict, 'observations':list, 'source_url':str})
-    if (proof.get('method') != DISCOVERY_METHOD or proof['source_url'] != document['source_url'] or
-            proof.get('options_captured') is not document['options_captured']):
-        raise ValueError('Clover completion proof identity mismatch')
-    if 'capture_run' in proof or 'capture_run' in document:
-        context = document.get('capture_run')
-        validate_object(context, fields={'run_id':str, 'captured_at':str})
-        if (not context['run_id'] or context.get('backend') != 'official-camoufox' or
-                context.get('proxy_verified') is not True or
-                document.get('capture_backend') != context['backend'] or document.get('proxy_verified') is not True or
-                fingerprint(proof.get('capture_run')) != fingerprint(context)):
-            raise ValueError('Clover runtime receipt mismatch')
-        capture_time(context['captured_at'])
+def validate_stable_observations(expected, proof, raw_artifact):
+    """Replay the validated frames. This alone never certifies a pickup or a successful run."""
     policy, trace, observations = proof['policy'], proof['traversal'], proof['observations']
     stable, minimum, maximum = (policy.get(k) for k in ('stable_frames','min_observations','max_observations'))
     if (any(type(v) is not int for v in (stable,minimum,maximum)) or
@@ -145,10 +125,35 @@ def validate_inventory_proof(document, *, source_url=None):
         if (type(observation.get('number')) is not int or observation['number'] != number or observation.get('status') != 'validated' or
                 observation.get('signature') != fingerprint(expected)):
             raise ValueError('Invalid Clover stable observation')
-        rebuilt = rebuild(read_json_artifact(observation['artifact']), document['source_url'], document['options_captured'], document['schema_version'])
+        rebuilt = rebuild(read_json_artifact(observation['artifact']), expected['source_url'], expected['options_captured'], expected['schema_version'])
         if rebuilt != expected:raise ValueError('Stable Clover payloads disagree')
-    if tail[-1]['artifact'] != document['raw_artifact']:
+    if tail[-1]['artifact'] != raw_artifact:
         raise ValueError('Clover final capture has different evidence')
+
+
+def validate_inventory_proof(document, *, source_url=None):
+    """Rebuild the stable tail from hashed payloads; do not trust progress counts."""
+    expected = validate_payload(document, source_url=source_url)
+    completion = document.get('completion')
+    validate_object(completion, schema_version=1, fields={'method':str, 'artifact':dict})
+    if completion['method'] != DISCOVERY_METHOD or completion.get('scope') != 'catalog':
+        raise ValueError('Unsupported Clover completion method/scope')
+    proof = read_json_artifact(completion['artifact'])
+    validate_object(proof, schema_version=1,
+                    fields={'policy':dict, 'traversal':dict, 'observations':list, 'source_url':str})
+    if (proof.get('method') != DISCOVERY_METHOD or proof['source_url'] != document['source_url'] or
+            proof.get('options_captured') is not document['options_captured']):
+        raise ValueError('Clover completion proof identity mismatch')
+    if 'capture_run' in proof or 'capture_run' in document:
+        context = document.get('capture_run')
+        validate_object(context, fields={'run_id':str, 'captured_at':str})
+        if (not context['run_id'] or context.get('backend') != 'official-camoufox' or
+                context.get('proxy_verified') is not True or
+                document.get('capture_backend') != context['backend'] or document.get('proxy_verified') is not True or
+                fingerprint(proof.get('capture_run')) != fingerprint(context)):
+            raise ValueError('Clover runtime receipt mismatch')
+        capture_time(context['captured_at'])
+    validate_stable_observations(expected, proof, document['raw_artifact'])
     if (completion.get('inventory_complete') is not True or
             type(document.get('complete')) is not bool or
             document['complete'] is not document['options_captured']):

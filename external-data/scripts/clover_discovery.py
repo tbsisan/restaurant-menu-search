@@ -7,7 +7,7 @@ import time
 
 import requests
 
-from clover_catalog import CatalogError, CatalogNotReady, extract_catalog
+from clover_catalog import GIFT_ITEM, CatalogError, CatalogNotReady, extract_catalog
 from clover_fulfillment import (CATALOG_ONLY_MODE, FulfillmentError, OrderingUnavailable,
                                 ordering_availability, ordering_banner)
 from clover_browser_interactions import dismiss_known_blockers
@@ -63,7 +63,13 @@ def verify_legacy_menu(legacy, capture):
     merchants = legacy.get('legacy_menu_merchants')
     if merchants and merchants != [capture['merchant']['id']]:
         raise CatalogError('Legacy Clover merchant differs from structured storefront')
-    if Counter(legacy['legacy_item_ids']) != Counter(item['item_id'] for item in capture['items']):
+    placements = Counter(legacy['legacy_item_ids'])
+    # Galata Sweets includes a pseudo-card in the old layout. Only discount
+    # one when prepare_capture verified the modern gift card and its schema.
+    if (placements['giftcard-item'] == 1
+            and capture.get('coverage', {}).get('excluded_non_menu_ids') == [GIFT_ITEM]):
+        del placements['giftcard-item']
+    if placements != Counter(item['item_id'] for item in capture['items']):
         raise CatalogError('Legacy Clover card IDs differ from structured storefront')
 
 

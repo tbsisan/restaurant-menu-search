@@ -297,7 +297,10 @@ def normalize_catalog(catalog, merchant, menu_url, *, include_options=True, sche
             if item['id'] not in categories[cid]['items']:raise CatalogError('Nonreciprocal category membership')
         raw_url = _text(item.get('itemUrl'), 'item URL')
         item_url = urlsplit(urljoin(menu_url, raw_url if '://' in raw_url else '//'+raw_url))
-        if item_url.hostname != urlsplit(menu_url).hostname or not item_url.path.endswith('-'+item['id']):
+        # A punctuation-only name can produce /menu/<id> with no slug.
+        if (item_url.netloc != urlsplit(menu_url).netloc or item_url.scheme != 'https'
+                or not (item_url.path.endswith('-'+item['id'])
+                        or item_url.path == '/menu/'+item['id'] and re.fullmatch(r'[a-zA-Z0-9_]+', item['id']))):
             raise CatalogError('Invalid catalog item URL')
     entries = []
     memberships = [(cid, iid) for cid,c in sorted(categories.items(), key=lambda pair:pair[1]['sortOrder'])
@@ -339,16 +342,24 @@ def prepare_capture(snapshot, source_url, *, include_options=True, schema_versio
     for card in cards:
         if not isinstance(card, dict):raise CatalogError('Invalid rendered card')
         href = card.get('href') or ''
-        if not isinstance(href, str) or urlsplit(urljoin(menu_url, href)).hostname != urlsplit(menu_url).hostname:
+        if not isinstance(href, str):
+            raise CatalogError('Invalid rendered item link')
+        link = urlsplit(urljoin(menu_url, href))
+        if link.scheme != 'https' or link.netloc != urlsplit(menu_url).netloc:
             raise CatalogError('Rendered item link has a different origin')
         if gift and href == '/giftcard':
             if gift_seen or card.get('name') != gift['name'] or card.get('price') != 'Custom value':
                 raise CatalogNotReady('Unexpected Clover gift card')
             gift_seen = True
             continue
-        iid = urlsplit(href).path.rsplit('-', 1)[-1]  # links may carry ?menu=<active menu>
+        path = urlsplit(href).path  # links may carry ?menu=<active menu>
+        bare = re.fullmatch(r'/menu/([a-zA-Z0-9_]+)', path)
+        iid = bare[1] if bare else path.rsplit('-', 1)[-1]
         if iid not in expected:raise CatalogNotReady('Rendered inventory differs from structured catalog')
         item = expected[iid]
+        bare_catalog = urlsplit(item['itemUrl']).path.rsplit('/menu/', 1)[-1] == iid
+        if bool(bare) != bare_catalog:
+            raise CatalogNotReady('Rendered item link differs from catalog')
         if card.get('name') != item['name'].strip():raise CatalogNotReady('Rendered item name differs from catalog')
         price = card.get('price')
         # Image Focused cards include the availability badge inside the price.

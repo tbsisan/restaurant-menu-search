@@ -174,3 +174,44 @@ def test_legacy_url_cannot_override_contradictory_mode_proof(tmp_path):
     with pytest.raises(FulfillmentError, match='changed'):
         wait_for_catalog(client, 'owned', LEGACY, output=tmp_path/'out.json', mode='pickup', pacing=Mock())
     client._post.assert_not_called()
+
+
+@pytest.mark.parametrize("gift_present,pseudo_count,expected", [
+    (True, 1, True), (True, 0, True), (True, 2, False), (False, 1, False)
+])
+def test_legacy_gift_card_is_matched_only_with_verified_catalog_gift(gift_present, pseudo_count, expected):
+    from clover_discovery import verify_legacy_menu
+    capture = prepare_capture(gift_snapshot() if gift_present else tiny_snapshot(), SOURCE)
+    old = legacy(legacy_item_ids=['item1'] + ['giftcard-item'] * pseudo_count)
+    if expected:
+        verify_legacy_menu(old, capture)
+    else:
+        with pytest.raises(CatalogError, match='card IDs'):
+            verify_legacy_menu(old, capture)
+    old['legacy_item_ids'].remove('item1')
+    with pytest.raises(CatalogError, match='card IDs'):
+        verify_legacy_menu(old, capture)
+
+
+@pytest.mark.parametrize('path,rendered,ok', [
+    ('/menu/item1', '/menu/item1?menu=lunch', True),
+    ('/menu/other', '/menu/item1', False),
+    ('/store/item1', '/menu/item1', False),
+    ('/menu/item1', '/store/item1', False),
+    ('/menu/soup-item1', '/menu/item1', False),
+    ('/menu/item1', '/menu/soup-item1', False),
+    ('/menu/item1', 'https://fixture.cloveronline.com:4000/menu/item1', False),
+    ('/menu/item1', 'http://fixture.cloveronline.com/menu/item1', False),
+    ('/menu/item1', 'https://other.example/menu/item1', False),
+])
+def test_bare_clover_item_id_requires_the_catalog_and_rendered_card(path, rendered, ok):
+    def change(menu):
+        menu['items'][0].update(name='.', itemUrl='fixture.cloveronline.com' + path)
+    snapshot = tiny_snapshot(catalog_change=change)
+    snapshot['cards'][0].update(name='.', href=rendered)
+    if ok:
+        item, = prepare_capture(snapshot, SOURCE)['items']
+        assert item['item_id'] == 'item1' and item['href'] == '/menu/item1'
+    else:
+        with pytest.raises(CatalogError):
+            prepare_capture(snapshot, SOURCE)

@@ -73,6 +73,26 @@ def inventory_valid(doc):
                                            and item["name"].strip() for item in doc["items"]))
 
 
+def unverified_catalog(doc, target):
+    """Require provider-specific branch evidence before retaining an unverified menu."""
+    if (doc.get("ordering_notice") or "pickup_unverified" not in doc.get("review_flags", [])
+            or (doc.get("fulfillment") or {}).get("verified") or doc.get("pickup_schedule")):
+        return False
+    restaurant = doc.get("restaurant") or {}
+    if target["provider"] == "toast":
+        return bool(target.get("store_id")) and restaurant.get("restaurant_guid") == target["store_id"]
+    if target["provider"] == "clover":
+        from clover_observation_history import source_identity
+        kind, requested = source_identity(target["url"])
+        mid = restaurant.get("id")
+        return (bool(mid) and restaurant.get("store_id") == mid
+                and (not target.get("store_id") or target["store_id"] == mid)
+                and doc.get("source_url") == target["url"]
+                and (requested == restaurant.get("slug") or (kind == "id" and requested == mid))
+                and doc.get("fulfillment") == {"verified": False, "mode": "unknown"})
+    return False
+
+
 def completed(path, target):
     """A shallow job can supply a catalog without proving pickup."""
     if not path.is_file():
@@ -83,6 +103,11 @@ def completed(path, target):
                 or doc["raw_sha256"] != evidence(path.parent, doc["raw_path"])):
             return False
         if doc["scope"] == "catalog_only":
+            if doc.get("ordering_status") == "pickup_unverified":
+                return (unverified_catalog(doc, target) and doc["order_mode"] == "catalog_only"
+                        and doc["order_mode_verified"] is False
+                        and all(item["ordering_status"] == "pickup_unverified" and item["available"] is None
+                                for item in doc["items"]))
             return (doc["order_mode"] == "catalog_only" and doc["order_mode_verified"] is False
                     and doc["ordering_status"] == "ordering_unavailable" and bool(doc["ordering_notice"].strip())
                     and all(item["ordering_status"] == "ordering_unavailable" and item["available"] is False
@@ -123,20 +148,25 @@ def publish(attempt, target, doc, duration, finished_at):
     valid = inventory_valid(doc)
     review_branch(doc, target)
     catalog = doc.get("scope") == "catalog_only"
+    status = "pickup_verified"
     if catalog:
-        if (target["provider"] not in {"clover", "beyondmenu"} or not (doc.get("ordering_notice") or "").strip()
-                or (doc.get("fulfillment") or {}).get("verified") or doc.get("pickup_schedule")):
+        status = doc.get("ordering_status", "ordering_unavailable")
+        if (doc.get("fulfillment") or {}).get("verified") or doc.get("pickup_schedule"):
+            raise ValueError("Conflicting catalog evidence")
+        if status == "pickup_unverified":
+            if not unverified_catalog(doc, target):
+                raise ValueError("Missing unverified pickup catalog evidence")
+        elif (status != "ordering_unavailable" or target["provider"] not in {"clover", "beyondmenu"}
+              or not (doc.get("ordering_notice") or "").strip()):
             raise ValueError("Missing or conflicting unavailable catalog evidence")
         for item in doc.get("items") or []:
-            # Clover item flags can be true even when the whole store is disabled.
             item.setdefault("catalog_available", item.get("available"))
-            item.update(available=False, ordering_status="ordering_unavailable")
-    elif doc.get("ordering_notice"):
+            item.update(available=None if status == "pickup_unverified" else False, ordering_status=status)
+    elif doc.get("ordering_notice") or doc.get("ordering_status", "pickup_verified") != "pickup_verified":
         raise ValueError("Unavailable ordering notice on a pickup inventory")
     doc.update(target=target, scope="catalog_only" if catalog else "pickup_inventory",
                order_mode="catalog_only" if catalog else "pickup", order_mode_verified=not catalog,
-               ordering_status="ordering_unavailable" if catalog else "pickup_verified",
-               item_details_requested=False, price_basis="displayed", raw_sha256=digest,
+               ordering_status=status, item_details_requested=False, price_basis="displayed", raw_sha256=digest,
                duration_seconds=duration, finished_at=finished_at)
     doc["raw_path"] = str((attempt / doc["raw_path"]).relative_to(root))
     if not valid:
@@ -230,7 +260,7 @@ def run_worker(args):
                 if doc["scope"] == "catalog_only":
                     status = "catalog_only"
                     metrics["ordering_availability"] = {"status": doc["ordering_status"],
-                        "banner": doc["ordering_notice"], "observed_at": doc["finished_at"]}
+                        "banner": doc.get("ordering_notice"), "observed_at": doc["finished_at"]}
             else:
                 status, failure = "incomplete", "incomplete_inventory"
                 if doc.get("stop_reason") == "scroll_stalled":

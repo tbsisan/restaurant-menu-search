@@ -37,7 +37,8 @@ def availability_note(item):
 def dish_note(menu, item):
     parts = [availability_note(item)]
     if menu["scope"] == "catalog_only":
-        parts.insert(0, "online ordering unavailable on this provider")
+        parts.insert(0, "pickup unverified" if menu.get("ordering_status") == "pickup_unverified"
+                     else "online ordering unavailable on this provider")
     return "; ".join(filter(None, parts))
 
 
@@ -113,7 +114,7 @@ def _coverage(menu):
         "menu_rows": len(items),
         "distinct_item_ids": len(ids),
         "rows_missing_item_id": unidentified,
-        "hidden_or_unavailable_rows": sum(bool(availability_note(i)) or menu.get("scope") == "catalog_only"
+        "hidden_or_unavailable_rows": sum(bool(availability_note(i)) or menu.get("ordering_status") == "ordering_unavailable"
                                           for i in items),
         "zero_price_labels": sum(zero_label(i) for i in items),
         "priced_rows": sum(any(_present(i.get(k)) for k in ("price_text", "price", "price_minor_units"))
