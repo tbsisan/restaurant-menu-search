@@ -18,18 +18,29 @@ tail -f "${state%.json}.access/challenges.jsonl"
 ```
 
 For full runs, set `state` to the path passed to the scheduler with `--state`.
-The log is in a sibling folder named
-after the state file with its extension replaced by `.access`. This folder
-also contains per-visit signals used by the scheduler. Keep it with the
-state file. Normal `--status` output shows current provider holds.
+The log is in a sibling folder named after the state file with its
+extension replaced by `.access`. Keep this folder with the state file.
+It also holds per-visit signals and `launches.jsonl`, a separate list of
+worker launches written by the scheduler. Normal `--status` output shows
+current provider holds.
+
+The report checks launch IDs against scheduler jobs, history and the
+challenge log. It lists missing visits, missing or duplicate finishes,
+unreadable entries and conflicting results, and exits with code 2 on
+accounting errors. Wait for the supervisor to process completed workers
+before doing a final audit. Older states without a launch file can only
+be checked against the scheduler's retained history.
 
 The report counts distinct visits per provider, route ID, profile ID and
 browser pool. A challenge can change from a spinner to a verification
 prompt on the same visit. The report counts it once. A visit can also
 clear one challenge and later hit another. Unobserved visits, including
 failures before reaching a page, are outside the observed denominator.
-A public page with no detected challenge is different from a verified menu.
-Check the worker outcome for capture success.
+The `audit_only` column counts independently confirmed challenges missed
+by the automated detector. These count toward challenged visits. They
+do not imply a measured timeout. The ledger preserves the original
+observations and any subsequent corrections separately. Check the
+worker outcome for capture success.
 
 After a timeout the report shows the next observed visit on the same
 combination and the elapsed time. That interval is an upper bound on
@@ -45,14 +56,31 @@ service. The `headed` field marks the designated review pool. It records detecte
 signals and changes, available HTTP status, time spent waiting, terminal
 outcomes, provider transitions and manual releases. It omits raw pages,
 cookies, network addresses and proxy credentials. Look for
-`notification_failed` if a desktop alert was missing. The log starts with
-new supervised visits and has no automatic expiration.
+`notification_failed` if a desktop alert was missing. A `notification_sent`
+event means the desktop service accepted it. The log starts with new
+supervised visits and has no automatic expiration.
+
+Uber Eats menu visits log `cookie_notice` when the observed state
+changes. A `passive` panel leaves the checked menu controls accessible.
+The menu scraper dismisses it even in that position. It prefers **Opt out**
+and uses **Got it** for a notice with only that acknowledgement. It checks
+for disappearance after one click. A covered control or a persistent
+notice stops the interaction instead of triggering more clicks.
+Other states are `blocking`, `obscured` (the notice control itself cannot
+be reached) and `absent` after disappearance. These entries record what
+the scraper saw during its usual checks. They never change the access
+signal, trigger a hold or establish which privacy choice was made.
 
 ## What happens during a challenge
 
-1. The worker observes the page for up to 60 seconds without interacting
-   with the challenge. If it clears, the visit continues. An unresolved
-   challenge triggers a desktop alert and holds that provider and route.
+1. A worker observes its verified tab independently about once per second,
+   including when the scraper is idle. A busy browser can delay reads.
+   The `observation_finished` record includes the longest gap between
+   successful reads. The worker waits passively for 60 seconds after
+   detecting a challenge and takes one final read at the deadline. If it
+   clears, the visit continues. An unreadable final page needs review.
+   An unresolved challenge triggers a desktop alert and holds that
+   provider and route.
    Other providers continue. Already running jobs can finish. Additional
    timeouts in those jobs add held routes without restarting the ten minutes.
 2. After ten minutes, the next eligible job on that provider runs alone

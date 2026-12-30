@@ -129,23 +129,27 @@ class CamoufoxRestClient:
         response.raise_for_status()
         return response.json()
 
-    def _check_access(self, tab, *, force=False):
+    def _check_access(self, tab, *, force=False, observe=False):
         def read(timeout):
             result = self._request(f'/tabs/{tab}/evaluate',
                                    {'expression': access.PROBE, 'timeout': max(1, int(timeout * 1000))},
                                    timeout).get('result')
             return result if isinstance(result, dict) else {}
-        try:
+        if observe:
+            self._watched_tab = tab
+            self.watch.start(read)
+        else:
             self.watch.check(read, force=force)
-        except requests.RequestException:
-            # A navigation can invalidate the observation. Let the actual
-            # scraper operation report any underlying transport failure.
-            self.watch.next_probe = 0
+
+    def _end_observation(self):
+        if self.watch:
+            self.watch.shutdown()
+        self._watched_tab = None
 
     def open_tab(self, url: str, lat: float, lon: float, timezone_id: str) -> str:
+        self._end_observation()
         if self.watch and self.watch.stopped:
             raise access.AccessStop()
-        self._watched_tab = None
         self.route_verified = False
         self.egress_evidence = None
         # Guard at the transport boundary as well as in CLI preflight.
@@ -187,6 +191,9 @@ class CamoufoxRestClient:
                     if observed != expected:
                         raise BrowserProfileError('Browser location, locale or timezone did not match the job')
                     self.egress_evidence['location'] = observed
+                if self.watch and url not in EGRESS_URLS:
+                    access.journal(self.watch.context, "egress_verified",
+                                   verified=bool((self.egress_evidence or {}).get("verified")))
                 try:
                     self._post(f'/tabs/{tab}/navigate', {'url': url})
                 except requests.RequestException:
@@ -196,8 +203,7 @@ class CamoufoxRestClient:
                     raise
                 self.route_verified = True
                 if self.watch and url not in EGRESS_URLS:
-                    self._watched_tab = tab
-                    self._check_access(tab, force=True)
+                    self._check_access(tab, observe=True)
             except BaseException:
                 self.close_tab(tab)
                 raise
@@ -237,12 +243,22 @@ class CamoufoxRestClient:
         tab = (tabs[0].get('tabId') or tabs[0].get('id')) if tabs else None
         if tab and self.watch:
             # DoorDash can transfer a verified open tab to a harvest subprocess.
-            self._watched_tab = tab
-            self._check_access(tab, force=True)
+            self._check_access(tab, force=True, observe=tab != self._watched_tab)
         return tab
 
     def wait(self, tab: str, timeout_ms: int = 15000) -> None:
-        self._post(f'/tabs/{tab}/wait', {'timeout': timeout_ms})
+        path = f'/tabs/{tab}/wait'
+        if not self.watch or self._watched_tab != tab:
+            self._post(path, {'timeout': timeout_ms})
+            return
+        # REST serializes actions on the session. Yield between short local
+        # waits so the observer can read the page even during network activity.
+        deadline = time.monotonic() + timeout_ms / 1000
+        interval = int(access.PAGE_CHALLENGE_POLL_S * 1000)
+        while (remaining := deadline - time.monotonic()) > 0:
+            budget = max(1, min(interval, int(remaining * 1000)))
+            if self._post(path, {'timeout': budget}).get('ready') is not False:
+                break
 
     def evaluate(self, tab: str, expression: str, timeout: int = 90) -> Any:
         """Evaluate with an HTTP timeout in seconds, preserving scalar strings."""
@@ -281,6 +297,8 @@ class CamoufoxRestClient:
         return response.content
 
     def close_tab(self, tab: str, *, strict: bool = False) -> None:
+        if self._watched_tab == tab:
+            self._end_observation()
         if self.watch and access.retained(self.watch.context):
             return
         try:
@@ -295,6 +313,7 @@ class CamoufoxRestClient:
 
     def close_session(self, *, strict: bool = False) -> None:
         """Explicitly release all contexts for this profile, preserving disk state."""
+        self._end_observation()
         if self.watch and access.retained(self.watch.context):
             return
         try:

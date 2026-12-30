@@ -104,6 +104,8 @@ def started(state, job, context):
     if not context:
         return
     job["access"] = context
+    access.journal(context, "launched", filename="launches.jsonl", job_id=job["job_id"],
+                   started_at=job["started_at"])
     if context["headed"]:
         hold = holds(state)[context["provider"]]
         hold.update(phase="checking", trial=context["visit"])
@@ -129,7 +131,8 @@ def finish(state, job, duration, *, persist=True):
             release(state, provider, ctx, "headed_" + ("auto_clear" if event == "cleared" else "clear"))
         else:
             pause(hold, ctx, "headed_check_inconclusive", alert=True)
-    access.journal(ctx, "visit_finished", outcome=job["status"], observation=event, duration_s=duration)
+    access.journal(ctx, "visit_finished", job_id=job["job_id"], outcome=job["status"],
+                   observation=event, duration_s=duration)
     return failed
 
 

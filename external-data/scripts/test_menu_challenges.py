@@ -250,6 +250,7 @@ def test_profile_probe_cannot_confirm_provider_access(tmp_path, clock):
         client.open_tab(rest.EGRESS_URLS[0], 42, -83, "America/Detroit")
         assert not watch.latest(ctx)
         client.open_tab("https://store.test", 42, -83, "America/Detroit")
+        client.watch.shutdown()
         calls = client._request.call_args_list
         assert calls[-3].args[1]["expression"] == "document.body.innerText.trim()"
         assert calls[-2].args[0] == "/tabs/real/navigate"

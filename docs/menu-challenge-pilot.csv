@@ -1,0 +1,26 @@
+Restaurant,Provider,Job ID,Started (UTC),Visit type,Menu outcome,Validated menu rows,Automated challenge observation,Audit finding,Sample count,Screenshot count,Longest monitor gap (seconds),Notes
+Beirut Restaurant,BeyondMenu,2a1fea78a937,2026-12-30T02:01:02Z,Regular,Failed,,No challenge recorded,No challenge seen in sample,1,1,1.15,Online ordering was closed at the time of the visit.
+Brazen Bagels,Uber Eats,132cb0ecdc7c,2026-12-30T02:01:04Z,Regular,Failed,,No challenge recorded,Missed verification prompt,3,2,22.431,The menu redirected to an Uber security check. Original worker reported a pickup-mode error. Duration unknown.
+Okika Hawaiian Bbq,Grubhub,27dd4e896e52,2026-12-30T02:01:14Z,Regular,Pickup verified,52,No challenge recorded,No challenge seen in sample,29,8,4.615,
+Whiskeys on the Water,Toast,b73852fb29de,2026-12-30T02:02:07Z,Regular,Pickup verified,145,No challenge recorded,No challenge seen in sample,6,2,3.224,
+Coastal Thai,Clover,bccb514923eb,2026-12-30T02:02:25Z,Regular,Catalog only,56,No challenge recorded,No challenge seen in sample,4,3,7.031,Worker saved a catalog with ordering disabled. Finish classification corrected in audit.
+Mickey's Pizza,Toast,77315c924d1c,2026-12-30T02:05:05Z,Regular,Pickup verified,146,No challenge recorded,No challenge seen in sample,8,2,4.443,
+Lucky Dragon,BeyondMenu,2d9a31d41777,2026-12-30T02:05:07Z,Regular,Catalog only,233,No challenge recorded,No challenge seen in sample,3,1,1.935,
+Tiffany's Pizza,DoorDash,30a4998b5c5c,2026-12-30T02:05:25Z,Regular,Pickup verified,104,No challenge recorded,No challenge seen in sample,15,3,25.31,
+Shawarma Co Dearborn,Grubhub,006feeafd787,2026-12-30T02:05:42Z,Regular,Pickup verified,55,No challenge recorded,No challenge seen in sample,36,8,8.795,
+Palms Cafe,Clover,589c943001ee,2026-12-30T02:06:18Z,Regular,Catalog only,70,No challenge recorded,Independent sample inconclusive,7,2,1.034,Only loading screens captured. Valid catalog on file.
+Mud and Marble Coffee House,Toast,0be7d5d36db1,2026-12-30T02:06:53Z,Regular,Pickup verified,100,No challenge recorded,No challenge seen in sample,8,2,3.385,
+Kaak station,DoorDash,4dce058cb684,2026-12-30T02:07:01Z,Regular,Pickup verified,77,No challenge recorded,No challenge seen in sample,17,5,9.78,
+Spicy Bangkok Cafe,Clover,d49a43e996f7,2026-12-30T02:07:15Z,Regular,Catalog only,97,No challenge recorded,No challenge seen in sample,11,4,19.069,
+EZ Burgers And Subs,DoorDash,6cd456debd16,2026-12-30T02:07:42Z,Regular,Pickup verified,34,No challenge recorded,No challenge seen in sample,15,4,3.69,
+Alex Kabob House,Clover,9d1722c5b7e7,2026-12-30T02:08:02Z,Regular,Pickup verified,119,No challenge recorded,No challenge seen in sample,7,3,3.555,
+Eureka Eatery,Toast,956176e52ebc,2026-12-30T02:08:19Z,Regular,Pickup verified,83,No challenge recorded,No challenge seen in sample,19,4,1.306,
+Wishbone Broasted Chicken,Grubhub,2ebd510dc740,2026-12-30T02:08:40Z,Regular,Incomplete,,No challenge recorded,No challenge seen in sample,53,12,3.955,49 candidate items excluded because the scraper could not verify coverage between scrolls.
+China House,BeyondMenu,bd92e5afe5be,2026-12-30T02:08:54Z,Regular,Pickup verified,142,No challenge recorded,No challenge seen in sample,9,3,2.48,
+Bashar's Middle Eastern & American Cuisine,BeyondMenu,a70ab7b9c5cc,2026-12-30T02:09:20Z,Regular,Pickup verified,87,No challenge recorded,No challenge seen in sample,8,3,3.117,
+Mr Steve's Pizza,DoorDash,b1ff7f62b096,2026-12-30T02:09:45Z,Regular,Failed,,Timed out after 60.01 seconds,Confirmed visible challenge,55,12,,Notification accepted. DoorDash held for ten minutes. Initial wait read count unavailable.
+Taza Fresh Grill,Grubhub,ff077cd3b1eb,2026-12-30T02:09:57Z,Regular,Pickup verified,170,No challenge recorded,No challenge seen in sample,58,15,2.68,
+Brickhouse,Uber Eats,ae3a124ddb7a,2026-12-30T02:12:58Z,Headed review,Pickup verified,48,No challenge recorded,No challenge seen in sample,42,11,9.509,Clean visible visit released the Uber Eats hold. Cookie panel stayed visible. Pickup verified with 48/48 items in 8/8 categories. Footer mentioned reCAPTCHA.
+Park Restaurant,Uber Eats,8b18668cba2b,2026-12-30T02:14:33Z,Regular,Pickup verified,116,No challenge recorded,No challenge seen in sample,43,11,5.871,Footer mentioned reCAPTCHA. No visible prompt in sampled frames.
+Nicky D's Coney Island,Uber Eats,ba7671ef577c,2026-12-30T02:15:55Z,Regular,Pickup verified,197,No challenge recorded,No challenge seen in sample,55,14,4.077,Footer mentioned reCAPTCHA. No visible prompt in sampled frames.
+Senate Coney Island Restaurant,DoorDash,19f9756fa7c9,2026-12-30T02:20:54Z,Headed review,Pickup verified,167,No challenge recorded,No challenge seen in sample,25,6,2.472,Clean visible visit released the DoorDash hold.

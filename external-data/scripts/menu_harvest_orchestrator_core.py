@@ -287,7 +287,7 @@ def reap_jobs(state: dict[str, Any], *, ema_alpha: float, max_unproductive_attem
         job["finished_at"] = iso(finished_at)
         job["exit_code"] = exit_code
         job["status"] = "finished" if exit_code == 0 and not unproductive else "interrupted_or_failed"
-        access_failure = challenges.finish(state, job, duration, persist=persist)
+        access_failure = job.get("access_event", {}).get("event") in access.TERMINAL
         metrics = job["worker_metrics"]
         availability = metrics.get("ordering_availability") if isinstance(metrics, dict) else None
         if (not access_failure and not unproductive and isinstance(availability, dict)
@@ -303,6 +303,9 @@ def reap_jobs(state: dict[str, Any], *, ema_alpha: float, max_unproductive_attem
                 state.setdefault('profile_cooldowns', {})[job['profile_id']] = {
                     'retry_at': job['retry_at'], 'target_key': job_target_key(job),
                     'mode': job['mode'], 'job_id': job_id}
+        # Write the final classification, including catalog-only and retry
+        # outcomes, after interpreting the provider receipt.
+        challenges.finish(state, job, duration, persist=persist)
         target_failure = done.get('target_failure') if done else None
         if not access_failure and isinstance(target_failure, dict) and isinstance(target_failure.get('reason'), str):
             # A provider can identify bad source data/local evidence without
