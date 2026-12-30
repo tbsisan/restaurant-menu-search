@@ -293,6 +293,40 @@ def test_ubereats_persistent_corner_notice_is_rechecked_without_second_click(pag
     assert len(clicks) == 1 and clicks[0]['trusted']
 
 
+def test_grubhub_category_expansion_bound_to_category_footer(page):
+    from grubhub_category_recovery import TABS
+    client, tab = page
+    install(client, tab, '''<body>
+      <input name="orderMethod" type="radio" value="PICKUP" checked>
+      <li role="tab" id="menuNavCategory123">Snacks</li>
+      <div data-testid="Item1-123" impressionid="Snacks">
+        <article class="restaurant-menu-item">Chips <button>View more items</button></article>
+      </div>
+      <div data-testid="restaurant-menu-section-footer-123">
+        <button onclick="this.textContent='Expanded'"><span>View more items</span></button>
+      </div>
+      <button>View more items</button>
+      <a href="https://example.invalid/">View more items</a></body>''')
+    state = client.evaluate(tab, TABS)
+    more, = state['more']
+    assert more == 'restaurant-menu-section-footer-123' and state['mode'] == 'PICKUP'
+    client.click(tab, f'[data-testid="{more}"] button:has-text("View more items")')
+    assert client.evaluate(tab, TABS)['more'] == []
+
+
+def test_grubhub_menu_refusal_ignores_hidden_and_item_notices(page):
+    from grubhub_order_mode import ORDER_MODE_STATE_JS
+    client, tab = page
+    install(client, tab, """<body>
+      <article><p>This menu isn't available right now</p></article>
+      <h3 hidden>This menu isn’t available right now</h3>
+      <div data-testid="restaurant-order-settings">Closed</div></body>""")
+    state = client.evaluate(tab, ORDER_MODE_STATE_JS)
+    assert state["order_settings_closed"] and not state["menu_unavailable_banner"]
+    client.evaluate(tab, "document.querySelector('h3').hidden = false")
+    assert client.evaluate(tab, ORDER_MODE_STATE_JS)["menu_unavailable_banner"]
+
+
 def test_native_scroll_stall_restarts_with_only_the_reloaded_cards(page, monkeypatch):
     import menu_browser_interactions as ui
     client, tab = page

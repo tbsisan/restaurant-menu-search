@@ -8,6 +8,8 @@ from unittest.mock import Mock
 import pytest
 
 import shallow_grubhub as adapter
+import grubhub_category_recovery as recovery
+from menu_virtualized_discovery import Observation, Viewport
 from test_grubhub_menu import gh
 
 
@@ -48,7 +50,8 @@ def visit(tmp_path, monkeypatch):
     def run(argv, env, check):
         assert check and argv[:2] == [sys.executable, str(adapter.SCRAPER)]
         assert argv[argv.index("--order-mode") + 1] == "pickup"
-        assert "--no-options" in argv and not any(flag.startswith("--incremental") for flag in argv)
+        assert "--no-options" in argv and "--revisit-categories" in argv
+        assert not any(flag.startswith("--incremental") for flag in argv)
         assert argv[argv.index("--user") + 1] == "fixture"
         monkeypatch.setattr(sys, "argv", argv[1:])
         gh.main()
@@ -104,6 +107,8 @@ def test_bad_target_or_missing_route_never_launches(tmp_path, monkeypatch):
     "cards_after_gap", "offscreen_cards", "catalog_mismatch", "other_store", "no_catalog",
     "footer_overshoot", "footer_reversal", "missing_dom_card", "changed_daypart_id",
     "daypart_available", "changed_digest", "wrong_mode", "wrong_run",
+    "large_blank_footer", "empty_backtracks_mounted", "exact_ids", "wrong_ids", "stale_ids",
+    "missing_ids", "malformed_ids", "repeated_label", "unavailable_not_proven",
 ])
 def test_only_catalog_confirmed_empty_footer_can_resolve_a_gap(tmp_path, visit, change):
     """Model the Dec 29 blank footer and Jonna's supplemental unavailable items."""
@@ -126,8 +131,31 @@ def test_only_catalog_confirmed_empty_footer_can_resolve_a_gap(tmp_path, visit, 
     notes["traversal"].update(scroll_trace=trace, frames=len(trace), overlap_gaps=[gap], overlap_review_required=True)
     catalog_path = path.parent / "raw/grubhub-full-catalog.json"
     catalog = json.loads(catalog_path.read_text())
+    assert catalog["schema_version"] == 2 and catalog["placements"] == [["Breakfast", "22"]]
+    if change in ("exact_ids", "wrong_ids", "stale_ids", "missing_ids", "malformed_ids", "unavailable_not_proven"):
+        # An actual gap in the menu requires exact catalog evidence.
+        gap.update(forward_keys=["11"], resume_keys=["11"])
+        catalog["placements"].append(["Tacos", "11"])
+        if change == "wrong_ids":
+            catalog["placements"][1][1] = "101"
+        if change == "stale_ids":
+            catalog["run_id"] = "other"
+        if change == "missing_ids":
+            del catalog["placements"]
+        if change == "malformed_ids":
+            catalog["placements"][1] = None
+    else:
+        catalog["schema_version"] = 1
+        del catalog["placements"], catalog["run_id"]
+    if change in ("large_blank_footer", "empty_backtracks_mounted"):
+        gap["backtracks"] = [{"visible_keys": [], "anchor_overlap_count": 0}]
+        trace[2]["visible_item_count"] = 0
+        if change == "large_blank_footer":
+            trace[2]["extraction"]["mounted_items"] = 0
     catalog.update(item_count=2, categories=[{"name": "Tacos ", "item_count": 1},
                                              {"name": "Breakfast", "item_count": 1}])
+    if change == "repeated_label":
+        catalog["categories"].append({"name":"Breakfast", "item_count":1})
     if change == "earlier_gap":
         notes["traversal"]["overlap_gaps"].append(dict(gap))
     if change == "forward_cards":
@@ -167,14 +195,224 @@ def test_only_catalog_confirmed_empty_footer_can_resolve_a_gap(tmp_path, visit, 
         receipt["sha256"] = "0" * 64
     if change == "changed_daypart_id":
         menu["menu"]["sections"][1]["items"][0]["platform_item_id"] = "44"
-    if change == "daypart_available":
+    if change in ("daypart_available", "unavailable_not_proven"):
         menu["menu"]["sections"][1]["items"][0]["available"] = True
     path.write_text(json.dumps(menu))
     catalog_path.write_text(json.dumps(catalog))
     if change == "no_catalog":
         catalog_path.unlink()
     replay = adapter._read_inventory(tmp_path, TARGET["url"], "12", notes["run_id"])
-    expected = change in (None, "footer_overshoot")
+    expected = change in (None, "footer_overshoot", "large_blank_footer", "exact_ids")
     assert replay["inventory_complete"] is expected
     assert bool(replay["overlap_resolution"]) is expected
     assert replay["overlap_review_required"]  # Original evidence retained.
+
+
+@pytest.mark.parametrize("footer", [False, True])
+@pytest.mark.parametrize("failure", [None, "unknown_id", "bad_anchor", "jump", "reversal", "wrong_direction",
+                                     "untied_cards", "new_after", "suffix", "missing_tail"])
+def test_legacy_recovery_requires_connected_windows(footer, failure):
+    # The return frame either connects two windows or picks up the last two
+    # dishes while still showing a card from the previous section.
+    ids = ["a", "b", "c", "d"]
+    gap = {"frame": 2, "reason": "frontier_not_restored", "previous_keys": ["a", "b"],
+           "previous_y": 100, "forward_y": 170, "resume_y": 179,
+           "forward_keys": [] if footer else ["c", "d"], "resume_keys": [] if footer else ["c"],
+           "backtracks": [{"frame": 3, "y": 130, "visible_keys": ["b", "c", "d"], "anchor_overlap_count": 1}]}
+
+    def row(motion, y, count, new, total):
+        return {"motion": motion, "scroll_y": y, "viewport_height": 100, "visible_item_count": count,
+                "extraction": {"mounted_items": count}, "new_items": new, "updated_items": 0,
+                "observed_item_count": total}
+
+    trace = [row("initial", 100, 2, 2, 2),
+             row("forward", 170, 0, 0, 2) if footer else row("forward", 170, 2, 2, 4),
+             row("backtrack", 130, 3, 2 if footer else 0, 4),
+             row("resume", 179, 0 if footer else 1, 0, 4), row("forward", 240, 0, 0, 4)]
+    step = gap["backtracks"][0]
+    if failure == "unknown_id":
+        step["visible_keys"][2] = "other"
+    elif failure == "bad_anchor":
+        step["anchor_overlap_count"] = 2
+    elif failure in ("jump", "reversal"):
+        trace[3]["scroll_y"] = gap["resume_y"] = 500 if failure == "jump" else 165
+    elif failure == "wrong_direction":
+        trace[2]["motion"] = "forward"
+    elif failure == "untied_cards":
+        step["visible_keys"] = ["c", "d"]
+        trace[2]["visible_item_count"] = 2
+    elif failure == "new_after":
+        trace[3]["new_items"] = 1
+    elif failure == "suffix":
+        ids[0], ids[-1] = ids[-1], ids[0]
+    elif failure == "missing_tail":
+        trace.pop()
+    assert adapter._covered_overshoot(gap, trace, ids) is (failure is None)
+
+
+def test_missing_catalog_reports_both_read_failures_without_response_text(tmp_path, visit, monkeypatch):
+    read = Mock(side_effect=[{"available": False, "reason": "no_restaurant_api_template"},
+                             {"available": False, "reason": "malformed_full_catalog:sensitive details"}])
+    monkeypatch.setattr(gh, "fetch_full_catalog", read)
+    output = adapter.capture(TARGET, tmp_path, "fixture")
+    notes = json.loads((tmp_path / output["raw_path"]).read_text())["extraction_notes"]
+    assert read.call_count == 2 and notes["catalog_reads"] == [
+        {"phase": "initial", "result": "no_restaurant_api_template"},
+        {"phase": "after_scroll", "result": "malformed_full_catalog"}]
+
+
+@pytest.mark.parametrize("case", ["recovered", "missing", "ambiguous", "changed", "no_budget", "unavailable"])
+def test_revisit_only_missing_pickup_cards(case):
+    first = dict(id="10", name="Milk", price="$2", category_name="Snacks")
+    second = dict(first, id="11", name="Chips")
+    observed = [first]
+    catalog = {"items": [dict(second, available=case != "unavailable", category_available=True)]}
+    client = Mock()
+    tabs = [{"id":"menuNavCategory891", "name":"Snacks"}] * (2 if case == "ambiguous" else 1)
+    state = {"mode":"PICKUP", "url": TARGET["url"], "tabs":tabs}
+    client.evaluate.side_effect = [state, state, dict(state, mode="DELIVERY" if case == "changed" else "PICKUP")]
+    after = dict(second, category_name="Other") if case == "missing" else second
+    kwargs = dict(
+        read_position=Mock(side_effect=[Viewport(0, 400, 1200), Viewport(200, 400, 1200)]),
+        read_items=Mock(side_effect=[Observation([first]), Observation([first, after])]),
+        settle=Mock(), budget=0 if case == "no_budget" else 1, checkpoint=Mock())
+    if case == "changed":
+        with pytest.raises(ValueError, match="changed"):
+            recovery.revisit(client, "tab", "12", catalog, observed, **kwargs)
+        assert observed == [first]
+        return
+    reports = recovery.revisit(client, "tab", "12", catalog, observed, **kwargs)
+    if case in ("ambiguous", "unavailable"):
+        assert reports == []
+        client.click.assert_not_called()
+        return
+    client.click.assert_called_once_with("tab", 'li[role="tab"]#menuNavCategory891')
+    assert client.scroll.call_count == int(case != "no_budget")
+    assert observed == ([first, second] if case == "recovered" else [first])
+    assert reports[0]["remaining"] == int(case != "recovered")
+
+
+@pytest.mark.parametrize("failure", [None, "wrong_mode", "other_restaurant", "delivery_banner", "other_footer"])
+def test_revisit_on_layout_with_unmounted_radios(failure):
+    item = dict(id="11", name="Chips", price="$2", category_name="Snacks",
+                available=True, category_available=True)
+    frame = {"url":TARGET["url"], "mode":None, "tabs":[{"id":"menuNavCategory123", "name":"Snacks"}],
+             "more":["restaurant-menu-section-footer-" + ("321" if failure == "other_footer" else "123")]}
+    state = {"restaurant_id":"12", "request_matches_restaurant":failure != "other_restaurant",
+             "last_request_mode":"DELIVERY" if failure == "wrong_mode" else "PICKUP",
+             "offered":[], "delivery_header":failure == "delivery_banner"}
+    client = Mock()
+    client.evaluate.side_effect = lambda tab, js: frame if js == recovery.TABS else state
+    cards = [dict(item, id="10")]
+    read = Mock(side_effect=[Observation(list(cards)), Observation([item])])
+    def run():
+        return recovery.revisit(client, "tab", "12", {"items":[item]}, cards, read_items=read,
+                                read_position=lambda:Viewport(100,400,500), settle=Mock(),
+                                budget=2, checkpoint=Mock())
+    if failure and failure != "other_footer":
+        with pytest.raises(ValueError, match="mode mismatch"):
+            run()
+        client.click.assert_not_called()
+        return
+    report, = run()
+    assert client.click.call_count == (1 if failure else 2)
+    assert report["recovered"] == ([] if failure else ["11"])
+    assert len(cards) == (1 if failure else 2)
+
+
+@pytest.mark.parametrize("change", [
+    None, "wrong_section", "wrong_title", "other_store", "new_document", "changed_on_return",
+    "delivery", "delivery_query", "dialog", "not_in_section", "budget", "inline",
+])
+def test_expanded_category_requires_same_document_and_verified_return(change):
+    first = dict(id="10", category_name="Snacks", category_id="123", name="Milk", price="$2")
+    missing = dict(first, id="11", name="Chips", price="$3", available=True, category_available=True)
+    observed = [first]
+    restaurant = dict(url=TARGET["url"], document_start=10, mode="PICKUP",
+                      tabs=[{"id":"menuNavCategory123", "name":"Snacks"}],
+                      more=["restaurant-menu-section-footer-123"])
+    page = dict(url=TARGET["url"] + "?category=123&merchantHeader=false", document_start=10,
+                back=1, heading="Snacks", can_page=True, section_items=["10"])
+    if change == "wrong_section":
+        page["url"] = TARGET["url"] + "?category=456"
+    elif change == "wrong_title":
+        page["heading"] = "Drinks"
+    elif change == "other_store":
+        page["url"] = TARGET["url"] + "3?category=123"
+    elif change == "new_document":
+        page["document_start"] = 20
+    elif change == "delivery":
+        page["mode"] = "DELIVERY"
+    elif change == "delivery_query":
+        page["url"] += "&locationMode=DELIVERY"
+    elif change == "dialog":
+        page["dialog"] = True
+    second = dict(page, heading=None, section_items=[] if change == "not_in_section" else ["11", "13"])
+    restored = dict(restaurant, mode="DELIVERY" if change == "changed_on_return" else "PICKUP")
+    states = [restaurant, restaurant, page, second, restored]
+    if change == "budget":
+        states.pop(3)
+    if change == "inline":
+        states = [restaurant] * 4
+    client = Mock()
+    client.evaluate.side_effect = states
+    blank = dict(missing, category_name="", category_id="")
+    read = Mock(side_effect=[Observation([first]), Observation([missing] if change == "inline" else []),
+                             Observation([blank, dict(blank, id="13")])])
+
+    def run():
+        return recovery.revisit(client, "tab", "12", {"items":[missing]}, observed,
+                                read_items=read, read_position=lambda:Viewport(0, 400, 1500),
+                                settle=Mock(), budget=0 if change == "budget" else 1, checkpoint=Mock())
+
+    if change not in (None, "not_in_section", "budget", "inline"):
+        with pytest.raises(ValueError):
+            run()
+        assert observed == [first]
+        return
+    report, = run()
+    if change in ("not_in_section", "budget"):
+        assert observed == [first] and report["remaining"] == 1
+        return
+    assert observed == [first, missing] and report["remaining"] == 0
+    if change is None:
+        assert report["expanded_page"]["pickup_reverified"]
+        client.press.assert_called_once_with("tab", "PageDown")
+        assert client.click.call_args.args[1] == 'button[data-testid="back-to-restaurant"]'
+
+
+@pytest.mark.parametrize("case", ["success", "new_store", "new_categories", "preorder", "second_stall"])
+def test_grubhub_scroll_recovery_reverifies_menu_and_reloads_catalog(tmp_path, visit, monkeypatch, case):
+    from menu_browser_interactions import _RELOAD_STATE_JS
+
+    header, frame, mode = visit
+    client = gh.CamoufoxRestClient()
+    original = client.evaluate.side_effect
+    frame["y"] = 0
+    if case == "preorder":
+        mode["closed_store_preorder"] = True
+
+    def evaluate(tab, js):
+        if js == _RELOAD_STATE_JS:
+            return dict(url=TARGET["url"], blocked=False, y=0)
+        if js == 'location.href':
+            return TARGET["url"] + "0" if case == "new_store" else TARGET["url"]
+        if js == gh.CATEGORY_TABS_JS and case == "new_categories" and client.refresh.called:
+            return dict(header, tabs=["Different menu"])
+        return original(tab, js)
+
+    def scroll(*args, **kwargs):
+        if client.refresh.called and case != "second_stall":
+            frame["y"] = 1000
+
+    client.scroll.side_effect = client.press.side_effect = scroll
+    client.evaluate.side_effect = evaluate
+    catalog = Mock(wraps=gh.fetch_full_catalog)
+    monkeypatch.setattr(gh, "fetch_full_catalog", catalog)
+    doc = adapter.capture(TARGET, tmp_path, "fixture")
+    assert doc["inventory_complete"] == (case == "success")
+    assert client.refresh.call_count == int(case != "preorder")
+    if case == "success":
+        assert catalog.call_count == 2
+        traversal = json.loads((tmp_path / doc["raw_path"]).read_text())["extraction_notes"]["traversal"]
+        assert traversal["scroll_reload"]["outcome"] == "bottom_reached"

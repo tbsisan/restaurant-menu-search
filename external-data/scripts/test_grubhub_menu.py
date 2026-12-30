@@ -442,6 +442,8 @@ def test_stationary_wheel_scroll_uses_native_pagedown_fallback_when_unlocked(tmp
         def __init__(self, *a):
             self.y = 0
             self.presses = []
+            self.stalled_once = False
+            self.inputs = []
         def health(self): return True
         def open_tab(self, *a): return 'tab'
         def wait(self, *a, **kw): pass
@@ -450,20 +452,28 @@ def test_stationary_wheel_scroll_uses_native_pagedown_fallback_when_unlocked(tmp
         def close_tab(self, *a): pass
         def close_session(self): pass
         def scroll(self, tab, amount, direction='down'):
-            # Wheel stalls once y reaches 1000 (simulating a hover/wheel-capturing widget).
-            if direction == 'down' and self.y < 1000:
+            self.inputs.append("wheel_" + direction)
+            if self.y < 1000:
                 self.y = min(1000, self.y + amount)
+            elif not self.stalled_once:
+                self.stalled_once = True
+            else:
+                self.y = min(3000, self.y + amount)
         def press(self, tab, key):
             self.presses.append(key)
+            self.inputs.append("page_down")
             if key == 'PageDown':
-                self.y = min(2000, self.y + 1000)
+                self.y = min(3000, self.y + 1000)
         def evaluate(self, tab, js):
             if js == gh.CATEGORY_TABS_JS: return ['Tacos']
             if js == gh.SCROLL_STATE_JS:
-                return {'y': self.y, 'height': 1000, 'total': 3000,
-                        'max_y': 2000, 'body_overflow': 'visible', 'dialogs': 0}
+                return {'y': self.y, 'height': 1000, 'total': 4000,
+                        'max_y': 3000, 'body_overflow': 'visible', 'dialogs': 0}
             if js == gh.EXTRACT_JS:
-                return [{'id': '1', 'name': 'Taco', 'category_id': 't', 'category_name': 'Tacos', 'price': '$5.00'}]
+                items = [{'id': '1', 'name': 'Taco', 'category_id': 't', 'category_name': 'Tacos', 'price': '$5.00'}]
+                if self.y == 2000:
+                    items.append({**items[0], 'id': '2', 'name': 'Only visible between scrolls'})
+                return items
             raise AssertionError(js)
 
     created = []
@@ -483,5 +493,8 @@ def test_stationary_wheel_scroll_uses_native_pagedown_fallback_when_unlocked(tmp
     ))
     out = json.loads((tmp_path / 'external-data/menu-scraping/test/menus/grubhub-menu-test.json').read_text())
     assert out['extraction_notes']['complete'] is True
-    assert 'PageDown' in created[0].presses
+    assert created[0].presses == ['PageDown']
+    trace = out['extraction_notes']['traversal']['scroll_trace']
+    assert [r['extraction']['scroll_input'] for r in trace] == ['none', *created[0].inputs]
+    assert out['extraction_notes']['item_count'] == 2
 

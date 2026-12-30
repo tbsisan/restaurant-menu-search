@@ -32,13 +32,14 @@ from scrape_network_policy import require_capture_proxy
 from camoufox_rest_client import CamoufoxRestClient as BaseCamoufoxRestClient, run_capture_cli
 from grubhub_options import capture_options, capture_key, read_checkpoint, write_checkpoint, complete_capture
 from grubhub_options_api import fetch_full_catalog
+from grubhub_category_recovery import revisit
 from grubhub_order_mode import output_directory, select_order_mode, PickupUnavailable, OrderControlsTimeout
 from grubhub_harvest_batch import read_batch, select_batch, progress as batch_progress, record_discovery
 from grubhub_observation_history import prepare_history, history_path, missing_category_tabs
 from menu_capture_storage import atomic_json, capture_lock, CheckpointError, CaptureLockedError
 from menu_daypart_merge import infer_live_window_slice, publish_merged_slice
 from menu_ratings import grubhub_restaurant_rating, stamp_feedback
-from menu_browser_interactions import dismiss_blockers, InteractionError, poll_until
+from menu_browser_interactions import dismiss_blockers, InteractionError, MenuScroll, poll_until, reload_stalled_menu
 from menu_capture_control import Pacing, run_capture
 from grubhub_capture_control import capture_attempt, describe_attempt, recover_detail_context, restaurant_identity
 from menu_virtualized_discovery import discover, Observation, Viewport, StopDiscovery
@@ -336,24 +337,43 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         if expected_mode:
             if allow_closed_preorder:
                 try:
-                    mode_context=select_order_mode(client,tab_id,expected_mode,allow_closed_preorder=True)
+                    mode_context=select_order_mode(client,tab_id,expected_mode,allow_closed_preorder=True,
+                                                   expected_restaurant_id=restaurant_identity(url))
                 except TypeError:
                     mode_context=select_order_mode(client,tab_id,expected_mode)
             else:
                 mode_context=select_order_mode(client,tab_id,expected_mode)
         client.dismiss_modal(tab_id)
-        prefetched_full_catalog = None
         rest_id_for_catalog = restaurant_identity(url)
-        if getattr(args, 'include_unavailable_dayparts', False) and rest_id_for_catalog:
+        catalog_diagnostics = []
+
+        def read_catalog(phase):
+            result = fetch_full_catalog(client, tab_id, rest_id_for_catalog, expected_mode)
+            # Save reason codes only. Never log request templates or response bodies.
+            reason = str(result.get('reason') or 'empty_catalog').partition(':')[0]
+            if result.get('available') and result.get('items'):
+                reason = 'loaded'
+            elif not re.fullmatch(r'http_[0-9]{3}|no_restaurant_api_template|browser_transport_error|timeout|'
+                                  r'fetch_error|invalid_response|malformed_full_catalog|empty_catalog', reason):
+                reason = 'unknown'
+            catalog_diagnostics.append({'phase': phase, 'result': reason})
+            return result
+
+        def prefetch_catalog(phase):
+            if not getattr(args, 'include_unavailable_dayparts', False) or not rest_id_for_catalog:
+                return None
             # Expand Firefox's 250-entry resource-timing buffer and prefetch full catalog
             # BEFORE scrolling so lazy-loaded food images cannot evict /restaurants/<id>.
             try:
                 client.evaluate(tab_id, "performance.setResourceTimingBufferSize(Math.max(5000, performance.getEntriesByType('resource').length + 2000))")
             except Exception:
                 pass
-            prefetched_full_catalog = fetch_full_catalog(client, tab_id, rest_id_for_catalog, expected_mode)
-            if prefetched_full_catalog.get('available') and prefetched_full_catalog.get('url'):
-                client._grubhub_restaurant_api_url = prefetched_full_catalog['url']
+            catalog = read_catalog(phase)
+            if catalog.get('available') and catalog.get('url'):
+                client._grubhub_restaurant_api_url = catalog['url']
+            return catalog
+
+        prefetched_full_catalog = prefetch_catalog('initial')
         shot = client.screenshot(tab_id)
         if shot:
             (raw_dir / f"grubhub-{args.restaurant_slug}-evidence.png").write_bytes(shot)
@@ -411,11 +431,10 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             if not result.ready:raise StopDiscovery('item_extraction_invalid')
             visible={str(item['id']) for item in result.value if item.get('in_viewport',True)}
             items=[{k:v for k,v in item.items() if k!='in_viewport'} for item in result.value]
-            return Observation(items,{'mounted_items':len(items)},visible)
+            return Observation(items,{'mounted_items':len(items),'scroll_input':scroll.last_input},visible)
 
         last_scroll_state: dict[str, Any] = {}
-        prev_scroll_y: float | None = None
-        wheel_stuck_count = 0
+        scroll = MenuScroll(client, tab_id)
 
         def valid_position(value):
             if not isinstance(value,dict):return False
@@ -424,18 +443,16 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             return True
 
         def read_position():
-            nonlocal last_scroll_state, prev_scroll_y, wheel_stuck_count
+            nonlocal last_scroll_state
             result=poll_until(lambda:client.evaluate(tab_id,SCROLL_STATE_JS),ready=valid_position,
                               timeout_s=2,poll_s=.3,max_attempts=3)
             if not result.ready:raise StopDiscovery('scroll_state_invalid')
             value=result.value
             vp=viewport_from_scroll_state(value)
             at_bottom=vp.y + vp.height >= vp.total - 8
-            if prev_scroll_y is not None and not at_bottom and abs(vp.y - prev_scroll_y) <= 2:
-                wheel_stuck_count += 1
-            else:
-                wheel_stuck_count = 0
-            prev_scroll_y = vp.y
+            scroll.observe(vp.y, allow_page_down=not at_bottom
+                           and value.get('body_overflow') not in ('hidden', 'clip')
+                           and value.get('dialogs') == 0)
             last_scroll_state = {
                 'restaurant_id': restaurant_identity(value.get('page_url') or ''),
                 'selected_mode': value.get('selected_mode'),
@@ -446,16 +463,6 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 'effective_total': vp.total,
             }
             return vp
-
-        def scroll_forward(amount):
-            client.scroll(tab_id, amount)
-            if (
-                wheel_stuck_count >= 1
-                and last_scroll_state.get('body_overflow') != 'hidden'
-                and (last_scroll_state.get('dialogs') or 0) == 0
-                and hasattr(client, 'press')
-            ):
-                client.press(tab_id, 'PageDown')
 
         def capture_mounted(items):
             nonlocal option_attempts
@@ -468,12 +475,15 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 outcome=capture_item(option_key,item)
                 print(f"    options {item['id']}: {outcome['status']}")
 
-        def checkpoint_discovery(items,progress):
-            nonlocal discovery_evidence
+        def save_dom(items, progress):
             atomic_json(raw_dir/'grubhub-discovery-progress.json',{
                 'schema_version':1,'source_url':url,'order_mode':expected_mode,'run_id':run_id,
                 'complete':False,'items':items,'category_tabs':category_tabs,
                 'scroll_diagnostics':last_scroll_state,'traversal':progress})
+
+        def checkpoint_discovery(items,progress):
+            nonlocal discovery_evidence
+            save_dom(items, progress)
             if progress['phase']=='frame':
                 row=progress['scroll_trace'][-1]
                 print(f"  stop {progress['frames']}: new={row['new_items']} total_unique={len(items)} "
@@ -489,12 +499,40 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                     batch_state['last_run'].update(menu_complete=inventory_complete,status=progress['stop_reason'])
                     atomic_json(batch_path,batch_state)
 
+        def reload_menu():
+            if (not verified_route or not expected_mode or not header_id or header_id != rest_id_for_catalog
+                    or not (mode_context or {}).get('ui_verified') or mode_context.get('closed_store_preorder')
+                    or attempted_keys):
+                return False
+
+            def restore():
+                nonlocal mode_context, prefetched_full_catalog, category_tabs, store_rating
+                client.wait(tab_id, timeout_ms=15000)
+                pacing.pause('recovery_render')
+                if restaurant_identity(client.evaluate(tab_id, 'location.href')) != header_id:
+                    raise StopDiscovery('restaurant_changed_after_reload')
+                client._grubhub_restaurant_api_url = None
+                mode_context = select_order_mode(client, tab_id, expected_mode, expected_restaurant_id=header_id)
+                if (mode_context.get('selected_mode') != expected_mode or not mode_context.get('ui_verified')
+                        or mode_context.get('closed_store_preorder')):
+                    raise StopDiscovery('order_mode_changed_after_reload')
+                client.dismiss_modal(tab_id)
+                tabs, rating, identity = read_store_header(client, tab_id, header_id)
+                if identity != header_id or not tabs or tabs != category_tabs:
+                    raise StopDiscovery('menu_changed_after_reload')
+                category_tabs, store_rating = tabs, rating
+                prefetched_full_catalog = prefetch_catalog('after_reload')
+                scroll.reset()
+
+            return reload_stalled_menu(client, tab_id, matches_url=lambda u: restaurant_identity(u) == header_id,
+                                       restore=restore)
+
         discovery_started_at=datetime.now(timezone.utc).isoformat()
-        traversal=discover(read_items,read_position,scroll_forward,dedupe_key,
+        traversal=discover(read_items,read_position,scroll.forward,dedupe_key,
             max_scrolls=args.max_scrolls,stable_bottom_frames=args.max_stalls,
             before_read=lambda:client.dismiss_modal(tab_id),on_progress=checkpoint_discovery,
             on_items=capture_mounted if collect_options and not batch_mode else None,
-            scroll_back=lambda amount:client.scroll(tab_id,amount,direction='up'),
+            scroll_back=scroll.back, reload_on_stall=reload_menu,
             recovery_settle=lambda:pacing.pause('overlap_recovery'),
             settle=lambda:pacing.pause('scroll'),browser_errors=(requests.RequestException,))
         if traversal.error is not None:raise traversal.error
@@ -512,24 +550,54 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         full_catalog_closed_fallback = False
         full_catalog_added_items: list[dict[str, Any]] = []
         closed_empty_dom = not discovered_items and not category_tabs
-        if getattr(args, 'include_unavailable_dayparts', False) and rest_id_for_catalog:
-            fc = prefetched_full_catalog if (isinstance(prefetched_full_catalog, dict) and prefetched_full_catalog.get('available') and prefetched_full_catalog.get('items')) else fetch_full_catalog(client, tab_id, rest_id_for_catalog, expected_mode)
+        if (getattr(args, 'include_unavailable_dayparts', False) and rest_id_for_catalog
+                and (bottom_stable or 'scroll_reload' not in traversal.progress)):
+            fc = prefetched_full_catalog
+            if not fc or not fc.get('available') or not fc.get('items'):
+                fc = read_catalog('after_scroll')
+            if not fc.get('available') or not fc.get('items'):
+                print('  Grubhub full catalog missing: '+', '.join(
+                    d['phase']+'='+d['result'] for d in catalog_diagnostics), flush=True)
             if fc.get('available') and fc.get('items'):
                 full_catalog_verified = True
                 if fc.get('url'):
                     client._grubhub_restaurant_api_url = fc['url']
                 atomic_json(raw_dir / 'grubhub-full-catalog.json', {
-                    'schema_version': 1,
+                    'schema_version': 2,
+                    'run_id': run_id,
                     'source_url': url,
                     'restaurant_id': fc['restaurant_id'],
                     'order_mode': expected_mode or 'delivery',
                     'observed_at': datetime.now(timezone.utc).isoformat(),
                     'categories': fc['categories'],
+                    # Preserve the provider's placements before merging with
+                    # scroll results. Equal section counts can hide substitutions.
+                    'placements': [[item['category_name'], item['id']] for item in fc['items']],
                     'item_count': len(fc['items']),
                     'closed_store_fallback': bool(closed_empty_dom and allow_closed_preorder),
                 })
                 def _norm_cat(name: Any) -> str:
                     return " ".join(str(name or "").lower().split())
+
+                if (getattr(args, 'revisit_categories', False) and not collect_options and not batch_mode
+                        and verified_route and expected_mode == 'pickup' and bottom_stable and discovered_items
+                        and header_id == rest_id_for_catalog == fc['restaurant_id']
+                        and (mode_context or {}).get('ui_verified') is True
+                        and (mode_context or {}).get('selected_mode') == 'pickup'):
+                    def recovery_checkpoint(reports):
+                        traversal.progress.update(category_recovery=reports, observed_item_count=len(discovered_items))
+                        save_dom(discovered_items, traversal.progress)
+
+                    recovery = revisit(
+                        client, tab_id, header_id, fc, discovered_items, read_items=read_items,
+                        read_position=read_position, settle=lambda: pacing.pause('overlap_recovery'),
+                        budget=args.max_scrolls - traversal.progress['scrolls'], checkpoint=recovery_checkpoint)
+                    if recovery:
+                        missing_tabs = missing_category_tabs(category_tabs, discovered_items)
+                        discovery_evidence = record_discovery(
+                            observation_state, raw_dir, discovered_items, category_tabs, not missing_tabs,
+                            traversal=traversal.progress, started_at=discovery_started_at, timezone=args.timezone,
+                            mode_context=mode_context, run_id=run_id + ':revisit')
 
                 existing_pairs = {dedupe_key(it) for it in discovered_items}
                 existing_ids = {str(it.get('id')) for it in discovered_items if it.get('id') is not None}
@@ -668,6 +736,8 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             item['option_capture'] = option_entries.get(capture_key(url,item),{'status':'pending'})
     capture = {"complete":complete,"stop_reason":"closed_store_full_catalog" if full_catalog_closed_fallback else ("max_scrolls" if traversal.progress["stop_reason"]=="scroll_limit_reached" else traversal.progress["stop_reason"]),"traversal":traversal.progress, "missing_categories":missing_tabs,"item_count":len(raw_items),"scroll_stops":stop,"menu_complete":menu_complete,"options_captured":collect_options,"options_complete":options_complete,"options_scope":option_scope,"option_capture_methods":option_methods,"conditional_options_captured":bool(options_complete),"conditional_choices_explored":False,"option_items_attempted_this_run":option_attempts,"option_items_pending":len(unique_option_keys)-option_successes if collect_options else None,"backend":"official-camoufox","run_id":run_id,"order_mode":expected_mode,"order_mode_verified":bool(expected_mode and options_complete),"incremental_batch":batch_mode,"closed_store_preorder":bool((mode_context or {}).get("closed_store_preorder")),"full_catalog_closed_fallback":full_catalog_closed_fallback}
     capture['overlap_review_required']=traversal.progress['overlap_review_required']
+    if catalog_diagnostics:
+        capture['catalog_reads'] = catalog_diagnostics
     if not collect_options:
         # order_mode_verified is reserved for item API evidence. A card-only
         # visit can still prove the branch and the selected native pickup mode.
@@ -819,6 +889,8 @@ def main() -> None:
     parser.add_argument('--allow-closed-preorder',action=argparse.BooleanOptionalAction,default=True,
                         help='Apply Grubhub preorder scheduling and allow full-catalog fallback when the store is closed (default: on)')
     parser.add_argument('--run-id',help=argparse.SUPPRESS)
+    parser.add_argument('--revisit-categories', action='store_true',
+                        help='Revisit categories with missing available pickup cards after a shallow scroll')
     parser.add_argument("--url", default="", help="Grubhub restaurant URL. Falls back to sources.json if omitted.")
     parser.add_argument("--sources-file", type=Path, default=None)
     parser.add_argument("--latitude", type=float, default=None)

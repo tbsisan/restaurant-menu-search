@@ -71,6 +71,11 @@ report against the original full manifest so all prior attempts are counted.
   pickup_verified` for comparisons of pickup offers. The provider notice
   applies to that store on that service at that time. It says nothing about
   dine-in service or another provider.
+- Grubhub can open a separate category view from “View more items.” Its
+  cards omit section labels. The shallow scraper matches that view to the
+  original restaurant, category ID and heading, reads only missing item IDs
+  listed as available, then returns to verify pickup before accepting them.
+  The regular inventory checks still apply.
 - The shared browser client retries a 504 opening the IP check once after
   three seconds on the same route. Supervised runs record `egress_retry`.
   The browser must still pass all route and location checks. This retry

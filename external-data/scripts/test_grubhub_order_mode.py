@@ -319,3 +319,28 @@ def test_closed_no_preorder_accepts_only_matching_request_mode(clock):
         modes.select_order_mode(wrong_mode, 'tab', 'pickup', allow_closed_preorder=True)
     with pytest.raises(modes.OrderControlsTimeout):
         modes.select_order_mode(ClosedNoPreorderClient('PICKUP'), 'tab', 'pickup', allow_closed_preorder=False)
+
+
+@pytest.mark.parametrize("change", [None, "wrong_store", "wrong_mode", "no_banner", "cards", "dialog", "loading"])
+def test_closed_empty_menu_precedes_generic_timeout_only_for_confirmed_store(clock, change):
+    state = dict(restaurant_id='101', request_matches_restaurant=True,
+                 document_state='complete', last_request_mode='PICKUP',
+                 menu_cards=0, menu_unavailable_banner=True, order_settings_closed=True,
+                 offered=[], blocked=False)
+    state.update({None:{}, 'wrong_store':dict(restaurant_id='102'),
+                  'wrong_mode':dict(last_request_mode='DELIVERY'),
+                  'no_banner':dict(menu_unavailable_banner=False), 'cards':dict(menu_cards=10),
+                  'dialog':dict(dialog_visible=True), 'loading':dict(document_state='loading')}[change])
+    client = Client(clock)
+    client.evaluate = lambda *args: state
+    with pytest.raises(modes.OrderControlsTimeout if change else modes.MenuUnavailable):
+        modes.select_order_mode(client, 'tab', 'pickup', expected_restaurant_id='101')
+
+
+def test_unavailable_menu_after_preorder_controls_disappear(clock):
+    client = Client(clock)
+    state = dict(restaurant_id='101', request_matches_restaurant=True, last_request_mode='PICKUP',
+                 document_state='complete', offered=[], menu_cards=0, menu_unavailable_banner=True)
+    client.evaluate = lambda *args: dict(state, offered=['PICKUP'] if clock[0] == 0 else [])
+    with pytest.raises(modes.MenuUnavailable):
+        modes.select_order_mode(client, 'tab', 'pickup', expected_restaurant_id='101')

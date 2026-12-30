@@ -22,6 +22,10 @@ class PickupUnavailable(RuntimeError):
     """The restaurant explicitly offers delivery only."""
 
 
+class MenuUnavailable(RuntimeError):
+    """An empty, branch-matched menu with an explicit storefront refusal."""
+
+
 class OrderControlsTimeout(RuntimeError):
     """No actionable mode control appeared. Keep bounded page evidence for diagnosis."""
     def __init__(self, controls):
@@ -96,8 +100,9 @@ ORDER_MODE_STATE_JS = r'''(() => {
  const orderSettings=document.querySelector('[data-testid="restaurant-order-settings"]');
  const orderSettingsClosed=!!orderSettings&&!!orderSettings.getClientRects().length&&/^closed\b/i.test((orderSettings.innerText||'').trim());
  const menuUnavailableBanner=[...document.querySelectorAll('h1,h2,h3,h4,h5,h6,p,span,div')]
-   .some(el=>!el.closest('[role="dialog"],[data-testid="modal-backdrop"]') && el.children.length===0 &&
-     el.getClientRects().length && /this menu isn['’]t available right now/i.test((el.textContent||'').trim()));
+   .some(el=>!el.closest('article,[role="dialog"],[data-testid="modal-backdrop"]') && el.children.length===0 &&
+     el.getClientRects().length && getComputedStyle(el).visibility==='visible' &&
+     /^this menu isn['’]t available right now[.!]?$/i.test((el.textContent||'').trim()));
  // A timeout can mean a loading shell, an unexpected destination, or a rendered
  // menu without the expected controls. Never log raw page text or request URLs.
  const diagnostics = {
@@ -147,7 +152,7 @@ def output_directory(base,mode):
     return Path(base)/'pickup' if mode=='pickup' else Path(base)
 
 
-def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
+def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_restaurant_id=None):
     if mode not in ('delivery','pickup'):raise ValueError('Unsupported Grubhub order mode')
     wanted=mode.upper();opposite='DELIVERY' if wanted=='PICKUP' else 'PICKUP'
     clicked=False;range_clicked=False;selected_at=None;settled_at=None
@@ -161,6 +166,16 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
     settings_whenfor_clicked=False
     settings_update_clicked=False
     wrong_mode_schedule_closed=False
+
+    def check_empty_menu(state):
+        # Give a closed restaurant its usual opportunity to load a preorder
+        # menu first. Missing radios or a Closed label alone are inconclusive.
+        if (expected_restaurant_id and state.get('restaurant_id') == expected_restaurant_id
+                and state.get('document_state') == 'complete' and state.get('menu_cards') == 0
+                and state.get('menu_unavailable_banner') and not state.get('dialog_visible')
+                and not state.get('out_of_range') and state.get('request_matches_restaurant')
+                and state.get('last_request_mode') == wanted):
+            raise MenuUnavailable("Grubhub menu unavailable: this menu isn't available right now")
 
     def verified_pickup_only(state):
         # AlTayeb renders the pickup-only header even before the delivery
@@ -232,6 +247,7 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
         or (allow_closed_preorder and (state.get('schedule_apply_visible') or state.get('schedule_button_visible')))),
         timeout_s=CONTROL_READY_TIMEOUT_S, poll_s=1)
     if not controls.ready:
+        check_empty_menu(controls.value)
         raise OrderControlsTimeout(controls)
 
     def safe_modal_click(selector):
@@ -387,6 +403,7 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False):
         if preorder_applied:
             summary['closed_store_preorder']=True
         return summary
+    check_empty_menu(state)
     if state.get('out_of_range'):
         raise RuntimeError('Grubhub out-of-range popup did not close after switching to pickup')
     raise RuntimeError(f"Grubhub order mode did not settle to {mode} "
