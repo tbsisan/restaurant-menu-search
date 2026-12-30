@@ -16,6 +16,7 @@ from camoufox_rest_health import is_official_backend, official_health, read_prox
 import menu_challenge_watch as access
 
 EGRESS_URLS = ('https://icanhazip.com/', 'https://api.ipify.org/')
+EGRESS_RETRY_DELAY_S = 3
 LOCATION_JS = """(async () => {
   if ((await navigator.permissions.query({name:'geolocation'})).state !== 'granted') return null;
   const point = await new Promise(resolve => navigator.geolocation.getCurrentPosition(
@@ -78,7 +79,7 @@ def direct_egress_ip() -> str:
 
 
 class CamoufoxRestClient:
-    """Browser transport only; selectors, retries and capture policy belong to callers.
+    """Browser transport only; selectors and restaurant retries belong to callers.
 
     A missing proxy argument loads the environment. Full-capture entry points
     must still enforce scrape_network_policy before using this client; direct
@@ -146,6 +147,41 @@ class CamoufoxRestClient:
             self.watch.shutdown()
         self._watched_tab = None
 
+    def _create_tab(self, settings: dict) -> tuple[str, int]:
+        """Retry only a timed-out browser IP check. Never replay a store visit."""
+        attempt = 1
+        while True:
+            try:
+                return self._post('/tabs', settings)['tabId'], attempt
+            except requests.HTTPError as exc:
+                status = exc.response.status_code if exc.response is not None else None
+                try:
+                    details = exc.response.json()
+                except (ValueError, AttributeError):
+                    details = {}
+                if not isinstance(details, dict):
+                    details = {}
+                retry = bool(self.proxy and settings['url'] in EGRESS_URLS and status == 504 and attempt == 1)
+                # On navigation errors REST can retain a tab. Clean it up
+                # before retrying, without disturbing other tabs in this profile.
+                if tab := details.get('tabId'):
+                    if retry:
+                        self.close_tab(tab, strict=True)
+                    else:
+                        self.close_tab(tab)
+                if status == 409 and str(details.get('error', '')).startswith('Session profile conflict'):
+                    raise BrowserProfileError('Camoufox session profile conflict') from exc
+                if not retry:
+                    raise
+            if self.watch:
+                access.journal(self.watch.context, 'egress_retry', status=504, delay_s=EGRESS_RETRY_DELAY_S)
+            print(f'Browser IP check timed out (504). Retrying once in {EGRESS_RETRY_DELAY_S}s on the same route.',
+                  file=sys.stderr, flush=True)
+            time.sleep(EGRESS_RETRY_DELAY_S)
+            if self.watch and self.watch.stopped:
+                raise access.AccessStop()
+            attempt += 1
+
     def open_tab(self, url: str, lat: float, lon: float, timezone_id: str) -> str:
         self._end_observation()
         if self.watch and self.watch.stopped:
@@ -165,25 +201,12 @@ class CamoufoxRestClient:
         if not self.proxy or self.geo_mode in ('explicit-wins', 'session-location'):
             settings.update(locale='en-US', timezoneId=timezone_id,
                             geolocation={'latitude': lat, 'longitude': lon})
-        try:
-            tab = self._post('/tabs', settings)['tabId']
-        except requests.HTTPError as exc:
-            # The service retains a tab and returns its ID on navigation failure.
-            try:
-                details = exc.response.json()
-                tab = details.get('tabId')
-            except (ValueError, AttributeError):
-                details = {}
-                tab = None
-            if tab:
-                self.close_tab(tab)
-            if (exc.response is not None and exc.response.status_code == 409
-                    and str(details.get('error', '')).startswith('Session profile conflict')):
-                raise BrowserProfileError('Camoufox session profile conflict') from exc
-            raise
+        tab, attempts = self._create_tab(settings)
         if self.proxy:
             try:
                 self.verify_proxy_egress(tab, direct)
+                if attempts > 1:
+                    self.egress_evidence['probe_attempts'] = attempts
                 if self.geo_mode == 'session-location':
                     # Verify on the HTTPS echo page, before visiting the restaurant.
                     observed = self.evaluate(tab, LOCATION_JS, timeout=12)

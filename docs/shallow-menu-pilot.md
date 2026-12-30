@@ -71,6 +71,10 @@ report against the original full manifest so all prior attempts are counted.
   pickup_verified` for comparisons of pickup offers. The provider notice
   applies to that store on that service at that time. It says nothing about
   dine-in service or another provider.
+- The shared browser client retries a 504 opening the IP check once after
+  three seconds on the same route. Supervised runs record `egress_retry`.
+  The browser must still pass all route and location checks. This retry
+  happens before opening a restaurant and never repeats a store visit.
 - Clover and BeyondMenu shallow workers request `--keep-unavailable-menu`.
   On the regular capture path, the worker checks a disabled menu in the same
   tab without selecting a service or adding an item. The native pickup

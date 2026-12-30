@@ -111,6 +111,62 @@ def test_create_navigation_error_cleans_up_returned_tab(monkeypatch):
     close.assert_called_once_with('failed-tab')
 
 
+def gateway_timeout(tab):
+    response = requests.Response()
+    response.status_code = 504
+    response.json = Mock(return_value={'tabId': tab})
+    return requests.HTTPError(response=response)
+
+
+def test_proxy_probe_timeout_retries_same_route_before_single_store_visit(monkeypatch):
+    c = client(monkeypatch, proxy=True)
+    c.geo_mode = 'session-location'
+    c.watch = Mock(stopped=False)
+    journal = Mock()
+    monkeypatch.setattr(transport.access, 'journal', journal)
+    monkeypatch.setattr(c, '_check_access', Mock())
+    events = []
+    def post(path, settings):
+        events.append((path, settings.copy()))
+        if len(events) == 1:
+            raise gateway_timeout('old')
+        return {'tabId': 'new'}
+    c._post = post
+    c.close_tab = lambda tab, strict: events.append(('close', tab, strict))
+    monkeypatch.setattr(transport.time, 'sleep', lambda delay: events.append(('wait', delay)))
+    def evaluate(tab, expression, **kwargs):
+        events.append(('read', tab))
+        if expression == transport.LOCATION_JS:
+            return dict(point=[42, -83], locale='en-US', timezone='America/Detroit')
+        return '203.0.113.2'
+    c.evaluate = evaluate
+    assert c.open_tab('https://store.test', 42, -83, 'America/Detroit') == 'new'
+    assert events[0][0] == '/tabs' and events[0][1]['url'] == transport.EGRESS_URLS[0]
+    assert events[1:] == [('close', 'old', True), ('wait', 3), events[0], ('read', 'new'),
+                          ('read', 'new'), ('/tabs/new/navigate', {'url': 'https://store.test'})]
+    assert c.route_verified and c.egress_evidence['probe_attempts'] == 2
+    assert [call.args[1] for call in journal.call_args_list] == ['egress_retry', 'egress_verified']
+
+
+@pytest.mark.parametrize('failure', ['second_timeout', 'bad_ip', 'store_timeout', 'cleanup', 'direct'])
+def test_proxy_probe_retry_is_bounded_and_fails_closed(monkeypatch, failure):
+    c = client(monkeypatch, proxy=failure != 'direct')
+    c.close_tab = Mock(side_effect=requests.ConnectionError() if failure == 'cleanup' else None)
+    c.evaluate = Mock(return_value='198.51.100.1' if failure == 'bad_ip' else '203.0.113.2')
+    c._post = Mock(side_effect=[gateway_timeout('old'),
+                                gateway_timeout('new') if failure == 'second_timeout' else {'tabId': 'new'},
+                                gateway_timeout('new')])
+    expected = {'bad_ip': transport.BrowserProfileError, 'cleanup': requests.ConnectionError}
+    with pytest.raises(expected.get(failure, requests.HTTPError)):
+        c.open_tab('https://store.test', 42, -83, 'America/Detroit')
+    paths = [call.args[0] for call in c._post.call_args_list]
+    assert paths == (['/tabs'] if failure in ('cleanup', 'direct') else ['/tabs', '/tabs']) + (
+        ['/tabs/new/navigate'] if failure == 'store_timeout' else [])
+    assert not c.route_verified
+    assert [call.args[0] for call in c.close_tab.call_args_list] == (
+        ['old'] if failure in ('cleanup', 'direct') else ['old', 'new'])
+
+
 @pytest.mark.parametrize('status,reason,profile_failure', [
     (409, 'Session profile conflict; close the session before changing settings', True),
     (409, 'Target is not visible and enabled', False),
