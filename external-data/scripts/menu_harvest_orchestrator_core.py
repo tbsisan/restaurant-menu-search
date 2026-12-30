@@ -679,12 +679,16 @@ def validate_dispatch_args(args):
     provider_cooldown_s = getattr(args, 'provider_cooldown_seconds', 0.0)
     profile_cooldown_h = getattr(args, 'same_restaurant_profile_cooldown_hours', None)
     if not args.status:
+        shallow = getattr(args, "shallow", False)
+        if shallow and any((args.mean_per_section is not None, target_fraction is not None,
+                            max_per_section is not None, overlap_rate)):
+            raise SystemExit("--shallow does not take detail sampling options")
         if args.mean_per_section is not None and target_fraction is not None:
             raise SystemExit("choose either --mean-per-section or --target-fraction, not both")
         if target_fraction is not None:
             if not math.isfinite(target_fraction) or not (0 < target_fraction <= 1.0):
                 raise SystemExit("--target-fraction must be in (0, 1]")
-        elif args.mean_per_section is None or not math.isfinite(args.mean_per_section) or args.mean_per_section <= 0:
+        elif not shallow and (args.mean_per_section is None or not math.isfinite(args.mean_per_section) or args.mean_per_section <= 0):
             raise SystemExit("--mean-per-section must be greater than zero (or pass --target-fraction)")
         if args.average_concurrency is None or not math.isfinite(args.average_concurrency) or args.average_concurrency <= 0:
             raise SystemExit("--average-concurrency must be greater than zero")
@@ -744,10 +748,24 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
             changed = True
             print(f'unpaused profile {profile}')
     if args.clear_blocked_work and state['blocked_work']:
-        state['blocked_work'] = {}
-        state['unproductive_attempts'] = {}
-        changed = True
-        print('cleared blocked work')
+        if getattr(args, 'shallow', False):
+            # Retry a corrected parser on a small roster without releasing
+            # unrelated challenges or unavailable restaurants in this run.
+            if state.get('key_namespace') != 'shallow':
+                raise ValueError('cannot release shallow work in another scheduler state')
+            selected = {work_key(f"{p.name}:{t.key}", "pickup")
+                        for p in providers for t in p.load_targets()}
+            cleared = selected.intersection(state['blocked_work'])
+            for key in cleared:
+                state['blocked_work'].pop(key)
+                state['unproductive_attempts'].pop(key, None)
+            changed |= bool(cleared)
+            print(f'cleared {len(cleared)} blocked shallow jobs from this manifest')
+        else:
+            state['blocked_work'] = {}
+            state['unproductive_attempts'] = {}
+            changed = True
+            print('cleared blocked work')
     if changed:
         write_state(args.state, state)
     if args.status:
@@ -763,7 +781,7 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
         print(f"active={len(state['jobs'])}; paused={len(state['paused_profiles'])}; blocked={len(state['blocked_work'])}; duration_ema={state['duration_ema_seconds']:.0f}s")
         return 0
 
-    namespace = 'provider' if namespaced else 'legacy'
+    namespace = 'shallow' if getattr(args, 'shallow', False) else ('provider' if namespaced else 'legacy')
     recorded = state.get('key_namespace')
     if recorded is not None and recorded != namespace:
         raise ValueError('scheduler state uses a different target namespace; use a separate state file')
@@ -934,7 +952,10 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
             else:
                 profile = rng.choice(candidates)
                 target_fraction_cfg = getattr(args, 'target_fraction', None)
-                if target_fraction_cfg is not None:
+                if getattr(args, 'shallow', False):
+                    mean = eff_fraction = None
+                    sampling_desc = 'inventory only'
+                elif target_fraction_cfg is not None:
                     eff_fraction = min(1.0, jittered_mean_per_section(target_fraction_cfg, args.mean_per_section_jitter, rng))
                     # Fallback positive mean for opt-in adapters that do not yet accept --target-fraction;
                     # adapters using sampling_cli_flags() still receive the exact eff_fraction.

@@ -1,0 +1,96 @@
+"""Read verified, pickup-only Uber Eats inventories from the existing menu worker."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+
+from harvest_location import location_flags
+from scrape_network_policy import require_resolved_route
+from ubereats_capture import store_id_from_url
+from ubereats_harvest_state import read_artifact
+
+
+SCRAPER = Path(__file__).with_name("scrape_ubereats_menu.py")
+INVENTORY = Path("pickup/menu-inventory.json")
+
+
+def _read_inventory(workdir: Path, url: str, store_id: str) -> dict:
+    menu = json.loads((workdir / INVENTORY).read_text(encoding="utf-8"))
+    notes = menu["extraction_notes"]
+    # Egress verification is recorded in the evidence file after publication.
+    evidence = json.loads((workdir / "evidence/pickup/notes.json").read_text(encoding="utf-8"))
+    if (evidence.get("proxy_egress_verified") is not True or evidence.get("route") != "proxy"
+            or not menu.get("capture_id") or evidence.get("capture_id") != menu["capture_id"]):
+        raise ValueError("Missing matching Uber Eats proxy verification")
+
+    restaurant = menu["restaurant"]
+    context = menu["request_context"]
+    request = context["request_body"]
+    if (menu.get("source") != "ubereats" or restaurant.get("url") != url
+            or restaurant.get("platform_restaurant_id") != store_id
+            or context.get("store_uuid") != store_id or request.get("storeUuid") != store_id):
+        raise ValueError("Uber Eats store identity mismatch")
+    if (menu.get("order_mode_verified") is not True or menu.get("order_mode") != "pickup"
+            or context.get("order_mode") != "pickup" or request.get("diningMode") != "PICKUP"):
+        raise ValueError("Uber Eats pickup mode mismatch")
+
+    # Weekly hours live in the store response even for single-menu schedules.
+    receipt = read_artifact(menu["raw_artifacts"][0])
+    store = receipt["response"]["body"]["data"]
+    if store.get("uuid") != store_id or receipt.get("request_body") != request:
+        raise ValueError("Uber Eats store receipt mismatch")
+    try:
+        listed_hours = json.loads(store.get("metaJson") or "{}").get("openingHoursSpecification")
+    except (ValueError, TypeError, AttributeError):
+        listed_hours = None
+    hours = store.get("hours") or listed_hours or store.get("workingHoursTagline") or None
+    menu_names = {m["uuid"]: m.get("title") for m in store["sections"]}
+
+    items = []
+    for section in menu["menu"]["sections"]:
+        for item in section["items"]:
+            if item.get("order_mode") != "pickup" or item.get("order_mode_verified") is not True:
+                raise ValueError("Uber Eats item pickup mode mismatch")
+            items.append({**item, "item_id": item["platform_item_id"], "section": section["name"],
+                          "menu_name": menu_names.get(section["menu_uuid"])})
+    checks = notes["inventory_checks"]
+    complete = (
+        bool(items) and notes.get("status") == "inventory_only"
+        and notes.get("inventory_complete") is True and notes.get("inventory_stable") is True
+        and checks.get("complete") is True and checks.get("item_occurrences") == len(items)
+        and notes["dom_coverage"].get("complete") is True
+        and notes["traversal"]["progress"].get("stop_reason") == "bottom_stable"
+        and notes.get("options_attempted") == 0
+        and all(i.get("options_capture_status") == "not_requested" for i in items)
+    )
+    return {
+        "inventory_complete": complete, "items": items, "restaurant": restaurant,
+        "hours": hours, "daypart_assessment": notes.get("daypart_assessment"),
+        "ordering_availability": notes.get("ordering_availability"), "order_time": request["time"],
+        "observed_at": menu["captured_at"], "source_url": url, "raw_path": str(INVENTORY),
+    }
+
+
+def capture(target: dict, workdir: Path, profile_id: str) -> dict:
+    url = target["url"]
+    store_id = store_id_from_url(url)
+    if (target["provider"] != "ubereats" or urlsplit(url).scheme != "https"
+            or target.get("store_id") not in (None, store_id)):
+        raise ValueError("Expected the registered Uber Eats store URL")
+    if (workdir / "pickup").exists():
+        raise ValueError("Uber Eats shallow capture requires a fresh attempt directory")
+    env = os.environ.copy()
+    require_resolved_route(env, "Uber Eats shallow worker")
+    command = [
+        sys.executable, str(SCRAPER), url, str(workdir / "jsonld.json"), str(workdir / "ratings.json"),
+        "--menu-output", str(workdir / "menu.json"), "--evidence-dir", str(workdir / "evidence"),
+        "--user", profile_id, "--order-mode", "pickup", "--no-options", "--no-capture-scheduled-dayparts",
+        *location_flags(env, "ubereats", SimpleNamespace(**target)),
+    ]
+    subprocess.run(command, env=env, check=True)
+    return _read_inventory(workdir, url, store_id)

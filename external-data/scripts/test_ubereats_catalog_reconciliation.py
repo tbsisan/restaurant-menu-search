@@ -69,6 +69,51 @@ def test_message_banner_is_not_an_undeclared_menu_section():
     assert not capture.inventory(store, 'pickup')[1]['complete']
 
 
+def offer_store():
+    """Nicky D's extra AD_CANVAS row points at a regular burger, using a distinct ad UUID."""
+    store = tiny_store()['data']
+    menu = store['sections'][0]['uuid']
+    rows = store['catalogSectionsMap'][menu]
+    item = rows[0]['payload']['standardItemsPayload']['catalogItems'][0]
+    ad = {'parent': {'template': 'STOREFRONT_SECTION_HEADER', 'additionalTrackingData': {
+        'catalogSectionUUID': 'promo'}}, 'children': [{
+            'uuid': 'placement', 'template': 'STOREFRONT_OFFERS_CARD',
+            'tags': [{'state': 'ACTIVE', 'text': 'Buy 1, get a free item'}],
+            'actionUrl': (f'ubereats://store/browse?itemUUID={item["uuid"]}&sectionUUID={menu}'
+                          f'&storeUUID={store["uuid"]}&backToSource=true'),
+        }]}
+    rows.insert(0, {'type': 'AD_CANVAS', 'catalogSectionUUID': 'promo', 'payload': {
+        'type': 'adCanvasPayload', 'adCanvasPayload': {'adsExperimentalStorePayload': ad}}})
+    return store, ad
+
+
+def test_undeclared_offer_reuses_the_declared_item_and_keeps_its_price():
+    store, _ = offer_store()
+    sections, checks = capture.inventory(store, 'pickup')
+    assert checks['complete'] and checks['item_occurrences'] == 2 and len(sections) == 1
+    promoted, other = sections[0]['items']
+    assert promoted['offer_labels'] == ['Buy 1, get a free item']
+    assert 'offer_labels' not in other
+    assert capture.signature(sections) == capture.signature(capture.inventory(tiny_store()['data'], 'pickup')[0])
+
+
+@pytest.mark.parametrize('mutation', ['storeUUID', 'sectionUUID', 'itemUUID', 'another_item', 'catalog', 'template'])
+def test_unknown_offers_are_still_incomplete(mutation):
+    store, ad = offer_store()
+    card = ad['children'][0]
+    if mutation == 'catalog':
+        card['catalogItems'] = [{}]
+    elif mutation == 'template':
+        card['template'] = 'UNKNOWN'
+    elif mutation == 'another_item':
+        ad['children'].append(dict(card, actionUrl=card['actionUrl'].replace('itemUUID=', 'itemUUID=wrong')))
+    else:
+        card['actionUrl'] += '&' + mutation + '=wrong'
+    sections, checks = capture.inventory(store, 'pickup')
+    assert not checks['complete'] and 'undeclared_catalog_sections:promo' in checks['errors']
+    assert 'offer_labels' not in sections[0]['items'][0]
+
+
 def simulate_price_change(tmp_path, monkeypatch, *, unstable=False):
     args, client = run_capture(tmp_path, monkeypatch)
     ctx, original = capture.verified_context()

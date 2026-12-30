@@ -642,7 +642,7 @@ def read_page_identity(client: CamoufoxRestClient, tab_id: str) -> dict[str, Any
     return state
 
 
-def cmd_open(client: CamoufoxRestClient, args: argparse.Namespace) -> None:
+def cmd_open(client: CamoufoxRestClient, args: argparse.Namespace) -> str:
     tab_id = client.open_tab(args.url, args.latitude, args.longitude, args.timezone)
     client.wait(tab_id, timeout_ms=25000)
     time.sleep(3)
@@ -659,6 +659,7 @@ def cmd_open(client: CamoufoxRestClient, args: argparse.Namespace) -> None:
     dismissed = dismiss_interstitials(client, tab_id)
     if dismissed:
         print(f"dismissed: {dismissed!r}")
+    return tab_id
 
 
 def cmd_record(client: CamoufoxRestClient, args: argparse.Namespace) -> None:

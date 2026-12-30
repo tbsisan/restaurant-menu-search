@@ -77,6 +77,8 @@ JSON.stringify(Array.from(document.querySelectorAll('article.restaurant-menu-ite
 
 SCROLL_STATE_JS = (
     "(() => ({"
+    "page_url:location.origin+location.pathname,"
+    "selected_mode:document.querySelector('input[name=\"orderMethod\"]:checked')?.value,"
     "y:window.scrollY,"
     "height:window.innerHeight,"
     "total:document.documentElement.scrollHeight,"
@@ -115,12 +117,14 @@ CATEGORY_TABS_JS = r"""
     try { data = JSON.parse(script.textContent); } catch { continue; }
     for (const obj of [data].flat()) {
       for (const entry of [obj, ...(Array.isArray(obj?.['@graph']) ? obj['@graph'] : [])]) {
-        if (entry?.['@type'] === 'Restaurant' && entry.aggregateRating) stores.push(entry);
+        if (entry?.['@type'] === 'Restaurant') stores.push(entry);
       }
     }
   }
-  const store = stores.length === 1 ? stores[0] : null;
-  return JSON.stringify({tabs, url:location.href, store_url:store?.url, rating:store?.aggregateRating});
+  const rated = stores.filter(store => store.aggregateRating);
+  const store = stores.length === 1 ? stores[0] : (rated.length === 1 ? rated[0] : null);
+  return JSON.stringify({tabs, url:location.href, store_url:store?.url, rating:store?.aggregateRating,
+    name:store?.name, address:store?.address, hours:store?.openingHoursSpecification ?? store?.openingHours});
 })()
 """.strip()
 
@@ -224,17 +228,22 @@ def read_store_header(client, tab_id, restaurant_id):
     """Keep the rating tied to the visited branch. A missing rating never blocks a menu."""
     header = client.evaluate(tab_id, CATEGORY_TABS_JS)
     if isinstance(header, list):  # legacy tabs-only browser response
-        return header, {}
+        return header, {}, None
     if not isinstance(header, dict):
-        return None, {}
+        return None, {}, None
     tabs = header.get('tabs')
-    if not restaurant_id or restaurant_identity(header.get('url') or '') != restaurant_id:
-        return tabs, {}
+    visited = restaurant_identity(header.get('url') or '')
+    if not restaurant_id or visited != restaurant_id:
+        return tabs, {}, visited
     store_url = header.get('store_url')
     linked = restaurant_identity(store_url) if isinstance(store_url, str) else None
     if linked and linked != restaurant_id:
-        return tabs, {}
-    return tabs, grubhub_restaurant_rating(header.get('rating'), datetime.now(timezone.utc).isoformat())
+        return tabs, {}, visited
+    metadata = grubhub_restaurant_rating(header.get('rating'), datetime.now(timezone.utc).isoformat())
+    for field in ('name', 'address', 'hours'):
+        if header.get(field):
+            metadata['listed_' + field] = header[field]
+    return tabs, metadata, visited
 
 
 def item_badges(items, observed_at):
@@ -319,6 +328,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
 
     tab_id = client.open_tab(url, lat, lon, args.timezone)
     try:
+        verified_route = getattr(client, 'route_verified', False) is True
         client.wait(tab_id, timeout_ms=15000)
         pacing.pause('render')
 
@@ -352,7 +362,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             ready=lambda value:isinstance(value[0],list) and all(isinstance(tab,str) for tab in value[0]),
             timeout_s=2,poll_s=.3,max_attempts=3)
         if not tabs_read.ready:raise RuntimeError('Cannot inspect Grubhub category tabs')
-        category_tabs, store_rating=tabs_read.value
+        category_tabs, store_rating, header_id=tabs_read.value
 
         def capture_item(key,item):
             pacing.pause('item')
@@ -427,6 +437,8 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 wheel_stuck_count = 0
             prev_scroll_y = vp.y
             last_scroll_state = {
+                'restaurant_id': restaurant_identity(value.get('page_url') or ''),
+                'selected_mode': value.get('selected_mode'),
                 'max_y': value.get('max_y'),
                 'body_overflow': value.get('body_overflow'),
                 'dialogs': value.get('dialogs'),
@@ -656,6 +668,16 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             item['option_capture'] = option_entries.get(capture_key(url,item),{'status':'pending'})
     capture = {"complete":complete,"stop_reason":"closed_store_full_catalog" if full_catalog_closed_fallback else ("max_scrolls" if traversal.progress["stop_reason"]=="scroll_limit_reached" else traversal.progress["stop_reason"]),"traversal":traversal.progress, "missing_categories":missing_tabs,"item_count":len(raw_items),"scroll_stops":stop,"menu_complete":menu_complete,"options_captured":collect_options,"options_complete":options_complete,"options_scope":option_scope,"option_capture_methods":option_methods,"conditional_options_captured":bool(options_complete),"conditional_choices_explored":False,"option_items_attempted_this_run":option_attempts,"option_items_pending":len(unique_option_keys)-option_successes if collect_options else None,"backend":"official-camoufox","run_id":run_id,"order_mode":expected_mode,"order_mode_verified":bool(expected_mode and options_complete),"incremental_batch":batch_mode,"closed_store_preorder":bool((mode_context or {}).get("closed_store_preorder")),"full_catalog_closed_fallback":full_catalog_closed_fallback}
     capture['overlap_review_required']=traversal.progress['overlap_review_required']
+    if not collect_options:
+        # order_mode_verified is reserved for item API evidence. A card-only
+        # visit can still prove the branch and the selected native pickup mode.
+        capture['inventory_context'] = {
+            **(mode_context if isinstance(mode_context, dict) else {}),
+            'proxy_egress_verified': verified_route,
+            'header_restaurant_id': header_id,
+            'final_restaurant_id': last_scroll_state.get('restaurant_id'),
+            'final_selected_mode': last_scroll_state.get('selected_mode'),
+        }
     capture['observation']=discovery_evidence['observation']
     badges = item_badges(raw_items, discovery_started_at)
     atomic_json(raw_path,{"items":raw_items,"category_tabs":category_tabs,"capture":capture,
@@ -675,6 +697,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 "price_text": clean(item.get("price")),
                 "raw_text": clean(item.get("button_text")),
                 "source_category_id": clean(item.get("category_id") or item.get("category_name")),
+                **{k: item[k] for k in ('daypart_unavailable_now', 'category_available', 'available') if k in item},
                 **badges.get(str(item.get('id')), {}),
             }
         outcome = item.get('option_capture')

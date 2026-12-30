@@ -53,6 +53,11 @@ def parser():
                           help='Release one manual provider hold in this state and exit.')
     controls.add_argument('--challenge-report', action='store_true',
                           help='Summarize observed visits and challenges in this state and exit.')
+    p.add_argument('--shallow', action='store_true',
+                   help='capture pickup inventories without extra item requests, one branch per manifest row')
+    p.add_argument('--shallow-manifest', type=Path,
+                   help='JSONL from plan_shallow_pilot.py. In shallow mode --clear-blocked-work '
+                        'only releases the selected provider rows in this manifest.')
     p.add_argument('--restaurant-cooldown-jitter', type=float, nargs=2, metavar=('LOW', 'HIGH'),
                    help='Relative jitter for listing and profile reuse waits, e.g. -0.20 0.50. '
                         'Leaves the provider launch minimum unchanged.')
@@ -148,6 +153,11 @@ def scheduler(args):
         if args.resume_provider:
             return resume_provider(path, args.resume_provider)
         return access.report(path)
+    if getattr(args, 'shallow', False):
+        from shallow_harvest import dispatch
+        return dispatch(args)
+    if getattr(args, 'shallow_manifest', None):
+        raise ValueError('--shallow-manifest requires --shallow')
     providers=[]
     for name in dict.fromkeys(args.providers):
         provider_args=argparse.Namespace(**vars(args))

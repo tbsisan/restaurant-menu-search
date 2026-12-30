@@ -259,6 +259,29 @@ def test_profile_probe_cannot_confirm_provider_access(tmp_path, clock):
         assert "never-log" not in str(rows(ctx))
 
 
+def test_shallow_worker_preserves_terminal_signal_and_receipt(tmp_path, clock, monkeypatch):
+    import shallow_harvest as sh
+    from test_shallow_harvest import target
+    ctx = context(tmp_path, headed=True)
+    ctx["provider"] = "doordash"
+    attempt = tmp_path/"doordash"/"dr-123"/"attempts"/"one"
+    attempt.mkdir(parents=True)
+    (attempt/"target.json").write_text(json.dumps(target()))
+    def capture(*_):
+        watch.Watch(ctx).check(lambda _: {"manual":True})
+    monkeypatch.setattr(sh, "route_environment", lambda _: {})
+    monkeypatch.setattr(sh, "profile_tabs", lambda _: [])
+    monkeypatch.setattr(sh, "importlib", SimpleNamespace(import_module=lambda _:SimpleNamespace(capture=capture)))
+    monkeypatch.setattr(requests, "delete", Mock(side_effect=AssertionError("unexpected cleanup")))
+    with watch.launching(ctx):
+        assert sh.run_worker(SimpleNamespace(attempt=attempt, profile_id="a")) == watch.EXIT_BLOCKED
+    result = json.loads((attempt/"result.json").read_text())
+    assert result["failure_kind"] == "challenge_timeout"
+    assert result["metrics"]["failure_kind"] == "challenge_timeout"
+    assert result["unproductive"] and not result["metrics"].get("cleanup_failed")
+    clock.notify.assert_called_once()
+
+
 def test_missing_alternate_never_reuses_original_route(tmp_path, clock):
     ctx = context(tmp_path)
     state = core.default_state()

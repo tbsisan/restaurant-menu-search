@@ -1,0 +1,308 @@
+"""Inventory-only pickup jobs for the shared supervisor. No full-menu checkpoints are used."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import traceback
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+import uuid
+
+from camoufox_rest_client import BrowserProfileError, PROFILE_FAILURE_EXIT_CODE
+import menu_challenge_watch as access
+from harvest_location import valid_point
+from menu_capture_storage import atomic_json, capture_lock
+from menu_harvest_orchestrator_core import (
+    HarvestProvider, browser_worker_receipt, close_current_tab_only, datacenter_profile_ids,
+    iso, profile_tabs, run_dispatch,
+)
+from plan_shallow_pilot import QUOTAS, read_rows
+from restaurant_address_matching import compare_streets
+from resolve_proxy_env import load_export_file, resolve_profile
+from scrape_network_policy import require_resolved_route
+
+
+def validate_target(t):
+    if t["provider"] not in QUOTAS or not re.fullmatch(r"[A-Za-z0-9_-]+", t["canonical_id"]):
+        raise ValueError("Invalid shallow target")
+    url = urlsplit(t["url"])
+    if (url.scheme != "https" or not url.hostname or url.username or url.password or url.port
+            or not t["name"] or not valid_point(t["latitude"], t["longitude"])):
+        raise ValueError("Invalid branch or location")
+    domains = {"doordash": "doordash.com", "ubereats": "ubereats.com", "grubhub": "grubhub.com",
+               "toast": "toasttab.com", "clover": "clover.com", "beyondmenu": "beyondmenu.com"}
+    host = url.hostname
+    if host not in {domains[t["provider"]], "www." + domains[t["provider"]]}:
+        if not ((t["provider"] == "toast" and host in ("order.toasttab.com", "toast.app"))
+                or (t["provider"] == "clover" and host.endswith(".cloveronline.com"))):
+            raise ValueError("Unexpected provider host")
+
+
+def load_targets(path):
+    seen = set()
+    targets = []
+    for t in read_rows(path):
+        validate_target(t)
+        if t["canonical_id"] in seen:
+            raise ValueError("Use one provider per restaurant in a shallow manifest")
+        seen.add(t["canonical_id"])
+        targets.append(SimpleNamespace(key=t["canonical_id"], name=t["name"], city=t["city"], row=t))
+    if not targets:
+        raise ValueError("Empty shallow manifest")
+    return targets
+
+
+def evidence(root, relative):
+    path = (root / relative).resolve()
+    if not path.is_relative_to(root.resolve()) or not path.is_file() or not path.stat().st_size:
+        raise ValueError("Missing inventory evidence")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def inventory_valid(doc):
+    return (doc.get("inventory_complete") is True and isinstance(doc.get("items"), list)
+            and bool(doc["items"]) and all(isinstance(item, dict) and isinstance(item.get("name"), str)
+                                           and item["name"].strip() for item in doc["items"]))
+
+
+def completed(path, target):
+    """A shallow job can supply a catalog without proving pickup."""
+    if not path.is_file():
+        return False
+    try:
+        doc = json.loads(path.read_text())
+        if (doc["target"] != target or not inventory_valid(doc)
+                or doc["raw_sha256"] != evidence(path.parent, doc["raw_path"])):
+            return False
+        if doc["scope"] == "catalog_only":
+            return (doc["order_mode"] == "catalog_only" and doc["order_mode_verified"] is False
+                    and doc["ordering_status"] == "ordering_unavailable" and bool(doc["ordering_notice"].strip())
+                    and all(item["ordering_status"] == "ordering_unavailable" and item["available"] is False
+                            for item in doc["items"]))
+        return (doc["scope"] == "pickup_inventory" and doc.get("order_mode", "pickup") == "pickup"
+                and doc.get("order_mode_verified", True) is True and not doc.get("ordering_notice")
+                and doc.get("ordering_status", "pickup_verified") == "pickup_verified")
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return False
+
+
+def route_environment(args):
+    resolved = resolve_profile(json.loads(args.pool.read_text()), json.loads(args.profile_map.read_text()),
+                               args.profile_id, load_export_file(args.secrets))
+    require_resolved_route(resolved, "Shallow pickup worker")
+    if resolved["CAMOFOX_PROXY_KIND"] not in {"static", "datacenter"}:
+        raise ValueError("Shallow pilot requires datacenter routes")
+    resolved["CAMOFOX_PROXY_GEO_MODE"] = "session-location"
+    return {**resolved, **{k.replace("CAMOFOX_", "CAMOUFOX_", 1): v for k, v in resolved.items()}}
+
+
+def review_branch(doc, target):
+    """Retain differing street evidence for review without discarding a verified store."""
+    restaurant = doc.get("restaurant") or {}
+    address = restaurant.get("listed_address") or restaurant.get("location") or restaurant.get("address")
+    if isinstance(address, dict):
+        address = address.get("streetAddress") or address.get("address1")
+    if not isinstance(address, str) or not target.get("street"):
+        return
+    result = compare_streets(target["street"], address.split(",")[0], city=target.get("city", ""))
+    if set(result.conflicting).intersection({"number", "name"}):
+        doc.setdefault("review_flags", []).append("provider_street_differs")
+
+
+def publish(attempt, target, doc, duration, finished_at):
+    root = attempt.parent.parent
+    digest = evidence(attempt, doc["raw_path"])
+    valid = inventory_valid(doc)
+    review_branch(doc, target)
+    catalog = doc.get("scope") == "catalog_only"
+    if catalog:
+        if (target["provider"] not in {"clover", "beyondmenu"} or not (doc.get("ordering_notice") or "").strip()
+                or (doc.get("fulfillment") or {}).get("verified") or doc.get("pickup_schedule")):
+            raise ValueError("Missing or conflicting unavailable catalog evidence")
+        for item in doc.get("items") or []:
+            # Clover item flags can be true even when the whole store is disabled.
+            item.setdefault("catalog_available", item.get("available"))
+            item.update(available=False, ordering_status="ordering_unavailable")
+    elif doc.get("ordering_notice"):
+        raise ValueError("Unavailable ordering notice on a pickup inventory")
+    doc.update(target=target, scope="catalog_only" if catalog else "pickup_inventory",
+               order_mode="catalog_only" if catalog else "pickup", order_mode_verified=not catalog,
+               ordering_status="ordering_unavailable" if catalog else "pickup_verified",
+               item_details_requested=False, price_basis="displayed", raw_sha256=digest,
+               duration_seconds=duration, finished_at=finished_at)
+    doc["raw_path"] = str((attempt / doc["raw_path"]).relative_to(root))
+    if not valid:
+        doc["inventory_complete"] = False
+    atomic_json(root / "menu.json" if valid else attempt / "partial.json", doc)
+    return valid
+
+
+def failure_kind(attempt, fallback):
+    """Prefer the provider's structured stage failure over a generic subprocess error."""
+    for path in attempt.rglob("*.attempts.json"):
+        try:
+            data = json.loads(path.read_text())
+            # BeyondMenu stores the final outcome in the top-level diagnostic.
+            # Missing controls alone still require review.
+            if (data.get("status") == "failed"
+                    and data.get("diagnostic", {}).get("kind") == "ordering_unavailable"):
+                return "ordering_unavailable"
+            stages = [data, *data.get("stages", {}).values()]
+            for stage in reversed(stages):
+                attempts = stage.get("attempts") or []
+                if attempts and attempts[-1].get("kind"):
+                    return attempts[-1]["kind"]
+        except (ValueError, KeyError, TypeError, AttributeError, OSError):
+            continue
+    # Older browser CLIs sometimes exit before writing a stage receipt.
+    log = attempt / "worker.log"
+    if log.is_file():
+        with log.open("rb") as f:
+            f.seek(max(0, log.stat().st_size - 16384))
+            text = f.read().lower()
+        if b"challenge timed out" in text:
+            return "challenge_timeout"
+        if any(s in text for s in (b"pickup_unavailable", b"pickup is unavailable", b"pickup is not available")):
+            return "pickup_unavailable"
+        if b"no supported beyondmenu scheduling choice" in text:
+            return "unsupported_scheduling_choice"
+        if b"ordercontrolstimeout" in text:
+            return "order_controls_timeout"
+        if b"incomplete uber eats inventory" in text:
+            return "inventory_incomplete"
+        if b"timeout" in text and b"timed out" in text:
+            return "timeout"
+    return fallback
+
+
+def run_worker(args):
+    attempt = args.attempt.resolve()
+    root = attempt.parent.parent
+    started = time.monotonic()
+    status, failure, code = "failed", None, 1
+    target = json.loads((attempt / "target.json").read_text())
+    owned = False
+    metrics = {}
+    try:
+        validate_target(target)
+        if (root.name, root.parent.name) != (target["canonical_id"], target["provider"]):
+            raise ValueError("Wrong target directory")
+        with capture_lock(root / "capture.lock"):
+            os.environ.update(route_environment(args))
+            if profile_tabs(args.profile_id):
+                raise RuntimeError("Profile busy")
+            owned = True
+            adapter = importlib.import_module("shallow_" + target["provider"])
+            doc = adapter.capture(target, attempt, args.profile_id)
+            if access.latest(access.current(args.profile_id)).get("event") in access.TERMINAL:
+                # A background check may finish while the provider is parsing.
+                raise access.AccessStop()
+            metrics["placements"] = len(doc["items"])
+            if publish(attempt, target, doc, round(time.monotonic()-started, 2), iso()):
+                status, code = "complete", 0
+                if doc["scope"] == "catalog_only":
+                    status = "catalog_only"
+                    metrics["ordering_availability"] = {"status": doc["ordering_status"],
+                        "banner": doc["ordering_notice"], "observed_at": doc["finished_at"]}
+            else:
+                status, failure = "incomplete", "incomplete_inventory"
+    except (Exception, SystemExit) as exc:
+        traceback.print_exc()
+        failure = failure_kind(attempt, type(exc).__name__)
+        if isinstance(exc, BrowserProfileError) or getattr(exc, "returncode", None) == PROFILE_FAILURE_EXIT_CODE:
+            code = PROFILE_FAILURE_EXIT_CODE
+    finally:
+        context = access.current(args.profile_id)
+        observation = access.latest(context)
+        if context and failure == "challenge_timeout" and observation.get("event") not in access.TERMINAL:
+            # The provider's own wait can finish while the shared observation
+            # is interrupted by a navigation. Do not give it another minute.
+            access.Watch(context).record_stop("unresolved", kind="provider_timeout")
+            observation = access.latest(context)
+        if observation.get("event") in access.TERMINAL:
+            failure = access.failure_kind(observation["event"])
+            status, code = "failed", access.EXIT_BLOCKED
+        if owned:
+            try:
+                close_current_tab_only(args.profile_id)
+            except Exception:
+                traceback.print_exc()
+                metrics["cleanup_failed"] = True
+        metrics.update(failure_kind=failure, inventory_complete=not code,
+                       duration_seconds=round(time.monotonic()-started, 2))
+        if failure == "ordering_unavailable" and code != PROFILE_FAILURE_EXIT_CODE:
+            status = "ordering_unavailable"
+            metrics["ordering_availability"] = {"status": status, "observed_at": iso()}
+        receipt = browser_worker_receipt(code, metrics, bool(code) and status != "ordering_unavailable")
+        receipt.update(status=status, target=target, failure_kind=receipt["metrics"]["failure_kind"],
+                       duration_seconds=metrics["duration_seconds"])
+        atomic_json(attempt / "result.json", receipt)
+    return code
+
+
+def adapter(provider, group, args):
+    def path(t, mode):
+        return args.output_dir / provider / t.key / "menu.json"
+
+    def launch(profile, t, mode, mean, state):
+        job_id = uuid.uuid4().hex[:12]
+        output = path(t, mode)
+        attempt = output.parent / "attempts" / job_id
+        attempt.mkdir(parents=True, mode=0o700)
+        atomic_json(attempt / "target.json", t.row)
+        log = attempt / "worker.log"
+        command = [sys.executable, str(Path(__file__).resolve()), "--profile-id", profile,
+                   "--attempt", str(attempt), "--pool", str(args.pool),
+                   "--profile-map", str(args.profile_map), "--secrets", str(args.secrets)]
+        with log.open("w") as sink:
+            proc = subprocess.Popen(command, stdout=sink, stderr=subprocess.STDOUT, start_new_session=True)
+        job = {"job_id": job_id, "pid": proc.pid, "profile_id": profile, "mode": mode,
+               "started_at": iso(), "output": str(output), "done_file": str(attempt / "result.json"),
+               "log": str(log), "status": "running"}
+        state["jobs"][job_id] = job
+        return job
+
+    return HarvestProvider(name=provider, modes=("pickup",), load_targets=lambda: group,
+        completed=lambda targets: {(t.key, "pickup") for t in targets if completed(path(t, "pickup"), t.row)},
+        recent=lambda targets, cooldown: set(), output_path=path, launch=launch)
+
+
+def dispatch(args):
+    if not args.shallow_manifest or not args.output_dir:
+        raise ValueError("--shallow needs --shallow-manifest and a separate --output-dir")
+    if set(args.providers) - QUOTAS.keys():
+        raise ValueError("Unsupported shallow provider")
+    if (args.order_mode == "delivery" or args.clover_order_mode != "pickup" or args.beyondmenu_order_mode != "pickup"
+            or args.grubhub_max_option_items or args.ubereats_max_option_items or args.beyondmenu_max_option_items):
+        raise ValueError("Shallow inventories require pickup and cannot select option work")
+    args.output_dir = args.output_dir.resolve() / "shallow"
+    args.state = args.output_dir / "state.json"
+    targets = load_targets(args.shallow_manifest)
+    providers = []
+    for provider in dict.fromkeys(args.providers):
+        group = [t for t in targets if t.row["provider"] == provider]
+        if group:
+            providers.append(adapter(provider, group, args))
+    if not providers:
+        raise ValueError("No requested providers in manifest")
+    if args.run and not args.status:
+        allowed = datacenter_profile_ids(args.profile_map, None, pool_path=args.pool)
+        if set(args.profile_id or []) - set(allowed):
+            raise ValueError("Shallow pilot requires configured datacenter profiles")
+    return run_dispatch(args, providers, namespaced=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Internal worker for orchestrate_menu_harvests.py --shallow")
+    for arg in ("attempt", "pool", "profile-map", "secrets"):
+        parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--profile-id", required=True)
+    raise SystemExit(run_worker(parser.parse_args()))

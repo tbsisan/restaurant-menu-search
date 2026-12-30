@@ -1,0 +1,103 @@
+"""Exercise the shallow worker through the existing offline Uber Eats fixture."""
+import json
+import sys
+from unittest.mock import Mock
+
+import pytest
+
+import scrape_ubereats_menu as worker
+import shallow_ubereats as adapter
+from test_ubereats_capture import URL, run_capture
+import ubereats_capture as ue
+
+
+STORE = ue.store_id_from_url(URL)
+TARGET = dict(provider="ubereats", url=URL, store_id=STORE, latitude=42.2, longitude=-83.2,
+              timezone="America/Detroit")
+
+
+@pytest.fixture
+def captured(tmp_path, monkeypatch):
+    _, client = run_capture(tmp_path, monkeypatch)
+    monkeypatch.setattr(ue.time, "sleep", lambda _: None)
+    monkeypatch.setattr(worker.checkpoints, "install_interrupt_handler", lambda: None)
+    for key, value in dict(HOST="proxy.test", PORT="8080", USERNAME="user", PASSWORD="fixture",
+                           KIND="datacenter").items():
+        monkeypatch.setenv("CAMOUFOX_PROXY_" + key, value)
+    monkeypatch.setattr(ue, "capture_options", lambda *a: pytest.fail("Unexpected item request"))
+    initial = ue.verified_context
+    read = client.evaluate.side_effect
+
+    def context(*args):
+        result, receipt = initial(*args)
+        receipt["response"]["body"]["data"].update(
+            hours=[{"dayRange": "Monday", "sectionHours": [
+                {"sectionTitle": "Lunch", "startTime": 660, "endTime": 840}]}],
+            rating={"ratingValue": 4.5, "reviewCount": "1,500+"},
+        )
+        return result, receipt
+
+    def evaluate(tab, js):
+        rows = read(tab, js)
+        if js == worker.EXTRACT_RATINGS_JS:
+            return [dict(row, like_percent=95, like_review_count=40, is_popular=True) for row in rows]
+        return rows
+
+    def execute(command, *, env, check):
+        assert command[0] == sys.executable and check
+        assert env["CAMOUFOX_PROXY_GEO_MODE"] == "session-location"
+        assert "--no-options" in command and "--no-capture-scheduled-dayparts" in command
+        assert command[command.index("--user") + 1] == "fixture"
+        monkeypatch.setattr(sys, "argv", command[1:])
+        worker.main()
+
+    monkeypatch.setattr(ue, "verified_context", context)
+    client.evaluate.side_effect = evaluate
+    monkeypatch.setattr(adapter.subprocess, "run", execute)
+    return adapter.capture(TARGET, tmp_path, "fixture")
+
+
+def test_native_inventory_publication(captured, tmp_path):
+    assert captured["inventory_complete"] is True
+    assert captured["restaurant"]["rating"] == 4.5
+    assert captured["restaurant"]["rating_count_kind"] == "lower_bound"
+    assert captured["hours"][0]["sectionHours"][0]["endTime"] == 840
+    assert captured["order_time"] == {"asap": True}
+    assert len(captured["items"]) == 2
+    item = captured["items"][0]
+    assert item["section"] and item["item_id"] == item["platform_item_id"]
+    assert item["like_percent"] == 95 and item["is_popular"]
+    assert item["options_capture_status"] == "not_requested"
+    assert (tmp_path / captured["raw_path"]).is_file()
+    assert not (tmp_path / "pickup/menu.json").exists()
+
+
+def test_rejects_missing_proxy_and_conflicting_id_before_launch(monkeypatch, tmp_path):
+    launch = Mock()
+    monkeypatch.setattr(adapter.subprocess, "run", launch)
+    for prefix in ("CAMOUFOX", "CAMOFOX"):
+        monkeypatch.delenv(prefix + "_PROXY_HOST", raising=False)
+    with pytest.raises(ValueError, match="registered"):
+        adapter.capture(dict(TARGET, store_id="other"), tmp_path, "fixture")
+    with pytest.raises(RuntimeError, match="configured proxy"):
+        adapter.capture(TARGET, tmp_path, "fixture")
+    launch.assert_not_called()
+
+
+def test_rejects_mixed_capture_evidence(captured, tmp_path):
+    path = tmp_path / captured["raw_path"]
+    original = path.read_text()
+    for field, key, value in [
+        ("restaurant", "platform_restaurant_id", "wrong-store"),
+        ("request_context", "order_mode", "delivery"),
+        (None, "capture_id", "stale"),
+    ]:
+        doc = json.loads(original)
+        (doc[field] if field else doc)[key] = value
+        path.write_text(json.dumps(doc))
+        with pytest.raises(ValueError):
+            adapter._read_inventory(tmp_path, URL, STORE)
+    doc = json.loads(original)
+    doc["menu"]["sections"][0]["items"].pop()
+    path.write_text(json.dumps(doc))
+    assert not adapter._read_inventory(tmp_path, URL, STORE)["inventory_complete"]

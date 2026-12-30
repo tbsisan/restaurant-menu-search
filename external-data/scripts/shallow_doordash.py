@@ -1,0 +1,88 @@
+"""Capture the current DoorDash pickup inventory without entering the itemPage queue."""
+from argparse import Namespace
+from pathlib import Path
+
+import spike_doordash_network_capture as dd
+from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
+from scrape_network_policy import require_capture_proxy
+
+
+def capture(target: dict, workdir: Path, profile_id: str) -> dict:
+    requested = target["url"]
+    store_id = str(target.get("store_id") or dd.store_id_from_url(requested) or "")
+    # Check the exact destination before navigation, including the numeric branch ID.
+    dd.harvest_source_url(store_id, requested, requested, None)
+    if target["provider"] != "doordash" or dd.fulfillment_type_from_url(requested) != "Pickup":
+        raise ValueError("DoorDash shallow capture requires a pickup URL")
+    client = CamoufoxRestClient("http://localhost:9377", profile_id)
+    require_capture_proxy(client.proxy, "DoorDash shallow menu")
+    try:
+        return _inventory(client, target, workdir, requested, store_id)
+    finally:
+        # The outer shallow worker owns cleanup. Finish the independent
+        # observer before that worker reads the last signal and closes tabs.
+        if getattr(client, "watch", None):
+            client.watch.shutdown()
+
+
+def _inventory(client, target, workdir, requested, store_id):
+    # open_tab checks the official backend and browser egress before navigation.
+    # Keep this tab throughout discovery, even if the page opens another tab.
+    try:
+        tab = dd.cmd_open(client, Namespace(
+            url=requested, latitude=target["latitude"], longitude=target["longitude"], timezone=target["timezone"],
+        ))
+    except SystemExit as exc:
+        raise RuntimeError("DoorDash could not open the store page") from exc
+    if client.route_verified is not True or not (client.egress_evidence or {}).get("verified"):
+        raise ProxyVerificationError("DoorDash browser egress was not verified")
+    identity = dd.verify_tab_store(client, tab, store_id)
+    if identity["status"] != "match":
+        raise ValueError(f"DoorDash store verification failed ({identity['status']})")
+    live = identity["url"]
+    dd.harvest_source_url(store_id, live, requested, None)
+    output = workdir / "doordash.discovery.json"
+
+    def checkpoint(items, progress):
+        dd.write_discovery_checkpoint(output, store_url=live, store_id=store_id, items=items,
+                                      discovery={"traversal": progress}, state="in_progress")
+
+    started = dd.utc_timestamp()
+    items, discovery = dd.collect_items(client, tab, progress_callback=checkpoint)
+    observed = dd.utc_timestamp()
+    dd.stamp_live_discovery_items(items, observed)
+    discovery["egress"] = client.egress_evidence
+    feed = discovery.get("structured") or {}
+    collected = (discovery.get("collection_state") or {}).get("url")
+    final = discovery["final_page"].get("url")
+    # A fallback scroll cannot repair direct evidence of a different store or mode.
+    if feed.get("error") in {"feed_identity_mismatch", "apollo_identity_mismatch", "card_identity_mismatch"}:
+        raise ValueError("DoorDash feed identity mismatch")
+    if final:
+        dd.harvest_source_url(store_id, live, requested, None, collection_url=final,
+                              previous_collection_url=collected)
+    history = dd.update_discovery_history(
+        workdir / "doordash.discovery-history.json",
+        store_url=live, store_id=store_id, requested_url=requested, verified_tab_url=live,
+        items=items, discovery=discovery, observed_at=observed, started_at=started, timezone=target["timezone"],
+    )
+    snapshot = history["snapshots"][-1]
+    complete = bool(collected and final and snapshot["absence_supported"]
+                    and discovery["observed_item_count"] == len(items))
+    dd.write_discovery_checkpoint(output, store_url=live, store_id=store_id, items=items,
+                                  discovery=discovery, state="complete" if complete else "incomplete")
+    return {
+        "inventory_complete": complete,
+        "items": [{**item, "price_text": item.get("card_price")} for item in items],
+        "restaurant": {"store_id": store_id, **discovery.get("restaurant", {})},
+        "hours": feed.get("display_open_hours"),
+        "menu_list": feed.get("menu_list", []),
+        "menu_id": feed.get("menu_id"),
+        "menu_name": feed.get("menu_name"),
+        "source_url": requested,
+        "final_url": dd.canonical_store_url(collected or live),
+        "raw_path": output.name,
+        "captured_at": observed,
+        "stop_reason": discovery["stop_reason"],
+        "warnings": snapshot["warnings"],
+    }

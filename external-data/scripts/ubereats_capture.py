@@ -12,7 +12,7 @@ import uuid
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 
@@ -501,6 +501,45 @@ def _message_only(section):
             and '"catalogItems"' not in json.dumps(payload))
 
 
+def _duplicate_offer_cards(section, store_id, menu_id, items):
+    """A storefront offer is an extra placement only when every action links back to this menu."""
+    if section.get('type') != 'AD_CANVAS' or not store_id or not menu_id:
+        return False
+    try:
+        payload = section['payload']
+        if (set(payload) != {'type', 'adCanvasPayload'} or payload['type'] != 'adCanvasPayload'
+                or set(payload['adCanvasPayload']) != {'adsExperimentalStorePayload'}
+                or '"catalogItems"' in json.dumps(payload)):
+            return False
+        ad = payload['adCanvasPayload']['adsExperimentalStorePayload']
+        header, cards = ad['parent'], ad['children']
+        if (set(ad) != {'parent', 'children'} or header['template'] != 'STOREFRONT_SECTION_HEADER'
+                or header['additionalTrackingData']['catalogSectionUUID'] != section['catalogSectionUUID']
+                or not isinstance(cards, list) or not cards):
+            return False
+        offers = {}
+        declared = {i['platform_item_id'] for i in items}
+        for card in cards:
+            action = urlsplit(card['actionUrl'])
+            ids = parse_qs(action.query, keep_blank_values=True)
+            item_id, = ids['itemUUID']
+            if (card['template'] != 'STOREFRONT_OFFERS_CARD'
+                    or (action.scheme, action.netloc, action.path) != ('ubereats', 'store', '/browse')
+                    or ids['storeUUID'] != [store_id] or ids['sectionUUID'] != [menu_id]
+                    or item_id not in declared):
+                return False
+            for tag in card.get('tags') or []:
+                if tag.get('state') == 'ACTIVE' and isinstance(tag.get('text'), str):
+                    offers.setdefault(item_id, set()).add(tag['text'])
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return False
+    # Preserve promotion labels separately from the regular card's base price.
+    for item in items:
+        if labels := offers.get(item['platform_item_id']):
+            item['offer_labels'] = sorted(labels.union(item.get('offer_labels', [])))
+    return True
+
+
 def inventory(store, mode):
     """Only declared menu sections; ignore recommendation catalogs outside them."""
     errors = []
@@ -578,6 +617,9 @@ def inventory(store, mode):
                                'is_available': item.get('isAvailable'), 'is_sold_out': item.get('isSoldOut')})
             result.append({'name': title.strip(), 'platform_section_id': sid, 'menu_uuid': menu_id, 'items': parsed})
         extra = {sid for sid in set(mapped) - set(declared) if not _message_only(mapped[sid])}
+        if extra:
+            items = [i for s in result if s['menu_uuid'] == menu_id for i in s['items']]
+            extra = {sid for sid in extra if not _duplicate_offer_cards(mapped[sid], store.get('uuid'), menu_id, items)}
         if extra:errors.append('undeclared_catalog_sections:' + ','.join(sorted(extra)))
     count = sum(len(s['items']) for s in result)
     if not count:errors.append('empty_inventory')

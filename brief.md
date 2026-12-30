@@ -24,7 +24,9 @@ The December 16 pickup run covered 22 restaurants (59/71 jobs succeeded, +1,334 
 
 [Menu captures](docs/menu-ratings.md) retain restaurant ratings on DoorDash, Uber Eats, Grubhub, Slice and BeyondMenu. Toast uses its discovery catalog by branch GUID. Slice honors withheld scores, and Menufy approval percentages stay separate from Google stars. DoorDash and Uber Eats preserve dish approval even when option pages are skipped. Popularity badges and ranks are separate signals.
 
-The [menu challenge monitor](docs/menu-challenge-monitoring.md) records visits and access checks on six providers. An unresolved challenge pauses new work for that provider for ten minutes. If the next visible check also stalls, the provider stays paused for review. Local tests cover the transitions. A live logging pilot is still pending.
+The [shallow pickup pilot](docs/shallow-menu-pilot.md) validated menus at all 50 locations on December 29. The scraper verified 45 pickup menus, including Prime Eats Food Truck on Uber Eats in place of its missing Grubhub listing. Four Clover stores and one BeyondMenu store displayed menus with online ordering disabled. Their 489 distinct items are marked unavailable within the total of 5,181 store-specific item IDs. Broader collection has not started.
+
+The [menu challenge monitor](docs/menu-challenge-monitoring.md) records visits and access checks on six providers. An unresolved challenge pauses new work for that provider for ten minutes. If the next visible check also stalls, the provider stays paused for review. The [December 29 pilot](docs/menu-challenge-pilot.md) accounted for all 25 visits and validated 21 menus. The detector caught a DoorDash challenge and missed an Uber Eats redirect. The Uber fix passed local tests and still needs confirmation on a live prompt.
 
 The [shallow Clover reader](external-data/scripts/shallow_clover.py) prefers the modern storefront. If that host fails, it can save a legacy menu only when the restaurant explicitly disables online ordering. The fallback recovered 39 items at Simit House. Their pricing types remain unknown.
 
