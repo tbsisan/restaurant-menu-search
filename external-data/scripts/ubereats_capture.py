@@ -29,13 +29,38 @@ from restaurant_ordering_availability import hours_observation, mark_temporary_c
 MODE_STATE_JS = r'''(() => {
  const buttons = [...document.querySelectorAll('[data-testid^="modality-option-"]')];
  const mode = e => e.dataset.testid.replace('modality-option-', '');
- const notice = [...document.querySelectorAll('p > span[data-testid="rich-text"]')].find(e =>
-   /^not accepting (?:online )?orders(?: right now)?[.!]?$/i.test(e.textContent.trim()) &&
-   !e.closest('[data-testid^="store-item-"],[role="dialog"]') &&
-   e.getClientRects().length && getComputedStyle(e).visibility === 'visible');
+ const visible = e => !e.closest('[data-testid^="store-item-"],[role="dialog"],footer,nav,[aria-hidden="true"]')
+   && e.getClientRects().length && getComputedStyle(e).visibility === 'visible';
+ const disabled = e => {
+   if (e.closest(':disabled,[disabled],[aria-disabled="true"]')) return 'disabled_attribute';
+   const r=e.getBoundingClientRect(), hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+   if (getComputedStyle(e).cursor==='not-allowed' ||
+       (hit && e.contains(hit) && getComputedStyle(hit).cursor==='not-allowed')) return 'not_allowed_cursor';
+   return null;
+ };
+ const pickup = buttons.filter(e=>mode(e)==='PICKUP' && visible(e));
+ const labels = [...document.querySelectorAll('p > span[data-testid="rich-text"]')];
+ const notice = labels.find(e =>
+   /^(?:not accepting (?:online )?orders(?: right now)?|currently unavailable)[.!]?$/i.test(e.textContent.trim())
+   && visible(e));
+ // Some layouts replace both radios with a read-only estimate. Never treat
+ // a footer link, a bare "Pickup", or a requested URL as a selected mode.
+ let summary = null;
+ if (!buttons.length && !notice) {
+   const candidates = labels.filter(e => /^(pickup|delivery|scheduled time)$/i.test(e.textContent.trim())
+     && visible(e));
+   if (candidates.length === 1) {
+     const text = candidates[0].parentElement.parentElement.innerText.trim().replace(/\s+/g, ' ');
+     if (/^\d+(?:\s*[-–]\s*\d+)?\s*min(?:ute)?s? pickup$/i.test(text)) summary = 'estimate';
+     const q = new URL(location.href).searchParams;
+     if (q.get('diningMode') === 'PICKUP' && q.has('d') && q.has('st') && q.has('et') &&
+         /\d:\d\d\s*(?:AM|PM) scheduled time$/i.test(text)) summary = 'scheduled';
+   }
+ }
  return {url:location.href, ordering_banner:notice?.innerText.trim() || null,
-   selected:buttons.filter(e=>e.getAttribute('aria-checked')==='true').map(mode),
-   offered:buttons.filter(e=>e.getAttribute('aria-disabled')!=='true').map(mode)};
+   pickup_summary:summary, pickup_disabled:pickup.length===1 ? disabled(pickup[0]) : null,
+   selected:summary ? ['PICKUP'] : buttons.filter(e=>e.getAttribute('aria-checked')==='true').map(mode),
+   offered:buttons.filter(e=>!disabled(e)).map(mode)};
 })()'''
 BOOTSTRAP_JS = r'''(() => {const e=document.getElementById('__REACT_QUERY_STATE__');if(!e)return null;const d=JSON.parse(decodeURIComponent(e.textContent.trim()).replace(/\\u0022/g,'"'));return d.queries.filter(q=>Array.isArray(q.queryKey)&&q.queryKey[0]==='getStoreV1').map(q=>({queryKey:q.queryKey,data:q.state.data}));})()'''
 
@@ -44,7 +69,8 @@ MODE_TARGET_JS = r'''(() => {
  const e=document.querySelector(SELECTOR);
  if(!e)return {found:false};
  const style=getComputedStyle(e), r=e.getBoundingClientRect();
- if(e.closest(':disabled,[disabled],[aria-disabled="true"],[inert]') || style.pointerEvents==='none')
+ if(e.closest(':disabled,[disabled],[aria-disabled="true"],[inert]') || style.pointerEvents==='none'
+    || style.cursor==='not-allowed')
    return {found:true,blocked:'disabled'};
  if(!r.width || !r.height || style.visibility!=='visible')
    return {found:true,blocked:'hidden'};
@@ -268,15 +294,40 @@ def post_read(client, tab, endpoint, body):
     return {'endpoint': endpoint, 'request_body': copy.deepcopy(body), 'response': result}
 
 
+def _confirmed_pickup(store):
+    modes = store.get('supportedDiningModes')
+    return (isinstance(modes, list) and all(isinstance(m, dict) for m in modes)
+            and [m.get('mode') for m in modes if m.get('isSelected') is True] == ['PICKUP']
+            and [m.get('isAvailable') for m in modes if m.get('mode') == 'PICKUP'] == [True])
+
+
 def read_store(client, tab, context):
     if context['request_body'].get('diningMode') != context['order_mode'].upper():
         raise RuntimeError('Store request mode mismatch')
     state = client.evaluate(tab, MODE_STATE_JS)
     if not isinstance(state, dict) or state.get('selected') != [context['order_mode'].upper()]:
         raise RuntimeError('UI order mode changed during capture')
+    summary = state.get('pickup_summary')
+    if summary:
+        # A summary has no native checked state. Require the page's actual
+        # store request to agree with the mode and time we are about to read.
+        if (context['order_mode'] != 'pickup' or store_id_from_url(state['url']) != context['store_uuid']
+                or state.get('ordering_banner')):
+            raise ModeSelectionFailed('Uber Eats pickup summary context mismatch')
+        queries = client.evaluate(tab, BOOTSTRAP_JS)
+        loaded = bootstrap_context(queries, context['store_uuid'], 'pickup')
+        when = context['request_body']['time']
+        if loaded['request_body']['time'] != when or (summary == 'scheduled' and when.get('scheduled') is not True):
+            raise ModeSelectionFailed('Uber Eats pickup summary time mismatch')
+        if not any(q['queryKey'] == loaded['query_key'] and _confirmed_pickup(q['data']) for q in queries):
+            raise ModeSelectionFailed('Uber Eats pickup summary lacks matching selection')
     result = post_read(client, tab, 'getStoreV1', context['request_body'])
     if result['response']['body']['data'].get('uuid') != context['store_uuid']:
         raise RuntimeError('Store response identity mismatch')
+    if summary:
+        if not _confirmed_pickup(result['response']['body']['data']):
+            raise ModeSelectionFailed('Uber Eats pickup summary changed during capture')
+        result['pickup_summary'] = summary
     if state.get('ordering_banner') and store_id_from_url(state['url']) == context['store_uuid']:
         result['ordering_banner'] = state['ordering_banner']
     return result
@@ -285,7 +336,7 @@ def read_store(client, tab, context):
 def ordering_notice(store, mode, observed_at, *, banner=None):
     """Report the storefront at observation time, independently of menu readability."""
     message = ' '.join(str(store.get('closedMessage') or '').split())
-    general = r'not accepting (?:online )?orders(?: right now)?[.!]?'
+    general = r'(?:not accepting (?:online )?orders(?: right now)?|currently unavailable)[.!]?'
     if banner and re.fullmatch(general, banner, re.I):
         message = banner
     if re.fullmatch(general, message, re.I):
@@ -318,6 +369,18 @@ def failed_mode_notice(client, tab, url, mode, observed_at):
     state = client.evaluate(tab, MODE_STATE_JS)
     if store_id_from_url(state.get('url', '')) != expected:
         return None
+    if (mode == 'pickup' and state.get('pickup_disabled') in ('disabled_attribute', 'not_allowed_cursor')
+            and 'PICKUP' not in state['offered'] and 'PICKUP' not in state['selected']
+            and not state.get('ordering_banner')):
+        # A disabled switch is time-specific. Leave the scheduled check
+        # eligible if the store is outside its listed hours.
+        return {'availability': 'pickup_disabled', 'order_mode': mode,
+                'banner': 'Pickup control disabled', 'evidence': state['pickup_disabled'],
+                'observed_at': observed_at.isoformat()}
+    if state.get('selected') == [] and state.get('offered') == []:
+        # Disabled stores can remove both controls. Only the visible, store-wide
+        # notice is evidence. Without hours we cannot infer a temporary closure.
+        return ordering_notice({}, mode, observed_at, banner=state.get('ordering_banner'))
     other = 'delivery' if mode == 'pickup' else 'pickup'
     if state.get('selected') != [other.upper()]:
         return None
@@ -427,7 +490,15 @@ def scheduled_closed_fallback(client, tab, url, mode, dismiss, *, observed_at, t
     client._post(f'/tabs/{tab}/navigate', {'url': sched_url})
     client.wait(tab, 1500)
     dismiss(client, tab)
-    select_mode(client, tab, mode, dismiss)
+    try:
+        select_mode(client, tab, mode, dismiss)
+    except ModeSelectionFailed as exc:
+        # An after-hours page can first show only the next opening time,
+        # then show a store-wide refusal on the scheduled page.
+        notice = failed_mode_notice(client, tab, url, mode, observed_at)
+        if notice:
+            raise ScheduledOrderingUnavailable(f"Uber Eats {mode}: {notice['banner']}", notice) from exc
+        raise
     sched_time = {
         'scheduled': True,
         'date': slot['date'],

@@ -220,3 +220,22 @@ def test_mixed_runner_schedules_once_then_stops_on_inventory(tmp_path, monkeypat
     assert not state["jobs"] and state["key_namespace"] == "shallow"
     assert len(jobs) == len(state["history"]) == 1 and state["history"][0]["mode"] == "pickup"
     assert "artifact_complete" not in state["history"][0]["worker_metrics"]
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("close_known_modals\nHTTPError: 504 Server Error: Gateway Timeout for url: http://localhost:9377/tabs/x/click",
+     "modal_dismissal_timeout"),
+    ("HTTPError: 504 Server Error: Gateway Timeout for url: http://localhost:9377/tabs", "browser_service_timeout"),
+    ("Native wheel did not move the document", "menu_scroll_stalled"),
+    ("Uber Eats order mode did not settle to pickup (selected=none, offered=none)", "pickup_control_missing"),
+    ("Uber Eats order mode did not settle to pickup (selected=DELIVERY)", "pickup_selection_unverified"),
+    ("ValueError: Grubhub pickup mode mismatch", "pickup_mode_mismatch"),
+    ("ValueError: DoorDash feed identity mismatch", "store_feed_mismatch"),
+    ("ValueError: DoorDash store path or ID mismatch", "store_path_or_id_mismatch"),
+    ("Grubhub pickup unavailable: this location is delivery-only", "delivery_only"),
+    ("Grubhub menu unavailable: this menu isn't available right now", "menu_unavailable"),
+    ("unknown browser error", "CalledProcessError"),
+])
+def test_supervisor_classifies_wrapped_errors(tmp_path, line, expected):
+    (tmp_path / "worker.log").write_text(line)
+    assert sh.failure_kind(tmp_path, "CalledProcessError") == expected

@@ -101,3 +101,41 @@ def test_rejects_mixed_capture_evidence(captured, tmp_path):
     doc["menu"]["sections"][0]["items"].pop()
     path.write_text(json.dumps(doc))
     assert not adapter._read_inventory(tmp_path, URL, STORE)["inventory_complete"]
+
+
+@pytest.mark.parametrize("change", ["valid", "wrong_url", "unverified", "delivery", "generic_failure", "access"])
+def test_worker_carries_explicit_unavailability_to_report(tmp_path, monkeypatch, change):
+    from types import SimpleNamespace
+    import subprocess
+    import shallow_harvest as sh
+    from report_shallow_pilot import report_row
+
+    target = {**TARGET, "canonical_id": "example", "name": "Fixture"}
+    directory = tmp_path / "ubereats/example/attempts/current"
+    directory.mkdir(parents=True)
+    (directory / "target.json").write_text(json.dumps(target))
+    banner = "Not accepting orders"
+
+    def fail(row, attempt, profile):
+        notice = {"order_mode": "delivery" if change == "delivery" else "pickup",
+                  "banner": banner, "availability": "not_accepting_orders", "observed_at": sh.iso()}
+        notes = {"backend": "official-camoufox", "route": "proxy", "requested_url": URL,
+                 "status": "failed" if change == "generic_failure" else "ordering_unavailable",
+                 "page": {"url": URL if change != "wrong_url" else "https://www.ubereats.com/store/other/11111111-1111-1111-1111-111111111111"},
+                 "proxy_egress_verified": change != "unverified", "order_mode": "pickup", "ordering_availability": notice}
+        sh.atomic_json(attempt / "evidence/pickup/notes.json", notes)
+        if change == "access":
+            (attempt / "worker.log").write_text("challenge timed out")
+        raise subprocess.CalledProcessError(2, ["fixture"])
+
+    monkeypatch.setattr(sh, "route_environment", lambda _: {})
+    monkeypatch.setattr(sh, "profile_tabs", lambda _: [])
+    monkeypatch.setattr(sh, "close_current_tab_only", lambda _: None)
+    monkeypatch.setattr(adapter, "capture", fail)
+    assert sh.run_worker(SimpleNamespace(attempt=directory, profile_id="fixture")) != 0
+    row = report_row(tmp_path, target)
+    assert not (directory.parent.parent / "menu.json").exists()
+    if change == "valid":
+        assert row["status"] == "ordering_unavailable" and row["ordering_notice"] == banner
+    else:
+        assert row["status"] == "failed" and not row["ordering_notice"]

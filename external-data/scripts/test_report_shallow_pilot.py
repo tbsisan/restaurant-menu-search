@@ -185,3 +185,36 @@ def test_failed_cli_receipt_uses_specific_evidence(tmp_path, message, status, re
     result.with_name("worker.log").write_text(message + "\nTraceback...")
     row = report_row(tmp_path, TARGET)
     assert (row["status"], row["failure_kind"]) == (status, reason)
+
+
+def test_delivery_only_is_a_pickup_restriction(tmp_path):
+    target = dict(TARGET, provider="grubhub", url="https://www.grubhub.com/restaurant/example/123")
+    save(tmp_path/"grubhub/dr-abc/attempts/one/result.json", target=target, status="failed",
+         failure_kind="delivery_only", duration_seconds=4, finished_at="2026-12-30T17:00:00Z")
+    result = report_row(tmp_path, target)
+    assert result["status"] == "ordering_unavailable"
+    assert result["ordering_status"] == result["failure_kind"] == "delivery_only"
+
+
+def test_grubhub_empty_menu_keeps_the_storefront_message(tmp_path):
+    target = dict(TARGET, provider="grubhub", url="https://www.grubhub.com/restaurant/example/123")
+    banner = "This menu isn't available right now"
+    save(tmp_path/"grubhub/dr-abc/attempts/one/result.json", target=target,
+         status="ordering_unavailable", failure_kind="menu_unavailable", duration_seconds=24,
+         finished_at="2026-12-30T17:00:00Z",
+         metrics={"ordering_availability": {"availability": "menu_unavailable", "banner": banner}})
+    row = report_row(tmp_path, target)
+    assert row["status"] == "ordering_unavailable"
+    assert row["ordering_status"] == row["failure_kind"] == "menu_unavailable"
+    assert row["ordering_notice"] == banner and row["menu_rows"] is None
+
+
+def test_uber_disabled_pickup_is_distinct_from_delivery_only(tmp_path):
+    target = dict(TARGET, provider="ubereats")
+    save(tmp_path/"ubereats/dr-abc/attempts/one/result.json", target=target,
+         status="ordering_unavailable", failure_kind="ordering_unavailable", duration_seconds=4,
+         finished_at="2026-12-30T17:00:00Z",
+         metrics={"ordering_availability":{"availability":"pickup_disabled", "banner":"Pickup control disabled"}})
+    row = report_row(tmp_path, target)
+    assert row["ordering_status"] == "pickup_disabled"
+    assert row["ordering_notice"] == "Pickup control disabled"

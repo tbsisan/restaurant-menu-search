@@ -19,6 +19,27 @@ SCRAPER = Path(__file__).with_name("scrape_ubereats_menu.py")
 INVENTORY = Path("pickup/menu-inventory.json")
 
 
+def failed_ordering_notice(workdir, target):
+    """Recognize an explicit pickup refusal from the current worker's evidence."""
+    try:
+        evidence = json.loads((workdir / "evidence/pickup/notes.json").read_text())
+        notice = evidence["ordering_availability"]
+        store_id = store_id_from_url(target["url"])
+        if (evidence["status"] == "ordering_unavailable" and evidence["requested_url"] == target["url"]
+                and evidence["proxy_egress_verified"] is True and evidence["route"] == "proxy"
+                and evidence["backend"] == "official-camoufox" and evidence["order_mode"] == "pickup"
+                and store_id_from_url(evidence["page"]["url"]) == store_id
+                and target.get("store_id") in (None, store_id)
+                and notice["order_mode"] == "pickup" and notice["banner"].strip()
+                and (notice["availability"] in ("not_accepting_orders", "pickup_unavailable")
+                     or (notice["availability"] == "pickup_disabled"
+                         and notice.get("evidence") in ("disabled_attribute", "not_allowed_cursor")))):
+            return notice
+    except (OSError, KeyError, AttributeError, TypeError, ValueError):
+        pass
+    return None
+
+
 def _read_inventory(workdir: Path, url: str, store_id: str) -> dict:
     menu = json.loads((workdir / INVENTORY).read_text(encoding="utf-8"))
     notes = menu["extraction_notes"]

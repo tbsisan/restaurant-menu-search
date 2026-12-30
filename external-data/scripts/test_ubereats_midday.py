@@ -223,3 +223,131 @@ def test_worker_separates_availability_from_capture_failure(tmp_path, monkeypatc
     else:
         assert info['operating_status'] == 'temporarily_closed'
         assert (info.get('status') == 'ordering_unavailable') == (not verified)
+
+
+@pytest.mark.parametrize('banner,matched,offered,expected', [
+    ('Not accepting orders', True, [], True),
+    ('Currently unavailable', True, [], True),
+    ('Unavailable', True, [], False),
+    (None, True, [], False),
+    ('Closed', True, [], False),
+    ('Not accepting orders', True, ['PICKUP'], False),
+    ('Not accepting orders', False, [], False),
+])
+def test_missing_mode_controls_require_same_store_banner(banner, matched, offered, expected):
+    client = Mock(route_verified=True)
+    client.evaluate.return_value = {
+        'url': URL if matched else 'https://www.ubereats.com/store/other/11111111-1111-1111-1111-111111111111',
+        'selected': [], 'offered': offered, 'ordering_banner': banner,
+    }
+    notice = capture.failed_mode_notice(client, 'tab', URL, 'pickup', NOW)
+    assert bool(notice) == expected
+    client.evaluate.assert_called_once_with('tab', capture.MODE_STATE_JS)
+    if expected:
+        assert notice['availability'] == 'not_accepting_orders' and 'operating_status' not in notice
+
+
+def test_pickup_summary_without_radios_in_browser(page):
+    client, tab = page
+    def check(summary, other=''):
+        html = f'<div>{summary}<p><span data-testid="rich-text">Pickup </span></p></div>{other}'
+        client.evaluate(tab, 'document.body.innerHTML=' + json.dumps(html))
+        return client.evaluate(tab, capture.MODE_STATE_JS)
+    assert check('17 min')['selected'] == ['PICKUP']
+    assert check('15–20 min')['pickup_summary'] == 'estimate'
+    assert check('Closed')['selected'] == []
+    assert check('')['selected'] == []
+    assert check('12 min', '<button data-testid="modality-option-DELIVERY" aria-checked="true"></button>')['selected'] == ['DELIVERY']
+    refusal = '<p><span data-testid="rich-text">Currently unavailable</span></p>'
+    assert check('17 min', refusal)['selected'] == []
+    assert check('17 min', '<div data-testid="store-item-1">'+refusal+'</div>')['selected'] == ['PICKUP']
+
+
+@pytest.mark.parametrize('problem', [None, 'wrong_page', 'delivery_query', 'unselected', 'changed', 'time'])
+def test_read_only_pickup_needs_same_branch_mode_and_time(monkeypatch, problem):
+    store_id = capture.store_id_from_url(URL)
+    mode = dict(mode='PICKUP', isAvailable=True, isSelected=True)
+    store = dict(uuid=store_id, supportedDiningModes=[mode])
+    when = {'asap': True}
+    body = dict(storeUuid=store_id, diningMode='PICKUP', time=when)
+    key = ['getStoreV1', body, dict(diningMode='PICKUP', deliveryTime=when)]
+    ctx = dict(store_uuid=store_id, order_mode='pickup', request_body=dict(body))
+    state = dict(url=URL, offered=[], selected=['PICKUP'], pickup_summary='estimate')
+    if problem == 'wrong_page':
+        state['url'] = URL.rsplit('/',1)[0]+'/11111111-1111-1111-1111-111111111111'
+    if problem == 'delivery_query':
+        key[2]['diningMode'] = 'DELIVERY'
+    if problem == 'unselected':
+        mode['isSelected'] = False
+    if problem == 'time':
+        ctx['request_body']['time'] = {'scheduled': True}
+    client = Mock()
+    client.evaluate.side_effect = [state, [{'queryKey':key, 'data':store}]]
+    fresh = dict(store, supportedDiningModes=[] if problem == 'changed' else [mode])
+    post = Mock(return_value={'response': {'body': {'data': fresh}}})
+    monkeypatch.setattr(capture, 'post_read', post)
+    if problem:
+        with pytest.raises(RuntimeError):
+            capture.read_store(client, 'tab', ctx)
+        assert post.call_count == int(problem == 'changed')
+    else:
+        assert capture.read_store(client, 'tab', ctx)['pickup_summary'] == 'estimate'
+
+
+def test_scheduled_page_can_introduce_refusal(monkeypatch):
+    store_id = capture.store_id_from_url(URL)
+    client = Mock(route_verified=True)
+    initial = {'url': URL, 'selected': [], 'offered': []}
+    query = {'queryKey': ['getStoreV1', {'storeUuid': store_id}, {}], 'data': {'uuid': store_id}}
+    client.evaluate.side_effect = [initial, [query], dict(initial, ordering_banner='Not accepting orders')]
+    monkeypatch.setattr(capture, 'is_closed_outside_hours', lambda *a, **kw: (True, 'outside_store_hours'))
+    monkeypatch.setattr(capture, 'ubereats_next_open_window', lambda *a, **kw: {
+        'date': '2026-12-30', 'start_min': 450, 'end_min': 480})
+    monkeypatch.setattr(capture, 'select_mode', Mock(side_effect=capture.ModeSelectionFailed('no buttons')))
+    with pytest.raises(capture.ScheduledOrderingUnavailable) as info:
+        capture.scheduled_closed_fallback(client, 'tab', URL, 'pickup', Mock(), observed_at=NOW)
+    assert info.value.notice['availability'] == 'not_accepting_orders'
+    assert 'operating_status' not in info.value.notice
+
+
+@pytest.mark.parametrize("control,evidence", [
+    ('disabled', 'disabled_attribute'),
+    ('aria-disabled="true"', 'disabled_attribute'),
+    ('style="cursor:not-allowed"', 'not_allowed_cursor'),
+    ('style="pointer-events:none"', None),
+    ('', None),
+])
+def test_disabled_pickup_is_not_a_failed_click_or_delivery_only(page, control, evidence):
+    client, tab = page
+    html = ('<button data-testid="modality-option-DELIVERY" aria-checked="true">Delivery</button>'
+            f'<button data-testid="modality-option-PICKUP" {control}>Pickup</button>')
+    client.evaluate(tab, 'document.body.innerHTML=' + json.dumps(html))
+    state = client.evaluate(tab, capture.MODE_STATE_JS)
+    assert state['pickup_disabled'] == evidence
+    assert ('PICKUP' in state['offered']) == (evidence is None)
+    if evidence:
+        mode = Mock(route_verified=True)
+        mode.evaluate.return_value = dict(state, url=URL)
+        result = capture.failed_mode_notice(mode, 'tab', URL, 'pickup', NOW)
+        assert result['availability'] == 'pickup_disabled'
+        assert result['evidence'] == evidence and 'operating_status' not in result
+        mode.evaluate.assert_called_once_with('tab', capture.MODE_STATE_JS)
+
+
+def test_scheduled_pickup_summary_requires_selected_mode_and_matching_time(monkeypatch):
+    # Use the same DOM marker as the scheduled fallback. The presence of
+    # diningMode in the URL alone does not select pickup.
+    store_id = capture.store_id_from_url(URL)
+    when = dict(scheduled=True, date="2026-12-30", startTime=450, endTime=480)
+    query = ['getStoreV1', dict(storeUuid=store_id, diningMode='PICKUP', time=when),
+             dict(diningMode='PICKUP', deliveryTime=when)]
+    store = dict(uuid=store_id, supportedDiningModes=[
+        dict(mode="DELIVERY", isSelected=False, isAvailable=True),
+        dict(mode="PICKUP", isSelected=True, isAvailable=True)])
+    page = dict(url=URL+'?diningMode=PICKUP&d=2026-12-30&st=450&et=480', pickup_summary='scheduled',
+                offered=[], selected=['PICKUP'])
+    client = Mock()
+    client.evaluate.side_effect = [page, [dict(queryKey=query, data=store)]]
+    monkeypatch.setattr(capture, 'post_read', Mock(return_value={'response': {'body': {'data':store}}}))
+    ctx = dict(store_uuid=store_id, order_mode='pickup', request_body=query[1])
+    assert capture.read_store(client, 'tab', ctx)['pickup_summary'] == 'scheduled'

@@ -145,7 +145,8 @@ def report_row(root, target):
     for path in sorted(folder.glob("attempts/*/result.json")):
         attempt = _read(path)
         if attempt.get("target") == target:
-            if attempt.get("failure_kind") in {"CalledProcessError", "RuntimeError"}:
+            if attempt.get("failure_kind") in {
+                    "CalledProcessError", "RuntimeError", "HTTPError", "ValueError", "toast_interaction_error"}:
                 attempt["failure_kind"] = failure_kind(path.parent, attempt["failure_kind"])
             # BeyondMenu raises "pickup is not available" when the takeout
             # selector is absent. That alone is not an explicit store notice.
@@ -163,7 +164,8 @@ def report_row(root, target):
     menu = _read(menu_file) if completed(menu_file, target) else {}
     status = last.get("status", "pending")
     reason = last.get("failure_kind")
-    if reason in ("ordering_unavailable", "pickup_unavailable"):
+    notice = last.get("metrics", {}).get("ordering_availability") or {}
+    if reason in ("ordering_unavailable", "pickup_unavailable", "delivery_only", "menu_unavailable"):
         status = "ordering_unavailable"
     elif reason in ("inventory_incomplete", "incomplete_inventory"):
         status = "incomplete"
@@ -187,9 +189,13 @@ def report_row(root, target):
     return {
         **{key: target.get(key) for key in ("provider", "canonical_id", "name", "city", "street", "url")},
         "status": status,
-        "ordering_status": ("pickup_verified" if status == "complete" else
-                            "ordering_unavailable" if status in ("catalog_only", "ordering_unavailable") else ""),
-        "ordering_notice": menu.get("ordering_notice", ""),
+        "ordering_status": (menu["ordering_status"] if status == "catalog_only" else
+                            "pickup_verified" if status == "complete" else
+                            reason if reason in ("delivery_only", "menu_unavailable") else
+                            "pickup_disabled" if status == "ordering_unavailable" and notice.get("availability") == "pickup_disabled" else
+                            "ordering_unavailable" if status == "ordering_unavailable" else ""),
+        "ordering_notice": (notice.get("banner", "")
+                            if status == "ordering_unavailable" else menu.get("ordering_notice", "")),
         "failure_kind": reason,
         "attempts": len(attempts),
         "last_attempt": last.get("finished_at"),

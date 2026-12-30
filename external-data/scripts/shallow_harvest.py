@@ -172,6 +172,24 @@ def failure_kind(attempt, fallback):
             return "challenge_timeout"
         if any(s in text for s in (b"pickup_unavailable", b"pickup is unavailable", b"pickup is not available")):
             return "pickup_unavailable"
+        if b"grubhub pickup unavailable: this location is delivery-only" in text:
+            return "delivery_only"
+        if b"grubhub menu unavailable: this menu isn't available right now" in text:
+            return "menu_unavailable"
+        if b"504 server error" in text and b"close_known_modals" in text and b"/click" in text:
+            return "modal_dismissal_timeout"
+        if b"native wheel did not move the document" in text:
+            return "menu_scroll_stalled"
+        if b"order mode did not settle to pickup" in text:
+            return "pickup_control_missing" if b"offered=none" in text else "pickup_selection_unverified"
+        if b"pickup mode mismatch" in text:
+            return "pickup_mode_mismatch"
+        if b"doordash feed identity mismatch" in text:
+            return "store_feed_mismatch"
+        if b"doordash store path or id mismatch" in text:
+            return "store_path_or_id_mismatch"
+        if b"504 server error" in text and b"/tabs" in text:
+            return "browser_service_timeout"
         if b"no supported beyondmenu scheduling choice" in text:
             return "unsupported_scheduling_choice"
         if b"ordercontrolstimeout" in text:
@@ -188,6 +206,7 @@ def run_worker(args):
     root = attempt.parent.parent
     started = time.monotonic()
     status, failure, code = "failed", None, 1
+    notice = None
     target = json.loads((attempt / "target.json").read_text())
     owned = False
     metrics = {}
@@ -219,6 +238,12 @@ def run_worker(args):
     except (Exception, SystemExit) as exc:
         traceback.print_exc()
         failure = failure_kind(attempt, type(exc).__name__)
+        if (target["provider"] == "ubereats" and isinstance(exc, subprocess.CalledProcessError)
+                and exc.returncode == 2 and failure != "challenge_timeout"):
+            from shallow_ubereats import failed_ordering_notice
+            notice = failed_ordering_notice(attempt, target)
+            if notice:
+                failure = "ordering_unavailable"
         if isinstance(exc, BrowserProfileError) or getattr(exc, "returncode", None) == PROFILE_FAILURE_EXIT_CODE:
             code = PROFILE_FAILURE_EXIT_CODE
     finally:
@@ -240,9 +265,13 @@ def run_worker(args):
                 metrics["cleanup_failed"] = True
         metrics.update(failure_kind=failure, inventory_complete=not code,
                        duration_seconds=round(time.monotonic()-started, 2))
-        if failure == "ordering_unavailable" and code != PROFILE_FAILURE_EXIT_CODE:
+        if failure in ("ordering_unavailable", "delivery_only", "menu_unavailable") and code != PROFILE_FAILURE_EXIT_CODE:
             status = "ordering_unavailable"
-            metrics["ordering_availability"] = {"status": status, "observed_at": iso()}
+            if failure == "menu_unavailable":
+                notice = {"availability": failure, "banner": "This menu isn't available right now"}
+            elif failure == "delivery_only":
+                notice = {"availability": failure, "banner": "Delivery only"}
+            metrics["ordering_availability"] = {"observed_at": iso(), **(notice or {}), "status": status}
         receipt = browser_worker_receipt(code, metrics, bool(code) and status != "ordering_unavailable")
         receipt.update(status=status, target=target, failure_kind=receipt["metrics"]["failure_kind"],
                        duration_seconds=metrics["duration_seconds"])
