@@ -64,6 +64,32 @@ def test_pool_requires_one_profile_per_static_endpoint():
             datacenter_profiles(pool, {'profiles':rows})
 
 
+@pytest.mark.parametrize('notification_fails', [False, True])
+def test_stale_saved_map_exits_without_dispatch_or_service_restart(tmp_path, monkeypatch, capsys,
+                                                                  notification_fails):
+    (tmp_path/'plan.json').write_text('{"batches":[]}')
+    pool = tmp_path/'pool.json'
+    pool.write_text('{"providers":{"webshare-static":{"endpoints":[{"id":"a"},{"id":"b"}]}}}')
+    saved = tmp_path/'profile-map.json'
+    saved.write_text('{"profiles":[{"profile_id":"first","route_id":"a"}]}')
+    monkeypatch.setattr(fleet, 'DEFAULT_POOL', pool)
+    monkeypatch.setattr(fleet.sys, 'argv', ['fleet', '--workspace', str(tmp_path), '--run'])
+    notify = Mock(side_effect=FileNotFoundError() if notification_fails else None)
+    dispatch = Mock()
+    monkeypatch.setattr(fleet.subprocess, 'run', notify)
+    monkeypatch.setattr(fleet, 'run_dispatch', dispatch)
+    with pytest.raises(SystemExit) as error:
+        fleet.main()
+    assert error.value.code == 2
+    dispatch.assert_not_called()
+    notify.assert_called_once()
+    assert notify.call_args.args[0][0] == 'notify-send'
+    output = capsys.readouterr().err
+    assert '1 of 2' in output and 'saved profile-map.json' in output
+    assert ('Desktop notification failed' in output) == notification_fails
+    assert not (tmp_path/'complete.json').exists()
+
+
 def test_google_maps_catalog_requires_branch_evidence(monkeypatch):
     e=listing({'name':'Coffee','listing_id':'abc','address':'100 Fort St, Lincoln Park, MI'})
     monkeypatch.setattr(d, 'panel_matches_target', lambda *_: True)

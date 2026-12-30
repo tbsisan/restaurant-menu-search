@@ -47,7 +47,8 @@ def datacenter_profiles(pool, mapping):
     pairs = {route: [p['profile_id'] for p in mapping['profiles'] if p['route_id'] == route]
              for route in endpoints}
     if not endpoints or len(pairs) != len(endpoints) or any(len(p) != 1 for p in pairs.values()):
-        raise ValueError('Every configured static endpoint needs one associated browser profile')
+        matched = sum(len(profiles) == 1 for profiles in pairs.values())
+        raise ValueError(f'Only {matched} of {len(endpoints)} static endpoints have exactly one browser profile')
     profiles = [p[0] for p in pairs.values()]
     if len(set(profiles)) != len(profiles):
         raise ValueError('Browser profile assigned to multiple static endpoints')
@@ -339,8 +340,24 @@ def main():
                           'paused_profiles': list(state['paused_profiles']), 'profile_cooldowns': active_profile_cooldowns(state),
                           'blocked_batches': list(state['blocked_work'])}, indent=2))
         return 0
-    pool, mapping = read(args.pool), read(args.profile_map)
-    args.profile_id = datacenter_profiles(pool, mapping)
+    try:
+        pool, mapping = read(args.pool), read(args.profile_map)
+        args.profile_id = datacenter_profiles(pool, mapping)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        # The user service excludes exit 2 from Restart=on-failure. Restarting
+        # cannot repair a saved profile map after the pool changes.
+        source = 'saved profile-map.json' if args.profile_map == saved_bindings else 'default profile map'
+        message = f'Check the discovery pool and {source} before resuming.'
+        if type(exc) is ValueError:
+            message = f'{exc}. {message}'
+        if args.run:
+            try:
+                subprocess.run(['notify-send', '--urgency=critical', '--app-name=Menu discovery',
+                                '--', 'Google Maps discovery could not start', message],
+                               timeout=4, check=True, capture_output=True)
+            except (OSError, subprocess.SubprocessError):
+                print('Desktop notification failed.', file=sys.stderr)
+        p.error(message)
     if args.resume_profile:
         if args.resume_profile not in args.profile_id:
             p.error('Profile has no assigned datacenter route')
