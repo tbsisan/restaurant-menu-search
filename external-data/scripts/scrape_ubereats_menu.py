@@ -32,7 +32,7 @@ from menu_ratings import stamp_feedback, uber_restaurant_rating
 from menu_daypart_merge import infer_live_window_slice, ledger_path, publish_merged_slice, read_ledger
 from menu_daypart_policy import assess_ubereats_dayparting, ubereats_missing_menu_windows
 from urllib.parse import parse_qs, urlsplit
-from menu_browser_interactions import dismiss_blockers, poll_until, InteractionError
+from menu_browser_interactions import BlockerStillPresent, dismiss_blockers, poll_until, InteractionError
 from menu_capture_control import Pacing, run_capture
 from ubereats_capture_control import capture_attempt, describe_attempt, recover_detail_context
 from menu_virtualized_discovery import discover, Observation, Viewport, StopDiscovery
@@ -212,8 +212,10 @@ def _cookie_blocker(client,tab_id):
     if not state['present']:
         return None
     selector=COOKIE_OPT_OUT_SELECTOR if state.get('opt_out') else COOKIE_ACK_SELECTOR
+    passive = state.get('passive') is True and state['actionable'] and selector == COOKIE_OPT_OUT_SELECTOR
     return {'kind':'Uber Eats cookie acknowledgement','selector':selector,
-            'actionable':state['actionable'],'no_conflict_retry':True}
+            'actionable':state['actionable'],'no_conflict_retry':True,
+            'passive_opt_out':passive, 'click_timeout_ms':12000 if passive else 6000}
 
 
 def _require_actionable_blocker(state):
@@ -224,9 +226,11 @@ def _require_actionable_blocker(state):
 def close_known_modals(client: CamoufoxRestClient, tab_id: str) -> None:
     """Dismiss recognized non-item modals and any visible known cookie notice."""
     cookie_clicked=False
+    passive_attempt=False
 
     def before_click(state):
-        nonlocal cookie_clicked
+        nonlocal cookie_clicked, passive_attempt
+        passive_attempt = state.get("passive_opt_out") is True
         _require_actionable_blocker(state)
         if state['selector'] in (COOKIE_ACK_SELECTOR,COOKIE_OPT_OUT_SELECTOR):
             if cookie_clicked:
@@ -240,9 +244,39 @@ def close_known_modals(client: CamoufoxRestClient, tab_id: str) -> None:
         if modal is not None:
             if not isinstance(modal,dict):raise InteractionError('Cannot inspect Uber Eats modal')
             return modal
-        return _cookie_blocker(client,tab_id)
-    dismiss_blockers(client,tab_id,probe,max_actions=3,timeout_s=5,poll_s=.2,
-                     before_click=before_click)
+        cookie = _cookie_blocker(client, tab_id)
+        if getattr(client, "_deferred_cookie_tab", None) == tab_id:
+            if cookie is None:
+                client._deferred_cookie_tab = None
+            elif cookie["passive_opt_out"]:
+                return None
+            else:
+                raise InteractionError("Uber Eats cookie notice became blocking after opt-out timeout")
+        return cookie
+
+    try:
+        dismiss_blockers(client,tab_id,probe,max_actions=3,timeout_s=5,poll_s=.2,
+                         before_click=before_click)
+    except (requests.HTTPError, requests.Timeout, BlockerStillPresent) as exc:
+        if not passive_attempt:
+            raise
+        if isinstance(exc, BlockerStillPresent):
+            reason = "notice_persisted"
+        else:
+            if (not exc.request or not urlsplit(exc.request.url).path.endswith(f"/tabs/{tab_id}/click")
+                    or isinstance(exc, requests.HTTPError) and getattr(exc.response, "status_code", None) != 504):
+                raise
+            reason = "click_504" if isinstance(exc, requests.HTTPError) else "click_timeout"
+        # An indeterminate outcome never authorizes a second consent click.
+        # Check again on every read in case the panel starts covering pickup.
+        remaining = probe()
+        if remaining is not None:
+            if not remaining.get("passive_opt_out"):
+                raise
+            client._deferred_cookie_tab = tab_id
+        outcome = "deferred" if remaining else "absent"
+        client._cookie_recovery = {"reason": reason, "notice": outcome}
+        print(f"Uber Eats cookie opt-out: {reason}, notice {outcome}.", flush=True)
 
 
 def card_discovery_key(card):
@@ -844,6 +878,9 @@ def _scrape_locked(args, client):
     finally:
         try:
             notes['proxy_egress_verified'] = client.route_verified
+            recovery = getattr(client, '_cookie_recovery', None)
+            if isinstance(recovery, dict):
+                notes['cookie_recovery'] = recovery
             if tab_id is not None:
                 save_evidence(client, tab_id, evidence, notes)
             else:

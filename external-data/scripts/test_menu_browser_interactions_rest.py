@@ -242,3 +242,27 @@ def test_ubereats_ignores_page_close_buttons_and_preserves_existing_item_dialog(
         uber.close_known_modals(client,tab)
     assert client.evaluate(tab,'!!document.querySelector("[data-testid=add-to-cart-button]")')
     assert client.evaluate(tab,'fixtureEvents')==[]
+
+
+def test_ubereats_persistent_corner_notice_is_rechecked_without_second_click(page, monkeypatch):
+    client, tab = page
+    monkeypatch.setattr(client, "_deferred_cookie_tab", None, raising=False)
+    monkeypatch.setattr(client, "_cookie_recovery", None, raising=False)
+    install(client, tab, '''<head><style>
+      #privacy-cookie-banners-root{position:fixed;bottom:0;right:0;background:white;padding:30px}
+      button{padding:20px}
+    </style></head><body>
+      <button data-testid="modality-option-PICKUP">Pickup</button>
+      <div id="privacy-cookie-banners-root" role="dialog">
+        <button data-tracking-name="cookie-preferences-sloo-opt-out">Opt out</button>
+        <button data-tracking-name="cookie-preferences-sloo-opt-in">Got it</button>
+      </div>
+    </body>''')
+    uber.close_known_modals(client, tab)
+    assert client._cookie_recovery == {"reason": "notice_persisted", "notice": "deferred"}
+    uber.close_known_modals(client, tab)
+    client.evaluate(tab, "document.querySelector('#privacy-cookie-banners-root').style.inset='0'")
+    with pytest.raises(InteractionError, match="became blocking"):
+        uber.close_known_modals(client, tab)
+    clicks = [e for e in client.evaluate(tab, 'fixtureEvents') if e['type'] == 'click']
+    assert len(clicks) == 1 and clicks[0]['trusted']

@@ -254,3 +254,78 @@ def test_missing_mode_control_fails_without_attempting_a_click():
     with pytest.raises(InteractionError,match='not mounted'):
         capture.select_mode(client,'tab','pickup',Mock())
     client.click.assert_not_called()
+
+
+@pytest.mark.parametrize("after", ["passive", "absent", "blocking", "different_modal", "obscured", "evaluate"])
+def test_passive_cookie_504_requires_fresh_geometry_and_never_reclicks(after):
+    client = Mock()
+    passive = {"present": True, "actionable": True, "opt_out": True, "passive": True}
+    state = passive
+    clicks = []
+
+    def click(tab, selector, *, timeout_ms):
+        nonlocal state
+        clicks.append((tab, selector, timeout_ms))
+        state = {"absent": {"present": False}, "blocking": dict(passive, passive=False),
+                 "obscured": dict(passive, actionable=False)}.get(after, passive)
+        response = requests.Response()
+        response.status_code = 504
+        operation = "evaluate" if after == "evaluate" else "click"
+        response.request = requests.Request("POST", f"http://localhost/tabs/tab/{operation}").prepare()
+        raise requests.HTTPError(response=response)
+
+    def evaluate(tab, js):
+        if js == uber.MODAL_STATE_JS:
+            if clicks and after == "different_modal":
+                return {"kind": "Login", "selector": "#other"}
+            return None
+        assert js == uber.COOKIE_NOTICE_STATE_JS
+        return state
+
+    client.click = click
+    client.evaluate.side_effect = evaluate
+    if after in ("blocking", "different_modal", "obscured", "evaluate"):
+        with pytest.raises(requests.HTTPError):
+            uber.close_known_modals(client, "tab")
+    else:
+        uber.close_known_modals(client, "tab")
+        uber.close_known_modals(client, "tab")
+        if after == "passive":
+            state = dict(passive, passive=False)
+            with pytest.raises(InteractionError, match="became blocking"):
+                uber.close_known_modals(client, "tab")
+    assert clicks == [("tab", uber.COOKIE_OPT_OUT_SELECTOR, 12000)]
+
+
+@pytest.mark.parametrize("cause", ["notice_persisted", "click_timeout", "bad_request", "evaluate_timeout"])
+def test_cookie_opt_out_is_not_repeated_after_an_uncertain_click(cause):
+    client = Mock()
+    passive = {"present": True, "actionable": True, "opt_out": True, "passive": True}
+    client.evaluate.side_effect = lambda tab, js: None if js == uber.MODAL_STATE_JS else passive
+    if cause == "bad_request":
+        client.click.side_effect = ValueError("malformed click receipt")
+    elif cause != "notice_persisted":
+        path = "evaluate" if cause == "evaluate_timeout" else "click"
+        request = requests.Request("POST", f"http://localhost/tabs/tab/{path}").prepare()
+        client.click.side_effect = requests.ReadTimeout(request=request)
+    if cause in ("evaluate_timeout", "bad_request"):
+        with pytest.raises((requests.ReadTimeout, ValueError)):
+            uber.close_known_modals(client, "tab")
+    else:
+        uber.close_known_modals(client, "tab")
+        uber.close_known_modals(client, "tab")
+        assert client._cookie_recovery == {"reason": cause, "notice": "deferred"}
+    client.click.assert_called_once_with("tab", uber.COOKIE_OPT_OUT_SELECTOR)
+
+
+def test_error_from_timed_click_cannot_trigger_untimed_cookie_retry():
+    client = Mock()
+    clicks = []
+    def click(tab, selector, *, timeout_ms=None):
+        clicks.append(timeout_ms)
+        raise ValueError("invalid click response")
+    client.click = click
+    client.evaluate.side_effect = [None, {"present": True, "actionable": True, "opt_out": True, "passive": True}]
+    with pytest.raises(ValueError, match="invalid click response"):
+        uber.close_known_modals(client, "tab")
+    assert clicks == [12000]

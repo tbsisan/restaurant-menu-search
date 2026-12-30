@@ -23,6 +23,10 @@ class InteractionError(RuntimeError):
     """A browser action could not be verified safely."""
 
 
+class BlockerStillPresent(InteractionError):
+    """The click returned but the same control remained through verification."""
+
+
 @dataclass(frozen=True)
 class PollResult:
     value: Any
@@ -127,11 +131,12 @@ def click_with_timeout(client, tab, selector: str, timeout_ms: int | None = None
     if timeout_ms is not None:
         try:
             params = inspect.signature(client.click).parameters
-            if 'timeout_ms' in params:
-                client.click(tab, selector, timeout_ms=timeout_ms)
-                return
         except (TypeError, ValueError):
-            pass
+            params = {}
+        if 'timeout_ms' in params:
+            # A client error after issuing the click must never replay it.
+            client.click(tab, selector, timeout_ms=timeout_ms)
+            return
     client.click(tab, selector)
 
 
@@ -165,7 +170,7 @@ def dismiss_blockers(client, tab, probe: Callable, *, max_actions: int = 3,
         if before_click:
             before_click(found)
         try:
-            click_with_timeout(client, tab, found['selector'], timeout_ms=6000)
+            click_with_timeout(client, tab, found['selector'], timeout_ms=found.get('click_timeout_ms', 6000))
         except requests.HTTPError as exc:
             if (found.get('no_conflict_retry')
                     or exc.response is None
@@ -180,7 +185,7 @@ def dismiss_blockers(client, tab, probe: Callable, *, max_actions: int = 3,
         result = poll_until(inspect, ready=lambda state: identity(state) != identity(found),
                             timeout_s=timeout_s, poll_s=poll_s)
         if not result.ready:
-            raise InteractionError(f"{found['kind']} did not close after native click")
+            raise BlockerStillPresent(f"{found['kind']} did not close after native click")
         dismissed.append(found)
         if on_dismiss:
             on_dismiss(found)
