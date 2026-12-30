@@ -1068,6 +1068,61 @@ def lookup_capture_status(
 # Core Planning & Ranking
 # ---------------------------------------------------------------------------
 
+def _store_id_from_link(provider: str, url: str) -> str | None:
+    """Return only IDs comparable to this provider's catalog IDs (e.g. not Toast slugs)."""
+    if provider == "doordash":
+        return extract_doordash_store_id(url)
+    if provider == "ubereats":
+        return extract_ubereats_store_id(url)
+    if provider == "grubhub":
+        return extract_grubhub_store_id(url)
+    if provider == "activemenus":
+        return extract_activemenus_id(url)
+    if provider == "beyondmenu":
+        match = re.match(r"/(\d+)/", urlsplit(url).path)
+        return match[1] if match else None
+    if provider == "chownow":
+        match = re.fullmatch(r"/order/\d+/locations/(\d+)/?", urlsplit(url).path)
+        return match[1] if match else None
+    return None
+
+
+def _review_key(provider: str, url: str) -> tuple:
+    """Compare destinations across slugs, item deep links and tracking parameters."""
+    if sid := _store_id_from_link(provider, url):
+        return ("id", sid)
+    if provider == "toast" and (slug := extract_toast_slug(url)):
+        return ("toast", slug)
+    if provider == "clover" and (identity := extract_clover_identity(url)):
+        return ("clover", identity)
+    parts = urlsplit(url)
+    # Do not let tracking/fulfillment parameters hide a match, or conflate
+    # separate branches hosted at the same path (notably Square).
+    locations = tuple(sorted(
+        (k.lower(), v) for k, v in parse_qsl(parts.query)
+        if k.lower() in {"location", "location_id", "locationid", "restaurantid",
+                         "storeid", "spot_id", "destination", "merchant_id"}
+    ))
+    return ("path", parts.hostname, parts.path.rstrip("/"), locations)
+
+
+def _review_flags(venue: dict, provider: str) -> dict[tuple, set[str]]:
+    flags = defaultdict(set)
+    candidates = venue.get("provider_review_candidates")
+    if candidates is None:
+        # Registries before grouped review rows still retain per-receipt flags.
+        candidates = (
+            {"channel": f["channel"], "url": f.get("url") or f.get("review_url"),
+             "reasons": [f.get("review") or "unverified_destination"]}
+            for check in venue.get("provider_discovery", []) for f in check["findings"]
+            if f.get("review") or f.get("review_url")
+        )
+    for candidate in candidates:
+        if candidate["channel"] == provider and candidate.get("url"):
+            flags[_review_key(provider, candidate["url"])].update(candidate.get("reasons") or ["needs_review"])
+    return flags
+
+
 def _pick_best_url_for_channel(
     provider: str,
     *,
@@ -1086,7 +1141,12 @@ def _pick_best_url_for_channel(
     city = venue.get("city") or ""
     nc = (norm_text(name), norm_text(city))
     dd_ch = (venue.get("ordering_channels") or {}).get("doordash") or {}
-    venue_dd_sid = str(dd_ch.get("store_id") or extract_doordash_store_id(dd_ch.get("store_url")) or "")
+    venue_dd_sid = str(dd_ch.get("store_id") or "")
+    if not venue_dd_sid and (dd_url := dd_ch.get("store_url")):
+        # A disputed DoorDash link cannot establish the branch for a direct
+        # provider by way of the historical DoorDash comparison cohort.
+        if _review_key("doordash", dd_url) not in _review_flags(venue, "doordash"):
+            venue_dd_sid = extract_doordash_store_id(dd_url) or ""
     gids = [
         sr["source_id"]
         for sr in (venue.get("source_records") or [])
@@ -1094,6 +1154,8 @@ def _pick_best_url_for_channel(
     ]
     store_id = channel_info.get("store_id")
     reg_url = channel_info.get("store_url") or ""
+    flags = _review_flags(venue, provider)
+    expected_id = str(store_id or _store_id_from_link(provider, reg_url) or "")
 
     candidates: list[tuple[int, str, str]] = []  # (priority, url, provenance)
     if provider in cohort_idx.get(nc, {}):
@@ -1148,13 +1210,12 @@ def _pick_best_url_for_channel(
     best_observed: dict[str, Any] | None = None
     best_derived: dict[str, Any] | None = None
     last_rejection: str | None = None
+    held_reasons: set[str] = set()
 
     for _, raw_u, prov_src in candidates:
-        if provider == "doordash" and venue_dd_sid and raw_u:
-            candidate_id = extract_doordash_store_id(raw_u)
-            if candidate_id and candidate_id != venue_dd_sid:
-                last_rejection = "conflicting_doordash_store_id"
-                continue
+        if provider == "doordash" and raw_u and urlsplit(raw_u).hostname not in ("doordash.com", "www.doordash.com"):
+            last_rejection = "invalid_doordash_url"
+            continue
         canon_u, deriv_tag, rej = normalize_provider_url(
             provider,
             raw_u,
@@ -1166,6 +1227,30 @@ def _pick_best_url_for_channel(
         if not canon_u:
             last_rejection = rej
             continue
+        candidate_id = _store_id_from_link(provider, canon_u)
+        if expected_id and candidate_id and expected_id != candidate_id:
+            last_rejection = f"conflicting_{provider}_store_id"
+            continue
+        reasons = flags.get(_review_key(provider, canon_u), set())
+        if raw_u and raw_u != canon_u:
+            reasons = reasons.union(flags.get(_review_key(provider, raw_u), ()))
+        if reasons:
+            # An exact ID verifies the branch, not whether that listing still exists.
+            if "listing_reported_missing" in reasons:
+                held_reasons.update(reasons)
+                continue
+            # Enrichment can replay a held URL from a different file. Only the
+            # registry itself can independently identify that store. A Toast
+            # slug does not prove a GUID when a street number conflicts.
+            trusted = store_id and (
+                candidate_id == str(store_id)
+                or channel_info.get("discovery_method") == "verified_branch"
+                or (channel_info.get("discovered_via") == "marketplace_discovery"
+                    and reasons <= {"unverified_search_result", "platform_mention", "historical_label_only"})
+            )
+            if not (trusted and prov_src.startswith(("registry:", "registry_store_id:"))):
+                held_reasons.update(reasons)
+                continue
         entry = {
             "channel": provider,
             "url": canon_u,
@@ -1176,6 +1261,8 @@ def _pick_best_url_for_channel(
             "supported_orchestrator": provider in SUPPORTED_DIRECT_CHANNELS or provider in BIG3_SET,
             "is_pos_direct": provider in POS_DIRECT_CHANNELS,
         }
+        if reasons:
+            entry["review_reasons"] = sorted(reasons)
         if deriv_tag is None:
             best_observed = entry
             break
@@ -1192,7 +1279,8 @@ def _pick_best_url_for_channel(
         "store_id": store_id,
         "url_provenance": None,
         "url_derived": False,
-        "missing_reason": last_rejection or "no_url_on_disk",
+        "missing_reason": "provider_review_required" if held_reasons else (last_rejection or "no_url_on_disk"),
+        "review_reasons": sorted(held_reasons),
         "supported_orchestrator": provider in SUPPORTED_DIRECT_CHANNELS or provider in BIG3_SET,
         "is_pos_direct": provider in POS_DIRECT_CHANNELS,
     }

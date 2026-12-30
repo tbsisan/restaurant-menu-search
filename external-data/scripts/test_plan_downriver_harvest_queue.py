@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import sys
 
+import pytest
+
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parents[1]
 for p in (str(SCRIPTS), str(ROOT)):
@@ -467,6 +469,106 @@ def test_conflicting_doordash_id_cannot_replace_known_branch():
             "doordash", venue=venue, channel_info=info, cohort_idx={}, cohort_dd_idx={},
             supp_idx={}, maps_idx={"g": {"doordash": [other]}}, pds_idx={}, ev_idx={}, allow_derived=True)
         assert planner.extract_doordash_store_id(candidate["url"]) == "238480"
+
+
+def _pick(provider, info, flags, **sources):
+    venue = _make_venue("v", "Cafe", "Taylor", {provider: info}, google_id="g")
+    if isinstance(flags, list):
+        venue["provider_review_candidates"] = flags
+    else:
+        venue.update(flags)
+    before = json.dumps(venue)
+    indexes = dict(cohort_idx={}, cohort_dd_idx={}, supp_idx={}, maps_idx={}, pds_idx={}, ev_idx={})
+    result = planner._pick_best_url_for_channel(
+        provider, venue=venue, channel_info=info, allow_derived=True, **{**indexes, **sources})
+    assert json.dumps(venue) == before  # Never consume the registry's pending review.
+    return result
+
+
+def test_toast_wrong_branch_cannot_displace_registry_via_an_alias():
+    valid = "https://toast.app/r/flame-subs-dearborn-13730-michigan-avenue"
+    wrong_slug = "flame-subs-22028-ford-road"
+    wrong = f"https://order.toasttab.com/online/{wrong_slug}"
+    info = {"store_url": valid, "store_id": "guid", "discovered_via": "marketplace_discovery"}
+    flags = [{"channel": "toast", "url": f"https://toast.app/r/{wrong_slug}",
+              "reasons": ["different_street_number"]}]
+    candidate = _pick("toast", info, flags, maps_idx={"g": {"toast": [wrong + "/item-drink?ref=x", wrong]}})
+    assert candidate["url"] == "https://order.toasttab.com/online/flame-subs-dearborn-13730-michigan-avenue?diningOption=takeout"
+    assert candidate["url_provenance"].startswith("registry:")
+    # A catalog GUID alone cannot establish that a conflicting address in a slug is correct.
+    only_flagged = _pick("toast", {**info, "store_url": wrong}, flags)
+    assert not only_flagged["url"] and only_flagged["missing_reason"] == "provider_review_required"
+
+
+def test_review_link_cannot_return_via_cohort_supplement_or_old_discovery():
+    url = "https://www.clover.com/online-ordering/cafe"
+    old = {"provider_discovery": [{"findings": [
+        {"channel": "clover", "url": url, "review": "unverified_search_result"}]}]}
+    nc = ("cafe", "taylor")
+    saved = {nc: {"clover": (url, "saved")}}
+    legacy = {nc: {"clover": [url + "?ref=old"]}}
+    candidate = _pick("clover", {}, old, cohort_idx=saved, supp_idx=saved, pds_idx=legacy, ev_idx=legacy)
+    assert candidate["url"] is None
+    assert candidate["review_reasons"] == ["unverified_search_result"]
+
+
+def test_same_host_different_location_remains_a_candidate():
+    host = "https://cafe.square.site/"
+    flags = [{"channel": "square", "url": host + "?location_id=OTHER", "reasons": ["closed_source"]}]
+    links = [host + "?fulfillment=PICKUP&location_id=OTHER", host + "?location_id=HERE"]
+    candidate = _pick("square", {}, flags, maps_idx={"g": {"square": links}})
+    assert candidate["url"] == "https://cafe.square.site?location_id=HERE"
+
+
+def test_wrong_store_id_cannot_supply_another_providers_cohort_link():
+    url = "https://www.doordash.com/store/other-cafe-42/"
+    venue = _make_venue("v", "Cafe", "Taylor", {"doordash": {"store_url": url}, "toast": {}})
+    venue["provider_review_candidates"] = [
+        {"channel": "doordash", "url": url, "reasons": ["store_on_another_branch"]},
+    ]
+    candidate = planner._pick_best_url_for_channel(
+        "toast", venue=venue, channel_info={}, cohort_idx={},
+        cohort_dd_idx={"42": {"toast": ("https://order.toasttab.com/online/other", "cohort")}},
+        supp_idx={}, maps_idx={}, pds_idx={}, ev_idx={}, allow_derived=True)
+    assert candidate["url"] is None
+
+
+def test_reported_missing_listing_blocks_only_the_reviewed_store_id():
+    flags = [{"channel":"grubhub", "url":"https://www.grubhub.com/restaurant/old/15638808",
+              "reasons":["listing_reported_missing"]}]
+    def pick(sid):
+        return _pick("grubhub", {"store_id":sid, "store_url":"https://www.grubhub.com/restaurant/cafe/"+sid,
+                                  "discovered_via":"marketplace_discovery"}, flags)
+    assert pick("15638808")["missing_reason"] == "provider_review_required"
+    assert pick("15638809")["url"].endswith("15638809")
+
+
+def test_label_alone_cannot_claim_another_branch_but_catalog_id_can_resolve_an_alias():
+    link = "https://www.doordash.com/store/cafe-42/"
+    flags = [{"channel": "doordash", "url": link, "reasons": ["store_on_another_branch"]}]
+    maps = {"g": {"doordash": ["https://www.doordash.com/store/different-slug-42/?pickup=true"]}}
+    missing = _pick("doordash", {}, flags, maps_idx=maps)
+    assert missing["url"] is None and missing["missing_reason"] == "provider_review_required"
+
+    # A weak observation of a known ID does not veto the independent marketplace catalog.
+    flags[0]["reasons"] = ["unverified_search_result"]
+    info = {"store_id": "42", "store_url": "https://www.doordash.com/store/42/",
+            "discovered_via": "marketplace_discovery"}
+    known = _pick("doordash", info, flags, maps_idx=maps)
+    assert known["url_provenance"].startswith("registry:")
+    assert planner.extract_doordash_store_id(known["url"]) == "42"
+    assert known["review_reasons"] == ["unverified_search_result"]
+
+
+@pytest.mark.parametrize("provider,local,other", [
+    ("grubhub", "https://www.grubhub.com/restaurant/cafe/901", "https://www.grubhub.com/restaurant/cafe/902"),
+    ("ubereats", "https://www.ubereats.com/store/cafe/QXhsSH0yVSeESCNVX6sQDQ",
+     "https://www.ubereats.com/store/cafe/-K-sm2uxRoOfrSNYhEphcA"),
+    ("beyondmenu", "https://www.beyondmenu.com/123/taylor/cafe.aspx", "https://www.beyondmenu.com/124/taylor/cafe.aspx"),
+])
+def test_enrichment_must_match_the_store_id_in_the_registry_url(provider, local, other):
+    candidate = _pick(provider, {"store_url": local}, [], maps_idx={"g": {provider: [other]}})
+    assert candidate["url"] == local
 
 
 def test_toast_url_normalization_strips_item_deep_links_and_rejects_truncated_ellipses():
