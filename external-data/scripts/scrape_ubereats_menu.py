@@ -155,14 +155,20 @@ MODAL_STATE_JS = r'''(() => {
 
 
 COOKIE_ACK_SELECTOR = 'button[data-tracking-name="cookie-preferences-sloo-opt-in"]'
+COOKIE_OPT_OUT_SELECTOR = 'button[data-tracking-name="cookie-preferences-sloo-opt-out"]'
 COOKIE_NOTICE_STATE_JS = r'''(() => {
- const button=document.querySelector('button[data-tracking-name="cookie-preferences-sloo-opt-in"]');
- if(!button||!button.getClientRects().length)return {present:false};
+ const optOut=document.querySelector('button[data-tracking-name="cookie-preferences-sloo-opt-out"]');
+ const ack=document.querySelector('button[data-tracking-name="cookie-preferences-sloo-opt-in"]');
+ const visible=el=>!!el?.getClientRects().length;
+ if(!visible(optOut)&&!visible(ack))return {present:false};
+ // Prefer declining optional cookies. Never switch to opt-in if Opt out is obscured.
+ const button=optOut||ack;
+ if(!visible(button)||(!optOut && !/^got it$/i.test(button.innerText.trim())))
+   return {present:true,actionable:false};
  const r=button.getBoundingClientRect();
  const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
- const state={present:true,actionable:!!hit&&(hit===button||button.contains(hit))};
- // The fixed US privacy panel has role=dialog even when the menu remains usable.
- // Leave both privacy choices untouched unless it intercepts a menu control.
+ const state={present:true,opt_out:!!optOut,actionable:!button.disabled&&!!hit&&(hit===button||button.contains(hit))};
+ // Geometry is diagnostic only. Dismiss the panel even if Pickup is unobstructed.
  const panel=button.closest('#privacy-cookie-banners-root');
  if(!panel || !panel.querySelector('button[data-tracking-name="cookie-preferences-sloo-opt-out"]') ||
     panel.closest('[aria-modal="true"],dialog[open]') || getComputedStyle(panel).position!=='fixed')
@@ -188,16 +194,25 @@ def dismiss_cookie_notice(client: CamoufoxRestClient, tab_id: str) -> bool:
         max_actions=1,timeout_s=5,poll_s=.25,before_click=_require_actionable_blocker))
 
 
-def _cookie_blocker(client,tab_id,*,ignore_passive=False):
+def _cookie_blocker(client,tab_id):
     state=client.evaluate(tab_id,COOKIE_NOTICE_STATE_JS)
     if not isinstance(state,dict) or not isinstance(state.get('present'),bool):
         raise InteractionError('Cannot inspect Uber Eats cookie notice')
-    if not state['present']:return None
-    if not isinstance(state.get('actionable'),bool):
+    if state['present'] and not isinstance(state.get('actionable'),bool):
         raise InteractionError('Cannot inspect Uber Eats cookie control')
-    if ignore_passive and state.get('passive') is True:
+    watch=getattr(client,'watch',None)
+    if watch is not None:
+        if not state['present']:
+            notice='absent'
+        elif not state['actionable']:
+            notice='obscured'
+        else:
+            notice='passive' if state.get('passive') is True else 'blocking'
+        watch.observe_cookie_notice(notice)
+    if not state['present']:
         return None
-    return {'kind':'Uber Eats cookie acknowledgement','selector':COOKIE_ACK_SELECTOR,
+    selector=COOKIE_OPT_OUT_SELECTOR if state.get('opt_out') else COOKIE_ACK_SELECTOR
+    return {'kind':'Uber Eats cookie acknowledgement','selector':selector,
             'actionable':state['actionable'],'no_conflict_retry':True}
 
 
@@ -207,13 +222,13 @@ def _require_actionable_blocker(state):
 
 
 def close_known_modals(client: CamoufoxRestClient, tab_id: str) -> None:
-    """Dismiss recognized non-item modals and blocking cookie notices."""
+    """Dismiss recognized non-item modals and any visible known cookie notice."""
     cookie_clicked=False
 
     def before_click(state):
         nonlocal cookie_clicked
         _require_actionable_blocker(state)
-        if state['selector']==COOKIE_ACK_SELECTOR:
+        if state['selector'] in (COOKIE_ACK_SELECTOR,COOKIE_OPT_OUT_SELECTOR):
             if cookie_clicked:
                 raise InteractionError('Uber Eats cookie notice reappeared after acknowledgement')
             cookie_clicked=True
@@ -225,8 +240,7 @@ def close_known_modals(client: CamoufoxRestClient, tab_id: str) -> None:
         if modal is not None:
             if not isinstance(modal,dict):raise InteractionError('Cannot inspect Uber Eats modal')
             return modal
-        # Once clicked, require disappearance even if the notice moves away.
-        return _cookie_blocker(client,tab_id,ignore_passive=not cookie_clicked)
+        return _cookie_blocker(client,tab_id)
     dismiss_blockers(client,tab_id,probe,max_actions=3,timeout_s=5,poll_s=.2,
                      before_click=before_click)
 

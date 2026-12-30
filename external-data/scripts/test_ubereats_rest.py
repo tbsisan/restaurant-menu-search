@@ -1,11 +1,14 @@
 """Uber Eats native interactions, using offline browser fakes."""
 import json
+from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import requests
 
+import menu_challenge_watch as access
 import scrape_ubereats_menu as uber
 import ubereats_capture as capture
 from menu_browser_interactions import InteractionError
@@ -103,7 +106,7 @@ def test_recognized_modal_is_closed_before_the_cookie_notice_under_it():
     assert clicked==['#close',uber.COOKIE_ACK_SELECTOR]
 
 
-def test_fixed_cookie_panel_only_blocks_controls_it_covers():
+def test_fixed_cookie_panel_is_dismissed_with_or_without_a_covered_control():
     # Dynasty and VARA had no visible switch. Basha had a clear Pickup switch
     # to the left of the panel. Model both layouts, then move the switch under it.
     script = """
@@ -136,19 +139,41 @@ def test_fixed_cookie_panel_only_blocks_controls_it_covers():
         console.log(JSON.stringify([missing,clear,blocked,probe()]));
     """
     missing, clear, blocked, unknown = json.loads(subprocess.check_output(['node', '-e', script], text=True))
-    client=Mock()
-    for state in [missing,clear]:
+    assert missing['passive'] and clear['passive'] and not blocked.get('passive')
+    for state in [missing,clear,blocked]:
+        client=Mock()
         assert state['present'] and state['actionable']
-        client.evaluate.side_effect=[None,state]
+        client.evaluate.side_effect=[None,state,None,{'present':False}]
         uber.close_known_modals(client,'tab')
-        client.click.assert_not_called()
+        client.click.assert_called_once_with('tab',uber.COOKIE_OPT_OUT_SELECTOR)
+    client=Mock()
     client.evaluate.side_effect=[None,unknown]
     with pytest.raises(InteractionError,match='obscured'):
         uber.close_known_modals(client,'tab')
     client.click.assert_not_called()
-    client.evaluate.side_effect=[None,blocked,None,{'present':False}]
-    uber.close_known_modals(client,'tab')
-    client.click.assert_called_once_with('tab',uber.COOKIE_ACK_SELECTOR)
+
+
+def test_supervised_cookie_notice_logs_changes_without_replacing_access_signal(tmp_path):
+    target = SimpleNamespace(name="Brickhouse", key="ubereats:example",
+                             provider=SimpleNamespace(name="ubereats"))
+    ctx = access.visit_context(tmp_path/"state.json", target, "pickup", "a", "one", headed=True)
+    client = Mock(watch=access.Watch(ctx))
+    access.signal(ctx, "headed_page_clear")
+    absent = {"present": False}
+    passive = {"present": True, "actionable": True, "passive": True, "opt_out": True, "text": "private"}
+    blocking = {"present": True, "actionable": True, "opt_out": True}
+    client.evaluate.side_effect = [None, absent, None, passive, None, passive,
+                                   None, blocking, None, absent]
+    uber.close_known_modals(client, "tab")
+    client.click.assert_not_called()
+    uber.close_known_modals(client, "tab")
+    client.click.assert_called_once_with("tab", uber.COOKIE_OPT_OUT_SELECTOR)
+    log = (Path(ctx["directory"])/"challenges.jsonl").read_text()
+    events = [json.loads(line) for line in log.splitlines()]
+    assert [e["state"] for e in events if e["event"] == "cookie_notice"] == [
+        "passive", "blocking", "absent"]
+    assert "private" not in log
+    assert access.latest(ctx)["event"] == "headed_page_clear"
 
 
 def test_moved_cookie_notice_still_requires_disappearance_after_click():

@@ -184,6 +184,30 @@ def test_ubereats_closes_modal_then_acknowledges_cookie_with_native_clicks(page)
     assert all(e['trusted'] for e in events)
 
 
+def test_ubereats_dismisses_corner_notice_while_pickup_is_clear(page):
+    client,tab=page
+    install(client,tab,'''<head><style>
+      #privacy-cookie-banners-root{position:fixed;bottom:0;right:0;background:white;padding:30px}
+      button{padding:20px}
+    </style></head><body>
+      <button data-testid="modality-option-PICKUP">Pickup</button>
+      <div id="privacy-cookie-banners-root" role="dialog">
+        <button data-tracking-name="cookie-preferences-sloo-opt-out">Opt out</button>
+        <button data-tracking-name="cookie-preferences-sloo-opt-in">Got it</button>
+      </div>
+    </body>''','''
+      document.querySelector('#privacy-cookie-banners-root').onclick=e=>{
+        if(e.isTrusted && e.target.innerText==='Opt out')e.currentTarget.remove();
+      };
+    ''')
+    assert client.evaluate(tab,uber.COOKIE_NOTICE_STATE_JS)['passive']
+    uber.close_known_modals(client,tab)
+    assert client.evaluate(tab,uber.COOKIE_NOTICE_STATE_JS)=={'present':False}
+    uber.close_known_modals(client,tab)
+    clicks=[e for e in client.evaluate(tab,'fixtureEvents') if e['type']=='click']
+    assert len(clicks)==1 and clicks[0]['trusted']
+
+
 def test_ubereats_mode_control_uses_native_scroll_click_and_verified_settling(page):
     client,tab=page
     install(client,tab,'''<head><style>
