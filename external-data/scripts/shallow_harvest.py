@@ -129,13 +129,33 @@ def route_environment(args):
     return {**resolved, **{k.replace("CAMOFOX_", "CAMOUFOX_", 1): v for k, v in resolved.items()}}
 
 
+def provider_listing(doc, provider):
+    """Keep storefront fields separate from the registry inputs, including on Grubhub."""
+    restaurant = doc.get("restaurant") or {}
+    name = restaurant.get("listed_name")
+    address = restaurant.get("listed_address")
+    if provider != "grubhub":
+        name = name or restaurant.get("name")
+        address = address or restaurant.get("location") or restaurant.get("address")
+    street = None
+    if isinstance(address, dict):
+        street = address.get("streetAddress") or address.get("address1")
+        parts = [street, address.get("address2"), address.get("addressLocality") or address.get("city"),
+                 address.get("addressRegion") or address.get("state") or address.get("region"),
+                 address.get("postalCode") or address.get("zip")]
+        address = (address.get("displayAddress") or address.get("address")
+                   or ", ".join(str(part) for part in parts if part))
+    if not isinstance(address, str):
+        address = ""
+    if not isinstance(street, str) or not street:
+        street = address.split(",")[0]
+    return {"provider_name": name or "", "provider_address": address, "provider_street": street}
+
+
 def review_branch(doc, target):
     """Retain differing street evidence for review without discarding a verified store."""
-    restaurant = doc.get("restaurant") or {}
-    address = restaurant.get("listed_address") or restaurant.get("location") or restaurant.get("address")
-    if isinstance(address, dict):
-        address = address.get("streetAddress") or address.get("address1")
-    if not isinstance(address, str) or not target.get("street"):
+    address = provider_listing(doc, target["provider"])["provider_street"]
+    if not address or not target.get("street"):
         return
     result = compare_streets(target["street"], address.split(",")[0], city=target.get("city", ""))
     if set(result.conflicting).intersection({"number", "name"}):

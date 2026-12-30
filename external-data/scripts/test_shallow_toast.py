@@ -1,5 +1,6 @@
 """Run the actual Toast CLI and receipt validators against an offline store."""
 import json
+import subprocess
 import sys
 from copy import deepcopy
 from unittest.mock import Mock
@@ -10,7 +11,7 @@ import menu_ratings
 import scrape_toast_menu as toast
 import shallow_toast
 import toast_app
-from toast_discovery import coverage, inventory_signature
+from toast_discovery import coverage, inventory_signature, snapshot_expression
 from toast_daypart import toast_scope
 from toast_observation_history import scope
 from plan_shallow_pilot import target_for
@@ -73,9 +74,13 @@ def store(tmp_path, monkeypatch):
 
 
 def test_complete_menu_with_embedded_hours_and_featured_placement(tmp_path, store):
-    client, _ = store
+    client, page = store
+    page["restaurants"][0].update(name="Toast Cafe", address={"streetAddress": "101 First"})
+    page["restaurants"].append({"guid": "other-guid", "short_url": "other", "name": "Wrong location"})
     result = shallow_toast.capture(TARGET, tmp_path, "test")
     assert result["inventory_complete"] and result["restaurant"]["rating_count"] == 39
+    assert result["restaurant"]["name"] == "Toast Cafe"
+    assert result["restaurant"]["address"]["streetAddress"] == "101 First"
     assert result["hours"]["daily_schedules"][0]["service_periods"][0]["end_time"] == "19:00"
     assert result["daypart_assessment"]
     soup, salad = result["items"]
@@ -91,6 +96,38 @@ def test_complete_menu_with_embedded_hours_and_featured_placement(tmp_path, stor
 def test_mismatched_guid(tmp_path, store):
     with pytest.raises(ValueError, match="GUID"):
         shallow_toast.capture(dict(TARGET, store_id="wrong"), tmp_path, "test")
+
+
+def test_toast_listing_reads_only_the_selected_restaurant_and_public_address():
+    state = {
+        "ROOT_QUERY": {
+            "restaurantV2ByShortUrl(here)": {"__ref": "Restaurant:here"},
+            "restaurantV2(nearby)": {"__typename": "Restaurant", "guid": "other", "shortUrl": "other",
+                                     "name": "Other branch", "location": {"address1": "Wrong street"}},
+        },
+        "Restaurant:here": {"__typename": "Restaurant", "name": "Corner Cafe", "guid": GUID,
+                            "shortUrl": "test-cafe", "location": {"__ref": "Location:here"}},
+        "Location:here": {"address1": "123 Main", "city": "Taylor", "state": "MI", "zip": "48180",
+                          "phone": "unrelated", "latitude": 42.3},
+    }
+    expression = snapshot_expression("({cards:[],headings:[]})", "({})")
+    harness = """
+        const window = {__OO_STATE__:JSON.parse(require('fs').readFileSync(0, 'utf8'))};
+        const location = new URL('https://order.toasttab.com/online/test-cafe');
+        const document = {querySelectorAll: () => []};
+        console.log(JSON.stringify(""" + expression + """));
+    """
+    raw = subprocess.check_output(["node", "-e", harness], input=json.dumps(state), text=True)
+    assert "unrelated" not in raw and "latitude" not in raw
+    page = json.loads(raw)
+    read = shallow_toast._listed_fields
+    selected = read(page, GUID, "test-cafe")
+    assert selected["name"] == "Corner Cafe"
+    assert selected["address"] == {"streetAddress":"123 Main", "addressLocality":"Taylor",
+                                   "addressRegion":"MI", "postalCode":"48180"}
+    assert read(page, GUID, "other") == {}
+    page["restaurants"].append(dict(page["restaurants"][0], name="Conflicting name"))
+    assert read(page, GUID, "test-cafe") == {}
 
 
 def test_missing_final_proof_cannot_complete_inventory(tmp_path, store, monkeypatch):
@@ -144,7 +181,8 @@ def app_snapshot():
     page = {"key": "paginatedMenuItems:" + json.dumps(query), "count": 1, "total": 1, "menus": [menu]}
     card = {"section": group["name"], "section_id": GROUP, "item_id": ITEM, "price": "$6.00+",
             "name": "Soup", "description": "With bread"}
-    return {"source_url": APP, "jsonld": [], "restaurants": [{"guid": GUID, "short_url": "test-cafe"}],
+    return {"source_url": APP, "jsonld": [], "restaurants": [{"guid": GUID, "short_url": "test-cafe",
+            "name": "Test Cafe", "address": {"streetAddress": "100 Main St"}}],
             "toast_app": {"pickup": True, "pages": [page]},
             "headings": [{"section_id": None, "name": "Featured Items"},
                          {"section_id": GROUP, "name": group["name"]}],
@@ -160,6 +198,8 @@ def test_app_inventory_from_listing_to_replayed_checkpoint(tmp_path, store):
     assert toast_scope(APP)["order_mode"] == scope(APP)["order_mode"] == "pickup"
     result = shallow_toast.capture(target, tmp_path, "test")
     assert result["inventory_complete"] and result["restaurant"]["rating"] == 4.75
+    assert result["restaurant"]["name"] == "Test Cafe"
+    assert result["restaurant"]["address_source"] == "toast.restaurantV2"
     assert result["hours"]["behavior"] == "TAKE_OUT"
     item, = result["items"]
     assert item["item_id"] == ITEM and item["is_sold_out"] and item["is_featured"]
@@ -292,6 +332,7 @@ def test_unverified_catalog_requires_stable_branch_bound_cards(tmp_path, monkeyp
     assert "pickup unverified" in report.dish_note(result, item)
     row = report.report_row(tmp_path, target)
     assert row["ordering_status"] == "pickup_unverified" and row["status"] == "catalog_only"
+    assert row["provider_name"] == "Test Cafe" and row["provider_street"] == "100 Main St"
     result["order_mode_verified"] = True
     (folder / "menu.json").write_text(json.dumps(result))
     assert not worker.completed(folder / "menu.json", target)

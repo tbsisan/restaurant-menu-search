@@ -17,6 +17,9 @@ def browser(monkeypatch):
     props = apollo()
     feed = props["additionalPlatformProps"]["apolloCacheData"][0]["data"]["storepageFeed"]
     feed["storeHeader"]["ratings"] = dict(averageRating=4.6, numRatings=110)
+    feed["storeHeader"].update(name="Pie House", address=dict(
+        street="123 Main Rd", city="Taylor", state="MI", displayAddress="123 Main Rd, Taylor, MI 48180",
+        countryShortname="US", irrelevant="unused"))
     feed["menuBook"].update(name="Lunch", displayOpenHours="11 AM - 3 PM",
                             menuList=[dict(id="79", name="Dinner", displayOpenHours="4 PM - 8 PM")])
     client = Browser(extract(props))
@@ -36,6 +39,12 @@ def test_capture_preserves_card_fields_hours_and_inventory_only(browser, tmp_pat
     result = worker.capture(TARGET, tmp_path, "fixture")
     assert result["inventory_complete"]
     assert result["restaurant"]["rating"] == 4.6
+    restaurant = result["restaurant"]
+    assert restaurant["name"] == "Pie House" and restaurant["name"] != TARGET["name"]
+    assert restaurant["address"] == dict(streetAddress="123 Main Rd", addressLocality="Taylor",
+                                          addressRegion="MI", displayAddress="123 Main Rd, Taylor, MI 48180",
+                                          addressCountry="US")
+    assert restaurant["address_source"] == "doordash.storeHeader"
     assert result["hours"] == "11 AM - 3 PM"
     assert result["menu_list"][0]["display_open_hours"] == "4 PM - 8 PM"
     assert result["menu_name"] == "Lunch"
@@ -50,6 +59,7 @@ def test_capture_preserves_card_fields_hours_and_inventory_only(browser, tmp_pat
 
 def test_mosaic_preserves_unpriced_shelf_item_and_redirect(browser, tmp_path):
     browser.feed = extract(mosaic())
+    browser.state["listing"] = {"name": "Pie Shop", "address": {"streetAddress": "52 Broadway"}}
     browser.state["mosaic_card_count"] = 1
     result = worker.capture({**TARGET, "url": URL.replace("/78/", "/")}, tmp_path, "fixture")
     assert result["inventory_complete"]
@@ -57,6 +67,28 @@ def test_mosaic_preserves_unpriced_shelf_item_and_redirect(browser, tmp_path):
     assert result["source_url"] == URL.replace("/78/", "/")
     assert result["final_url"].endswith("/78?pickup=true")
     assert result["items"][1]["shelf_positions"] == {"Picked for you": 1}
+    assert result["restaurant"]["name"] == "Pie Shop"
+    assert result["restaurant"]["address_source"] == "doordash.restaurant_jsonld"
+    assert result["restaurant"]["address"]["streetAddress"] == "52 Broadway"
+
+
+def test_mosaic_omits_conflicting_store_without_copying_target(browser, tmp_path):
+    browser.feed = extract(mosaic())
+    browser.state.update(mosaic_card_count=1, listing=dict(url="https://www.doordash.com/store/other-99/",
+                         name="Wrong Restaurant", address={"streetAddress": "99 Other St"}))
+    result = worker.capture({**TARGET, "street": "1 Expected St"}, tmp_path, "fixture")
+    assert result["inventory_complete"]
+    assert result["restaurant"] == {"store_id": "42"}
+
+
+def test_store_name_keeps_late_rating_and_rejects_other_restaurant_address(browser, tmp_path):
+    browser.feed.pop("store_rating")
+    browser.feed["listing"].pop("address")
+    browser.final.update(store_rating={"score": "4.4", "count": "4k+"},
+                         listing={"name": "Other restaurant", "address": {"streetAddress": "Wrong street"}})
+    store = worker.capture(TARGET, tmp_path, "fixture")["restaurant"]
+    assert store["name"] == "Pie House" and store["rating"] == 4.4
+    assert "address" not in store
 
 
 @pytest.mark.parametrize("target", [{"store_id": "43"}, {"url": URL.split("?")[0]},

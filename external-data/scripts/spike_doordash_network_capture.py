@@ -354,7 +354,27 @@ DISCOVERY_PAGE_STATE_JS = r"""
   // DoorDash has returned ratingCount=50 even for stores with 30k+ ratings.
   var header = text.split(/\b(?:featured items|most ordered|full menu)\b/, 1)[0];
   var stars = header.match(/(?:^|\s)([1-5]\.\d{1,2})\s*(?:★\s*)?\(([\d,.]+[km]?\+?)\)/);
+  // Mosaic and scrolling fallback can lack the Apollo store header. Keep
+  // only an unambiguous Restaurant, never an Organization, Menu or user address.
+  const listings = [];
+  for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+    const raw = script.textContent || '';
+    if (!raw.includes('"Restaurant"')) continue;
+    let data;
+    try { data = JSON.parse(raw); } catch { continue; }
+    for (const entry of [data].flat()) {
+      const nodes = Array.isArray(entry?.['@graph']) ? entry['@graph'] : [entry];
+      for (const row of nodes) {
+        if (row?.['@type'] !== 'Restaurant') continue;
+        const a = row.address;
+        listings.push({name:row.name, url:row.url, address:{streetAddress:a?.streetAddress,
+          addressLocality:a?.addressLocality, addressRegion:a?.addressRegion,
+          postalCode:a?.postalCode, addressCountry:a?.addressCountry}});
+      }
+    }
+  }
   return JSON.stringify({
+    listing: listings.length === 1 ? listings[0] : null,
     store_rating: stars ? {score:stars[1],count:stars[2]} : null,
     ready_state: document.readyState,
     feed_candidate: !!document.scripts && document.scripts.length > 0,
@@ -990,6 +1010,43 @@ def store_feed_items(feed: dict[str, Any], url: str) -> list[dict[str, Any]]:
     return list(by_id.values())
 
 
+def _store_listing(row, source):
+    """Retain only provider text, with separate provenance from the ratings."""
+    result = {}
+    if not isinstance(row, dict):
+        return result
+    name = row.get("name")
+    if isinstance(name, str) and name.strip():
+        result.update(name=" ".join(name.split()), name_source=source)
+    addr = row.get("address")
+    if isinstance(addr, dict):
+        fields = {key: value.strip() for key, value in addr.items()
+                  if isinstance(value, str) and value.strip()}
+        if fields.get("streetAddress") or fields.get("displayAddress"):
+            result.update(address=fields, address_source=source)
+    return result
+
+
+def _page_listing(page, collection_url, restaurant):
+    """Reject a stale or conflicting JSON-LD block without losing a valid menu."""
+    row = page.get("listing")
+    if not isinstance(row, dict) or not collection_url or page.get("url") != collection_url:
+        return {}
+    link = row.get("url")
+    if isinstance(link, str):
+        try:
+            store = store_id_from_url(link)
+        except ValueError:
+            return {}
+        if store and store != store_id_from_url(collection_url):
+            return {}
+    fields = _store_listing(row, "doordash.restaurant_jsonld")
+    if (restaurant.get("name") and fields.get("name")
+            and restaurant["name"].casefold() != fields["name"].casefold()):
+        return {}
+    return fields
+
+
 def read_store_feed(client, tab_id, url, initial_page):
     """Return verified items or a compact rejection reason for the scroll fallback."""
     evidence = {}
@@ -1044,6 +1101,7 @@ def read_store_feed(client, tab_id, url, initial_page):
             header = initial_page.get("store_rating") or {}
             restaurant = restaurant_rating(header.get("score"), header.get("count"),
                                            "doordash.store_header", observed_at)
+        restaurant.update(_store_listing(feed.get("listing"), "doordash.storeHeader"))
         if restaurant:
             evidence["restaurant"] = restaurant
         for item in items:
@@ -1228,11 +1286,12 @@ def collect_items(
     if structured is not None:
         discovery["structured"] = structured
     if discovery["status"] == "complete":
-        restaurant = (structured or {}).get("restaurant")
-        if not restaurant:
+        restaurant = dict((structured or {}).get("restaurant") or {})
+        if "rating" not in restaurant:
             header = final_page.get("store_rating") or initial_page.get("store_rating") or {}
-            restaurant = restaurant_rating(header.get("score"), header.get("count"),
-                                           "doordash.store_header", utc_timestamp())
+            restaurant.update(restaurant_rating(header.get("score"), header.get("count"),
+                                                "doordash.store_header", utc_timestamp()))
+        restaurant = {**_page_listing(final_page, collection_url, restaurant), **restaurant}
         if restaurant:
             discovery["restaurant"] = restaurant
         if reason != "structured_verified":

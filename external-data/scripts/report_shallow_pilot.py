@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 from statistics import median
 
-from shallow_harvest import completed, failure_kind, load_targets
+from shallow_harvest import completed, failure_kind, load_targets, provider_listing
 
 
 def _present(value):
@@ -202,6 +202,7 @@ def report_row(root, target):
             status, reason = "incomplete", "missing_or_incomplete_publication"
     return {
         **{key: target.get(key) for key in ("provider", "canonical_id", "name", "city", "street", "url")},
+        **provider_listing(menu or partial or {}, target["provider"]),
         "status": status,
         "ordering_status": (menu["ordering_status"] if status == "catalog_only" else
                             "pickup_verified" if status == "complete" or partial else

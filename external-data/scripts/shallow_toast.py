@@ -24,6 +24,23 @@ def _takeout_slug(url: str) -> str:
     return menu_page_identity(url)[1]
 
 
+def _listed_fields(snapshot, guid, slug):
+    """Duplicate Toast queries may contain partial data for the same branch."""
+    if not guid or not slug:
+        return {}
+    result = {}
+    for row in snapshot.get("restaurants", []):
+        if row.get("guid") != guid or row.get("short_url") != slug:
+            continue
+        for key in ("name", "address"):
+            if row.get(key):
+                if key in result and result[key] != row[key]:
+                    return {}  # Conflicting records are retained in the raw snapshot only.
+                result[key] = row[key]
+                result[key + "_source"] = "toast.restaurantV2"
+    return result
+
+
 def capture(target: dict, workdir: Path, profile_id: str) -> dict:
     url = target["url"]
     # Planner links are canonical. Toast may then redirect to a branded
@@ -78,8 +95,9 @@ def capture(target: dict, workdir: Path, profile_id: str) -> dict:
     # is intentionally independent of whether the two inventories matched.
     progress = checkpoint_progress(doc, output=output)
     details = {}
+    evidence = json.loads(read_artifact(discovery["artifact"]))["snapshot"]
+    restaurant = {**restaurant, **_listed_fields(evidence, guid, slug)}
     if app_slug:
-        evidence = json.loads(read_artifact(discovery["artifact"]))["snapshot"]
         catalog = toast_app.structure(evidence)
         if catalog["restaurant_guid"] != guid or catalog["issues"]:
             raise ValueError("Unverified Toast app menu")
@@ -156,7 +174,7 @@ def _stable_listing(target, path):
     result = {
         "items": _placements(cards, catalog["details"], True),
         "source_url": url, "final_url": url, "raw_path": path.name,
-        "restaurant": toast_restaurant(guid),
+        "restaurant": {**toast_restaurant(guid), **_listed_fields(snapshot, guid, toast_app.order_slug(url))},
     }
     if unverified:
         return dict(result, scope="catalog_only", ordering_status="pickup_unverified",

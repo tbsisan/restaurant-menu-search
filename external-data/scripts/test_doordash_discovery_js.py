@@ -6,7 +6,7 @@ import pytest
 import spike_doordash_network_capture as dd
 
 
-def evaluate(expression,meta='same',offscreen=False,dialog='',hidden=False):
+def evaluate(expression,meta='same',offscreen=False,dialog='',hidden=False,ld=()):
     harness=r'''
       const vm=require('vm'),fs=require('fs'),input=JSON.parse(fs.readFileSync(0,'utf8'));
       const url='https://www.doordash.com/store/test-1/?pickup=true';
@@ -20,7 +20,8 @@ def evaluate(expression,meta='same',offscreen=False,dialog='',hidden=False):
       const window=input.meta==='missing'?{}:{__ddCollectionMeta:{url:input.meta==='same'?url:'other-store'}};
       const context={window,innerWidth:1000,innerHeight:800,location:{href:url},Node:{DOCUMENT_POSITION_FOLLOWING:4},
         document:{readyState:'complete',title:'Fixture',body:{innerText:'Taco menu\n4.4\n(4k+)\nFull Menu\n4.8 (500)'},
-          querySelectorAll:selector=>selector==='h2'?heads:selector.includes('MenuItem')?cards:
+          querySelectorAll:selector=>selector==='script[type="application/ld+json"]'?input.ld.map(textContent=>({textContent})):
+            selector==='h2'?heads:selector.includes('MenuItem')?cards:
             selector.includes('[role=dialog]')?[{innerText:input.dialog,getClientRects:()=>input.hidden?[]:[{}]}]:[]},
         getComputedStyle:()=>({display:'block',visibility:'visible'})};
       context.window.getComputedStyle=context.getComputedStyle;
@@ -29,9 +30,21 @@ def evaluate(expression,meta='same',offscreen=False,dialog='',hidden=False):
       process.stdout.write(JSON.stringify({first,second,browserAccumulator:'__ddItems' in window}));
     '''
     result=subprocess.run(['node','-e',harness],input=json.dumps({'expression':expression,'meta':meta,'offscreen':offscreen,
-                                                                  'dialog':dialog,'hidden':hidden}),
+                                                                  'dialog':dialog,'hidden':hidden,'ld':ld}),
                           text=True,capture_output=True,check=True,timeout=10)
     return json.loads(result.stdout)
+
+
+def test_restaurant_jsonld_projection_is_unambiguous_and_omits_fake_ratings():
+    restaurant = {"@type":"Restaurant", "name":"Pie", "aggregateRating":{"ratingValue":1.1},
+                  "address":{"streetAddress":"42 Main", "addressLocality":"Taylor", "phone":"ignored"}}
+    raw = ['{"@type":"Restaurant"', json.dumps({"@type":"Organization","name":"DoorDash"}),
+           json.dumps({"@graph":[restaurant]})]
+    state = evaluate(dd.DISCOVERY_PAGE_STATE_JS, ld=raw)["first"]
+    assert state["listing"] == {"name":"Pie", "address":{"streetAddress":"42 Main","addressLocality":"Taylor"}}
+    assert state["store_rating"]["score"] == "4.4"
+    raw.append(json.dumps(dict(restaurant, name="Another branch")))
+    assert evaluate(dd.DISCOVERY_PAGE_STATE_JS, ld=raw)["first"]["listing"] is None
 
 
 @pytest.mark.parametrize("heading,hidden,expected", [

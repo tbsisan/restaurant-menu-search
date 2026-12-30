@@ -156,7 +156,8 @@ def test_toast_app_snapshot_projects_native_menu_and_current_pickup_only(browser
     query = 'paginatedMenuItems:' + json.dumps({'input': {
         'restaurantGuid': guid, 'offset': 0, 'respectAvailability': True}})
     state = {'ROOT_QUERY': {
-        'restaurantV2(cafe)': {'__typename': 'Restaurant', 'guid': guid, 'shortUrl': 'cafe'},
+        'restaurantV2(cafe)': {'__typename': 'Restaurant', 'guid': guid, 'shortUrl': 'cafe',
+                               'name': 'Cafe', 'location': {'address1': '15 Main St', 'phone': 'omitted'}},
         query: {'menus': [{'__ref': 'Menu:' + menu}], 'count': 1, 'totalCount': 1},
     }, 'Menu:' + menu: {'__typename': 'Menu', 'id': menu, 'name': 'Lunch', 'groups': [
         {'guid': group, 'name': 'Soups', 'items': [
@@ -172,6 +173,8 @@ def test_toast_app_snapshot_projects_native_menu_and_current_pickup_only(browser
     client.evaluate(tab, 'document.documentElement.innerHTML = ' + json.dumps(html))
     snapshot = client.evaluate(tab, expression)
     assert coverage(snapshot, url, url)['complete']
+    assert snapshot['restaurants'] == [{'guid': guid, 'short_url': 'cafe', 'name': 'Cafe',
+                                        'address': {'streetAddress': '15 Main St'}}]
     assert snapshot['cards'][0]['price'] == '$3.99'
     assert 'omitted' not in json.dumps(snapshot)
     client.evaluate(tab, "document.querySelector('button.toggle-option').textContent = 'Delivery'")

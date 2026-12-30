@@ -57,7 +57,12 @@
     }));
     const display_open_hours = decode(menuBook.displayOpenHours) || null;
     const ratings = storeHeader.ratings;
+    // Only this store's header, never the customer's selected address.
+    const a = storeHeader.address;
     return {store_id:String(storeHeader.id), menu_id:String(menuBook.id), menu_name:text(menuBook.name),
+            listing:{name:storeHeader.name, address:{streetAddress:a?.street, addressLocality:a?.city,
+                     addressRegion:a?.state, postalCode:a?.postalCode, addressCountry:a?.countryShortname,
+                     displayAddress:a?.displayAddress}},
             store_rating:ratings && {score:ratings.averageRating, count:ratings.numRatings,
                                      display:ratings.numRatingsDisplayString},
             display_open_hours, menu_list, mode:fulfillmentType, groups};

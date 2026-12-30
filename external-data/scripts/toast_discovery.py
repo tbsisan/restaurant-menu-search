@@ -29,11 +29,26 @@ def snapshot_expression(menu_expression, signature_expression):
     return r'''(() => { /* toast-inventory-snapshot */
       const {cards, headings}=__MENU__, signature=__SIGNATURE__;
       const state = __ORDERING_STATE__, restaurants = [];
+      const resolve = ref => ref?.__ref ? state[ref.__ref] : ref;
+      const clean = value => typeof value === 'string' ? value.trim() : '';
       for (const [key, value] of Object.entries(state?.ROOT_QUERY || {})) {
         if (!/^restaurantV2(?:ByShortUrl)?\(/.test(key)) continue;
-        const r = value?.__ref ? state[value.__ref] : value;
-        if (r?.__typename === 'Restaurant' && r.guid)
-          restaurants.push({guid:r.guid, short_url:r.shortUrl});
+        const r = resolve(value);
+        if (r?.__typename !== 'Restaurant' || !r.guid) continue;
+        // The page heading can refer to a different branch. Keep these
+        // fields attached to their restaurant GUID, never a cart or user.
+        const row = {guid:r.guid, short_url:r.shortUrl};
+        const name = clean(r.name) || clean(r.whiteLabelName);
+        if (name) row.name = name;
+        const loc = resolve(r.location);
+        if (clean(loc?.address1)) {
+          row.address = {streetAddress:clean(loc.address1)};
+          for (const [field, value] of Object.entries({
+            address2:loc.address2, addressLocality:loc.city, addressRegion:loc.state,
+            postalCode:loc.zip, addressCountry:loc.country
+          })) if (clean(value)) row.address[field] = clean(value);
+        }
+        restaurants.push(row);
       }
       return {source_url:location.href, cards, headings, restaurants, ...__APP_EVIDENCE__,
         signature:typeof signature==='string'?JSON.parse(signature):signature,

@@ -67,6 +67,17 @@ report against the original full manifest so all prior attempts are counted.
 
 ## Interpreting the exports
 
+- In the coverage CSV, compare `name` and `street` from the manifest with
+  `provider_name`, `provider_street` and `provider_address` from the menu.
+  Missing provider fields stay blank. A street disagreement adds
+  `provider_street_differs` for review. The scraper keeps the menu and
+  leaves the registry unchanged. Grubhub's observed values come from
+  `listed_name` and `listed_address` because its other fields repeat the inputs.
+- DoorDash uses the verified store header and can fill gaps from a single
+  Restaurant JSON-LD entry on the same page. Toast uses the ordering
+  record for the selected branch GUID and URL slug. Both keep the source
+  of each extracted field in the shallow menu's `restaurant` object.
+  Older captures can lack these fields.
 - A DoorDash popup saying the store “is not active” gives
   `status=ordering_unavailable` and `ordering_status=inactive_listing`.
   The attempt retains the notice and discovery evidence. A menu visible

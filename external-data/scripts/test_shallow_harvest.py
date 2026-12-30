@@ -43,6 +43,15 @@ def test_manifest_refuses_duplicates_or_bad_paths(tmp_path):
             sh.load_targets(path)
 
 
+def test_provider_listing_never_reports_grubhub_inputs_as_observed():
+    data = {"restaurant": {"name": "Registry cafe", "address": "1 Expected St"}}
+    assert not any(sh.provider_listing(data, "grubhub").values())
+    data["restaurant"].update(listed_name="Coffee Bar",
+                              listed_address={"streetAddress": "15 Main", "addressLocality": "Taylor"})
+    assert sh.provider_listing(data, "grubhub") == {
+        "provider_name": "Coffee Bar", "provider_address": "15 Main, Taylor", "provider_street": "15 Main"}
+
+
 def test_shallow_uses_own_dispatch_state_and_no_sampling(tmp_path, monkeypatch):
     path = tmp_path / "list"
     path.write_text(json.dumps(target()))
