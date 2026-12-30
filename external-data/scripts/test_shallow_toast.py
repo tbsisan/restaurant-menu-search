@@ -231,3 +231,148 @@ def test_app_duplicate_next_pickup_menu_requires_identical_catalog():
     timed["menus"][0]["groups"][0]["items"][0]["out_of_stock"] = False
     with pytest.raises(ValueError, match="ambiguous_catalog"):
         coverage(snapshot, APP, APP)
+
+
+@pytest.mark.parametrize("change", [None, "partial", "delivery", "other_branch", "challenge",
+                                    "unstable", "wrong_guid", "changed", "wrong_exit"])
+def test_unverified_catalog_requires_stable_branch_bound_cards(tmp_path, monkeypatch, change):
+    import hashlib
+    import subprocess
+    import report_shallow_pilot as report
+    import shallow_harvest as worker
+
+    target = app_target()
+    page = app_snapshot()
+    page["signature"] = {"readyState": "complete", "hasItemCard": True,
+                         "hasToastAsset": True, "hasFulfillmentPanel": False, "title": "Test Cafe"}
+    app = page["toast_app"]
+    app["pickup"] = False
+    if change == "partial":
+        app["pages"][0]["total"] += 1
+    if change == "delivery":
+        app["delivery"] = True
+    if change == "other_branch":
+        page["source_url"] = APP.replace("test-cafe", "another")
+    if change == "wrong_guid":
+        target["store_id"] = ITEM
+    digest = hashlib.sha256(json.dumps(page, sort_keys=True).encode()).hexdigest()
+    if change == "changed":
+        page["cards"][-1]["price"] = "$50"
+    frame = {"extraction": {"snapshot_sha256": digest}}
+    traversal = {"phase": "finished", "stop_reason": "time_limit_reached", "stable_frames": 8,
+                 "frames": 9, "observation_trace": [frame] * 9}
+    if change == "challenge":
+        traversal["stop_reason"] = "challenge_timeout"
+    if change == "unstable":
+        traversal["observation_trace"][-2] = {"extraction": {"snapshot_sha256": "different"}}
+    data = {"snapshot": page, "method": shallow_toast.toast_discovery.METHOD, "requested_source_url": APP,
+            "resolved_source_url": APP, "coverage": {"reasons": ["toast_app_pickup_unverified"]},
+            "complete": False, "traversal": traversal}
+    folder = tmp_path / "toast" / target["canonical_id"]
+    attempt = folder / "attempts" / "one"
+    attempt.mkdir(parents=True)
+
+    def run(command, check):
+        (attempt / "toast.json.discovery.json").write_text(json.dumps(data))
+        raise subprocess.CalledProcessError(2 if change == "wrong_exit" else 1, command)
+
+    monkeypatch.setattr(shallow_toast.subprocess, "run", run)
+    monkeypatch.setattr(menu_ratings, "DISCOVERY_DIR", tmp_path)
+    if change:
+        with pytest.raises(subprocess.CalledProcessError):
+            shallow_toast.capture(target, attempt, "test")
+        return
+    result = shallow_toast.capture(target, attempt, "test")
+    assert worker.publish(attempt, target, result, 15, "2026-12-29T22:00:00Z")
+    assert worker.completed(folder / "menu.json", target)
+    assert result["scope"] == "catalog_only" and result["order_mode_verified"] is False
+    item, = result["items"]
+    assert item["available"] is None and item["ordering_status"] == "pickup_unverified"
+    assert item["is_featured"] and item["price_text"] == "$6.00+"
+    assert "pickup unverified" in report.dish_note(result, item)
+    row = report.report_row(tmp_path, target)
+    assert row["ordering_status"] == "pickup_unverified" and row["status"] == "catalog_only"
+    result["order_mode_verified"] = True
+    (folder / "menu.json").write_text(json.dumps(result))
+    assert not worker.completed(folder / "menu.json", target)
+
+
+@pytest.mark.parametrize("change", [
+    None, "missing_group", "pickup_missing", "price_diff", "unstable", "different_total",
+    "localized", "tampered_raw", "tampered_rows", "stale", "unpriced", "nested", "bad_total", "duplicate",
+])
+def test_partial_pickup_keeps_verified_rows_separate_from_featured_items(tmp_path, change):
+    import csv
+    import hashlib
+    import report_shallow_pilot as reporter
+    import shallow_harvest as worker
+    import toast_discovery
+
+    target = app_target()
+    root = tmp_path / "toast" / target["canonical_id"]
+    attempt = root / "attempts" / "observed"
+    attempt.mkdir(parents=True)
+    path = attempt / "toast.json.discovery.json"
+    snap = app_snapshot()
+    snap["signature"] = dict(readyState="complete", hasFulfillmentPanel=False, hasItemCard=True, hasToastAsset=True)
+    snap["toast_app"]["pages"][0]["total"] = 3 if change == "different_total" else 2
+    if change == "price_diff":
+        snap["cards"][0]["price"] = "$3.00"
+    if change == "unpriced":
+        for card in snap["cards"]:
+            card["price"] = None
+    if change in ("localized", "tampered_raw", "tampered_rows", "stale", "unpriced",
+                  "nested", "bad_total", "duplicate"):
+        # A real section may have the same name as the promotional shelf.
+        child = dict(guid=GROUP, name="Featured Items", item_count=2, nested=change == "nested")
+        snap["toast_app"]["pages"][0]["groupings"] = [
+            dict(guid=MENU, name="Lunch", item_count=3 if change == "bad_total" else 2,
+                 children=[child, child] if change == "duplicate" else [child])]
+    if change == "missing_group":
+        snap["cards"].pop()
+    if change == "pickup_missing":
+        snap["toast_app"]["pickup"] = False
+    digest = hashlib.sha256(json.dumps(snap, sort_keys=True).encode()).hexdigest()
+    trace = [dict(extraction={"snapshot_sha256":digest}) for _ in range(10)]
+    if change == "unstable":
+        trace[-2]["extraction"]["snapshot_sha256"] = "changed"
+    doc = dict(method=toast_discovery.METHOD, complete=False, requested_source_url=APP,
+               resolved_source_url=APP, coverage={"reasons":["toast_app_partial_catalog"]}, snapshot=snap,
+               traversal=dict(phase="finished", stop_reason="time_limit_reached", frames=len(trace),
+                              stable_frames=9, observation_trace=trace))
+    path.write_text(json.dumps(doc))
+    partial = shallow_toast._stable_listing(target, path)
+    if change in ("missing_group", "pickup_missing", "unstable"):
+        assert partial is None
+        return
+    assert partial["count_review"]["gap_matches_featured_repeats"] == (change not in ("price_diff", "different_total"))
+    assert len(partial["items"]) == 1 and partial["items"][0]["is_featured"]
+    assert not worker.publish(attempt, target, partial, 15, "2026-12-30T17:00:00Z")
+    assert (attempt / "partial.json").is_file() and not (root / "menu.json").exists()
+    receipt = dict(target=target, status="incomplete", failure_kind="toast_partial_catalog",
+                   duration_seconds=15, finished_at="2026-12-30T17:00:00Z")
+    (attempt / "result.json").write_text(json.dumps(receipt))
+    if change == "tampered_raw":
+        path.write_text(path.read_text() + " ")
+    if change == "tampered_rows":
+        partial["items"][0]["price_text"] = "$99"
+        (attempt / "partial.json").write_text(json.dumps(partial))
+    if change == "stale":
+        later = root / "attempts" / "later"
+        later.mkdir()
+        (later / "result.json").write_text(json.dumps(dict(
+            receipt, status="failed", failure_kind="challenge_timeout", finished_at="2026-12-30T17:01:00Z")))
+    manifest = tmp_path / "targets.jsonl"
+    manifest.write_text(json.dumps(target) + "\n")
+    reporter.write_dishes(tmp_path / "dishes.csv", manifest, tmp_path)
+    with (tmp_path / "dishes.csv").open(encoding="utf-8-sig") as stream:
+        rows = list(csv.DictReader(stream))
+    result = reporter.report_row(tmp_path, target)
+    if change != "localized":
+        assert not rows and result["partial_pickup_rows"] is None
+        return
+    row, = rows
+    assert result["status"] == "incomplete" and result["partial_pickup_rows"] == 1
+    assert result["section_shortfalls"] == "Lunch / Featured Items (1 of 2)"
+    assert row["dish"] == "Soup" and row["ordering_status"] == "pickup_verified"
+    assert row["availability_note"] == "sold out" and row["review_flags"] == "toast_partial_catalog"

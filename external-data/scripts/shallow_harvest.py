@@ -175,6 +175,19 @@ def publish(attempt, target, doc, duration, finished_at):
     return valid
 
 
+def _toast_failure(attempt, fallback):
+    try:
+        discovery = json.loads((attempt / "toast.json.discovery.json").read_text())
+        pages = discovery["snapshot"]["toast_app"]["pages"]
+        if any(page["count"] < page["total"] for page in pages):
+            return "toast_partial_catalog"
+        if discovery["coverage"]["reasons"] == ["toast_app_pickup_unverified"]:
+            return "toast_pickup_unverified"
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return fallback
+
+
 def failure_kind(attempt, fallback):
     """Prefer the provider's structured stage failure over a generic subprocess error."""
     for path in attempt.rglob("*.attempts.json"):
@@ -189,7 +202,10 @@ def failure_kind(attempt, fallback):
             for stage in reversed(stages):
                 attempts = stage.get("attempts") or []
                 if attempts and attempts[-1].get("kind"):
-                    return attempts[-1]["kind"]
+                    kind = attempts[-1]["kind"]
+                    if kind == "toast_interaction_error":
+                        return _toast_failure(attempt, kind)
+                    return kind
         except (ValueError, KeyError, TypeError, AttributeError, OSError):
             continue
     # Older browser CLIs sometimes exit before writing a stage receipt.
@@ -265,6 +281,9 @@ def run_worker(args):
                 status, failure = "incomplete", "incomplete_inventory"
                 if doc.get("stop_reason") == "scroll_stalled":
                     failure = "menu_scroll_stalled"
+                if target["provider"] == "toast" and doc.get("count_review"):
+                    failure = "toast_partial_catalog"
+                    metrics["count_review"] = doc["count_review"]
     except (Exception, SystemExit) as exc:
         traceback.print_exc()
         failure = failure_kind(attempt, type(exc).__name__)

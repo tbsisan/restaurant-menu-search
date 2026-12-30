@@ -139,8 +139,7 @@ def _read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def report_row(root, target):
-    folder = root / target["provider"] / target["canonical_id"]
+def _report_inventory(folder, target):
     flags = []
     attempts = []
     for path in sorted(folder.glob("attempts/*/result.json")):
@@ -153,22 +152,34 @@ def report_row(root, target):
             # selector is absent. That alone is not an explicit store notice.
             if target["provider"] == "beyondmenu" and attempt.get("failure_kind") == "pickup_unavailable":
                 attempt["failure_kind"] = "pickup_control_missing"
-            attempts.append(attempt)
+            attempts.append((attempt, path.parent))
             if attempt.get("metrics", {}).get("cleanup_failed"):
                 flags.append("cleanup_failed")
         else:
             flags.append("other_target_attempt")
-    attempts.sort(key=lambda a: datetime.fromisoformat(a["finished_at"]))
-    last = attempts[-1] if attempts else {}
+    attempts.sort(key=lambda pair: datetime.fromisoformat(pair[0]["finished_at"]))
     menu_file = folder / "menu.json"
     # Use the same scope, target, item and raw artifact hash checks as resume.
     menu = _read(menu_file) if completed(menu_file, target) else {}
+    partial = None
+    if not menu_file.exists() and target["provider"] == "toast" and attempts:
+        latest, directory = attempts[-1]
+        if latest.get("status") == "incomplete" and latest.get("failure_kind") == "toast_partial_catalog":
+            from shallow_toast import verified_visible_rows
+            partial = verified_visible_rows(target, directory)
+    return menu, partial, [row for row, _ in attempts], flags
+
+
+def report_row(root, target):
+    folder = root / target["provider"] / target["canonical_id"]
+    menu, partial, attempts, flags = _report_inventory(folder, target)
+    last = attempts[-1] if attempts else {}
     status = last.get("status", "pending")
     reason = last.get("failure_kind")
     notice = last.get("metrics", {}).get("ordering_availability") or {}
     if reason in ("ordering_unavailable", "pickup_unavailable", "delivery_only", "menu_unavailable"):
         status = "ordering_unavailable"
-    elif reason in ("inventory_incomplete", "incomplete_inventory"):
+    elif reason in ("inventory_incomplete", "incomplete_inventory", "toast_partial_catalog"):
         status = "incomplete"
     metrics = dict.fromkeys(_coverage({"items": []}))
     if menu:
@@ -183,7 +194,9 @@ def report_row(root, target):
             flags.append("verified_by_offline_replay")
         elif last and last["status"] != status:
             flags.append("latest_attempt_" + last["status"])
-    elif status in ("complete", "catalog_only") or menu_file.is_file():
+    elif partial:
+        flags.extend(partial["review_flags"])
+    elif status in ("complete", "catalog_only") or (folder / "menu.json").is_file():
         flags.append("publication_not_validated")
         if status in ("complete", "catalog_only"):
             status, reason = "incomplete", "missing_or_incomplete_publication"
@@ -191,7 +204,7 @@ def report_row(root, target):
         **{key: target.get(key) for key in ("provider", "canonical_id", "name", "city", "street", "url")},
         "status": status,
         "ordering_status": (menu["ordering_status"] if status == "catalog_only" else
-                            "pickup_verified" if status == "complete" else
+                            "pickup_verified" if status == "complete" or partial else
                             reason if reason in ("delivery_only", "menu_unavailable") else
                             "pickup_disabled" if status == "ordering_unavailable" and notice.get("availability") == "pickup_disabled" else
                             "ordering_unavailable" if status == "ordering_unavailable" else ""),
@@ -206,7 +219,11 @@ def report_row(root, target):
         "last_failure": next((a["failure_kind"] for a in reversed(attempts) if a.get("failure_kind")), None),
         "attempt_seconds": round(sum(a["duration_seconds"] for a in attempts), 2) if attempts else None,
         "capture_seconds": menu.get("duration_seconds"),
-        "raw_path": menu.get("raw_path"),
+        "raw_path": (menu or partial or {}).get("raw_path"),
+        "partial_pickup_rows": len(partial["items"]) if partial else None,
+        "section_shortfalls": " | ".join(
+            f"{g['menu']} / {g['section']} ({g['shown']} of {g['reported']})"
+            for g in partial["count_review"]["section_gaps"]) if partial else "",
         "review_flags": "; ".join(dict.fromkeys(flags)),
         **metrics,
     }
@@ -227,10 +244,10 @@ def write_dishes(path, manifest, root):
                       "like_review_count", "zero_price_label", "ordering_status", "ordering_notice"])
         for t in load_targets(manifest):
             r = t.row
-            source = root / r["provider"] / r["canonical_id"] / "menu.json"
-            if not completed(source, r):
+            menu, partial, _, _ = _report_inventory(root / r["provider"] / r["canonical_id"], r)
+            menu = menu or partial
+            if not menu:
                 continue
-            menu = _read(source)
             for item in menu["items"]:
                 section = " | ".join(item.get("sections") or []) or item.get("section")
                 fields = [r["name"], r["city"], r.get("street"), r["provider"], section, item["name"],
@@ -264,6 +281,8 @@ def summarize(label, rows):
                      f"{sum(bool(r['restaurant_rating']) for r in rows)} store ratings, "
                      f"{total('rated_ids')} dish ratings, {total('popular_ids')} popular, "
                      f"{total('shelf_ids')} on shelves, {total('hours_observed')} with hours")
+    if total("partial_pickup_rows"):
+        progress += f", {total('partial_pickup_rows')} additional pickup rows from incomplete menus"
     print(progress)
 
 

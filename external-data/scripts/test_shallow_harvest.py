@@ -239,3 +239,13 @@ def test_mixed_runner_schedules_once_then_stops_on_inventory(tmp_path, monkeypat
 def test_supervisor_classifies_wrapped_errors(tmp_path, line, expected):
     (tmp_path / "worker.log").write_text(line)
     assert sh.failure_kind(tmp_path, "CalledProcessError") == expected
+
+
+@pytest.mark.parametrize("total,reason", [(2, "toast_partial_catalog"), (1, "toast_pickup_unverified")])
+def test_toast_failure_describes_catalog_or_pickup(tmp_path, total, reason):
+    (tmp_path / "toast.json.attempts.json").write_text(json.dumps({
+        "stages": {"inventory": {"attempts": [{"kind": "toast_interaction_error"}]}}}))
+    (tmp_path / "toast.json.discovery.json").write_text(json.dumps({
+        "snapshot": {"toast_app": {"pages": [{"count": 1, "total": total}]}},
+        "coverage": {"reasons": ["toast_app_pickup_unverified"]}}))
+    assert sh.failure_kind(tmp_path, "CalledProcessError") == reason

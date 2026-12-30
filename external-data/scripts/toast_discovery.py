@@ -170,7 +170,7 @@ def inventory_structure(snapshot):
     return menu_structure(snapshot['source_url'], snapshot['jsonld'], allow_root_order=True, strict_ids=False)
 
 
-def coverage(snapshot, requested, resolved):
+def coverage(snapshot, requested, resolved, *, catalog_only=False):
     """Check full item/category membership; Featured shelves do not fill gaps."""
     validate_object(snapshot, fields={'source_url': str, 'cards': list, 'headings': list, 'jsonld': list})
     reasons = []
@@ -178,7 +178,7 @@ def coverage(snapshot, requested, resolved):
         reasons.append('challenge_blocked')
     if not _source_matches(requested, resolved, snapshot):
         reasons.append('source_changed')
-    structure = inventory_structure(snapshot)
+    structure = toast_app.catalog_structure(snapshot) if catalog_only else inventory_structure(snapshot)
     reasons.extend(structure['issues'])
     app_order = bool(toast_app.order_slug(snapshot['source_url']))
     groups = {group['group_id']: group for group in structure['sections']
@@ -294,8 +294,9 @@ def discover_menu(client, tab, expression, output, requested, resolved, *, polic
             pass
         try:
             checks = coverage(latest, requested, resolved)
-        except (ValueError, TypeError, AttributeError, KeyError):
-            checks = {'complete': False, 'reasons': ['structured_snapshot_invalid']}
+        except (ValueError, TypeError, AttributeError, KeyError) as exc:
+            reason = 'toast_app_pickup_unverified' if str(exc) == 'toast_app_pickup_unverified' else 'structured_snapshot_invalid'
+            checks = {'complete': False, 'reasons': [reason]}
             if not isinstance(latest, dict) or not isinstance(latest.get('cards'), list):
                 raise StopDiscovery('item_extraction_invalid')
         if 'source_changed' in checks.get('reasons', []):

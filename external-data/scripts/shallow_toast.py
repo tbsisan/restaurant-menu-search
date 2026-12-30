@@ -1,6 +1,7 @@
 """Capture the current Toast takeout menu and its embedded schedule in one visit."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -9,6 +10,8 @@ import sys
 from urllib.parse import parse_qs, urlsplit
 
 import toast_app
+import toast_discovery
+from menu_ratings import toast_restaurant
 from menu_capture_storage import read_artifact
 from toast_capture_storage import read_toast_checkpoint
 from toast_harvest_state import FEATURED_ITEMS, checkpoint_progress
@@ -37,11 +40,22 @@ def capture(target: dict, workdir: Path, profile_id: str) -> dict:
     output = workdir / "toast.json"
     if output.exists():
         raise ValueError("Toast shallow capture needs a fresh output path")
-    subprocess.run([
+    progress = workdir / "toast.json.discovery.json"
+    if progress.exists():
+        raise ValueError("Toast shallow capture needs fresh discovery evidence")
+    command = [
         sys.executable, str(Path(__file__).with_name("scrape_toast_menu.py")), url, str(output),
         "--user", profile_id, "--no-options", "--latitude", str(target["latitude"]),
         "--longitude", str(target["longitude"]), "--timezone", target["timezone"],
-    ], check=True)
+    ]
+    try:
+        subprocess.run(command, check=True)
+    except subprocess.CalledProcessError as exc:
+        if app_slug and exc.returncode == 1 and progress.exists() and not output.exists():
+            catalog = _stable_listing(target, progress)
+            if catalog:
+                return catalog
+        raise
 
     doc = read_toast_checkpoint(output, source_url=url)
     if not doc or doc.get("options_captured") is not False:
@@ -70,16 +84,7 @@ def capture(target: dict, workdir: Path, profile_id: str) -> dict:
         if catalog["restaurant_guid"] != guid or catalog["issues"]:
             raise ValueError("Unverified Toast app menu")
         details = catalog["details"]
-    def shelf(card):
-        return toast_app.is_shelf(card) if app_slug else card.get("section") == FEATURED_ITEMS
-
-    featured = {card["item_id"] for card in doc["result"] if shelf(card)}
-    # Retain all regular placements, including different prices in different sections.
-    items = [
-        {**card, **details.get((card.get("section_id"), card["item_id"]), {}),
-         "price_text": card.get("price"), "is_featured": card["item_id"] in featured}
-        for card in doc["result"] if not shelf(card)
-    ]
+    items = _placements(doc["result"], details, app_slug)
     return {
         "inventory_complete": bool(items and doc["complete"] and progress["inventory_complete"]
                                    and progress["inventory_rechecked"]),
@@ -91,3 +96,114 @@ def capture(target: dict, workdir: Path, profile_id: str) -> dict:
         "final_url": doc["final_url"],
         "raw_path": output.name,
     }
+
+
+def _placements(cards, details, app_slug):
+    def shelf(card):
+        return toast_app.is_shelf(card) if app_slug else card.get("section") == FEATURED_ITEMS
+
+    featured = {card["item_id"] for card in cards if shelf(card)}
+    # Retain all regular placements, including different prices in different sections.
+    return [
+        {**card, **details.get((card.get("section_id"), card["item_id"]), {}),
+         "price_text": card.get("price"), "is_featured": card["item_id"] in featured}
+        for card in cards if not shelf(card)
+    ]
+
+
+def unverified_pickup_catalog(target, path):
+    """Only return complete catalogs for callers replaying older failed visits."""
+    doc = _stable_listing(target, path)
+    return doc if doc and doc.get("scope") == "catalog_only" else None
+
+
+def _stable_listing(target, path):
+    """Salvage a stable catalog or preserve exact visible pickup rows for review."""
+    data = json.loads(path.read_text())
+    url = target["url"]
+    snapshot = data["snapshot"]
+    signature = snapshot.get("signature") or {}
+    app = snapshot.get("toast_app") or {}
+    progress = data["traversal"]
+    trace = progress["observation_trace"]
+    minimum = toast_discovery.POLICY["stable_frames"]
+    reasons = data["coverage"]["reasons"]
+    partial = reasons == ["toast_app_partial_catalog"] and app.get("pickup") is True
+    unverified = (reasons in (["structured_snapshot_invalid"], ["toast_app_pickup_unverified"])
+                  and app.get("pickup") is False)
+    if (target["provider"] != "toast" or toast_app.order_url(target.get("registry_url") or url) != url
+            or data["method"] != toast_discovery.METHOD or data["complete"] is not False
+            or not url == data["requested_source_url"] == data["resolved_source_url"] == snapshot["source_url"]
+            or not (partial or unverified) or app.get("delivery")
+            or signature.get("hasFulfillmentPanel") is not False or not signature.get("hasItemCard")
+            or not signature.get("hasToastAsset") or signature.get("readyState") != "complete"
+            or progress["phase"] != "finished"
+            or progress["stop_reason"] not in ("time_limit_reached", "observation_limit_reached")
+            or progress["stable_frames"] < minimum or len(trace) != progress["frames"]
+            or len(trace) < toast_discovery.POLICY["min_observations"]):
+        return None
+    digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    if any(row["extraction"].get("snapshot_sha256") != digest for row in trace[-(minimum + 1):]):
+        return None
+    checks = toast_discovery.coverage(snapshot, url, url, catalog_only=unverified)
+    if (partial and checks["reasons"] != reasons) or (unverified and not checks["complete"]):
+        return None
+    catalog = toast_app.catalog_structure(snapshot)
+    guid = catalog["restaurant_guid"]
+    if not guid or guid != target.get("store_id"):
+        return None
+    cards = toast_discovery.inventory_cards(snapshot, checks)
+    result = {
+        "items": _placements(cards, catalog["details"], True),
+        "source_url": url, "final_url": url, "raw_path": path.name,
+        "restaurant": toast_restaurant(guid),
+    }
+    if unverified:
+        return dict(result, scope="catalog_only", ordering_status="pickup_unverified",
+                    review_flags=["pickup_unverified"], inventory_complete=True)
+
+    # A featured repeat isn't evidence of a missing placement. Reconcile
+    # Toast's independent per-section counts before exporting visible rows.
+    page = app["pages"][0]
+    rows = result["items"]
+    if (not rows or type(page["count"]) is not int or type(page["total"]) is not int
+            or page["count"] != len(rows) or page["total"] <= len(rows)):
+        return None
+    regular = {(c["item_id"], c["name"], c.get("price")) for c in rows}
+    featured = [c for c in cards if toast_app.is_shelf(c)]
+    repeats = sum((c["item_id"], c["name"], c.get("price")) in regular for c in featured)
+    gap = page["total"] - len(rows)
+    gaps = toast_app.section_shortfalls(page)
+    if any(toast_app.section_shortfalls(other) != gaps for other in app["pages"][1:]):
+        gaps = []
+    return dict(result, inventory_complete=False, review_flags=["toast_partial_catalog"],
+                count_review={"reported_total": page["total"], "ordinary_rows": len(rows),
+                              "section_gaps": gaps,
+                              "distinct_item_ids": len({i["item_id"] for i in rows}),
+                              "featured_repeats": repeats, "gap": gap,
+                              "gap_matches_featured_repeats": gap == repeats == len(featured)})
+
+
+def verified_visible_rows(target, attempt):
+    """Replay a short, stable pickup page for search only. Never mark the job complete."""
+    from shallow_harvest import evidence
+
+    try:
+        saved = json.loads((attempt / "partial.json").read_text())
+        raw = attempt / "toast.json.discovery.json"
+        if (saved["target"] != target or saved["inventory_complete"] is not False
+                or saved.get("ordering_notice") or not saved.get("finished_at")
+                or saved["scope"] != "pickup_inventory" or saved["order_mode_verified"] is not True
+                or saved["ordering_status"] != "pickup_verified" or saved["order_mode"] != "pickup"
+                or saved["raw_path"] != str(raw.relative_to(attempt.parent.parent))
+                or saved["raw_sha256"] != evidence(attempt, raw.name)):
+            return None
+        replay = _stable_listing(target, raw)
+        if (not replay or not replay.get("count_review", {}).get("section_gaps")
+                or saved["items"] != replay["items"] or saved["count_review"] != replay["count_review"]
+                or any(not str(i.get("price_text") or "").strip() for i in replay["items"])):
+            return None
+        return dict(replay, ordering_status="pickup_verified", scope="pickup_inventory",
+                    finished_at=saved["finished_at"], raw_path=saved["raw_path"])
+    except (KeyError, TypeError, AttributeError, ValueError, OSError):
+        return None

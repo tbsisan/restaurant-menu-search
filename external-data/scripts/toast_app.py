@@ -44,9 +44,23 @@ APP_EVIDENCE_JS = r"""(() => {
         }))
       }))};
     });
-    pages.push({key, count:page?.count, total:page?.totalCount, menus});
+    const result = {key, count:page?.count, total:page?.totalCount, menus};
+    // Toast counts placements by menu and section independently of the
+    // rendered cards. Keep this small index for diagnosing short results.
+    if (result.count < result.total && Array.isArray(page.groupings)) {
+      result.groupings = page.groupings.map(m => ({
+        guid:m?.guid, name:m?.name, item_count:m?.itemCount,
+        children:Array.isArray(m?.children) ? m.children.map(g => ({
+          guid:g?.guid, name:g?.name, item_count:g?.itemCount,
+          nested:!Array.isArray(g?.children) || g.children.length > 0
+        })) : null
+      }));
+    }
+    pages.push(result);
   }
-  return {toast_app:{pickup, pages}};
+  const delivery = Boolean(document.querySelector('[data-testid="delivery-summary"]'))
+    || Boolean(selected && /delivery/i.test(selected.textContent));
+  return {toast_app:{pickup, delivery, pages}};
 })()"""
 
 
@@ -59,6 +73,49 @@ def _id(value):
 def is_shelf(card):
     # A merchant can also create a real category named Featured Items.
     return card.get("section_id") is None and (card.get("section") or "").strip().casefold() == "featured items"
+
+
+def section_shortfalls(page):
+    """Localize count discrepancies using Toast's separate menu grouping index.
+
+    Only compare flat groups with matching identities and consistent subtotals.
+    A partial grouping index cannot tell us where the missing items belong.
+    """
+    def index(rows):
+        by_id = {r["guid"]: r for r in rows}
+        if len(by_id) != len(rows):
+            raise ValueError("duplicate grouping")
+        return by_id
+
+    gaps = []
+    try:
+        menus = index(page["groupings"])
+        total = count = 0
+        for menu in page["menus"]:
+            head = menus.pop(menu["id"])
+            if menu["name"] != head["name"] or type(head["item_count"]) is not int:
+                return []
+            groups = index(head["children"])
+            subtotal = 0
+            for section in menu["groups"]:
+                group = groups.pop(section["guid"])
+                declared, shown = group["item_count"], len(section["items"])
+                if (group["nested"] is not False or group["name"] != section["name"]
+                        or type(declared) is not int or declared < shown or not shown):
+                    return []
+                if declared > shown:
+                    gaps.append(dict(menu=menu["name"], section=section["name"], section_id=section["guid"],
+                                     reported=declared, shown=shown))
+                subtotal += declared
+                count += shown
+            if groups or subtotal != head["item_count"]:
+                return []
+            total += subtotal
+        if menus or total != page["total"] or count != page["count"]:
+            return []
+    except (KeyError, TypeError, ValueError):
+        return []
+    return gaps
 
 
 def _query(page, guid):
@@ -76,8 +133,17 @@ def structure(snapshot):
     """Build the same category evidence as JSON-LD from the branch's embedded catalog."""
     slug = order_slug(snapshot["source_url"])
     app = snapshot["toast_app"]
-    if not slug or app.get("pickup") is not True:
+    if not slug or app.get("pickup") is not True or app.get("delivery"):
         raise ValueError("toast_app_pickup_unverified")
+    return catalog_structure(snapshot)
+
+
+def catalog_structure(snapshot):
+    """Verify a public menu independently of the active ordering mode."""
+    slug = order_slug(snapshot["source_url"])
+    if not slug:
+        raise ValueError("invalid_toast_app_url")
+    app = snapshot["toast_app"]
     guid, = {_id(r["guid"]) for r in snapshot["restaurants"] if r.get("short_url") == slug}
     pages = app["pages"]
     if len(pages) not in (1, 2):

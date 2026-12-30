@@ -52,8 +52,10 @@ The supervisor owns `$p/shallow/state.json`. Each branch has its own
 `shallow/<provider>/<canonical_id>/` folder. Each attempt keeps its target,
 worker log, native artifacts and receipt. Only a validated inventory becomes
 `menu.json`. The report and resume logic verify the target and raw artifact
-digest. Partial and failed visits do not count as menus. A full detail run
-uses separate checkpoints and cannot resume from a shallow inventory.
+digest. Partial and failed visits do not count as menus. A verified subset
+of a partial Toast visit can supply flagged search rows as described below.
+A full detail run uses separate checkpoints and cannot resume from a shallow
+inventory.
 
 Use the original manifest to resume. With a one-attempt limit, exit code 2
 can mean all remaining branches need review. For a targeted retry after a
@@ -70,6 +72,15 @@ report against the original full manifest so all prior attempts are counted.
   online ordering was explicitly disabled. Include both in dish searches.
   Filter to `ordering_status = pickup_verified` for comparisons of pickup
   offers. A provider notice applies only to that store, service and time.
+- An `incomplete` Toast row can have `partial_pickup_rows` and
+  `section_shortfalls`. The dish export includes those priced rows with
+  `toast_partial_catalog` in `review_flags`. The latest attempt must have
+  stable pickup evidence, exact item and category matches for the returned
+  inventory, and a separate section index that accounts for the entire gap.
+  The report checks the raw hash and rebuilds the rows from the saved
+  snapshot. Keep `partial.json` separate from complete inventory. For example,
+  JP's Trolley Stop showed nine of twelve Party Food Packages. Its three
+  featured cards repeated dishes already counted in other sections.
 - Grubhub can open a separate category view from “View more items.” Its
   cards omit section labels. The shallow scraper matches that view to the
   original restaurant, category ID and heading, reads only missing item IDs
