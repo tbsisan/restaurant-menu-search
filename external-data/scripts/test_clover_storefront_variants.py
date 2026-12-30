@@ -85,6 +85,36 @@ def test_same_tab_slug_handoff_requires_verified_route_and_matching_inventory(tm
     assert not storage.capture_complete(capture, mode='pickup')
 
 
+def test_merchant_id_redirect_to_verified_legacy_slug(tmp_path):
+    requested = 'https://www.clover.com/online-ordering/A9DGDQ32Q5N5T'
+    rendered = legacy(legacy_menu_merchants=['A9DGDQ32Q5N5T'])
+    snapshot = tiny_snapshot(merchant_change=lambda merchant: merchant.update(id='A9DGDQ32Q5N5T'))
+    client = Mock(route_verified=True)
+    client.evaluate.side_effect = [rendered] + [snapshot] * 3
+    capture, _ = wait_for_catalog(client, 'owned', requested, output=tmp_path/'out.json',
+                                  pacing=Mock(), include_options=False)
+    client._post.assert_called_once()
+    assert client._post.call_args.args == ('/tabs/owned/navigate', {'url':SOURCE})
+    assert capture['source_url'] == requested and capture['merchant']['id'] == 'A9DGDQ32Q5N5T'
+    storage.validate_inventory_proof(capture, source_url=requested)
+
+
+@pytest.mark.parametrize('merchants', [None, [], ['other'], ['merchant1', 'other']])
+def test_id_redirect_requires_exact_single_merchant_request(merchants):
+    rendered = legacy(legacy_menu_merchants=merchants)
+    assert legacy_menu_url(rendered, 'https://www.clover.com/online-ordering/merchant1') is None
+
+
+@pytest.mark.parametrize('url', [
+    'http://www.clover.com/online-ordering/merchant1',
+    'https://other.example/online-ordering/merchant1',
+    'https://www.clover.com/online-ordering/other',
+    'https://www.clover.com/online-ordering/merchant1?slug=true',
+])
+def test_id_redirect_cannot_override_conflicting_source(url):
+    assert legacy_menu_url(legacy(), url) is None
+
+
 @pytest.mark.parametrize('kwargs', [
     {'legacy_item_ids':['other']},
     {'legacy_item_ids':['item1','item1'], 'legacy_card_count':2},

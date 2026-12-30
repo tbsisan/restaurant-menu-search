@@ -10,14 +10,21 @@ from test_clover_catalog import SOURCE, tiny_snapshot
 from test_menu_browser_interactions_rest import browser, page, install
 
 
-def test_legacy_storefront_is_visible_in_diagnostics_only(page):
+def test_legacy_storefront_is_separate_from_modern_pickup(page):
     client, tab = page
-    install(client, tab, '''<body><div data-testid="card">
+    install(client, tab, '''<body><h1 data-testid="business-name">Cafe</h1>
+    <div data-testid="closed-business-banner">Cafe isn’t accepting online orders right now.</div>
+    <div data-testid="card">
       Soup <span data-testid="card-item-price">$5.00</span>
     </div></body>''')
     snapshot = client.evaluate(tab, clover.SNAPSHOT_JS)
     assert snapshot['legacy_card_count'] == 1
     assert snapshot['cards'] == [] and snapshot['flight_scripts'] == []
+    assert snapshot['legacy_disabled'] == {'name': 'Cafe', 'notice': 'Cafe isn’t accepting online orders right now.'}
+    assert snapshot['fulfillment_state']['ordering_banner'] is None
+    install(client, tab, '''<body><div data-testid="closed-business-banner" hidden>
+    Cafe isn’t accepting online orders right now.</div></body>''')
+    assert client.evaluate(tab, clover.SNAPSHOT_JS)['legacy_disabled'] is None
 
 
 def test_image_focused_links_require_the_real_heading_and_exact_price(page):

@@ -23,15 +23,25 @@ INITIAL_POLL_S = 1.5
 
 
 def legacy_menu_url(snapshot, source_url):
-    """Only a rendered, exact legacy slug can identify the alternate storefront."""
-    if (not isinstance(snapshot, dict) or snapshot.get('url') != source_url
+    """Accept a rendered slug, including Clover's verified merchant ID redirect."""
+    if (not isinstance(snapshot, dict) or not isinstance(snapshot.get('url'), str)
             or snapshot.get('ready_state') != 'complete' or snapshot.get('known_blocker') is not None
             or snapshot.get('flight_scripts') != [] or snapshot.get('cards') != []):
         return None
-    parts = urlsplit(source_url)
+    parts = urlsplit(snapshot['url'])
     if (parts.scheme != 'https' or parts.netloc not in ('www.clover.com','clover.com')
             or parse_qs(parts.query, keep_blank_values=True).get('slug') not in (None,['true'])):
         return None
+    if snapshot['url'] != source_url:
+        # ID links can resolve to a legacy slug without redirecting to the
+        # structured site. Require the legacy page's own menu request to
+        # identify the original merchant before using this rendered slug.
+        original = urlsplit(source_url)
+        requested = re.fullmatch(r'/online-ordering/([A-Za-z0-9_-]+)/?', original.path)
+        if (original.scheme != 'https' or original.netloc != parts.netloc or not requested
+                or original.query or original.fragment
+                or snapshot.get('legacy_menu_merchants') != [requested[1]]):
+            return None
     match = re.fullmatch(r'/online-ordering/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)/?', parts.path)
     ids = snapshot.get('legacy_item_ids')
     # legacy_card_count counts price elements. Some rendered cards have an

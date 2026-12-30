@@ -49,6 +49,13 @@ SNAPSHOT_JS = r'''(() => ({
   // trusting a same-slug handoff. Never infer modifier data from these cards.
   legacy_card_count: document.querySelectorAll('[data-testid="card"] [data-testid="card-item-price"]').length,
   legacy_item_ids: [...document.querySelectorAll('[data-testid="card"]')].map(card=>card.id),
+  // Keep legacy notices separate from the modern fulfillment selector.
+  legacy_disabled: (() => {
+    const banner=document.querySelector('[data-testid="closed-business-banner"]');
+    if (!banner?.checkVisibility({visibilityProperty:true,opacityProperty:true})) return null;
+    return {notice:banner.innerText.trim(),
+            name:document.querySelector('h1[data-testid="business-name"]')?.innerText.trim()};
+  })(),
   legacy_menu_merchants: [...new Set(performance.getEntriesByType('resource').map(entry=>{
     if (!entry.name.startsWith(location.origin + '/oloservice/v1/merchants/')) return null;
     return new URL(entry.name).pathname.match(/^\/oloservice\/v1\/merchants\/([A-Za-z0-9_-]+)\/menu$/)?.[1];
@@ -149,6 +156,24 @@ def scrape(args: argparse.Namespace) -> None:
         except known_errors as error:
             value = {'error':error, 'diagnostic':classify(error)}
             if isinstance(error, OrderingUnavailable):
+                if mode=='pickup' and args.no_options and getattr(args,'keep_unavailable_menu',False):
+                    # Stay on the already verified storefront. No service
+                    # selection or item interaction is needed for this catalog.
+                    dest=output.with_suffix('.unavailable.json')
+                    observations.prepare_history(dest,args.url,CATALOG_ONLY_MODE)
+                    try:
+                        catalog,_=wait_for_catalog(client,tab_id,args.url,output=dest,
+                            include_options=False,pacing=pacing,label=label,mode=CATALOG_ONLY_MODE,
+                            on_observation=observations.observer(dest,args.url,CATALOG_ONLY_MODE,
+                                args.timezone,run_id=run_id,label=label))
+                        if catalog['ordering_availability'].get('banner')!=str(error):
+                            raise FulfillmentError('Clover ordering notice changed')
+                        catalog.update(capture_backend='official-camoufox',proxy_verified=True)
+                        seal_runtime_capture(catalog,dest,run_id,order_mode=CATALOG_ONLY_MODE)
+                        validate_inventory_proof(catalog,source_url=args.url)
+                        atomic_json(dest,catalog)
+                    except known_errors as failure:
+                        value['diagnostic']['unavailable_menu_error']=classify(failure)['kind']
                 specs = listed_service_hours(error.snapshot, mode)
                 if specs:
                     diagnostic = value['diagnostic']
@@ -236,6 +261,8 @@ def main() -> None:
     parser.add_argument('--run-id', help='worker correlation ID; generated when omitted')
     parser.add_argument('--order-mode',choices=ALL_MODES,default='pickup',help='verified fulfillment mode (pickup/delivery) or explicit catalog_only (default: pickup)')
     parser.add_argument('--delivery-address',help='optional delivery address override; otherwise use a nearby public restaurant address')
+    parser.add_argument('--keep-unavailable-menu',action='store_true',
+                        help='with --no-options pickup, preserve a disabled storefront catalog separately')
     parser.add_argument('--no-options', action='store_true',
                         help='omit normalized option groups; embedded raw catalog remains saved; still requires a proxy')
     args = parser.parse_args()
