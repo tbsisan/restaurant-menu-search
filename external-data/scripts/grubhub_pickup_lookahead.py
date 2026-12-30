@@ -143,7 +143,7 @@ def _open_calendar(page, store_id, evidence):
     evidence["stage"] = "initial_control"
     # A distance warning can mount just after the radio buttons. Start the
     # settling time at the first control, since initial page load varies.
-    initial = page.wait_for_function(_NEXT, arg=actions, timeout=20000).json_value()
+    initial = page.wait_for_function(_NEXT, arg=actions, timeout=35000).json_value()
     if "click" not in initial:
         return initial
     page.wait_for_timeout(1900)

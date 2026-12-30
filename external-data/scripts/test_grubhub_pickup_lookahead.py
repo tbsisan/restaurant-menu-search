@@ -177,6 +177,8 @@ def test_automatic_modal_displaces_order_method_before_click(evidence, interrupt
     page.evaluate.side_effect = [second, second]
     trace = {"actions": []}
     assert gh._open_calendar(page, STORE, trace) == evidence["calendar"]
+    waits = [call.kwargs["timeout"] for call in page.wait_for_function.call_args_list]
+    assert waits == [35000, 12000, 12000, 12000]
     assert trace["displaced"] == [first["click"]]
     assert trace["actions"] == [second["click"]]
     radio.click.assert_not_called()
