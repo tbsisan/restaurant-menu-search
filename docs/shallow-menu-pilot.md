@@ -362,3 +362,28 @@ A missing sample is inconclusive. At normal completion or a drained stop,
 check `result.json`, `summary.txt`, `coverage.csv` and `dishes.csv`. A run
 with outstanding manual holds can stop with pending restaurants. Check
 the review state before preparing the remaining work.
+
+## December 30 results
+
+The combined export covers the 150 additional branches after targeted
+retries and checks of saved evidence. It excludes the first 50 locations.
+
+| Evidence | Branches | Searchable dish rows |
+| --- | ---: | ---: |
+| Complete pickup menu | 111 | 10,949 |
+| Catalog with pickup unverified | 10 | 1,345 |
+| Catalog with ordering explicitly unavailable | 7 | 606 |
+| Partial pickup menu at JP’s Trolley Stop | 1 | 182 |
+| No searchable rows | 21 | 0 |
+| **Total** | **150** | **13,082** |
+
+Use the 111 complete pickup menus to measure pickup coverage. For dish
+search, 129 branches supplied rows. Keep the 182 partial rows flagged
+and show the ordering status for catalog items. The 21 branches without
+rows include 17 failed checks, three incomplete inventories and one
+delivery-only listing. These results do not establish restaurant closure.
+
+The original run remains in `external-data/raw-untracked/shallow-150-20261229/`.
+The local follow-up export in `external-data/raw-untracked/mahek-headed-20261230/`
+contains `coverage-combined.csv` and `dishes-combined.csv`. Regenerating
+the original run’s report alone omits the follow-up visits.
