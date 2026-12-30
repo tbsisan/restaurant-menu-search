@@ -61,6 +61,31 @@ def install(client, tab, html, behavior=''):
     })()'''.replace('__FIXTURE_HTML__', json.dumps(html)).replace('__FIXTURE_BEHAVIOR__', behavior))
 
 
+def test_ubereats_native_wheel_stall_and_keyboard_guards(page):
+    client, tab = page
+    install(client, tab, '''<body style="height:150vh">
+      <input><div role="dialog">Example</div>
+      <li data-testid="store-desktop-catalog-section-carousel">
+        <div data-testid="store-item-7"><span data-testid="rich-text">Egg Roll</span></div>
+      </li></body>''', '''
+      document.addEventListener("wheel",e=>e.preventDefault(),{passive:false});
+    ''')
+    def safe():
+        return client.evaluate(tab, uber.SCROLL_STATE_JS)['page_down_safe']
+    assert not safe()
+    client.evaluate(tab, """document.querySelector('[role="dialog"]').remove(); document.querySelector('input').focus()""")
+    assert not safe()
+    client.evaluate(tab, """document.activeElement.blur(); document.body.style.overflow='hidden'""")
+    assert not safe()
+    client.evaluate(tab, """document.body.style.overflow=''""")
+    assert safe()
+    result = uber.scroll_until_stable(client, tab, max_passes=6)
+    trace = result['progress']['scroll_trace']
+    assert trace[1]['scroll_y'] == 0 and trace[2]['scroll_y'] > 0
+    assert [r['extraction']['scroll_input'] for r in trace[:3]] == ['none', 'wheel_down', 'page_down']
+    assert client.evaluate(tab, "fixtureEvents.some(e=>e.type==='keydown' && e.trusted)")
+
+
 def test_ubereats_vote_count_and_rank_from_rendered_card(page):
     client, tab = page
     install(client, tab, '''<body><li data-testid="store-desktop-catalog-section-carousel">
@@ -266,3 +291,33 @@ def test_ubereats_persistent_corner_notice_is_rechecked_without_second_click(pag
         uber.close_known_modals(client, tab)
     clicks = [e for e in client.evaluate(tab, 'fixtureEvents') if e['type'] == 'click']
     assert len(clicks) == 1 and clicks[0]['trusted']
+
+
+def test_native_scroll_stall_restarts_with_only_the_reloaded_cards(page, monkeypatch):
+    import menu_browser_interactions as ui
+    client, tab = page
+    # This local fixture has no external route. Only the current blank tab
+    # can be refreshed, and only for this test.
+    assert client.evaluate(tab, 'location.href') == 'about:blank'
+    monkeypatch.setattr(client, 'route_verified', True)
+    def menu(item):
+        return f'''<body style="height:140vh">
+            <div data-testid="store-item-{item}"><span data-testid="rich-text">Soup</span></div>
+            </body>'''
+    install(client, tab, menu('old'), '''
+        window.preventMovement = true;
+        for (const type of ["wheel", "keydown"])
+          document.addEventListener(type, e=>e.preventDefault(), {passive:false});
+    ''')
+
+    def restore():
+        assert client.evaluate(tab, "location.href === 'about:blank' && !window.preventMovement")
+        install(client, tab, menu('new'))
+
+    result = uber.scroll_until_stable(
+        client, tab, max_passes=10, reload_on_stall=lambda: ui.reload_stalled_menu(
+            client, tab, matches_url=lambda url: url == 'about:blank', restore=restore))
+    recovery = result['progress']['scroll_reload']
+    assert recovery['inputs'] == ['wheel_down', 'page_down', 'wheel_down']
+    assert recovery['outcome'] == 'bottom_reached'
+    assert [c['item_id'] for c in result['items']] == ['new']

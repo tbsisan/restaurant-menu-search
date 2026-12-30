@@ -284,3 +284,41 @@ def test_capture_failure_and_cleanup_failure_are_both_preserved(clock):
             raise ValueError('invalid options')
     assert isinstance(caught.value.__cause__, ui.InteractionError)
     assert page.presses == 3
+
+
+@pytest.mark.parametrize('case', ['unchecked', 'challenge', 'modal', 'wrong_store', 'changed', 'top', 'offset', 'locked'])
+def test_reload_on_verified_tab_only(clock, case):
+    from unittest.mock import Mock
+    client = Mock(route_verified=case != 'unchecked')
+    state = dict(url='store', y=50, blocked=case == 'modal', editable=False,
+                 title='Just a moment' if case == 'challenge' else 'Menu')
+    if case == 'wrong_store':
+        state['url'] = 'other'
+    client.evaluate.side_effect = lambda tab, js: dict(state)
+
+    def restore():
+        if case == 'changed':
+            state['url'] = 'other'
+        if case == 'top':
+            state['y'] = 0
+
+    def home(tab, key):
+        assert tab == 'tab' and key == 'Home'
+        if case != 'locked':
+            state['y'] = 0
+    client.press.side_effect = home
+
+    def run():
+        return ui.reload_stalled_menu(client, 'tab', matches_url=lambda u: u == 'store', restore=restore)
+
+    if case in ('changed', 'locked'):
+        with pytest.raises(ui.InteractionError):
+            run()
+    elif case in ('top', 'offset'):
+        assert run()
+    else:
+        assert not run()
+        client.refresh.assert_not_called()
+        return
+    client.refresh.assert_called_once_with('tab')
+    assert client.press.call_count == int(case in ('offset', 'locked'))

@@ -82,7 +82,7 @@ def test_shallow_retry_releases_only_selected_work(tmp_path):
     assert state["unproductive_attempts"] == {unrelated: 1}
 
 
-@pytest.mark.parametrize("outcome", ["complete", "partial", "empty", "route_failure", "busy", "unavailable"])
+@pytest.mark.parametrize("outcome", ["complete", "partial", "empty", "route_failure", "busy", "unavailable", "stalled"])
 def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
     t = target()
     root = tmp_path/t["provider"]/t["canonical_id"]
@@ -105,7 +105,8 @@ def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
             raise RuntimeError("provider reported ordering unavailable")
         (dest/"source.json").write_text('{"data":1}')
         return {"items": [] if outcome == "empty" else [{"name":"Falafel","price_text":"$6+"}],
-                "inventory_complete": outcome != "partial", "raw_path":"source.json", "restaurant":{}}
+                "inventory_complete": outcome not in ("partial", "stalled"), "raw_path":"source.json", "restaurant":{},
+                "stop_reason": "scroll_stalled" if outcome == "stalled" else None}
 
     monkeypatch.setattr(sh.importlib, "import_module", lambda _: SimpleNamespace(capture=capture))
     code = sh.run_worker(SimpleNamespace(attempt=attempt, profile_id="fake"))
@@ -127,7 +128,9 @@ def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
             assert result["metrics"]["ordering_availability"]["status"] == "ordering_unavailable"
             assert result["status"] == result["failure_kind"] == "ordering_unavailable"
             assert not result["unproductive"] and not result.get("target_failure")
-        if outcome in ("partial","empty"):
+        if outcome == "stalled":
+            assert result["status"] == "incomplete" and result["failure_kind"] == "menu_scroll_stalled"
+        if outcome in ("partial","empty","stalled"):
             assert (attempt/"partial.json").is_file()
 
 

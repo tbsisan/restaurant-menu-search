@@ -5,7 +5,7 @@ import json
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
-from menu_browser_interactions import InteractionError, poll_until, scroll_into_view
+from menu_browser_interactions import InteractionError, poll_until, reload_stalled_menu, scroll_into_view
 import ubereats_capture as capture
 
 
@@ -150,12 +150,6 @@ def traverse_menus(client, tab, store, context, *, scroll_menu, dismiss, max_scr
         for row in store['sections']
         if row.get('uuid') not in skipped
     ]
-    if len(menus) == 1:
-        return scroll_menu(client, tab, max_passes=max_scrolls, on_progress=on_progress)
-    if (any(not isinstance(m['title'], str) or not m['title'].strip() or not m['uuid'] for m in menus)
-            or len({m['uuid'] for m in menus}) != len(menus)
-            or len({' '.join(m['title'].casefold().split()) for m in menus}) != len(menus)):
-        raise RuntimeError('Ambiguous Uber Eats top-level menus')
 
     def picker(wanted=None):
         js = PICKER_JS.replace('MENU_ARGS', json.dumps([menus, wanted]))
@@ -224,6 +218,50 @@ def traverse_menus(client, tab, store, context, *, scroll_menu, dismiss, max_scr
     def current_menu():
         return picker().get('current')
 
+    reload_used = False
+
+    def reload_current():
+        nonlocal reload_used
+        if reload_used:
+            return False
+        reload_used = True
+        expected, mode = context['store_uuid'], context['order_mode']
+
+        def matches(url):
+            try:
+                return capture.store_id_from_url(url) == expected
+            except ValueError:
+                return False
+
+        def restore():
+            client.wait(tab, timeout_ms=3000)
+            dismiss(client, tab)
+            wait_for(lambda: client.evaluate(tab, capture.MODE_STATE_JS),
+                     lambda s: isinstance(s, dict) and bool(s.get('selected')),
+                     'Uber Eats mode missing after scroll reload')
+            verify_context()
+            fresh = capture.bootstrap_context(client.evaluate(tab, capture.BOOTSTRAP_JS), expected, mode)
+            if fresh['request_body']['time'] != context['request_body']['time']:
+                raise InteractionError('Uber Eats order time changed after scroll reload')
+            if len(menus) > 1 and current_menu() != menu['uuid']:
+                raise InteractionError('Uber Eats active menu changed after scroll reload')
+            raw = capture.read_store(client, tab, context)
+            refreshed = raw['response']['body']['data']
+            if capture.signature(capture.inventory(store, mode)[0]) != capture.signature(
+                    capture.inventory(refreshed, mode)[0]):
+                raise InteractionError('Uber Eats inventory changed after scroll reload')
+
+        return reload_stalled_menu(client, tab, matches_url=matches, restore=restore)
+
+    if len(menus) == 1:
+        return scroll_menu(client, tab, max_passes=max_scrolls, on_progress=on_progress,
+                           reload_on_stall=reload_current)
+
+    if (any(not isinstance(m['title'], str) or not m['title'].strip() or not m['uuid'] for m in menus)
+            or len({m['uuid'] for m in menus}) != len(menus)
+            or len({' '.join(m['title'].casefold().split()) for m in menus}) != len(menus)):
+        raise RuntimeError('Ambiguous Uber Eats top-level menus')
+
     def tagged(items):
         return [dict(item, menu_uuid=menu['uuid']) for item in items]
 
@@ -264,7 +302,8 @@ def traverse_menus(client, tab, store, context, *, scroll_menu, dismiss, max_scr
                             raise InteractionError('Uber Eats order time changed during menu switch')
             verify_context()
             scanning = True
-            result = scroll_menu(client, tab, max_passes=remaining(), on_progress=checkpoint)
+            result = scroll_menu(client, tab, max_passes=remaining(), on_progress=checkpoint,
+                                 reload_on_stall=reload_current)
             scanning = False
             accumulated.extend(tagged(result['items']))
             completed.append(dict(result['progress'], menu_uuid=menu['uuid'], title=menu['title']))

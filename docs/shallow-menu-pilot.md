@@ -75,6 +75,15 @@ report against the original full manifest so all prior attempts are counted.
   three seconds on the same route. Supervised runs record `egress_retry`.
   The browser must still pass all route and location checks. This retry
   happens before opening a restaurant and never repeats a store visit.
+- `menu_scroll_stalled` means the document stayed in the same position
+  short of the bottom, with unchanged geometry and no new or updated items.
+  Uber Eats, Grubhub and DoorDash's scrolling fallback can reload the same
+  verified tab once. The scraper checks the restaurant and ordering context,
+  drops cards from the stalled pass and uses the remaining scroll budget.
+  A reload cannot resolve an access challenge. Static and structured menu
+  reads have no scroll trigger. Inspect `scroll_reload` in traversal evidence
+  for the first stall's geometry and the recovery outcome. Uber Eats records
+  it under the affected menu when the store has several menus.
 - Clover and BeyondMenu shallow workers request `--keep-unavailable-menu`.
   On the regular capture path, the worker checks a disabled menu in the same
   tab without selecting a service or adding an item. The native pickup

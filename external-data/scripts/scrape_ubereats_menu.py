@@ -32,7 +32,7 @@ from menu_ratings import stamp_feedback, uber_restaurant_rating
 from menu_daypart_merge import infer_live_window_slice, ledger_path, publish_merged_slice, read_ledger
 from menu_daypart_policy import assess_ubereats_dayparting, ubereats_missing_menu_windows
 from urllib.parse import parse_qs, urlsplit
-from menu_browser_interactions import BlockerStillPresent, dismiss_blockers, poll_until, InteractionError
+from menu_browser_interactions import BlockerStillPresent, dismiss_blockers, poll_until, InteractionError, MenuScroll
 from menu_capture_control import Pacing, run_capture
 from ubereats_capture_control import capture_attempt, describe_attempt, recover_detail_context
 from menu_virtualized_discovery import discover, Observation, Viewport, StopDiscovery
@@ -113,6 +113,10 @@ EXTRACT_RATINGS_JS = r"""
 
 SCROLL_STATE_JS = """({y:window.scrollY,height:window.innerHeight,
  total:Math.max(document.documentElement.scrollHeight,document.body?.scrollHeight||0),
+ page_down_safe:!!document.body &&
+   [document.body,document.documentElement].every(e=>!['hidden','clip'].includes(getComputedStyle(e).overflowY)) &&
+   !document.activeElement?.closest('input,textarea,select,[contenteditable],[role="textbox"],iframe') &&
+   ![...document.querySelectorAll('dialog[open],[role="dialog"],[aria-modal="true"]')].some(e=>e.getClientRects().length),
  count:document.querySelectorAll('[data-testid^="store-item-"]').length})"""
 
 # Item reads use the API, so an existing item quick-view belongs to someone
@@ -293,7 +297,7 @@ def merge_card_observation(previous,current):
 
 
 def scroll_until_stable(client: CamoufoxRestClient, tab_id: str, max_passes: int = 80,
-                        on_frame=None, *, on_progress=None) -> dict:
+                        on_frame=None, *, on_progress=None, reload_on_stall=None) -> dict:
     """Adapt shared traversal to Uber Eats cards, retaining the legacy summary.
 
     Returned items include every observed category/carousel occurrence. The
@@ -301,6 +305,14 @@ def scroll_until_stable(client: CamoufoxRestClient, tab_id: str, max_passes: int
     ``on_frame`` remains an optional compatibility hook, not an accumulator.
     """
     last_position={}
+    scroll = MenuScroll(client, tab_id)
+
+    def restart():
+        if not reload_on_stall():
+            return False
+        scroll.reset()
+        return True
+
     def read_items():
         result=poll_until(lambda:client.evaluate(tab_id,EXTRACT_RATINGS_JS),
             ready=lambda value:isinstance(value,list) and all(isinstance(card,dict) and card.get('item_id') for card in value),
@@ -308,7 +320,7 @@ def scroll_until_stable(client: CamoufoxRestClient, tab_id: str, max_passes: int
         if not result.ready:raise StopDiscovery('item_extraction_invalid')
         visible={str(card['item_id']) for card in result.value if card.get('in_viewport',True)}
         items=[{k:v for k,v in card.items() if k!='in_viewport'} for card in result.value]
-        return Observation(items,{'mounted_items':len(items)},visible)
+        return Observation(items,{'mounted_items':len(items),'scroll_input':scroll.last_input},visible)
 
     def valid_position(value):
         if not isinstance(value,dict):return False
@@ -322,14 +334,17 @@ def scroll_until_stable(client: CamoufoxRestClient, tab_id: str, max_passes: int
                           timeout_s=2,poll_s=.3,max_attempts=3)
         if not result.ready:raise StopDiscovery('scroll_state_invalid')
         last_position=result.value
-        return Viewport(last_position['y'],last_position['height'],last_position['total'])
+        vp = Viewport(last_position['y'],last_position['height'],last_position['total'])
+        scroll.observe(vp.y, allow_page_down=last_position.get('page_down_safe') is True
+                       and vp.y + vp.height < vp.total - 5)
+        return vp
 
     pacing=Pacing({'discovery_scroll':(.6,1.15),'overlap_recovery':(1.6,2.6)})
-    result=discover(read_items,read_position,lambda amount:client.scroll(tab_id,amount),card_discovery_key,
+    result=discover(read_items,read_position,scroll.forward,card_discovery_key,
         merge=merge_card_observation,max_scrolls=max_passes,stable_bottom_frames=2,stationary_frames=3,
         bottom_tolerance=5,before_read=lambda:close_known_modals(client,tab_id),
         on_items=(lambda items:on_frame()) if on_frame else None,on_progress=on_progress,
-        scroll_back=lambda amount:client.scroll(tab_id,amount,direction='up'),
+        scroll_back=scroll.back, reload_on_stall=restart if reload_on_stall else None,
         recovery_settle=lambda:pacing.pause('overlap_recovery'),
         settle=lambda:pacing.pause('discovery_scroll'),browser_errors=(requests.RequestException,))
     if result.error is not None:raise result.error

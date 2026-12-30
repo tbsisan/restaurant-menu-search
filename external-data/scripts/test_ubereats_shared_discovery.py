@@ -51,6 +51,34 @@ def test_virtual_windows_retain_unmounted_ids_with_equal_card_counts():
     assert page.scrolls==[70]*5
 
 
+def test_wheel_stall_on_unlocked_menu_uses_one_key_then_reads_cards():
+    first = frame([card()], 0, 260)
+    first['position']['page_down_safe'] = True
+    page = Page([first, first, frame([card(), card('2')], 90, 260), frame([card('2')], 160, 260)])
+    def press(tab, key):
+        assert (tab, key) == ('tab', 'PageDown')
+        page.index += 1
+    page.press = Mock(side_effect=press)
+    result = uber.scroll_until_stable(page, 'tab')
+    page.press.assert_called_once()
+    trace = result['progress']['scroll_trace']
+    assert [r['extraction']['scroll_input'] for r in trace] == [
+        'none', 'wheel_down', 'page_down', 'wheel_down', 'wheel_down', 'wheel_down']
+    assert len(page.scrolls) == 4 and trace[2]['new_items'] == 1
+
+
+@pytest.mark.parametrize('safe', [None, False, True])
+def test_persistent_stall_never_claims_coverage_or_exceeds_budget(safe):
+    start = frame([card()], 0, 260)
+    start['position']['page_down_safe'] = safe
+    page = Page([start])
+    page.press = Mock()
+    with pytest.raises(RuntimeError, match='consuming input'):
+        uber.scroll_until_stable(page, 'tab')
+    assert page.press.call_count == int(safe is True)
+    assert len(page.scrolls) + page.press.call_count == 3
+
+
 def test_category_and_carousel_occurrences_are_preserved_and_sparse_ratings_merged():
     featured=card('1','Featured',in_featured_carousel=True,like_percent=90,like_review_count=10,is_popular=True)
     ordinary=card('1','Main',like_percent=80,like_review_count=20)

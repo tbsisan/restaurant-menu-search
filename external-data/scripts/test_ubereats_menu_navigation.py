@@ -193,3 +193,55 @@ def test_only_verified_multi_menu_coverage_can_publish_inventory(tmp_path, monke
         assert state['last_run']['menu_complete'] and discovery['complete']
         assert discovery['traversal']['progress']['observed_item_count'] == 314
         assert inventory.exists() and not state['complete']
+
+
+@pytest.mark.parametrize("change", [None, "order_time", "wrong_menu", "mode", "price", "later_stall"])
+def test_stall_rechecks_actual_menu_before_resuming(change, monkeypatch):
+    import copy
+    from menu_browser_interactions import _RELOAD_STATE_JS
+
+    class Stuck(MenuPage):
+        refreshes = 0
+
+        def scroll(self, tab, amount, direction='down'):
+            if direction == 'down' and (self.current == 'bakery' and not self.refreshes
+                                         or self.current == 'beverages' and change == 'later_stall'):
+                self.scrolls.append(direction)
+                return
+            super().scroll(tab, amount, direction)
+
+        def evaluate(self, tab, js):
+            if js == _RELOAD_STATE_JS:
+                return dict(url=URL, y=0, blocked=False)
+            if js == capture.MODE_STATE_JS and self.refreshes and change == 'mode':
+                return dict(url=URL, selected=['DELIVERY'])
+            if js == capture.BOOTSTRAP_JS:
+                req = dict(REQUEST, time={'scheduled': True}) if change == 'order_time' else REQUEST
+                return [dict(queryKey=['getStoreV1', req, {'diningMode':'PICKUP','deliveryTime':req['time']}],
+                             data=self.store)]
+            return super().evaluate(tab, js)
+
+        def refresh(self, tab):
+            self.refreshes += 1
+            if change == "wrong_menu":
+                self.current = "brunch"
+
+        def wait(self, tab, timeout_ms):
+            pass
+
+    page = Stuck(catalog())
+    fresh = copy.deepcopy(page.store)
+    if change == "price":
+        fresh['catalogSectionsMap']['bakery'][0]['payload']['standardItemsPayload']['catalogItems'][0]['price'] = 123456
+    monkeypatch.setattr(capture, "read_store", lambda *a: {'response':{'body':{'data':fresh}}})
+    updates = []
+    if change:
+        with pytest.raises(RuntimeError, match={"order_time":"order time", "wrong_menu":"active menu",
+                            "mode":"order mode", "price":"inventory", "later_stall":"consuming input"}[change]):
+            traverse(page, updates)
+        assert updates[-1][1]["stop_reason"] != "bottom_stable"
+    else:
+        result = traverse(page, updates)
+        assert len(result["items"]) == 314
+        assert result["progress"]["menus"][1]["scroll_reload"]["scrolls"] == 3
+    assert page.refreshes == 1

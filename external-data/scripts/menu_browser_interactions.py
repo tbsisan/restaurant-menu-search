@@ -27,6 +27,41 @@ class BlockerStillPresent(InteractionError):
     """The click returned but the same control remained through verification."""
 
 
+class MenuScroll:
+    """Issue one native movement per observation, including stall recovery."""
+
+    def __init__(self, client, tab):
+        self.client = client
+        self.tab = tab
+        self.reset()
+
+    def reset(self):
+        self.last_input = 'none'
+        self._previous_y = None
+        self._use_key = False
+
+    def observe(self, y, *, allow_page_down):
+        self._use_key = (allow_page_down and self.last_input == 'wheel_down'
+                         and self._previous_y is not None and abs(y - self._previous_y) <= 2
+                         and callable(getattr(self.client, 'press', None)))
+        self._previous_y = y
+        self.last_input = 'none'
+
+    def forward(self, amount):
+        # A second wheel can work after a stall. Combining it with PageDown
+        # can skip an entire window of cards before the next read.
+        if self._use_key:
+            self.client.press(self.tab, 'PageDown')
+            self.last_input = 'page_down'
+        else:
+            self.client.scroll(self.tab, amount)
+            self.last_input = 'wheel_down'
+
+    def back(self, amount):
+        self.client.scroll(self.tab, amount, direction='up')
+        self.last_input = 'wheel_up'
+
+
 @dataclass(frozen=True)
 class PollResult:
     value: Any
@@ -82,6 +117,47 @@ def page_challenge_signal(url: str | None, title: str | None = None) -> str | No
         if phrase in title:
             return phrase
     return None
+
+
+_RELOAD_STATE_JS = """(() => ({
+  url:location.href, title:document.title, y:scrollY,
+  blocked:[...document.querySelectorAll('dialog[open],[role="dialog"],[aria-modal="true"],' +
+    'iframe[src*="challenges.cloudflare.com"],iframe[src*="captcha"]')].some(e=>e.getClientRects().length),
+  editable:!!document.activeElement?.closest('input,textarea,select,[contenteditable],[role="textbox"],iframe')
+}))()"""
+
+
+def reload_stalled_menu(client, tab, *, matches_url, restore):
+    """Refresh the verified tab once. Adapters must revalidate the active menu."""
+    if getattr(client, 'route_verified', False) is not True:
+        return False
+
+    def inspect_page():
+        page = client.evaluate(tab, _RELOAD_STATE_JS)
+        if (isinstance(page, dict) and page.get('blocked') is False
+                and isinstance(page.get('url'), str) and matches_url(page['url'])
+                and not page_challenge_signal(page['url'], page.get('title'))):
+            return page
+        return None
+
+    if not inspect_page():
+        return False
+    print('Menu scroll stalled. Reloading the same tab once and rechecking the menu.', flush=True)
+    client.refresh(tab)
+    # Let the provider handle its normal render, blocker and fulfillment checks.
+    restore()
+    page = inspect_page()
+    if not page:
+        raise InteractionError('Cannot verify the menu page after scroll reload')
+    # Firefox can restore the old offset. Never certify a truncated second pass.
+    if page['y'] > 2:
+        if page.get('editable') is not False:
+            raise InteractionError('Cannot safely return to the menu top after scroll reload')
+        client.press(tab, 'Home')
+        if not poll_until(inspect_page, ready=lambda p: bool(p) and p['y'] <= 2,
+                          timeout_s=2, poll_s=.25).ready:
+            raise InteractionError('Menu did not return to the top after scroll reload')
+    return True
 
 
 def browser_read_failure(error):

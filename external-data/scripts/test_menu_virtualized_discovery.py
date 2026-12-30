@@ -184,3 +184,47 @@ def test_invalid_configuration_stops_before_reading_the_browser(options):
 @pytest.mark.parametrize('values',[(0,0,100),(float('nan'),100,100),(0,100,float('inf')),(True,100,100),(-1,100,100)])
 def test_invalid_viewport_values_are_rejected(values):
     with pytest.raises(ValueError):Viewport(*values)
+
+
+def test_scroll_reload_discards_old_windows_and_keeps_the_action_budget():
+    page = Page([row(['old'], 0, 25230, 634)])
+    snapshots = []
+
+    def reload():
+        assert snapshots[-1][1]['phase'] == 'reloading'
+        page.frames = [row(['fresh'])]
+        return True
+
+    result = page.run(reload_on_stall=reload, max_scrolls=5,
+                      on_progress=lambda items, state: snapshots.append((items, state)))
+    assert result.items == [{'id': 'fresh'}]
+    assert result.progress['stop_reason'] == 'bottom_stable'
+    assert result.progress['frames'] == len(result.progress['scroll_trace']) == 3
+    assert result.progress['scrolls'] == len(page.scrolls) == 5
+    assert result.progress['scroll_reload']['outcome'] == 'bottom_reached'
+    assert result.progress['scroll_reload']['scrolls'] == 3
+    assert result.progress['scroll_reload']['scroll_height'] == 25230
+    assert not result.progress['overlap_gaps']
+    assert sum(p['phase'] == 'finished' for _, p in snapshots) == 1
+
+
+@pytest.mark.parametrize('cap,allow,expected,actions', [
+    (3, True, 'scroll_stalled', 3), (4, True, 'scroll_limit_reached', 4),
+    (10, True, 'scroll_stalled', 6), (10, False, 'scroll_stalled', 3),
+])
+def test_stationary_reload_at_most_once(cap, allow, expected, actions):
+    page = Page([row(['a'], 0, 1000)])
+    reload = Mock(return_value=allow)
+    result = page.run(max_scrolls=cap, reload_on_stall=reload)
+    assert result.progress['stop_reason'] == expected
+    assert result.progress['scrolls'] == len(page.scrolls) == actions
+    assert reload.call_count == int(cap > 3)
+
+
+def test_ordinary_lazy_render_and_early_budget_never_reload():
+    reload = Mock()
+    moving = Page([row(['a'], 70*n, 380) for n in range(5)])
+    assert moving.run(reload_on_stall=reload).progress['stop_reason'] == 'bottom_stable'
+    stalled = Page([row(['a'], 0, 1000)])
+    stalled.run(reload_on_stall=reload, scroll_limit_reached=lambda frame: frame['scrolls'] == 3)
+    reload.assert_not_called()

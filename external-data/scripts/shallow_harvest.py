@@ -214,6 +214,8 @@ def run_worker(args):
                         "banner": doc["ordering_notice"], "observed_at": doc["finished_at"]}
             else:
                 status, failure = "incomplete", "incomplete_inventory"
+                if doc.get("stop_reason") == "scroll_stalled":
+                    failure = "menu_scroll_stalled"
     except (Exception, SystemExit) as exc:
         traceback.print_exc()
         failure = failure_kind(attempt, type(exc).__name__)

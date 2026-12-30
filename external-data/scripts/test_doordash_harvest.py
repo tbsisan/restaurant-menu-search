@@ -1230,3 +1230,37 @@ def test_size_normalizer_preserves_source_lineage_and_memberships() -> None:
     )
     assert merged["source_item_ids"] == ["small", "large"]
     assert merged["section_memberships"] == ["Appetizers", "Most Ordered"]
+
+
+@pytest.mark.parametrize("change", [False, True])
+def test_legacy_scroll_reload_rebinds_only_same_store_and_mode(monkeypatch, change):
+    import menu_browser_interactions as ui
+    monkeypatch.setattr(spike.time, "sleep", lambda s: None)
+    url = "https://www.doordash.com/store/test-store-1/?pickup=true"
+
+    class Stuck(ScriptedDiscoveryClient):
+        route_verified = True
+        refreshes = resets = 0
+
+        def refresh(self, tab):
+            self.refreshes += 1
+            self.current_count = 3
+            self.at_bottom = True
+
+        def evaluate(self, tab, expression, timeout=60):
+            if expression == ui._RELOAD_STATE_JS:
+                return dict(url=url, y=0, blocked=False)
+            if expression == spike.RESET_COLLECTION_JS:
+                self.resets += 1
+                return {"url": url.split('?')[0] if change and self.refreshes else url}
+            return super().evaluate(tab, expression, timeout)
+
+    client = Stuck(cards=5, at_bottom=False)
+    items, discovery = spike.collect_items(client, 'tab', max_scrolls=18)
+    assert client.refreshes == 1 and client.resets == 2
+    if change:
+        assert discovery['stop_reason'] == 'collection_state_url_mismatch'
+        assert discovery['status'] == 'incomplete'
+    else:
+        assert discovery['status'] == 'complete' and len(items) == 3
+        assert discovery['traversal']['scroll_reload']['observed_item_count'] == 5

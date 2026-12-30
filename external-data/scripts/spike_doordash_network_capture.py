@@ -63,7 +63,7 @@ from scrape_network_policy import verify_existing_capture_profile, require_captu
 from menu_detail_queue import plan_batch, sample_categories, sample_overlap_keys, capture_progress, poisson_count
 from menu_browser_interactions import (
     PAGE_CHALLENGE_TIMEOUT_S, PAGE_IDENTITY_JS, page_challenge_signal, wait_for_page_challenge,
-    poll_until, dismiss_blockers, scroll_into_view, InteractionError,
+    poll_until, dismiss_blockers, reload_stalled_menu, scroll_into_view, InteractionError,
 )
 from menu_capture_control import Pacing, run_capture, retry_allowed
 from menu_virtualized_discovery import discover, Observation, Viewport, StopDiscovery
@@ -1080,6 +1080,27 @@ def collect_items(
         if value is None:raise StopDiscovery('scroll_state_unavailable')
         return Viewport(value['y'],value['viewport'],value['h'])
 
+    def reload_collection():
+        if not store_id_from_url(collection_url) or (structured or {}).get('error') in {
+                'feed_identity_mismatch', 'apollo_identity_mismatch', 'card_identity_mismatch'}:
+            return False
+
+        def restore():
+            nonlocal initial_page, initial_wait, final_page
+            initial_page, initial_wait = wait_for_initial_menu_render(client, tab_id)
+            final_page = initial_page
+            if initial_wait['outcome'] == 'challenge_timeout':
+                raise StopDiscovery('challenge_timeout')
+            if initial_page.get('problem_signals'):
+                raise StopDiscovery('page_problem_signaled')
+            # The collection URL also binds fulfillment and menu selection.
+            reset = client.evaluate(tab_id, RESET_COLLECTION_JS)
+            if not isinstance(reset, dict) or reset.get('url') != collection_url:
+                raise StopDiscovery('collection_state_url_mismatch')
+
+        return reload_stalled_menu(client, tab_id, matches_url=lambda url: url == collection_url,
+                                   restore=restore)
+
     try:
         initial_page,initial_wait=wait_for_initial_menu_render(client,tab_id)
         final_page=initial_page
@@ -1115,6 +1136,7 @@ def collect_items(
                 max_scroll_pixels=700,bottom_tolerance=2,
                 before_read=lambda:dismiss_interstitials(client,tab_id),
                 on_progress=save_progress,settle=lambda:pacing.pause('discovery_scroll'),
+                reload_on_stall=reload_collection,
                 scroll_back=lambda amount:client.scroll(tab_id,amount,direction='up'),
                 recovery_settle=lambda:pacing.pause('overlap_recovery'),
                 browser_errors=(requests.RequestException,))

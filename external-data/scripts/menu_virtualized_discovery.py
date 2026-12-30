@@ -179,7 +179,7 @@ def discover(read_items, read_viewport, scroll, key, *, max_scrolls=60,
              max_scroll_pixels=None, bottom_tolerance=8, geometry_tolerance=1,
              merge=None, before_read=None, on_items=None, on_progress=None,
              settle=None, browser_errors=(), scroll_back=None, recovery_settle=None,
-             overlap_policy=OverlapPolicy(), scroll_limit_reached=None):
+             overlap_policy=OverlapPolicy(), scroll_limit_reached=None, reload_on_stall=None):
     """Accumulate all mounted windows and return a reason, not a completeness claim.
 
     The budget counts wheel actions; a final read always follows the last
@@ -195,7 +195,9 @@ def discover(read_items, read_viewport, scroll, key, *, max_scrolls=60,
     confirmations, and requires a separate longer settling callback. A recovery
     clamped at the top can add bounded read-only waits without wheel input.
     Unresolved gaps are review warnings; provider completeness gates still own
-    acceptance.
+    acceptance. An optional provider callback may reload and reverify once
+    after a stationary stop. Its replacement pass starts with empty evidence
+    and spends only the remaining scroll budget.
     """
     if (type(max_scrolls) is not int or max_scrolls < 0 or
             any(type(v) is not int or v < 1 for v in (stable_bottom_frames, stationary_frames))):
@@ -246,6 +248,9 @@ def discover(read_items, read_viewport, scroll, key, *, max_scrolls=60,
 
     def finish(reason, error=None):
         end_gap(reason)
+        retry = state.get('scroll_reload')
+        if retry and retry['outcome'] in ('reloading', 'restarted'):
+            retry['outcome'] = 'bottom_reached' if reason == 'bottom_stable' else reason
         state['stop_reason'] = reason
         publish('finished')
         return DiscoveryResult(copy.deepcopy(list(accumulated.values())),
@@ -320,7 +325,31 @@ def discover(read_items, read_viewport, scroll, key, *, max_scrolls=60,
             if state['stable_bottom_frames'] >= stable_bottom_frames:
                 return finish('bottom_stable')
             if state['stationary_frames'] >= stationary_frames:
-                return finish('scroll_stalled')
+                if (reload_on_stall is None or 'scroll_reload' in state or state['scrolls'] >= max_scrolls
+                        or (scroll_limit_reached and scroll_limit_reached(copy.deepcopy(trace[-1])))):
+                    return finish('scroll_stalled')
+                retry = state['scroll_reload'] = {
+                    'outcome': 'reloading', 'scrolls': state['scrolls'], 'frames': state['frames'],
+                    'observed_item_count': len(accumulated), 'scroll_y': position.y,
+                    'viewport_height': position.height, 'scroll_height': position.total,
+                    'inputs': [r['extraction'].get('scroll_input') for r in trace[-stationary_frames:]],
+                }
+                publish('reloading')
+                if not reload_on_stall():
+                    retry['outcome'] = 'skipped'
+                    return finish('scroll_stalled')
+                retry['outcome'] = 'restarted'
+                # Keep the original action counters. Only the fresh pass can
+                # establish overlap, a stable bottom or item coverage.
+                accumulated.clear()
+                trace.clear()
+                previous, previous_bottom, previous_visible = None, False, set()
+                motion = 'initial'
+                state.update(frames=0, observed_item_count=0, stalled_frames=0,
+                             stable_bottom_frames=0, stationary_frames=0,
+                             overlap_gaps=[], overlap_review_required=False)
+                publish('restarted')
+                continue
             if state['scrolls'] >= max_scrolls or (
                 scroll_limit_reached and scroll_limit_reached(copy.deepcopy(trace[-1]))
             ):
