@@ -1,9 +1,12 @@
 """Offline regression checks for the registry's ordering provider evidence."""
+import csv
 import json
 import pytest
 
-from master_registry.discovery import attach_history, maps_checks, merge_discovery
+from build_downriver_master_registry import _write_provider_review
+from master_registry.discovery import attach_history, maps_checks, merge_discovery, review_candidates
 from master_registry.loaders import load_google_records
+from master_registry.matcher import build_master_registry
 from master_registry.models import SourceRecord
 
 
@@ -87,6 +90,60 @@ def test_branch_review_and_conflicting_receipts(tmp_path):
     path = maps_run(tmp_path, "-later", source_id="wrong")
     with pytest.raises(ValueError, match="Inconsistent Google listing"):
         maps_checks(path.parents[2] / "google-maps-provider-discovery" / "results")
+
+
+def test_reviewed_marketplace_alias_and_missing_link_are_store_specific(tmp_path):
+    g = {"listing_id": "one", "point": [42.329197, -83.153214], "name": "Prime Eats Food Truck",
+         "phone": "+13138280894", "address": "9138 Michigan Ave, Detroit, MI 48210"}
+    identity = {"listing_id": "one", "restaurant": g["name"], "address": g["address"]}
+    url = "https://www.ubereats.com/store/prime-eat-too-llc/MqZ8StTRRdSrBH90M-sXXA"
+    sid = "32a67c4a-d4d1-45d4-ab04-7f7433eb175c"
+    old = "https://www.grubhub.com/restaurant/old/15638808"
+    reviews = [{**identity, "provider": "Uber Eats", "ordering_url": url,
+                "catalog_name": "Prime eat too llc", "verified_phone": "3138280894"},
+               {**identity, "provider": "Grubhub", "ordering_url": old, "hold": "listing_reported_missing"}]
+    paths = {"google": write(tmp_path/"maps.jsonl", g),
+             "google_maps_cleaned": write(tmp_path/"cleaned.jsonl", {"listing_id":"one"}),
+             "google_fleet_results": tmp_path/"google-maps-provider-discovery"/"results",
+             "provider_reviews": write(tmp_path/"reviews.json", reviews)}
+    google = load_google_records(paths)
+    def resolve(**changes):
+        fields = dict(source="ubereats", source_kind="marketplace", source_id=sid, key="ubereats:"+sid,
+                      store_url=url, name="Prime eat too llc", lat=42.3292, lon=-83.1532, closure_status="open")
+        store = SourceRecord(**{**fields, **changes})
+        return build_master_registry({"google":google,"marketplaces":[store]})["canonical_venues"]
+
+    venue, = resolve()
+    assert venue["ordering_channels"]["ubereats"]["store_id"] == sid
+    assert any(c["url"] == old and c["reasons"] == ["listing_reported_missing"]
+               for c in venue["provider_review_candidates"])
+    # A stale catalog entry, an alias URL and a bare chooser label must all
+    # yield to the branch review. A replacement store can still be selected.
+    prior = {"store_id": "15638808", "store_url": old, "discovered_via": "marketplace_discovery"}
+    channels, inactive = {"grubhub": prior}, {}
+    google[0].discovery_checks.append({
+        "checked_at": "2026-12-08", "receipt": "old", "outcome": "pickup_chooser",
+        "findings": [{"channel": "grubhub", "method": "reported"},
+                     {"channel": "grubhub", "method": "google_chooser", "url": old.replace("/old/", "/alias/")}],
+    })
+    merge_discovery(google, channels, inactive)
+    assert "grubhub" not in channels
+    assert inactive["grubhub"] == {**prior, "inactive_signals": ["listing_reported_missing"]}
+    assert channels["ubereats"]["store_url"] == url
+    replacement = old.replace("15638808", "15638809")
+    google[0].discovery_checks.append({
+        "checked_at": "2026-12-30", "receipt": "new", "outcome": "confirmed",
+        "findings": [{"channel": "grubhub", "method": "verified_branch", "url": replacement}],
+    })
+    channels = {"grubhub": prior}
+    merge_discovery(google, channels, {})
+    assert channels["grubhub"]["store_url"] == replacement
+    assert len(resolve(phones=frozenset({"3135550145"}))) == 2
+    assert len(resolve(street="9123 Michigan Ave")) == 2
+    assert len(resolve(name="Prime eat three")) == 2
+    write(paths["google"], {**g, "phone":"+13135550145"})
+    with pytest.raises(ValueError, match="Stale marketplace identity"):
+        load_google_records(paths)
 
 
 def test_historical_links_are_keyed_by_catalog_and_id(tmp_path):
@@ -196,6 +253,11 @@ def test_hostname_search_needs_local_address_on_the_same_listing(tmp_path, addre
     assert ("owner" in channels) == accepted
     if not accepted:
         assert checks[0]["findings"][0]["review"] == "unverified_merchant_branch"
+        candidate, = review_candidates(checks, channels)
+        assert candidate["scope"] == "possible_provider"
+        assert candidate["url"] == "https://cafe.example/menu"
+    else:
+        assert not review_candidates(checks, channels)
 
 
 def test_wrong_toast_address_and_paytronix_directory_remain_review_only(tmp_path):
@@ -208,3 +270,65 @@ def test_wrong_toast_address_and_paytronix_directory_remain_review_only(tmp_path
     checks = merge_discovery([load(tmp_path)], channels, {})
     assert not channels
     assert {f["review"] for f in checks[0]["findings"]} == {"different_street_number", "location_directory"}
+    assert {c["channel"] for c in review_candidates(checks, channels)} == {"toast", "paytronix"}
+
+
+def test_suspect_links_survive_rechecks_and_an_accepted_provider(tmp_path):
+    for suffix, date in [("", "2026-12-09"), ("-again", "2026-12-10")]:
+        maps_run(tmp_path, suffix, checked_at=date, providers=["DoorDash"], provider_sources={
+            "DoorDash": [{"method": "google_organic_result",
+                          "target_url": f"https://order.online/store/cafe-456?session={date}"},
+                         {"method": "google_chooser", "target_url": "https://www.doordash.com/store/cafe-789/"}],
+        })
+    selected = "https://www.doordash.com/store/cafe-123/"
+    channels = {"doordash": {"store_id": "123", "store_url": selected, "discovered_via": "marketplace_discovery"}}
+    history = merge_discovery([load(tmp_path)], channels, {})
+    candidates = review_candidates(history, channels)
+    assert candidates == review_candidates(list(reversed(history)), channels)
+    assert all(c["scope"] == "alternate_url" and len(c["receipts"]) == 2 for c in candidates)
+    assert {c["url"]: c["reasons"] for c in candidates} == {
+        "https://order.online/store/cafe-456": ["unverified_destination"],
+        "https://www.doordash.com/store/cafe-789/": ["different_store_id"],
+    }
+    assert channels["doordash"]["store_url"] == selected
+    path = tmp_path / "review.csv"
+    _write_provider_review(path, [{
+        "canonical_id": "one", "canonical_name": "Cafe", "street_address": "12 Main St", "city": "Taylor",
+        "operating_status": "open", "evidence_tier": "tier1_online_ordering",
+        "ordering_channels": channels, "provider_review_candidates": candidates,
+    }])
+    with path.open() as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 2
+    assert all(r["last_seen"] == "2026-12-10" and r["selected_url"] == selected for r in rows)
+    assert "session" not in path.read_text()
+
+
+def test_picker_can_identify_provider_without_trusting_destination(tmp_path):
+    maps_run(tmp_path, "", providers=["Toast", "Owner", "Slice"], provider_sources={
+        "Toast": [{"method": "google_chooser", "target_url": "https://www.toasttab.com/local/place"}],
+        "Owner": [{"method": "google_sidebar", "target_url": "https://user:secret@shop.example/"}],
+        "Slice": [{"method": "google_sidebar", "target_url": "https://www.google.com/search?q=secret"}],
+    })
+    channels = {}
+    history = merge_discovery([load(tmp_path)], channels, {})
+    candidates = {c["channel"]: c for c in review_candidates(history, channels)}
+    assert set(channels) == {"toast"} and not channels["toast"]["store_url"]
+    assert candidates["toast"]["url"] == "https://www.toasttab.com/local/place"
+    assert candidates["toast"]["scope"] == "missing_store_url"
+    assert candidates["owner"]["url"] is candidates["slice"]["url"] is None
+    assert "secret" not in json.dumps(history)
+
+
+def test_stronger_evidence_can_select_a_flagged_url_without_losing_its_history(tmp_path):
+    link = "https://cafe.example/menu"
+    for suffix, method in [("", "google_organic_result"), ("-again", "google_chooser")]:
+        maps_run(tmp_path, suffix, providers=["Owner"], provider_sources={
+            "Owner": [{"method": method, "target_url": link}],
+        })
+    channels = {}
+    history = merge_discovery([load(tmp_path)], channels, {})
+    candidate, = review_candidates(history, channels)
+    assert candidate["url"] == channels["owner"]["store_url"] == link
+    assert candidate["scope"] == "also_selected"
+    assert candidate["reasons"] == ["unverified_search_result"]

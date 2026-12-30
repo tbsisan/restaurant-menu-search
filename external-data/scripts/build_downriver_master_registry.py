@@ -69,6 +69,7 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         "ordering_channels",
         "provider_discovery_checks",
         "provider_review_candidates",
+        "provider_review_link_count",
         "sources_present",
         "co_located_group_id",
         "closure_disagreements",
@@ -98,9 +99,9 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
                     "ordering_channels": "; ".join(r["harvest_priority_order"]),
                     "provider_discovery_checks": len(r["provider_discovery"]),
                     "provider_review_candidates": "; ".join(sorted({
-                        f["channel"] for c in r["provider_discovery"] for f in c["findings"]
-                        if f.get("review") and f["channel"] and f["channel"] not in r["ordering_channels"]
+                        c["channel"] for c in r["provider_review_candidates"] if c["scope"] == "possible_provider"
                     })),
+                    "provider_review_link_count": sum(bool(c["url"]) for c in r["provider_review_candidates"]),
                     "sources_present": "; ".join(r["sources_present"]),
                     "co_located_group_id": r["co_located_group_id"] or "",
                     "closure_disagreements": "; ".join(r["closure_disagreements"]),
@@ -108,6 +109,26 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
                     "websites": "; ".join(r["websites"]),
                 }
             )
+    tmp.replace(path)
+
+
+def _write_provider_review(path: Path, rows: list[dict[str, Any]]) -> None:
+    venue_fields = ["canonical_id", "canonical_name", "street_address", "city", "operating_status", "evidence_tier"]
+    columns = venue_fields + [
+        "channel", "url", "scope", "reasons", "selected_url", "labels", "methods", "last_seen", "receipts",
+    ]
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=columns)
+        writer.writeheader()
+        for venue in rows:
+            for candidate in venue["provider_review_candidates"]:
+                channel = venue["ordering_channels"].get(candidate["channel"], {})
+                writer.writerow({
+                    **{k: venue[k] for k in venue_fields},
+                    **{k: "; ".join(v) if isinstance(v, list) else v for k, v in candidate.items()},
+                    "selected_url": channel.get("store_url"),
+                })
     tmp.replace(path)
 
 
@@ -135,7 +156,7 @@ def _render_report(result: dict[str, Any]) -> str:
     ]
     tier_desc = {
         "tier1_online_ordering": "At least one ordering channel identified from catalog or discovery evidence. Live availability may change.",
-        "tier1_dark_menu_google": "Open restaurant/eatery in Google Maps sweep with zero online ordering found yet (prime dark-menu targets)",
+        "tier1_dark_menu_google": "Open Google Maps eatery without an accepted ordering channel. Some have leads awaiting review.",
         "tier2_multi_catalog_probable": "No Google/marketplace match yet, corroborated by ≥2 independent non-closed spatial catalogs",
         "tier3_single_catalog_unverified": "Single spatial catalog only (mostly historical Foursquare, Overture-only, or OSM-only)",
         "tier4_closed_or_inactive": "Permanently/temporarily closed, disused OSM, strictly inactive marketplace (`NOT_ACCEPTING_ORDERS`), or failed resolution",
@@ -241,7 +262,10 @@ def _render_report(result: dict[str, Any]) -> str:
         "", "## Provider discovery", "",
         f"Matched {discovery['observations']:,} observations to {discovery['venues_with_checks']:,} venues.",
         "The JSONL keeps individual searches, outcomes, methods and review reasons under `provider_discovery`.",
-        "Review candidates in the CSV have no accepted channel for that provider.", "",
+        f"`provider-review-candidates.csv` includes {sum(discovery['review_links_by_scope'].values()):,} "
+        f"flagged links across {discovery['venues_with_review_links']:,} venues, plus leads without a URL.",
+        "Filter on `possible_provider` to find providers missing from accepted coverage. "
+        "Other rows include alternate links and flags on selected links.", "",
         "| Input | Matched observations |", "|---|---:|",
     ]
     for run, count in discovery["receipts_by_run"].items():
@@ -254,6 +278,7 @@ def write_outputs(result: dict[str, Any], out_dir: Path) -> dict[str, Path]:
     paths = {
         "registry_jsonl": out_dir / "downriver-master-registry.jsonl",
         "registry_csv": out_dir / "downriver-master-registry.csv",
+        "provider_review_csv": out_dir / "provider-review-candidates.csv",
         "ambiguous_jsonl": out_dir / "ambiguous-links-review.jsonl",
         "dark_menu_jsonl": out_dir / "dark-menu-candidates.jsonl",
         "net_new_jsonl": out_dir / "marketplace-net-new-vs-google.jsonl",
@@ -263,6 +288,7 @@ def write_outputs(result: dict[str, Any], out_dir: Path) -> dict[str, Path]:
         "report_md": out_dir / "report.md",
     }
     _write_jsonl(paths["registry_jsonl"], result["canonical_venues"])
+    _write_provider_review(paths["provider_review_csv"], result["canonical_venues"])
     _write_csv(
         paths["registry_csv"],
         [

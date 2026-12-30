@@ -271,5 +271,33 @@
     "ordering_url": "https://kgs-aa-grill.square.site/",
     "evidence": "external-data/menu-scraping/square-target-supplements.json",
     "location_id": "WPQNKHBDAAFEP"
+  },
+  {
+    "listing_id": "0x883b352303f376b1:0xbbead84ea1b8a83c",
+    "restaurant": "Shawarma Co Dearborn",
+    "address": "22215 Michigan Ave, Dearborn, MI 48124",
+    "provider": "clover",
+    "hold": "The Clover URL names Shawarma Co Garden City, a separate branch. Verify the merchant for Dearborn before using this link."
+  },
+  {
+    "listing_id": "0x8824cb5f95fb38b5:0xb3dd695b9f91d3a7",
+    "restaurant": "Prime Eats Food Truck",
+    "address": "9138 Michigan Ave, Detroit, MI 48210",
+    "provider": "Uber Eats",
+    "verified_on": "2026-12-29",
+    "ordering_url": "https://www.ubereats.com/store/prime-eat-too-llc/MqZ8StTRRdSrBH90M-sXXA",
+    "catalog_name": "Prime eat too llc",
+    "verified_phone": "3138280894",
+    "evidence": "The Uber Eats restaurant JSON-LD matches the Maps street address, city, ZIP and phone. See external-data/raw-untracked/shallow-pilot-20261229/beyondmenu-recheck/prime-identity.json"
+  },
+  {
+    "listing_id": "0x8824cb5f95fb38b5:0xb3dd695b9f91d3a7",
+    "restaurant": "Prime Eats Food Truck",
+    "address": "9138 Michigan Ave, Detroit, MI 48210",
+    "provider": "Grubhub",
+    "verified_on": "2026-12-29",
+    "ordering_url": "https://www.grubhub.com/restaurant/prime-eats-food-truck-9138-michigan-ave-detroit/15638808",
+    "hold": "listing_reported_missing",
+    "evidence": "User reported the listing gone after the pilot loaded a shell without a menu or controls. Recheck this store ID before reuse. See external-data/raw-untracked/shallow-pilot-20261229/shallow/grubhub/dr-818305fb7910/"
   }
 ]

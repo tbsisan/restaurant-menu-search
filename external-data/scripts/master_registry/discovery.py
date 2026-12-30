@@ -121,6 +121,15 @@ def storefront_url(channel: str, raw: str | None) -> str:
     return url
 
 
+def _destination(channel: str, raw: str | None) -> dict:
+    """Distinguish a storefront from a public link worth checking (e.g. a reseller)."""
+    if url := storefront_url(channel, raw):
+        return {"url": url}
+    if url := _url(raw):
+        return {"review_url": url}
+    return {}
+
+
 def _findings(record: dict, *, historical: bool = False) -> list[dict]:
     """Keep mentions separate from order buttons, provider identifications and checkout links."""
     named = set(record.get("providers") or [])
@@ -137,13 +146,11 @@ def _findings(record: dict, *, historical: bool = False) -> list[dict]:
                 raw = record.get("pos_url")
             if not raw and label == "DoorDash":
                 raw = record.get("doordash_url")
-            url = storefront_url(ch, raw)
-            finding = {"label": label, "channel": ch, "method": method}
+            finding = {"label": label, "channel": ch, "method": method, **_destination(ch, raw)}
+            url = finding.get("url")
             for field in ("identity", "query", "website_found_via"):
                 if source.get(field):
                     finding[field] = source[field]
-            if url:
-                finding["url"] = url
             reason = ""
             if not ch:
                 reason = "unclassified_label"
@@ -276,7 +283,7 @@ def attach_maps_discovery(records: list[SourceRecord], paths: dict[str, Path]) -
                 continue
             if row["restaurant"] != m.name or row["address"] != m.extra["listing_address"]:
                 raise ValueError(f"Stale {path.name} branch identity for {m.key}")
-            if row.get("hold"):
+            if row.get("hold") and not row.get("ordering_url"):
                 m.extra.setdefault("provider_holds", {})[row["provider"]] = row["hold"]
                 continue
             channel = _channel(row["provider"])
@@ -285,10 +292,20 @@ def attach_maps_discovery(records: list[SourceRecord], paths: dict[str, Path]) -
                 raise ValueError(f"Unrecognized confirmation for {m.key} in {path.name}")
             finding = {"channel": channel, "label": row["provider"], "method": "verified_branch",
                        "url": url, "evidence": row.get("evidence") or path.name}
+            if row.get("hold"):
+                # A reported missing listing applies only to this URL/store ID.
+                finding.update(method="branch_review", review=row["hold"])
+            elif row.get("catalog_name"):
+                phone = row["verified_phone"]
+                if phone not in m.phones or channel not in STORE_IDS:
+                    raise ValueError(f"Stale marketplace identity for {m.key} in {path.name}")
+                finding.update(catalog_name=row["catalog_name"], verified_phone=phone)
+                key = f"{channel}:{STORE_IDS[channel](url)}"
+                m.extra.setdefault("verified_catalog_links", {})[key] = finding
             if row.get("location_id"):
                 finding["location_id"] = row["location_id"]
             m.discovery_checks.append({"receipt": path.name, "checked_at": row.get("verified_on", ""),
-                                       "outcome": "confirmed", "findings": [finding]})
+                                       "outcome": "review" if row.get("hold") else "confirmed", "findings": [finding]})
 
     # These one-off offline replays predate listing IDs in the comparison exports.
     # Require a unique exact match against both the original name and the full Maps address.
@@ -314,7 +331,7 @@ def attach_maps_discovery(records: list[SourceRecord], paths: dict[str, Path]) -
                     for item in search["picker"]:
                         ch = _channel(item["provider"])
                         findings.append({"channel": ch, "label": item["provider"], "method": "google_chooser",
-                                         "url": storefront_url(ch, item.get("destination")), "query": search["query"]})
+                                         **_destination(ch, item.get("destination")), "query": search["query"]})
             for site in case.get("sites", []):
                 for link in site.get("links", []):
                     url = _url(link.get("href"))
@@ -361,6 +378,26 @@ def merge_discovery(members: list[SourceRecord], channels: dict, inactive: dict,
     """Retain every outcome. Select URLs by branch evidence, then observation date."""
     history = []
     holds = {k: v for m in members for k, v in m.extra.get("provider_holds", {}).items()}
+    # Reviews are attached to a Maps listing, but an older marketplace record
+    # may already have put the same store in the active channel list.
+    missing = defaultdict(set)
+    for member in members:
+        for check in member.discovery_checks:
+            for finding in check["findings"]:
+                ch = finding["channel"]
+                if finding.get("review") == "listing_reported_missing" and ch in STORE_IDS:
+                    if sid := STORE_IDS[ch](finding.get("url")):
+                        missing[ch].add(sid)
+    retired = {}
+    for ch, ids in missing.items():
+        info = channels.get(ch)
+        if not info:
+            continue
+        sid = info.get("store_id") or STORE_IDS[ch](info.get("store_url"))
+        if not sid or str(sid) in ids:
+            del channels[ch]
+            if sid:
+                retired[ch] = {**info, "inactive_signals": ["listing_reported_missing"]}
     for ch in holds:
         if channels.get(ch, {}).get("discovered_via") == "maps_provider_fleet":
             del channels[ch]
@@ -386,6 +423,9 @@ def merge_discovery(members: list[SourceRecord], channels: dict, inactive: dict,
                     reason = check["outcome"]
                 elif retail_only:
                     reason = "retail_without_food_counter"
+                elif ch in missing and (not store_id or store_id in missing[ch]):
+                    # A bare provider mention cannot establish a replacement.
+                    reason = reason or ("listing_reported_missing" if store_id else "unverified_replacement")
                 elif ch in inactive and not prior:
                     reason = "inactive_marketplace"
                 elif member.closure_status in CLOSED | {"disused_or_historical"}:
@@ -431,4 +471,54 @@ def merge_discovery(members: list[SourceRecord], channels: dict, inactive: dict,
             info["store_id"] = best["location_id"]
         info["discovery_receipt"] = check["receipt"]
         info["discovery_method"] = best["method"]
+    # Apply after selection so a new store ID can still be accepted.
+    inactive.update(retired)
     return sorted(history, key=lambda item: (item["checked_at"], item["receipt"], item["source_key"]))
+
+
+def review_candidates(history: list[dict], channels: dict) -> list[dict]:
+    """Group flags by provider and public destination within a single branch."""
+    groups = {}
+    for check in history:
+        for finding in check["findings"]:
+            # A matched picker can establish a provider even when its destination
+            # is only a directory or an alias. Keep that link for review too.
+            reason = finding.get("review") or ("unverified_destination" if finding.get("review_url") else "")
+            if not reason:
+                continue
+            ch = finding["channel"]
+            url = finding.get("url") or finding.get("review_url") or ""
+            if not url and ch in channels:
+                # An older name-only mention adds nothing to an established provider.
+                continue
+            label = finding.get("label") or ch
+            key = (ch, "" if ch else label, url)
+            candidate = groups.setdefault(key, {
+                "channel": ch, "url": url or None, "labels": set(), "reasons": set(),
+                "methods": set(), "receipts": set(), "last_seen": "",
+            })
+            candidate["labels"].add(label)
+            candidate["reasons"].add(reason)
+            candidate["methods"].add(finding["method"])
+            candidate["receipts"].add(check["receipt"])
+            candidate["last_seen"] = max(candidate["last_seen"], check["checked_at"])
+
+    results = []
+    for key, candidate in sorted(groups.items()):
+        ch, _, url = key
+        selected = channels.get(ch, {}).get("store_url")
+        if not ch:
+            scope = "unclassified"
+        elif ch not in channels:
+            scope = "possible_provider"
+        elif not selected:
+            scope = "missing_store_url"
+        elif url == selected:
+            scope = "also_selected"
+        else:
+            scope = "alternate_url"
+        candidate["scope"] = scope
+        for field in ("labels", "reasons", "methods", "receipts"):
+            candidate[field] = sorted(candidate[field])
+        results.append(candidate)
+    return results

@@ -29,7 +29,7 @@ from branch_probability_model import bin_values, measures, probability
 from restaurant_address_matching import compare_streets
 
 from .decision_panel import canonical_pair_key
-from .discovery import merge_discovery
+from .discovery import merge_discovery, review_candidates
 from .loaders import DEFAULT_PATHS
 from .models import (
     DIRECT_POS_CHANNELS,
@@ -669,7 +669,16 @@ def build_master_registry(
             # 4. Marketplace browse card missing street/phone/website (structurally capped below 0.99 in model.json)
             #    within <= 40 m + calibrated p >= 0.85 + strong name agreement (>= 0.65 or spelling >= 0.82)
             lacks_address = (not rec.addr.number) or (not best_member.addr.number)
-            if best_prob >= auto_merge_prob:
+            # A reviewed alias is tied to one Maps branch and one marketplace
+            # store. Keep the structural vetoes and the exact-name distance limits.
+            review = cl.anchor.extra.get("verified_catalog_links", {}).get(rec.key)
+            if (review and rec.name == review["catalog_name"] and rec.store_url == review["url"]
+                    and (not rec.phones or review["verified_phone"] in rec.phones)
+                    and ((same_addr and dist_m <= 650.0) or dist_m <= 100.0)):
+                rank = (5, best_prob, -dist_m)
+                if best_merge is None or rank > best_merge[0]:
+                    best_merge = (rank, cl, "verified_marketplace_branch", best_prob, dist_m)
+            elif best_prob >= auto_merge_prob:
                 rank = (4, best_prob, -dist_m)
                 if best_merge is None or rank > best_merge[0]:
                     best_merge = (rank, cl, "calibrated_prob_99plus", best_prob, dist_m)
@@ -1022,6 +1031,12 @@ def build_master_registry(
         "provider_discovery": {
             "venues_with_checks": sum(bool(r["provider_discovery"]) for r in canonical_rows),
             "observations": sum(len(r["provider_discovery"]) for r in canonical_rows),
+            "venues_with_review_links": sum(
+                any(c["url"] for c in r["provider_review_candidates"]) for r in canonical_rows
+            ),
+            "review_links_by_scope": dict(sorted(Counter(
+                c["scope"] for r in canonical_rows for c in r["provider_review_candidates"] if c["url"]
+            ).items())),
             "receipts_by_run": dict(sorted(Counter(
                 c["receipt"].split("/")[0].split(":")[0]
                 for r in canonical_rows for c in r["provider_discovery"]
@@ -1283,6 +1298,7 @@ def _finalize_cluster(cl: _VenueCluster, catalog_stores=None) -> dict[str, Any]:
         "sources_present": sorted(cl.sources),
         "ordering_channels": ordering_channels,
         "provider_discovery": checks,
+        "provider_review_candidates": review_candidates(checks, ordering_channels),
         "inactive_ordering_channels": inactive_ordering_channels,
         "best_harvest_channel": best_harvest,
         "has_direct_pos_channel": has_direct_pos,
