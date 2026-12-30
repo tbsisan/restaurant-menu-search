@@ -20,7 +20,7 @@ from beyondmenu_discovery import DOCUMENT_JS,RENDERED_CATALOG_JS
 from beyondmenu_options_api import CONTEXT_JS,ROOT_ITEM,SIZE_TRIGGER
 from beyondmenu_options import OptionsError
 from beyondmenu_capture_control import BrowserRequestError
-from beyondmenu_fulfillment import fingerprint,parse_address
+from beyondmenu_fulfillment import fingerprint,parse_address,OrderingUnavailable
 from menu_capture_storage import atomic_json
 from test_beyondmenu_catalog import HTML,URL,document,snapshot
 from test_beyondmenu_fulfillment import receipt,cart_html
@@ -220,6 +220,15 @@ def test_failure_families_separate_target_and_profile_health(tmp_path,monkeypatc
     assert done['metrics']['failure_kind']==kind and bool(done['target_failure']) is target_failure
     assert done['unproductive'] is not target_failure
     assert 'private transport text' not in Path(args.done_file).read_text()
+
+
+def test_ordering_disabled_is_local_to_this_visit(tmp_path,monkeypatch):
+    args=worker_args(tmp_path,monkeypatch)
+    child(monkeypatch,failure=OrderingUnavailable('Not accepting online orders'))
+    assert bm.worker(args)!=0
+    done=json.loads(Path(args.done_file).read_text())
+    assert not done['unproductive'] and done['target_failure'] is None
+    assert done['metrics']['ordering_availability']['status']=='ordering_unavailable'
 
 
 def test_previous_success_or_wrong_run_report_cannot_satisfy_new_worker(tmp_path,monkeypatch):

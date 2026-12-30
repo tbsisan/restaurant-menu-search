@@ -13,6 +13,7 @@ import requests
 
 from camoufox_rest_client import CamoufoxRestClient
 from beyondmenu_catalog import RENDERED_CATALOG_JS
+from beyondmenu_fulfillment import STATE_JS
 from menu_browser_interactions import InteractionError
 import scrape_beyondmenu_menu as scraper
 
@@ -42,6 +43,34 @@ def page(browser):
     client, tab = browser
     client._post(f'/tabs/{tab}/navigate', {'url': 'about:blank'})
     return client, tab
+
+
+@pytest.mark.parametrize('html,notice', [
+    ('<div class="sh-online-ordering-disabled-message">Not accepting online orders</div>', True),
+    ('<div id="cph_cartCtrl_divCartRoot"><div class="bm-error-label-text">'
+     'This restaurant is not accepting online orders</div></div>', True),
+    ('<div role="dialog">Sorry, this restaurant is no longer accepting orders. Try another.</div>', True),
+    ('<div>Sorry, this restaurant is no longer accepting orders...</div>', True),
+    ('<div hidden role="dialog">Sorry, this restaurant is no longer accepting orders.</div>', False),
+    ('<div class="oocnp-root">Online ordering is closed now. Order ahead</div>', False),
+    ('<div class="menu-description">Not accepting online orders</div>', False),
+])
+def test_disabled_ordering_needs_a_visible_store_notice(page,html,notice):
+    client,tab=page
+    client.evaluate(tab,'document.body.innerHTML = '+json.dumps(html))
+    state=client.evaluate(tab,STATE_JS)
+    assert bool(state['public_state']['ordering_notice']) is notice
+
+
+def test_only_explicit_fixed_asap_in_the_open_editor_counts(page):
+    client,tab=page
+    html='<div id="cph_orderSettingsCtrl_updatePanel">ASAP<br>Future orders not allowed</div>'
+    client.evaluate(tab,'document.body.innerHTML = '+json.dumps(html))
+    assert client.evaluate(tab,STATE_JS)['fixed_asap']
+    client.evaluate(tab,"document.querySelector('div').innerHTML += '<a id=\"cph_orderSettingsCtrl_asapLaterPickerCtrl_hlAsap\" data-disabled=\"true\">ASAP</a>'")
+    assert not client.evaluate(tab,STATE_JS)['fixed_asap']
+    client.evaluate(tab,"document.querySelector('div').innerText = 'ASAP'")
+    assert not client.evaluate(tab,STATE_JS)['fixed_asap']
 
 
 def install(client, tab, *, ahead=True, stuck=False, heading='Online ordering is closed now'):

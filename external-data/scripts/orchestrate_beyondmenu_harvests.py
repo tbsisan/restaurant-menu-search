@@ -211,8 +211,12 @@ def worker(args):
             'artifact_complete':bool(exit_code==0 and current and after['artifact_complete']),
             'current_run_reported':current,'run_id':run_id,'order_mode':mode,'failure_kind':kind if exit_code else None,
             'completion_scope':'served_document','options_scope':'returned_groups_for_all_listed_sizes'}
+        unavailable=kind=='ordering_unavailable' and report.get('status')=='failed'
+        if unavailable:
+            metrics['ordering_availability']={'status':kind,'banner':report['diagnostic']['reason'],
+                'observed_at':report['finished_at']}
         atomic_json(args.done_file,{'finished_at':iso(),'exit_code':exit_code,'metrics':metrics,
-            'unproductive':worker_is_unproductive(exit_code,metrics) and kind not in TARGET_FAILURES and kind!='interrupted',
+            'unproductive':not unavailable and worker_is_unproductive(exit_code,metrics) and kind not in TARGET_FAILURES and kind!='interrupted',
             'target_failure':{'reason':kind} if kind in TARGET_FAILURES else None})
 
 

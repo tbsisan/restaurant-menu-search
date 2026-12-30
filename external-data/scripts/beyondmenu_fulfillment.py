@@ -21,6 +21,10 @@ class FulfillmentError(InteractionError):
     pass
 
 
+class OrderingUnavailable(FulfillmentError):
+    """An explicit provider notice, independent of the restaurant's business hours."""
+
+
 def clean(value):return ' '.join(str(value or '').split())
 
 
@@ -33,6 +37,26 @@ def mode_path(output,mode):
     return output.parent/mode/output.name
 
 
+ORDERING_NOTICE_JS=r'''(() => {
+ const selectors = '.sh-online-ordering-disabled-message, #cph_cartCtrl_divCartRoot .bm-error-label-text, ' +
+   '[role="dialog"], [role="alertdialog"], [role="alert"], [aria-modal="true"], dialog[open], .modal, .oocnp-root';
+ for (const node of document.querySelectorAll(selectors)) {
+   if (!visible(node)) continue;
+   const text = (node.innerText||'').replace(/\s+/g,' ').trim();
+   const notice = text.match(/^(?:this restaurant is )?not accepting online orders\.?$/i) ||
+     text.match(/\b(?:sorry[,\s]+)?this restaurant is no longer accepting (?:online )?orders\b/i);
+   if (notice) return notice[0];
+ }
+ // Some popups have no dialog role. Match the exact apology only when
+ // mode controls are absent, including during replay of the stable menu.
+ if (![...document.querySelectorAll('[id^="cph_cartCtrl_orderTypePickerCtrl_hl"]')].some(visible)) {
+   const apology=document.body?.innerText.match(/\bsorry[,\s]+this restaurant is no longer accepting (?:online )?orders\b/i);
+   if (apology) return apology[0];
+ }
+ return null;
+})()'''
+
+
 PUBLIC_STATE_JS=r'''(() => {
  const visible=e=>{if(!e)return false;const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&getComputedStyle(e).visibility!=='hidden'};
  const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
@@ -41,8 +65,8 @@ PUBLIC_STATE_JS=r'''(() => {
    document.querySelector('#cph_cartCtrl_orderTypePickerCtrl_hl'+(mode==='pickup'?'Takeout':'Delivery'))?.dataset.selected==='true'),
    time:read('.cart-ordersettings-ordertime-value'),address:read('.cart-ordersettings-deliveryaddress-value'),
    dialog_open:visible(document.querySelector('#cph_orderSettingsCtrl_updatePanel')),
-   blocked:visible(document.querySelector('.oocnp-root'))};
-})()'''
+   ordering_notice:__NOTICE__,blocked:visible(document.querySelector('.oocnp-root'))};
+})()'''.replace('__NOTICE__',ORDERING_NOTICE_JS)
 
 STATE_JS=r'''(() => {
  const public_state=__PUBLIC__;
@@ -50,6 +74,7 @@ STATE_JS=r'''(() => {
  const value=id=>document.getElementById('cph_orderSettingsCtrl_'+id)?.value ?? null;
  const choices=selector=>[...document.querySelectorAll(selector)].filter(visible);
  const times=document.querySelector('#cph_orderSettingsCtrl_ddLaterTime_dropDownList');
+ const editor=document.querySelector('#cph_orderSettingsCtrl_updatePanel');
  const address={street:value('addressCtrl_tbStreetAddress'),city:value('addressCtrl_tbCity'),
    state:value('addressCtrl_ddState_dropDownList'),zip:value('addressCtrl_tbZipcode')};
  return {public_state,draft:{mode_id:value('hvOrderTypeID'),is_asap:value('hvIsAsap'),date:value('hvLaterDate'),
@@ -59,6 +84,8 @@ STATE_JS=r'''(() => {
   dialog_modes:choices('[id^="cph_orderSettingsCtrl_orderTypePickerCtrl_hl"]').map(e=>e.id),
   asap:choices('#cph_orderSettingsCtrl_asapLaterPickerCtrl_hlAsap').some(e=>e.dataset.disabled!=='true'),
   later:choices('#cph_orderSettingsCtrl_asapLaterPickerCtrl_hlLater').some(e=>e.dataset.disabled!=='true'),
+  fixed_asap:visible(editor) && /\bASAP\s+Future orders not allowed\b/i.test(editor.innerText) &&
+    !choices('[id^="cph_orderSettingsCtrl_asapLaterPickerCtrl_hl"]').length,
   dates:choices('.os-later-datelistitem-link').map(e=>({id:e.id,date:e.dataset.laterDate,disabled:e.dataset.disabled!=='false'})),
   time_selector:visible(times),times:times?[...times.options].map(o=>({value:o.value,text:o.text,disabled:o.disabled})):[],
   suggestions:choices('#cph_orderSettingsCtrl_addressCtrl_divACDropDown .ac-result').map(e=>({id:e.dataset.pid,text:e.querySelector('.address')?.textContent.trim()})),
@@ -81,6 +108,8 @@ def html_state(soup,url):
 
 def signature(state,mode,*,require_closed=True):
     from beyondmenu_catalog import restaurant_id
+    if isinstance(state,dict) and state.get('ordering_notice'):
+        raise OrderingUnavailable(state['ordering_notice'])
     if not isinstance(state,dict) or mode not in MODES or state.get('selected_modes')!=[mode]:
         raise FulfillmentError('BeyondMenu committed mode is not verified as '+str(mode))
     if require_closed and (state.get('dialog_open') is not False or state.get('blocked') is not False):
@@ -115,7 +144,7 @@ def guarded_expression(expression,receipt):
     return r'''(async () => {
       const expected=__EXPECTED__,read=()=>__READ__;
       const valid=s=>{const id=s.url.match(/\/(\d+)\/[^/]+\/[^/]+\.aspx(?:[?#]|$)/i)?.[1];
-        return id===expected.restaurant_id && !s.dialog_open && !s.blocked &&
+        return id===expected.restaurant_id && !s.dialog_open && !s.blocked && !s.ordering_notice &&
           s.selected_modes.length===1 && s.selected_modes[0]===expected.mode && !s.time.empty &&
           s.time.value===expected.order_time && (expected.mode!=='delivery'||(!s.address.empty&&s.address.value===expected.delivery_address));};
       const before=read();if(!valid(before))return {error:'fulfillment_changed',fulfillment_before:before};
@@ -196,14 +225,19 @@ def wait(read,ready,message):
 
 def select_order_mode(client,tab,mode,source_url,output,*,restaurant=None,delivery_address=None,timezone='America/Detroit'):
     if mode not in MODES:raise FulfillmentError('BeyondMenu requires pickup or delivery')
-    read=lambda:client.evaluate(tab,STATE_JS)
+    def read():
+        from beyondmenu_catalog import restaurant_id
+        state=client.evaluate(tab,STATE_JS)
+        public=state['public_state']
+        if restaurant_id(public['url'])!=restaurant_id(source_url):
+            raise FulfillmentError('BeyondMenu restaurant changed before selecting order mode')
+        if public.get('ordering_notice'):
+            raise OrderingUnavailable(public['ordering_notice'])
+        return state
     record_path=Path(str(output)+'.fulfillment.json')
     def click(selector):client.click(tab,selector)
     try:
         initial=read()
-        from beyondmenu_catalog import restaurant_id
-        if restaurant_id(initial['public_state']['url'])!=restaurant_id(source_url):
-            raise FulfillmentError('BeyondMenu restaurant changed before selecting order mode')
         if not initial['public_state']['dialog_open']:
             selector='cph_cartCtrl_orderTypePickerCtrl_hl'+SUFFIXES[mode]
             if selector not in initial['cart_modes']:raise FulfillmentError('BeyondMenu '+mode+' is not available')
@@ -242,7 +276,16 @@ def select_order_mode(client,tab,mode,source_url,output,*,restaurant=None,delive
             state=wait(read,lambda s:address_matches(chosen['parts'],s['draft']['address']) and not s['suggestions'],
                        'Autocomplete did not populate the requested full address')
         state=read()
-        if state['asap']:
+        # Some stores explicitly allow ASAP only. There is no ASAP/Later
+        # toggle. Require the cart and editor to agree before saving as usual.
+        if state.get('fixed_asap') and mode=='pickup':
+            cart=signature(state['public_state'],mode,require_closed=False)
+            if (state['draft']['is_asap']!='True' or not state['save_ready'] or state['errors']
+                    or not state['public_state']['dialog_open'] or state['public_state']['blocked']
+                    or state['asap'] or state['later'] or state['time_selector']):
+                raise FulfillmentError('Unverified fixed ASAP pickup settings')
+            verify_schedule(state['draft'],cart['order_time'],timezone)
+        elif state['asap']:
             if state['draft']['is_asap']!='True':
                 click('#cph_orderSettingsCtrl_asapLaterPickerCtrl_hlAsap')
                 state=wait(read,lambda s:s['draft']['is_asap']=='True','ASAP was not selected')
@@ -266,6 +309,11 @@ def select_order_mode(client,tab,mode,source_url,output,*,restaurant=None,delive
             client.press(tab,'Enter')
             state=wait(read,lambda s:s['draft']['minute']==target['value'],'Scheduled time was not selected')
         draft=state['draft']
+        # The verified draft already exposes scheduled choices. They describe
+        # one date's remaining pickup slots, never regular restaurant hours.
+        pickup_slots = None
+        if mode == 'pickup' and draft['is_asap'] == 'False' and state['time_selector']:
+            pickup_slots = [o for o in state['times'] if o['value'] and not o['disabled']]
         if draft['is_asap']=='False' and date.fromisoformat(draft['date'])<datetime.now(ZoneInfo(timezone)).date():
             raise FulfillmentError('Scheduled order date is in the past')
         if draft['checkout_intent']!='False':raise FulfillmentError('Refusing settings with checkout intent')
@@ -294,10 +342,13 @@ def select_order_mode(client,tab,mode,source_url,output,*,restaurant=None,delive
                         'minute':draft['minute'] if draft['is_asap']=='False' else None,
                         'timezone':timezone,'cart_value':context['order_time']},
             'delivery_address':chosen if mode=='delivery' else None,'state':state['public_state']}
+        if pickup_slots:
+            receipt['pickup_slots'] = {'date': draft['date'], 'timezone': timezone,
+                                       'choices': pickup_slots}
         atomic_json(record_path,receipt)
         return receipt
     except BaseException as error:
-        try:failed_state=read()
+        try:failed_state=client.evaluate(tab,STATE_JS)
         except Exception as state_error:failed_state={'read_error_type':type(state_error).__name__}
         atomic_json(record_path,{'requested_mode':mode,'verified':False,'error_type':type(error).__name__,
             'state':failed_state})

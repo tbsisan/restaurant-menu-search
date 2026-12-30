@@ -38,14 +38,16 @@ from typing import Any
 import requests
 
 from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
-from beyondmenu_catalog import restaurant_id
+from beyondmenu_catalog import CatalogError, restaurant_id
 from beyondmenu_discovery import discover_catalog,verify_server_context
-from beyondmenu_fulfillment import MODES, PUBLIC_STATE_JS, mode_path, select_order_mode, verify_context
+from beyondmenu_fulfillment import (MODES, ORDERING_NOTICE_JS, PUBLIC_STATE_JS, OrderingUnavailable,
+                                    mode_path, select_order_mode, verify_context)
 from beyondmenu_options_api import capture_options
 from menu_capture_control import Pacing
 from menu_capture_storage import CaptureLockedError, CheckpointError, atomic_json, capture_lock
 from beyondmenu_capture_storage import dated_context, lock_path, read_requests, read_work, save_work, seal_capture
-from beyondmenu_capture_control import BackendError, DELAYS, MAX_OPEN_ATTEMPTS, OPTIONS_REQUEST_DELAY, classify, execute
+from beyondmenu_capture_control import (BackendError, BrowserRequestError, DELAYS, MAX_OPEN_ATTEMPTS,
+                                        OPTIONS_REQUEST_DELAY, classify, execute)
 import beyondmenu_observation_history as observations
 from datetime import datetime, timezone
 from menu_browser_interactions import InteractionError, dismiss_blockers
@@ -68,12 +70,13 @@ MODAL_STATE_JS = r"""
   return {
     present: true,
     visible: visible(root),
+    ordering_notice: __NOTICE__,
     heading: (root.querySelector('.oocnp-header-text') || {}).textContent || null,
     has_order_ahead: visible(orderAhead) && !orderAhead.disabled && orderAhead.getAttribute('aria-disabled') !== 'true',
     has_close: visible(close) && !close.disabled && close.getAttribute('aria-disabled') !== 'true'
   };
 })()
-""".strip()
+""".strip().replace('__NOTICE__', ORDERING_NOTICE_JS)
 
 
 # Interpretation that travels with the data, kept separate from the mechanical
@@ -130,7 +133,9 @@ def dismiss_closed_now_modal(client: CamoufoxRestClient, tab_id: str) -> dict[st
         return state
 
     state = read_state()
-    if not state["visible"]:
+    # Leave disabled ordering notices intact for the branch-checked
+    # fulfillment step. Only the ordinary after-hours prompt is dismissible.
+    if not state["visible"] or state.get("ordering_notice"):
         return {"seen": False}
 
     heading = " ".join(str(state.get("heading") or "").split())
@@ -257,8 +262,24 @@ def _scrape(args,client,work):
             if observed.get("seen"):
                 modal = observed
         stage('blocker',clear_blocker,max_attempts=1)
-        fulfillment=dated_context(stage('fulfillment',lambda:select_order_mode(client,tab_id,mode,args.url,args.output,
-            delivery_address=getattr(args,'delivery_address',None),timezone=args.timezone),max_attempts=1))
+        try:
+            fulfillment=dated_context(stage('fulfillment',lambda:select_order_mode(client,tab_id,mode,args.url,args.output,
+                delivery_address=getattr(args,'delivery_address',None),timezone=args.timezone),max_attempts=1))
+        except OrderingUnavailable as notice:
+            if mode=='pickup' and args.no_options and getattr(args,'keep_unavailable_menu',False):
+                # Keep the pickup failure and its checkpoint intact. The shallow
+                # reader independently replays the source and stable DOM evidence.
+                dest=args.output.with_suffix('.unavailable.json')
+                try:
+                    menu=discover_catalog(client,tab_id,args.url,dest)
+                except (CatalogError, BrowserRequestError, InteractionError, requests.RequestException) as failure:
+                    notice.menu_error=classify(failure,'catalog')['kind']
+                else:
+                    menu.update(source_url=args.url,order_mode='catalog_only',order_mode_verified=False,
+                                options_captured=False,ordering_notice=str(notice))
+                    seal_capture(menu,dest,run_id,started_at=started_at)
+                    atomic_json(dest,menu)
+            raise
         capture=stage('catalog',lambda:discover_catalog(client,tab_id,args.url,args.output,before_read=clear_blocker,fulfillment=fulfillment,
             on_observation=observer('initial')))
         capture['source_url']=args.url
@@ -371,6 +392,8 @@ def main() -> None:
     parser.add_argument('--run-id',help=argparse.SUPPRESS)
     parser.add_argument('--sample-seed',type=int,default=0,help='seed for new per-category batches; persisted selections resume unchanged')
     parser.add_argument('--no-options',action='store_true',help='catalog only; still requires a verified proxy')
+    parser.add_argument('--keep-unavailable-menu',action='store_true',
+                        help='with --no-options pickup, preserve the visible menu separately when ordering is disabled')
     parser.add_argument('--order-mode',choices=MODES,default='pickup',help='verified order mode (default: pickup)')
     parser.add_argument('--delivery-address',help='full public test address; otherwise choose a nearby public restaurant address')
     parser.add_argument('--item-id',action='append',dest='item_ids',help='restrict new batches to this item ID (repeatable; unfinished batch resumes first)')

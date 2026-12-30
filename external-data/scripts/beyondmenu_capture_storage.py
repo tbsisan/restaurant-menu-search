@@ -230,16 +230,36 @@ def seal_capture(document,output,run_id,*,started_at=None):
 
 
 def validate_inventory(document,source_url,mode):
-    from beyondmenu_catalog import parse_catalog,validate_rendered
-    from beyondmenu_discovery import METHOD
     fulfillment=dated_context(document['fulfillment'],captured_at=document.get('captured_at'))
     if fulfillment['mode']!=mode or restaurant_id(document['source_url'])!=restaurant_id(source_url):
         raise ValueError('Inventory source/mode mismatch')
+    return _replay_inventory(document,source_url,fulfillment),fulfillment
+
+
+def validate_unavailable_inventory(document,source_url,run_id):
+    """Replay a menu with an explicit notice, never grant pickup verification."""
+    notice = document.get('ordering_notice')
+    if (not isinstance(notice,str) or not notice.strip() or document.get('source_url')!=source_url
+            or document.get('order_mode')!='catalog_only' or document.get('order_mode_verified') is not False
+            or document.get('fulfillment') is not None or document.get('options_captured') is not False
+            or document.get('complete') is not False or document.get('catalog_complete') is not True
+            or document.get('capture_run',{}).get('run_id')!=run_id or not _validate_runtime(document)):
+        raise ValueError('Invalid unavailable BeyondMenu receipt')
+    return _replay_inventory(document,source_url,None)
+
+
+def _replay_inventory(document,source_url,fulfillment):
+    from beyondmenu_catalog import parse_catalog,validate_rendered
+    from beyondmenu_discovery import METHOD
     proof=json_artifact(document['completion']['artifact'])
     validate_object(proof,schema_version=1,fields={'policy':dict,'traversal':dict,'observations':list})
     if (proof.get('method')!=METHOD or proof.get('schema_version')!=1 or proof['source_url']!=document['source_url'] or
-        proof['source_artifact']!=document['raw_artifact'] or
-        context_key(dated_context(proof['fulfillment'],captured_at=document.get('captured_at')))!=context_key(fulfillment)):
+        proof['source_artifact']!=document['raw_artifact']):
+        raise ValueError('Inventory proof identity/context mismatch')
+    if fulfillment is None:
+        if proof['fulfillment'] is not None:
+            raise ValueError('Unexpected order settings in unavailable menu')
+    elif context_key(dated_context(proof['fulfillment'],captured_at=document.get('captured_at')))!=context_key(fulfillment):
         raise ValueError('Inventory proof identity/context mismatch')
     if 'observation' in document or 'observation' in proof:
         validate_object(document.get('observation'),fields={'history_path':str,'observation_id':str,'inventory_id':str})
@@ -247,11 +267,13 @@ def validate_inventory(document,source_url,mode):
     metadata=json_artifact(proof['document_artifact'])
     if metadata.get('status')!=200 or 'text/html' not in metadata.get('content_type',''):
         raise ValueError('Invalid inventory response')
-    verify_context(metadata.get('fulfillment_before'),fulfillment)
-    verify_context(metadata.get('fulfillment_after'),fulfillment)
+    if fulfillment is not None:
+        verify_context(metadata.get('fulfillment_before'),fulfillment)
+        verify_context(metadata.get('fulfillment_after'),fulfillment)
     catalog=parse_catalog(read_artifact(proof['source_artifact']).decode(),metadata['response_url'],source_url,
                           observed_at=metadata.get('rating_observed_at'), include_ratings='rating_observed_at' in metadata)
-    verify_context(catalog['fulfillment_state'],fulfillment,source=True)
+    if fulfillment is not None:
+        verify_context(catalog['fulfillment_state'],fulfillment,source=True)
     trace=proof['traversal'];observations=proof['observations'];policy=proof['policy']
     minimum,maximum=policy.get('min_observations'),policy.get('max_observations')
     if (trace.get('stop_reason')!='inventory_stable' or trace.get('ready') is not True or
@@ -266,7 +288,11 @@ def validate_inventory(document,source_url,mode):
         if observation.get('status')!='validated' or observation.get('number')!=index:
             raise ValueError('Invalid stable observation')
         snapshot=json_artifact(observation['artifact'])
-        verify_context(snapshot.get('fulfillment_state'),fulfillment)
+        state=snapshot.get('fulfillment_state') or {}
+        if fulfillment is not None:
+            verify_context(state,fulfillment)
+        elif state.get('ordering_notice')!=document['ordering_notice'] or state.get('url')!=snapshot['restaurant']['url']:
+            raise ValueError('Missing or changed BeyondMenu ordering notice')
         rebuilt=validate_rendered(catalog,snapshot,source_url)
         if expected is not None and expected!=rebuilt:raise ValueError('Stable inventory observations disagree')
         expected=rebuilt
@@ -277,11 +303,10 @@ def validate_inventory(document,source_url,mode):
     if len(document['result'])!=len(expected['result']):raise ValueError('Capture item count differs')
     for actual,base in zip(document['result'],expected['result']):
         if any(actual.get(k)!=v for k,v in base.items()):raise ValueError('Capture item differs from source')
-    return expected,fulfillment
+    return expected
 
 
-def validate_capture(document,source_url,mode,*,allow_invalid_options=False):
-    expected,fulfillment=validate_inventory(document,source_url,mode)
+def _validate_runtime(document):
     runtime=document.get('runtime_receipt')
     if runtime:
         body=json_artifact(runtime)
@@ -295,6 +320,12 @@ def validate_capture(document,source_url,mode,*,allow_invalid_options=False):
         capture_time(run['captured_at'])
         if 'started_at' in run and capture_time(run['started_at'])>capture_time(run['captured_at']):
             raise ValueError('Invalid capture chronology')
+    return runtime
+
+
+def validate_capture(document,source_url,mode,*,allow_invalid_options=False):
+    expected,fulfillment=validate_inventory(document,source_url,mode)
+    runtime=_validate_runtime(document)
     if (document.get('order_mode')!=mode or document.get('order_mode_verified') is not True or
         document.get('capture_backend')!='official-camoufox' or document.get('proxy_verified') is not True or
         fulfillment.get('server_document_verified') is not True):raise ValueError('Missing verified runtime context')

@@ -134,6 +134,45 @@ def test_unavailable_mode_stops_before_input(tmp_path):
     client.click.assert_not_called();client.press.assert_not_called()
 
 
+def test_ordering_notice_stops_before_input_and_is_saved(tmp_path):
+    client,_=workflow()
+    state=client.evaluate.side_effect()
+    state['public_state']['ordering_notice']='Not accepting online orders'
+    client.evaluate.side_effect=lambda *_:state
+    with pytest.raises(f.OrderingUnavailable,match='Not accepting online orders'):
+        f.select_order_mode(client,'owned','pickup',URL,tmp_path/'menu.json')
+    assert 'Not accepting online orders' in (tmp_path/'menu.json.fulfillment.json').read_text()
+    client.click.assert_not_called()
+
+
+@pytest.mark.parametrize('problem',[None,'no_notice','no_save','draft','cart','rejected'])
+def test_fixed_asap_requires_explicit_editor_and_committed_cart(tmp_path,problem):
+    client,saved=workflow(asap=True)
+    read=client.evaluate.side_effect
+    def fixed(*args):
+        state=read(*args)
+        if not saved:
+            state.update(asap=False,later=False,fixed_asap=problem!='no_notice',
+                         time_selector=False,times=[],save_ready=problem!='no_save')
+            state['public_state']['selected_modes']=['pickup']
+            state['public_state']['dialog_open']=True
+            state['draft'].update(is_asap='False' if problem=='draft' else 'True',date='',minute='')
+            if problem!='cart':state['public_state']['time']['value']='ASAP'
+        elif problem=='rejected':
+            state['public_state']['time']['value']='Tomorrow 10:00 AM'
+        return state
+    client.evaluate.side_effect=fixed
+    if problem:
+        with pytest.raises(f.FulfillmentError):
+            f.select_order_mode(client,'owned','pickup',URL,tmp_path/'menu.json')
+        assert saved==(['committed'] if problem=='rejected' else [])
+    else:
+        result=f.select_order_mode(client,'owned','pickup',URL,tmp_path/'menu.json')
+        assert result['verified'] and result['schedule']['kind']=='asap'
+        assert 'pickup_slots' not in result
+        client.click.assert_called_once_with('owned','#cph_orderSettingsCtrl_btnSave')
+
+
 def test_asap_receipt_does_not_mislabel_old_scheduled_fields(tmp_path):
     client,_=workflow(asap=True)
     result=f.select_order_mode(client,'owned','pickup',URL,tmp_path/'menu.json')

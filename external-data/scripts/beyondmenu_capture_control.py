@@ -2,7 +2,7 @@
 import requests
 
 from beyondmenu_catalog import CatalogError, CatalogNotReady
-from beyondmenu_fulfillment import FulfillmentError
+from beyondmenu_fulfillment import FulfillmentError, OrderingUnavailable
 from beyondmenu_options import OptionsError
 from camoufox_rest_client import ProxyVerificationError
 from menu_browser_interactions import InteractionError
@@ -33,6 +33,10 @@ def classify(error, phase):
                   'error_type': type(error).__name__}
     if isinstance(error, ProxyVerificationError):
         diagnostic['kind'] = 'proxy_verification_error'
+    elif isinstance(error, OrderingUnavailable):
+        diagnostic.update(kind='ordering_unavailable', reason=str(error))
+        if getattr(error, 'menu_error', None):
+            diagnostic['unavailable_menu_error'] = error.menu_error
     elif isinstance(error, FulfillmentError):
         diagnostic['kind'] = 'fulfillment_unverified'
     elif isinstance(error, OptionsError):
