@@ -270,3 +270,47 @@ and `legacy-disabled/dishes-combined.csv` cover all 50 locations. They
 contain 45 pickup menus and five unavailable catalogs, with 5,181 distinct
 store-specific item IDs across 5,250 rows. Of those IDs, 489 belong to
 the unavailable catalogs.
+
+## Supervised breadth run
+
+The December 29 second sample uses 150 new branches across the six supported
+providers. It excludes the previous pilot addresses and branch IDs and the
+sealed holdout. The roster lives in the private run directory as
+`pickup.jsonl`. It must stay unchanged across restarts. Each branch gets
+one attempt, including failures. A later retry needs a separate decision.
+
+For a frozen roster in a new private directory, the following starts a live
+run on demand. The transient service does not start on login. Two restarts
+are allowed for unexpected exits, even when the original terminal goes away.
+The worker processes survive a supervisor signal and keep their receipts.
+Exit 2 requires review. Do not reuse a finished run directory.
+
+```bash
+r=external-data/raw-untracked/shallow-150-20261229
+u=restaurant-shallow-150-20261229
+systemd-run --user --quiet --collect --unit="$u" --working-directory="$PWD" \
+  --property=Type=exec --property=KillMode=process --property=UMask=0077 \
+  --property=Restart=on-failure --property=RestartSec=8s \
+  --property=RestartPreventExitStatus=2 --property=RestartForceExitStatus=SIGTERM \
+  --property=StartLimitIntervalSec=infinity --property=StartLimitBurst=3 \
+  --setenv="PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+  --setenv="DISPLAY=$DISPLAY" --property=UnsetEnvironment=WAYLAND_DISPLAY \
+  "$PWD/.venv/bin/python" -u "$PWD/external-data/scripts/supervise_shallow.py" "$PWD/$r" --run
+```
+
+Inspect with `journalctl --user -u "$u" -n 20` and `cat "$r/health.json"`.
+To stop new visits and allow active workers to finish, use `touch "$r/STOP"`.
+A direct service stop leaves running workers on their own. The driver checks
+the attempt folders, launches, state, egress, receipts and finishes before
+continuing. Unmatched attempts stop dispatch for review. The active job
+ceiling alternates between four and five each minute with one per provider.
+Low memory or disk can lower that ceiling. Pool session and tab counts
+include any outside users of the same browser services.
+
+The driver keeps resource measurements in `health.jsonl`, independent
+read-only tab samples in `observations/`, and notification outcomes in
+`alerts.jsonl`. `audit.json` compares completed jobs with the visit journal.
+A missing sample is inconclusive. At normal completion or a drained stop,
+check `result.json`, `summary.txt`, `coverage.csv` and `dishes.csv`. A run
+with outstanding manual holds can stop with pending restaurants. Check
+the review state before preparing the remaining work.
