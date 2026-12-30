@@ -22,6 +22,8 @@ The December 16 pickup run covered 22 restaurants (59/71 jobs succeeded, +1,334 
 
 [Menu captures](docs/menu-ratings.md) retain restaurant ratings on DoorDash, Uber Eats, Grubhub, Slice and BeyondMenu. Toast uses its discovery catalog by branch GUID. Slice honors withheld scores, and Menufy approval percentages stay separate from Google stars. DoorDash and Uber Eats preserve dish approval even when option pages are skipped. Popularity badges and ranks are separate signals.
 
+The [menu challenge monitor](docs/menu-challenge-monitoring.md) records visits and access checks on six providers. An unresolved challenge pauses new work for that provider for ten minutes. If the next visible check also stalls, the provider stays paused for review. Local tests cover the transitions. A live logging pilot is still pending.
+
 The [shallow Clover reader](external-data/scripts/shallow_clover.py) prefers the modern storefront. If that host fails, it can save a legacy menu only when the restaurant explicitly disables online ordering. The fallback recovered 39 items at Simit House. Their pricing types remain unknown.
 
 [Standalone pickup checks](docs/pickup-lookahead.md) read dated ordering availability on DoorDash, Grubhub, Clover, Toast and Uber Eats without harvesting menus. Pickup times alone cannot confirm restaurant opening hours.

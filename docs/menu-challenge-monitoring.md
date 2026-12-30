@@ -1,0 +1,92 @@
+# Menu browser challenges
+
+The shared supervisor watches DoorDash, Toast, Grubhub, Uber Eats, Clover
+and BeyondMenu visits in both shallow and full runs. The policy belongs to
+the scheduler state file. Restart with the same state to retain incidents.
+Independent runs with different state files do not share holds.
+
+## Inspect a run
+
+Point the command at the original scheduler state. These commands work
+without launching a scrape or loading a manifest.
+
+```bash
+state=external-data/raw-untracked/shallow-example/shallow/state.json
+runner=external-data/scripts/orchestrate_menu_harvests.py
+.venv/bin/python "$runner" --state "$state" --challenge-report
+tail -f "${state%.json}.access/challenges.jsonl"
+```
+
+For full runs, set `state` to the path passed to the scheduler with `--state`.
+The log is in a sibling folder named
+after the state file with its extension replaced by `.access`. This folder
+also contains per-visit signals used by the scheduler. Keep it with the
+state file. Normal `--status` output shows current provider holds.
+
+The report counts distinct visits per provider, route ID, profile ID and
+browser pool. A challenge can change from a spinner to a verification
+prompt on the same visit. The report counts it once. A visit can also
+clear one challenge and later hit another. Unobserved visits, including
+failures before reaching a page, are outside the observed denominator.
+A public page with no detected challenge is different from a verified menu.
+Check the worker outcome for capture success.
+
+After a timeout the report shows the next observed visit on the same
+combination and the elapsed time. That interval is an upper bound on
+recovery only if the later visit is clear and the underlying conditions
+stayed the same. A different restaurant, a changed profile mapping or a
+different time of day can change the outcome. A successful check in the
+separate headed pool tells us nothing conclusive about the original profile.
+
+The append-only log uses UTC timestamps, visit IDs, provider, branch,
+fulfillment mode, browser pool, route and profile IDs. Worker observations
+include the actual headless setting and browser version when reported by the
+service. The `headed` field marks the designated review pool. It records detected
+signals and changes, available HTTP status, time spent waiting, terminal
+outcomes, provider transitions and manual releases. It omits raw pages,
+cookies, network addresses and proxy credentials. Look for
+`notification_failed` if a desktop alert was missing. The log starts with
+new supervised visits and has no automatic expiration.
+
+## What happens during a challenge
+
+1. The worker observes the page for up to 60 seconds without interacting
+   with the challenge. If it clears, the visit continues. An unresolved
+   challenge triggers a desktop alert and holds that provider and route.
+   Other providers continue. Already running jobs can finish. Additional
+   timeouts in those jobs add held routes without restarting the ten minutes.
+2. After ten minutes, the next eligible job on that provider runs alone
+   in a visible browser on a different configured datacenter route. Normal
+   eligibility and restaurant cooldowns still apply. The separate official
+   Camoufox service uses port 9389 and its own persistent profiles. It starts
+   on demand through the user systemd service `restaurant-menu-headed-review`.
+   The ordinary pool stays on port 9377. Both use the existing route and
+   egress checks.
+3. If the headed visit is clear or clears on its own, the supervisor
+   releases the incident's routes, including the original one. Unrelated
+   profile and work holds remain intact. A later timeout starts a new cycle.
+   If the headed challenge persists, its tab stays open for inspection.
+   That provider stays paused until explicitly resumed. Closing the window
+   alone does not resume work.
+
+A plain refusal, authentication requirement or rate limit goes directly to
+manual review. A failed headed service, missing alternate route or
+inconclusive headed check also requires review. An ordinary parser error or
+network timeout alone does not count as a challenge. Access holds do not
+use up the listing's ordinary failure budget.
+
+## Resume a provider
+
+After reviewing the incident, close the retained window when done with
+it. To release a manual Toast hold for this run, use
+
+```bash
+.venv/bin/python "$runner" --state "$state" --resume-provider toast
+```
+
+The command releases only this incident. If the scheduler is running it
+consumes the request on its next poll. Otherwise the command updates the
+saved state without launching any work. With `--once`, workers still log
+and alert directly, but the supervisor needs its next invocation to
+process new worker results. A resume does not close inspection tabs,
+unpause unrelated profiles, or clear ordinary work blocks.

@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import requests
+import menu_challenge_policy as challenges
+import menu_challenge_watch as access
 from camoufox_rest_client import PROFILE_FAILURE_EXIT_CODE
 from camoufox_rest_health import is_official_backend
 from scrape_network_policy import validate_dispatch_routes
@@ -163,6 +165,8 @@ def datacenter_profile_ids(
 
 
 def profile_tabs(profile_id: str, *, server: str = DEFAULT_CAMOUFOX_REST_SERVER) -> list[dict[str, Any]]:
+    if context := access.current(profile_id):
+        server = context["server"]
     if not is_official_backend(server):
         raise RuntimeError(f'Camoufox REST official backend unavailable at {server}')
     try:
@@ -176,6 +180,10 @@ def profile_tabs(profile_id: str, *, server: str = DEFAULT_CAMOUFOX_REST_SERVER)
 
 def close_current_tab_only(profile_id: str, *, server: str = DEFAULT_CAMOUFOX_REST_SERVER) -> None:
     """Release worker tabs while retaining the warmed persistent profile."""
+    if context := access.current(profile_id):
+        if access.retained(context):
+            return
+        server = context["server"]
     for tab in profile_tabs(profile_id, server=server):
         tab_id = tab.get("tabId") or tab.get("id")
         if tab_id:
@@ -258,11 +266,13 @@ def profile_failure_reason(metrics: Any) -> str | None:
 
 
 def reap_jobs(state: dict[str, Any], *, ema_alpha: float, max_unproductive_attempts: int,
-              unavailable: set[tuple[str, str]] | None = None) -> list[str]:
+              unavailable: set[tuple[str, str]] | None = None, persist=True) -> list[str]:
     """Move completed worker records into history and enforce health guards."""
     messages: list[str] = []
     for job_id, job in list(state["jobs"].items()):
         done = job_done(job)
+        if persist:
+            challenges.observe(state, job)
         if done is None and pid_alive(job.get("pid")):
             continue
         finished_at = parse_iso(done.get("finished_at") if done else None) or utcnow()
@@ -277,14 +287,15 @@ def reap_jobs(state: dict[str, Any], *, ema_alpha: float, max_unproductive_attem
         job["finished_at"] = iso(finished_at)
         job["exit_code"] = exit_code
         job["status"] = "finished" if exit_code == 0 and not unproductive else "interrupted_or_failed"
+        access_failure = challenges.finish(state, job, duration, persist=persist)
         metrics = job["worker_metrics"]
         availability = metrics.get("ordering_availability") if isinstance(metrics, dict) else None
-        if (not unproductive and isinstance(availability, dict)
+        if (not access_failure and not unproductive and isinstance(availability, dict)
                 and availability.get("status") == "ordering_unavailable"):
             job["status"] = "ordering_unavailable"
             if unavailable is not None:
                 unavailable.add((job_target_key(job), job["mode"]))
-        if done and not unproductive and isinstance(done.get('retry_at'), str):
+        if not access_failure and done and not unproductive and isinstance(done.get('retry_at'), str):
             retry_at = parse_iso(done['retry_at'])
             if retry_at and retry_at.utcoffset() is not None:
                 job['retry_at'] = iso(retry_at.astimezone(dt.timezone.utc))
@@ -293,7 +304,7 @@ def reap_jobs(state: dict[str, Any], *, ema_alpha: float, max_unproductive_attem
                     'retry_at': job['retry_at'], 'target_key': job_target_key(job),
                     'mode': job['mode'], 'job_id': job_id}
         target_failure = done.get('target_failure') if done else None
-        if isinstance(target_failure, dict) and isinstance(target_failure.get('reason'), str):
+        if not access_failure and isinstance(target_failure, dict) and isinstance(target_failure.get('reason'), str):
             # A provider can identify bad source data/local evidence without
             # blaming the assigned browser profile. The work key comes from
             # this registered job, never from worker-controlled receipt keys.
@@ -302,7 +313,11 @@ def reap_jobs(state: dict[str, Any], *, ema_alpha: float, max_unproductive_attem
         # A failed route says nothing about the listing. A failed scrape,
         # including a missing receipt, says nothing about the route.
         profile_reason = profile_failure_reason(job["worker_metrics"]) if unproductive else None
-        if profile_reason:
+        if access_failure:
+            # The provider hold controls new work. Keep unrelated providers
+            # and the listing's ordinary failure budget intact.
+            pass
+        elif profile_reason:
             job["failure_scope"] = "profile"
             state["paused_profiles"][job["profile_id"]] = {
                 "paused_at": iso(finished_at),
@@ -612,6 +627,42 @@ def scheduler_lock(path, enabled):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def resume_provider(path, provider):
+    challenges.request_resume(read_state(path), provider)
+    try:
+        with scheduler_lock(path, True):
+            state = read_state(path)
+            if challenges.apply_resumes(state):
+                write_state(path, state)
+    except RuntimeError as exc:
+        if "another scheduler owns state" not in str(exc):
+            raise
+        print(f"Queued resume for {provider} at the next scheduler poll.")
+    return 0
+
+
+def poll_access(state, path):
+    changed = False
+    for job in state["jobs"].values():
+        changed |= challenges.observe(state, job)
+    if changed:
+        write_state(path, state)
+    return changed
+
+
+def wait_for_poll(args, state):
+    """Surface alerts promptly without speeding up the dispatch cadence."""
+    if not args.run or not any(j.get("access") for j in state["jobs"].values()):
+        time.sleep(args.poll_seconds)
+        return
+    deadline = time.monotonic() + args.poll_seconds
+    while (remaining := deadline - time.monotonic()) > 0:
+        time.sleep(min(remaining, 2))
+        if remaining <= 2:
+            break
+        poll_access(state, args.state)
+
+
 def validate_dispatch_args(args):
     jitter = getattr(args, 'restaurant_cooldown_jitter', None)
     if jitter is not None:
@@ -697,6 +748,9 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
     if changed:
         write_state(args.state, state)
     if args.status:
+        print(f"Challenge log {access.directory(args.state) / 'challenges.jsonl'}")
+        for line in challenges.describe(state):
+            print(line)
         for job in state['jobs'].values():
             print(f"running  {job['profile_id']:<42} {job_target_name(job)} ({job['mode']})")
         for profile, detail in state['paused_profiles'].items():
@@ -722,6 +776,7 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
         return f'{provider.name}:{raw_key}' if namespaced else raw_key
 
     targets = [DispatchTarget(t,p,key(p,t.key)) for p in providers for t in raw_targets[p.name]]
+    provider_by_key = {t.key: t.provider.name for t in targets}
     profiles = datacenter_profile_ids(args.profile_map, args.profile_id, pool_path=getattr(args, 'pool', None))
     routes = {}
     if args.profile_map.exists():
@@ -754,8 +809,11 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
             for jid, j in state['jobs'].items()
         }
         for message in reap_jobs(state,ema_alpha=args.duration_ema_alpha,
-                                 max_unproductive_attempts=args.max_unproductive_attempts, unavailable=unavailable):
+                                 max_unproductive_attempts=args.max_unproductive_attempts, unavailable=unavailable,
+                                 persist=args.run):
             print(message)
+        if args.run and (challenges.apply_resumes(state) or len(jobs_before) != len(state["jobs"])):
+            write_state(args.state, state)
         reaped_providers = {prov for jid, prov in jobs_before.items() if jid not in state['jobs']}
         completed, recent = set(), set()
         if jitter:
@@ -825,18 +883,21 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
             if args.run:write_state(args.state,state)
             return 2
         now = utcnow()
+        if args.run:
+            poll_access(state, args.state)
+            challenges.check_route_availability(state, state['providers'], healthy, routes, now)
+        for line in challenges.describe(state):
+            print(line, flush=True)
         due = now if active < floor else dispatch_due_at(state,now,continuous)
         can_start = active < cap and bool(idle) and now >= due
         deferred = {(delay['target_key'], delay['mode']) for delay in cooldowns.values()}
         deferred.update(pair for pair in requested if pair[0] in recent)
-        profile_filter = (
-            (lambda tk: eligible_profile_candidates(
+        def profile_filter(tk):
+            candidates = eligible_profile_candidates(
                 idle, tk, state, routes, rotate=rotate, profile_cooldown=profile_cooldown, now=now,
                 restaurant_cooldown_jitter=jitter,
-            ))
-            if (rotate or profile_cooldown is not None)
-            else None
-        )
+            )
+            return challenges.eligible(state, provider_by_key[tk], candidates, routes, now)
         selected = (
             choose_work(
                 targets,
@@ -860,10 +921,11 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
         print(f"active={active}/{cap}{prov_part} target={args.average_concurrency:g}; idle_profiles={len(idle)}; held_tabs={len(external_busy)}; paused_profiles={len(state['paused_profiles'])}; duration_ema={state['duration_ema_seconds']:.0f}s")
         if selected:
             target, mode = selected
-            candidates = eligible_profile_candidates(
-                idle, target.key, state, routes, rotate=rotate, profile_cooldown=profile_cooldown, now=now,
-                restaurant_cooldown_jitter=jitter,
-            )
+            provider_name = target.provider.name
+            hold = state.get("provider_challenges", {}).get(provider_name)
+            candidates = profile_filter(target.key)
+            if hold and args.run:
+                candidates = challenges.headed_candidates(hold, candidates, profile_tabs)
             if not candidates:
                 print('waiting for an available proxy route different from the preceding batch')
             else:
@@ -886,16 +948,27 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
                 output = target.provider.output_path(target.source, mode)
                 print(f'next: {target.provider.name} {target.name} ({target.city}), {mode}, profile={profile}, {sampling_desc}, output={output}')
                 if args.run:
+                    # A worker can signal while we inspect the REST profiles.
+                    if poll_access(state, args.state) and profile not in profile_filter(target.key):
+                        if args.once:
+                            return 0
+                        continue
+                    context = None
+                    if provider_name in access.PROVIDERS and profile_busy is None:
+                        context = access.visit_context(args.state, target, mode, profile,
+                                                       routes.get(profile), headed=bool(hold))
                     state['_launch_sampling'] = {
                         'target_fraction': eff_fraction,
                         'max_per_section': getattr(args, 'max_per_section', None),
                         'overlap_rate': getattr(args, 'overlap_rate', 0.0) or 0.0,
                     }
                     try:
-                        job = target.provider.launch(profile, target.source, mode, mean, state)
+                        with access.launching(context):
+                            job = target.provider.launch(profile, target.source, mode, mean, state)
                     finally:
                         state.pop('_launch_sampling', None)
                     job.update(provider=target.provider.name, target_key=target.key, target_name=target.name, proxy_route_id=routes.get(profile))
+                    challenges.started(state, job, context)
                     if eff_fraction is not None:
                         job['target_fraction'] = eff_fraction
                         job['configured_target_fraction'] = target_fraction_cfg
@@ -914,8 +987,10 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
             print('no available profile: tabs open or profiles already assigned')
         elif not can_start:
             print(f'next dispatch eligible at {iso(due)}')
+        elif state.get("provider_challenges"):
+            print("Waiting for eligible work. Provider holds shown above.")
         else:
             print(f'no restaurant is eligible under the per-restaurant cooldown ({len(requested-completed-blocked)} mode(s) remain incomplete)')
         if args.run:write_state(args.state,state)
         if args.once:return 0
-        time.sleep(args.poll_seconds)
+        wait_for_poll(args, state)

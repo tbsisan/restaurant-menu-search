@@ -12,7 +12,8 @@ from typing import Any, Callable
 
 import requests
 
-from camoufox_rest_health import is_official_backend, read_proxy_environment, validate_proxy_settings
+from camoufox_rest_health import is_official_backend, official_health, read_proxy_environment, validate_proxy_settings
+import menu_challenge_watch as access
 
 EGRESS_URLS = ('https://icanhazip.com/', 'https://api.ipify.org/')
 LOCATION_JS = """(async () => {
@@ -90,7 +91,10 @@ class CamoufoxRestClient:
     def __init__(self, server: str, user_id: str, proxy: dict | None = None, *,
                  geo_mode: str | None = None,
                  direct_egress_resolver: Callable[[], str] | None = None) -> None:
-        self.server = server.rstrip('/')
+        context = access.current(user_id)
+        self.watch = access.Watch(context) if context else None
+        self._watched_tab = None
+        self.server = context['server'] if context else server.rstrip('/')
         self.user_id = user_id
         self.proxy = read_proxy_environment() if proxy is None else validate_proxy_settings(proxy)
         self.geo_mode = geo_mode if geo_mode is not None else os.environ.get(
@@ -104,15 +108,44 @@ class CamoufoxRestClient:
         self.egress_evidence = None
 
     def health(self) -> bool:
-        return is_official_backend(self.server)
+        if not self.watch:
+            return is_official_backend(self.server)
+        health = official_health(self.server)
+        if not health:
+            return False
+        # The regular service may also have been started in visible mode.
+        # Keep the actual browser mode distinct from the designated review pool.
+        self.watch.context.update(headless=health.get("headless"), browser_version=health.get("browserVersion"))
+        return not self.watch.context["headed"] or health.get("headless") is False
 
     def _post(self, path: str, body: dict[str, Any], timeout: int = 90) -> dict:
+        if self.watch and self._watched_tab and path.startswith(f'/tabs/{self._watched_tab}/'):
+            self._check_access(path.split('/')[2])
+        return self._request(path, body, timeout)
+
+    def _request(self, path, body, timeout):
         response = requests.post(self.server + path,
                                  json={'userId': self.user_id, **body}, timeout=timeout)
         response.raise_for_status()
         return response.json()
 
+    def _check_access(self, tab, *, force=False):
+        def read(timeout):
+            result = self._request(f'/tabs/{tab}/evaluate',
+                                   {'expression': access.PROBE, 'timeout': max(1, int(timeout * 1000))},
+                                   timeout).get('result')
+            return result if isinstance(result, dict) else {}
+        try:
+            self.watch.check(read, force=force)
+        except requests.RequestException:
+            # A navigation can invalidate the observation. Let the actual
+            # scraper operation report any underlying transport failure.
+            self.watch.next_probe = 0
+
     def open_tab(self, url: str, lat: float, lon: float, timezone_id: str) -> str:
+        if self.watch and self.watch.stopped:
+            raise access.AccessStop()
+        self._watched_tab = None
         self.route_verified = False
         self.egress_evidence = None
         # Guard at the transport boundary as well as in CLI preflight.
@@ -154,8 +187,17 @@ class CamoufoxRestClient:
                     if observed != expected:
                         raise BrowserProfileError('Browser location, locale or timezone did not match the job')
                     self.egress_evidence['location'] = observed
-                self._post(f'/tabs/{tab}/navigate', {'url': url})
+                try:
+                    self._post(f'/tabs/{tab}/navigate', {'url': url})
+                except requests.RequestException:
+                    # A timed-out navigation can leave a visible interstitial.
+                    if self.watch and url not in EGRESS_URLS:
+                        self._check_access(tab, force=True)
+                    raise
                 self.route_verified = True
+                if self.watch and url not in EGRESS_URLS:
+                    self._watched_tab = tab
+                    self._check_access(tab, force=True)
             except BaseException:
                 self.close_tab(tab)
                 raise
@@ -192,7 +234,12 @@ class CamoufoxRestClient:
                                 params={'userId': self.user_id}, timeout=15)
         response.raise_for_status()
         tabs = response.json().get('tabs') or []
-        return (tabs[0].get('tabId') or tabs[0].get('id')) if tabs else None
+        tab = (tabs[0].get('tabId') or tabs[0].get('id')) if tabs else None
+        if tab and self.watch:
+            # DoorDash can transfer a verified open tab to a harvest subprocess.
+            self._watched_tab = tab
+            self._check_access(tab, force=True)
+        return tab
 
     def wait(self, tab: str, timeout_ms: int = 15000) -> None:
         self._post(f'/tabs/{tab}/wait', {'timeout': timeout_ms})
@@ -234,6 +281,8 @@ class CamoufoxRestClient:
         return response.content
 
     def close_tab(self, tab: str, *, strict: bool = False) -> None:
+        if self.watch and access.retained(self.watch.context):
+            return
         try:
             response = requests.delete(f'{self.server}/tabs/{tab}',
                                        params={'userId': self.user_id}, timeout=30)
@@ -246,6 +295,8 @@ class CamoufoxRestClient:
 
     def close_session(self, *, strict: bool = False) -> None:
         """Explicitly release all contexts for this profile, preserving disk state."""
+        if self.watch and access.retained(self.watch.context):
+            return
         try:
             response = requests.delete(f'{self.server}/sessions/{self.user_id}', timeout=30)
             response.raise_for_status()

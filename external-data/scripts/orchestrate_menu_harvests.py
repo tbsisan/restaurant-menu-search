@@ -38,7 +38,8 @@ import orchestrate_chownow_harvests as chownow
 import orchestrate_fromtherestaurant_harvests as fromtherestaurant
 import orchestrate_mealkeyway_harvests as mealkeyway
 import orchestrate_heartland_harvests as heartland
-from menu_harvest_orchestrator_core import run_dispatch
+from menu_harvest_orchestrator_core import resume_provider, run_dispatch
+import menu_challenge_watch as access
 
 ROOT=Path(__file__).resolve().parents[2]
 
@@ -47,6 +48,11 @@ def parser():
     # Keep the established scheduling flags and their defaults consistent.
     p=doordash.parser()
     p.description=__doc__
+    controls = p.add_mutually_exclusive_group()
+    controls.add_argument('--resume-provider', choices=access.PROVIDERS,
+                          help='Release one manual provider hold in this state and exit.')
+    controls.add_argument('--challenge-report', action='store_true',
+                          help='Summarize observed visits and challenges in this state and exit.')
     p.add_argument('--restaurant-cooldown-jitter', type=float, nargs=2, metavar=('LOW', 'HIGH'),
                    help='Relative jitter for listing and profile reuse waits, e.g. -0.20 0.50. '
                         'Leaves the provider launch minimum unchanged.')
@@ -131,6 +137,17 @@ def parser():
 
 
 def scheduler(args):
+    if getattr(args, 'resume_provider', None) or getattr(args, 'challenge_report', False):
+        if args.run or args.clear_blocked_work or args.unpause_profile:
+            raise ValueError('Use a separate command for challenge controls')
+        path = args.state
+        if getattr(args, "shallow", False):
+            if not args.output_dir:
+                raise ValueError('Specify the shallow run with --output-dir')
+            path = args.output_dir / 'shallow' / 'state.json'
+        if args.resume_provider:
+            return resume_provider(path, args.resume_provider)
+        return access.report(path)
     providers=[]
     for name in dict.fromkeys(args.providers):
         provider_args=argparse.Namespace(**vars(args))

@@ -29,11 +29,17 @@ def validate_proxy_settings(values: dict) -> dict:
     return values
 
 
-def is_official_backend(server: str) -> bool:
+def official_health(server: str) -> dict | None:
     try:
         response = requests.get(f'{server.rstrip("/")}/health', timeout=5)
         response.raise_for_status()
         data = response.json()
-        return isinstance(data, dict) and data.get('backend') == 'official-camoufox'
+        if isinstance(data, dict) and data.get('backend') == 'official-camoufox':
+            return data
     except (requests.RequestException, ValueError):
-        return False
+        pass
+    return None
+
+
+def is_official_backend(server: str) -> bool:
+    return official_health(server) is not None
