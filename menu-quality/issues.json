@@ -3124,6 +3124,111 @@
         "resolved_at": null,
         "notes": null
       }
+    },
+    {
+      "id": "ted-s-coney-island-allen-park-doordash-key-lime-pie-description",
+      "restaurant_id": "ted-s-coney-island-allen-park",
+      "restaurant_name": "Ted’s Coney Island (Allen Park)",
+      "source": "doordash",
+      "source_url": "https://www.doordash.com/store/teds-coney-island-allen-park-228660/65206746?pickup=true",
+      "type": "possible_item_description_mismatch",
+      "summary": "The saved DoorDash pickup listing for key lime pie describes carrot cake with cream cheese frosting.",
+      "verification_status": "confirmed_in_saved_capture",
+      "issue_status": "needs_review",
+      "severity": "unknown",
+      "recorded_at": "2026-12-25T16:17:20-05:00",
+      "evidence": {
+        "capture_path": "external-data/menu-scraping/doordash_spike/ted-s-coney-island-allen-park-pickup-poisson-incremental-harvest.json",
+        "capture_sha256": "7ba98cfa0378f55f85fc4eac215f3210e9410da76c199435785086f08f59bab7",
+        "capture_complete": true,
+        "items": [
+          {
+            "row": 195,
+            "item_id": "26085888998",
+            "name": "key lime pie",
+            "category": "Sweet Treat",
+            "price_cents": 700,
+            "description": "Classic moist cake made with fresh carrots, rich cream cheese frosting, and a hint of spice."
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-25T16:17:20-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "Codex verified the pie name and carrot cake description on the same DoorDash item in the saved pickup menu."
+        }
+      ],
+      "unknowns": [
+        "Whether the current listing still shows this text and whether it came from the restaurant, the platform, or extraction."
+      ],
+      "suggested_followup": "Check the live card and item details before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
+    },
+    {
+      "id": "kickn-chicken-inkster-clover-drinks-period",
+      "restaurant_id": "dr-cb555637595a",
+      "restaurant_name": "Kick’n chicken",
+      "source": "clover",
+      "source_url": "https://kickn-chicken-inkster.cloveronline.com/menu/all",
+      "type": "possible_placeholder_item",
+      "summary": "The Drinks menu includes an item named “.” priced at $0.00.",
+      "verification_status": "confirmed_in_saved_capture",
+      "issue_status": "needs_review",
+      "severity": "unknown",
+      "recorded_at": "2026-12-30T00:36:44-05:00",
+      "evidence": {
+        "capture_path": "external-data/raw-untracked/shallow-150-20261229/shallow/clover/dr-cb555637595a/attempts/945c8b21bbb2/clover-raw/clover/catalog-snapshot-8cf76f0a930f83bf27e3f6e8dfef1801c7a2782cf3130fc97d9fb36938241c74.json",
+        "capture_sha256": "8cf76f0a930f83bf27e3f6e8dfef1801c7a2782cf3130fc97d9fb36938241c74",
+        "capture_complete": false,
+        "items": [
+          {
+            "item_id": "35MMG4BM8JYR0",
+            "name": ".",
+            "category": "Drinks",
+            "price_cents": 0,
+            "description": "",
+            "url": "https://kickn-chicken-inkster.cloveronline.com/menu/35MMG4BM8JYR0"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-30T00:36:44-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "The rendered card and embedded Clover catalog agree on the name, item ID and price. The page also displayed an ordering unavailable notice."
+        },
+        {
+          "recorded_at": "2026-12-30T05:37:46.738713+00:00",
+          "method": "catalog_only_recheck",
+          "capture_path": "external-data/raw-untracked/shallow-150-20261229/clover-check/945c8b21bbb2/clover-raw/clover/catalog-snapshot-f9d1d59c37dad2a407d3e9d74142d31d149b4e8fb75fc1435487a31944266904.json",
+          "capture_sha256": "f9d1d59c37dad2a407d3e9d74142d31d149b4e8fb75fc1435487a31944266904",
+          "finding": "A separate live catalog check again showed item 35MMG4BM8JYR0 as “.” at $0.00 under Drinks. Clover was still showing its ordering unavailable notice. The purpose of the entry remains unclear."
+        }
+      ],
+      "unknowns": [
+        "The entry may be an intentional placeholder. The capture does not show whether it is orderable."
+      ],
+      "suggested_followup": "Check the live menu during business hours and verify the purpose of this entry before outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
     }
   ]
 }
