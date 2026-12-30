@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import requests
 
+import toast_app
 from menu_browser_interactions import (
     PAGE_CHALLENGE_TIMEOUT_S, InteractionError, page_challenge_signal,
 )
@@ -34,11 +35,11 @@ def snapshot_expression(menu_expression, signature_expression):
         if (r?.__typename === 'Restaurant' && r.guid)
           restaurants.push({guid:r.guid, short_url:r.shortUrl});
       }
-      return {source_url:location.href, cards, headings, restaurants,
+      return {source_url:location.href, cards, headings, restaurants, ...__APP_EVIDENCE__,
         signature:typeof signature==='string'?JSON.parse(signature):signature,
         jsonld:[...document.querySelectorAll('script[type="application/ld+json"]')].map(s=>s.textContent)};
     })()'''.replace('__MENU__', menu_expression).replace('__SIGNATURE__', signature_expression).replace(
-        '__ORDERING_STATE__', ORDERING_STATE_JS)
+        '__ORDERING_STATE__', ORDERING_STATE_JS).replace('__APP_EVIDENCE__', toast_app.APP_EVIDENCE_JS)
 
 
 def _clean(value):
@@ -131,7 +132,8 @@ def _category_repairs(snapshot, structure, groups):
         if key in names:
             previous = (key, names[key])
             if names[key] != name:
-                if names[key] != name + 'offers':
+                if names[key] != name + 'offers' and not (
+                        'toast_app' in snapshot and names[key] == name + 'offer'):
                     return []
                 reason = 'offers_badge'
         else:
@@ -144,7 +146,8 @@ def _category_repairs(snapshot, structure, groups):
         if reason:
             # Never choose between multiple real sections for a repaired
             # card. Explicitly headed repeats elsewhere remain supported.
-            if any(len(structure['item_groups'][item]) != 1 for item in group['item_ids']):
+            if (not (reason == 'offers_badge' and 'restaurant_guid' in structure) and
+                    any(len(structure['item_groups'][item]) != 1 for item in group['item_ids'])):
                 return []
             repairs.append({'start': start, 'stop': stop, 'section_id': key,
                             'section': group['name'], 'reason': reason})
@@ -161,6 +164,12 @@ def inventory_cards(snapshot, checks):
     return cards
 
 
+def inventory_structure(snapshot):
+    if urlsplit(snapshot['source_url']).hostname == 'toast.app':
+        return toast_app.structure(snapshot)
+    return menu_structure(snapshot['source_url'], snapshot['jsonld'], allow_root_order=True, strict_ids=False)
+
+
 def coverage(snapshot, requested, resolved):
     """Check full item/category membership; Featured shelves do not fill gaps."""
     validate_object(snapshot, fields={'source_url': str, 'cards': list, 'headings': list, 'jsonld': list})
@@ -169,10 +178,11 @@ def coverage(snapshot, requested, resolved):
         reasons.append('challenge_blocked')
     if not _source_matches(requested, resolved, snapshot):
         reasons.append('source_changed')
-    structure = menu_structure(snapshot['source_url'], snapshot['jsonld'], allow_root_order=True, strict_ids=False)
+    structure = inventory_structure(snapshot)
     reasons.extend(structure['issues'])
+    app_order = bool(toast_app.order_slug(snapshot['source_url']))
     groups = {group['group_id']: group for group in structure['sections']
-              if group['item_ids'] and _clean(group['name']) != 'featured items'}
+              if group['item_ids'] and (app_order or _clean(group['name']) != 'featured items')}
     expected = {item for group in groups.values() for item in group['item_ids']}
     if any(not _clean(group['name']) for group in groups.values()):
         reasons.append('structured_category_name_missing')
@@ -192,7 +202,7 @@ def coverage(snapshot, requested, resolved):
             unpriced.add(item)
         elif not isinstance(card['price'], str):
             invalid.append(index)
-        if _clean(card.get('section')) == 'featured items':
+        if toast_app.is_shelf(card) or (not app_order and _clean(card.get('section')) == 'featured items'):
             continue
         group_id = card.get('section_id')
         candidates = [group['group_id'] for group in structure['item_groups'].get(item, [])
@@ -236,7 +246,7 @@ def _card_key(card):
     item = card.get('item_id')
     if not isinstance(item, str) or not item:
         return None
-    return item, 'featured' if _clean(card.get('section')) == 'featured items' else card.get('section_id') or card.get('section')
+    return item, 'featured' if toast_app.is_shelf(card) else card.get('section_id') or card.get('section')
 
 
 def _cards(cards):
@@ -332,8 +342,9 @@ def discover_menu(client, tab, expression, output, requested, resolved, *, polic
 
 
 def inventory_signature(snapshot):
-    structure = menu_structure(snapshot['source_url'], snapshot['jsonld'], allow_root_order=True, strict_ids=False)
-    return (_cards(snapshot['cards']), sorted((group['group_id'], group['name'], tuple(sorted(group['item_ids'])))
+    structure = inventory_structure(snapshot)
+    return (structure.get('restaurant_guid'), structure.get('details'), _cards(snapshot['cards']),
+            sorted((group['group_id'], group['name'], tuple(sorted(group['item_ids'])))
                                             for group in structure['sections'] if group['item_ids']))
 
 

@@ -935,6 +935,8 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
         _, final_discovery = stage('inventory_end', inspect_final_inventory)
         harvest['discovery']['final_artifact'] = final_discovery['artifact']
         harvest['discovery']['final_observation'] = final_discovery['observation']
+        if not capture_options:
+            harvest['discovery']['final_restaurant_guid'] = final_discovery.get('restaurant_guid')
         final_url = stage('final_url', lambda: client.evaluate(tab_id, 'location.href')) or args.url
 
         def _extract_snapshot_menus() -> list[dict[str, Any]]:
@@ -964,18 +966,26 @@ def _scrape_locked(args: argparse.Namespace, client: CamoufoxRestClient,
 
         published_in_try = False
         ordering_schedule: dict[str, Any] | None = None
-        if getattr(args, 'sweep_dayparts', False):
+        if getattr(args, 'sweep_dayparts', False) or not capture_options:
+            # Inventory-only visits can keep the current branch's embedded
+            # takeout hours without switching slots or fetching other menus.
             sched_probe = None
             try:
                 sched_probe = client.evaluate(tab_id, TOAST_SCHEDULE_STATE_JS)
-                if isinstance(sched_probe, dict):
+                guid = discovery_proof.get('restaurant_guid')
+                if isinstance(sched_probe, dict) and (
+                        capture_options or (guid and sched_probe.get('source_url') == final_url)):
                     dining_opt = (parse_qs(urlsplit(args.url).query).get('diningOption') or ['takeout'])[-1]
                     ordering_schedule = extract_ordering_state_schedule(
                         sched_probe.get('ordering_state'), dining_option=dining_opt,
+                        restaurant_guid=guid if not capture_options else None,
                     )
+                    if not capture_options:
+                        harvest['ordering_schedule'] = ordering_schedule
             except Exception:
                 ordering_schedule = None
 
+        if getattr(args, 'sweep_dayparts', False):
             summary = refresh_harvest()
             complete_live = not capture_options or summary["options_complete"]
             if complete_live and capture_options and not getattr(args, 'no_daypart_merge', False):

@@ -18,6 +18,7 @@ from uuid import UUID
 
 import requests
 
+import toast_app
 from menu_capture_storage import atomic_write, read_artifact
 
 METHOD = 'toast_graphql_v1'
@@ -78,6 +79,11 @@ def _page_identity(url):
 def menu_page_identity(url):
     """Inventory also supports older branded /order pages without a slug."""
     parsed = urlsplit(url)
+    if parsed.hostname == 'toast.app':
+        slug = toast_app.order_slug(url)
+        if not slug:
+            raise ValueError('unsupported_toast_app_order_page')
+        return 'toast.app', slug
     if (parsed.scheme == 'https' and parsed.hostname and parsed.hostname != 'order.toasttab.com'
             and re.match(r'^/order/item-[^/]+$', parsed.path)):
         return parsed.netloc.lower(), ''

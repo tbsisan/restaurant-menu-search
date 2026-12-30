@@ -13,8 +13,9 @@ from menu_capture_storage import (atomic_json, atomic_write, capture_lock, load_
 from menu_observation_history import (new_history, read_history, record_observation,
     inventory_for, normalize_inventory, digest)
 from toast_capture_storage import same_toast_source
-from toast_discovery import coverage, inventory_cards
-from toast_options_api import menu_page_identity, menu_structure
+from toast_discovery import coverage, inventory_cards, inventory_structure
+from toast_options_api import menu_page_identity
+import toast_app
 
 
 def history_path(output):
@@ -29,7 +30,7 @@ def journal_path(output):
 def scope(url):
     identity=menu_page_identity(url)
     source_mode=parse_qs(urlsplit(url).query).get('diningOption',[None])[-1]
-    mode={'takeout':'pickup','delivery':'delivery'}.get(source_mode,source_mode or 'unspecified')
+    mode='pickup' if toast_app.order_slug(url) else {'takeout':'pickup','delivery':'delivery'}.get(source_mode,source_mode or 'unspecified')
     # Inventory evidence has a page identity, not a verified restaurant GUID.
     return {'provider':'toast','restaurant_id':json.dumps(identity,separators=(',',':')),
             'source_url':url,'order_mode':mode}
@@ -84,8 +85,8 @@ def project_inventory(snapshot,cards):
     """Map ordinary cards to native category IDs; retain the featured shelf too."""
     warnings=set();conflicts=set();categories={};items={}
     try:
-        structure=menu_structure(snapshot['source_url'],snapshot['jsonld'],allow_root_order=True,strict_ids=False)
-    except (KeyError,TypeError,ValueError):
+        structure=inventory_structure(snapshot)
+    except (KeyError,TypeError,ValueError,AttributeError):
         structure={'item_groups':{},'issues':['unusable_structure']}
     if structure.get('issues'):
         warnings.add('structured_inventory_unavailable')
@@ -133,7 +134,7 @@ def observer(output,url,timezone,*,phase,run_id=None):
         if expected['order_mode'] not in ('pickup','delivery'):warnings.append('unverified_order_mode')
         history=record_observation(history_path(output),scope=expected,items=items,categories=categories,
             started_at=started,finished_at=datetime.now(utc_timezone.utc).isoformat(),timezone=timezone,
-            context={'schedule_kind':'unverified','mode_evidence':'source_url',
+            context={'schedule_kind':'unverified','mode_evidence':'pickup_control' if toast_app.order_slug(url) else 'source_url',
                      'requested_source_url':url,
                      'source_dining_option':parse_qs(urlsplit(url).query).get('diningOption',[None])[-1],
                      'resolved_source_url':snapshot.get('source_url'),'timezone_evidence':'configured'},

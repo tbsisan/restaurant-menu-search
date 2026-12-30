@@ -144,3 +144,35 @@ def test_omitted_h3_group_uses_section_id_and_parent_h2(browser):
         ('coffee-1', 'Beverages', bev_id),
         ('scram-1', 'Scrambles', scr_id),
     ]
+
+
+def test_toast_app_snapshot_projects_native_menu_and_current_pickup_only(browser):
+    client, tab = browser
+    url = 'https://toast.app/r/cafe/order'
+    guid = '2173debc-ace4-491d-b139-518cdfef7a67'
+    menu = '17f7d00b-b4b4-42a1-af81-f15301c62618'
+    group = '8eda353a-b1bb-4c04-ad81-5bb423c68bb8'
+    item = '09e80602-4cd6-4e13-a17d-868d77c35d74'
+    query = 'paginatedMenuItems:' + json.dumps({'input': {
+        'restaurantGuid': guid, 'offset': 0, 'respectAvailability': True}})
+    state = {'ROOT_QUERY': {
+        'restaurantV2(cafe)': {'__typename': 'Restaurant', 'guid': guid, 'shortUrl': 'cafe'},
+        query: {'menus': [{'__ref': 'Menu:' + menu}], 'count': 1, 'totalCount': 1},
+    }, 'Menu:' + menu: {'__typename': 'Menu', 'id': menu, 'name': 'Lunch', 'groups': [
+        {'guid': group, 'name': 'Soups', 'items': [
+            {'guid': item, 'name': 'Soup', 'outOfStock': True, 'unused': 'omitted'}]}]}}
+    html = f'''<button class="toggle-option" aria-pressed="true">Pickup</button>
+        <button data-testid="pickup-summary">Pickup from Main Street</button>
+        <h3 id="menuGroup-{group}-heading">Soups</h3>
+        <li data-testid="menu-item-card"><span class="headerText">Soup</span>
+        <span class="price">$3.99</span><button data-testid="add-to-cart-{item}"></button></li>'''
+    # Only inject synthetic data into the local blank document.
+    expression = '((location, window) => ' + toast.DISCOVERY_SNAPSHOT_JS + ')(' + json.dumps(
+        {'href': url, 'hostname': 'toast.app'}) + ',' + json.dumps({'__OO_STATE__': state}) + ')'
+    client.evaluate(tab, 'document.documentElement.innerHTML = ' + json.dumps(html))
+    snapshot = client.evaluate(tab, expression)
+    assert coverage(snapshot, url, url)['complete']
+    assert snapshot['cards'][0]['price'] == '$3.99'
+    assert 'omitted' not in json.dumps(snapshot)
+    client.evaluate(tab, "document.querySelector('button.toggle-option').textContent = 'Delivery'")
+    assert not client.evaluate(tab, expression)['toast_app']['pickup']

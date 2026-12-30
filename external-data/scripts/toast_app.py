@@ -1,0 +1,121 @@
+"""Public toast.app ordering pages for shallow pickup inventories."""
+from collections import Counter
+import json
+import re
+from urllib.parse import urlsplit, parse_qs
+from uuid import UUID
+
+
+def order_slug(url, *, listing=False):
+    """Only accept a direct restaurant listing or its own Order online link."""
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.netloc != "toast.app":
+        return None
+    match = re.fullmatch(r"/r/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)" +
+                         (r"(?:/order)?" if listing else "/order") + "/?", parts.path)
+    if not match or parse_qs(parts.query, keep_blank_values=True).get("diningOption", ["takeout"]) != ["takeout"]:
+        return None
+    return match[1]
+
+
+def order_url(url):
+    slug = order_slug(url, listing=True)
+    return f"https://toast.app/r/{slug}/order" if slug else None
+
+
+# Keep public menu evidence only. Do not archive the entire ordering state.
+# Read the pickup controls and the catalog in the same frame as the cards.
+APP_EVIDENCE_JS = r"""(() => {
+  if (location.hostname !== 'toast.app') return {};
+  const selected = document.querySelector('button.toggle-option[aria-pressed=true]');
+  const pickup = Boolean(document.querySelector('[data-testid="pickup-summary"]'))
+    && !document.querySelector('[data-testid="delivery-summary"]')
+    && (!selected || /^pick\s*up$/i.test(selected.textContent.trim()));
+  const pages = [];
+  for (const [key, page] of Object.entries(state?.ROOT_QUERY || {})) {
+    if (!key.startsWith('paginatedMenuItems:')) continue;
+    const menus = (page?.menus || []).map(ref => {
+      const menu = state[ref.__ref];
+      if (!menu || menu.__typename !== 'Menu' || ref.__ref !== 'Menu:' + menu.id) return null;
+      return {id:menu.id, name:menu.name, groups:menu.groups.map(group => ({
+        guid:group.guid, name:group.name, items:group.items.map(item => ({
+          guid:item.guid, name:item.name, out_of_stock:item.outOfStock,
+          has_modifiers:item.hasModifiers, default_modifiers_price:item.defaultModifiersPrice
+        }))
+      }))};
+    });
+    pages.push({key, count:page?.count, total:page?.totalCount, menus});
+  }
+  return {toast_app:{pickup, pages}};
+})()"""
+
+
+def _id(value):
+    if not isinstance(value, str) or str(UUID(value)) != value:
+        raise ValueError("invalid_toast_app_id")
+    return value
+
+
+def is_shelf(card):
+    # A merchant can also create a real category named Featured Items.
+    return card.get("section_id") is None and (card.get("section") or "").strip().casefold() == "featured items"
+
+
+def _query(page, guid):
+    prefix = "paginatedMenuItems:"
+    if not page["key"].startswith(prefix):
+        raise ValueError("unexpected_toast_menu_query")
+    query = json.loads(page["key"][len(prefix):])["input"]
+    if (query["restaurantGuid"] != guid or query["offset"] != 0
+            or query.get("filters") or query.get("slug") or query.get("respectAvailability") is not True):
+        raise ValueError("toast_app_menu_query_mismatch")
+    return query
+
+
+def structure(snapshot):
+    """Build the same category evidence as JSON-LD from the branch's embedded catalog."""
+    slug = order_slug(snapshot["source_url"])
+    app = snapshot["toast_app"]
+    if not slug or app.get("pickup") is not True:
+        raise ValueError("toast_app_pickup_unverified")
+    guid, = {_id(r["guid"]) for r in snapshot["restaurants"] if r.get("short_url") == slug}
+    pages = app["pages"]
+    if len(pages) not in (1, 2):
+        raise ValueError("toast_app_ambiguous_catalog")
+    page = pages[0]
+    query = _query(page, guid)
+    if len(pages) == 2:
+        # A closed store can include both the next pickup slot and a default
+        # query. Treat them as one only when the underlying menus agree.
+        other = _query(pages[1], guid)
+        if (bool(query.pop("dateTime", None)) == bool(other.pop("dateTime", None))
+                or query != other or any(page[k] != pages[1][k] for k in ("count", "total", "menus"))):
+            raise ValueError("toast_app_ambiguous_catalog")
+    groups, sections, details = {}, {}, {}
+    expected = Counter()
+    for menu in page["menus"]:
+        menu_id = _id(menu["id"])
+        for group in menu["groups"]:
+            section_id = _id(group["guid"])
+            category = {"group_id": section_id, "name": group["name"]}
+            section = sections.setdefault(section_id, {**category, "item_ids": []})
+            if section["name"] != group["name"]:
+                raise ValueError("toast_app_category_mismatch")
+            for item in group["items"]:
+                item_id = _id(item["guid"])
+                groups.setdefault(item_id, []).append(category)
+                section["item_ids"].append(item_id)
+                expected[section_id, item_id] += 1
+                details[section_id, item_id] = {
+                    "menu_id": menu_id, "menu_name": menu["name"], "is_sold_out": item.get("out_of_stock"),
+                    "has_modifiers": item.get("has_modifiers"),
+                    "default_modifiers_price": item.get("default_modifiers_price"),
+                }
+    issues = []
+    if not expected or not (page["count"] == page["total"] == sum(expected.values())):
+        issues.append("toast_app_partial_catalog")
+    actual = Counter((c.get("section_id"), c.get("item_id")) for c in snapshot["cards"] if not is_shelf(c))
+    if actual != expected:
+        issues.append("toast_app_placement_mismatch")
+    return {"item_groups": groups, "sections": list(sections.values()), "matching_roots": 1,
+            "issues": issues, "details": details, "restaurant_guid": guid}

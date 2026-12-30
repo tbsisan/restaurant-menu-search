@@ -125,7 +125,9 @@ def toast_scope(source_url: str) -> dict[str, str]:
     """Build a deterministic daypart ledger scope matching Toast observation history."""
     identity = menu_page_identity(source_url)
     source_mode = parse_qs(urlsplit(source_url).query).get("diningOption", [None])[-1]
-    mode = {"takeout": "pickup", "delivery": "delivery"}.get(source_mode, source_mode or "unspecified")
+    mode = "pickup" if identity[0] == "toast.app" else {
+        "takeout": "pickup", "delivery": "delivery"
+    }.get(source_mode, source_mode or "unspecified")
     return {
         "provider": "toast",
         "restaurant_id": json.dumps(identity, separators=(",", ":")),
