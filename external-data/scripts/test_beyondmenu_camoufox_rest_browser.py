@@ -46,6 +46,10 @@ def page(browser):
 
 
 @pytest.mark.parametrize('html,notice', [
+    ('<div class="sh-online-ordering-disabled-message">Not accepting orders</div>', True),
+    ('<div role="dialog">This restaurant is not accepting orders.</div>', True),
+    ('<div hidden role="dialog">Not accepting orders</div>', False),
+    ('<div class="menu-description">Not accepting orders</div>', False),
     ('<div class="sh-online-ordering-disabled-message">Not accepting online orders</div>', True),
     ('<div id="cph_cartCtrl_divCartRoot"><div class="bm-error-label-text">'
      'This restaurant is not accepting online orders</div></div>', True),

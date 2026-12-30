@@ -79,3 +79,23 @@ def test_partial_capture_retains_evidence(browser, tmp_path):
     result = worker.capture(TARGET, tmp_path, "fixture")
     assert not result["inventory_complete"]
     assert json.loads((tmp_path / result["raw_path"]).read_text())["state"] == "incomplete"
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_inactive_popup_blocks_publication_even_over_rendered_menu(browser, tmp_path, late):
+    page = browser.final if late else browser.state
+    page.update(problem_signals=["inactive_listing"], inactive_notice="Sub Central Grill is not active")
+    requested = URL.replace("/store/", "/en/store/")
+    result = worker.capture({**TARGET, "url": requested}, tmp_path, "fixture")
+    assert result["ordering_status"] == "inactive_listing" and not result["items"]
+    assert result["ordering_notice"] == page["inactive_notice"]
+    raw = json.loads((tmp_path / result["raw_path"]).read_text())
+    assert raw["state"] == "inactive_listing" and raw["store_id"] == "42"
+    assert not browser.scrolls and not (tmp_path / "doordash.discovery-history.json").exists()
+
+
+def test_inactive_modal_cannot_override_changed_branch(browser, tmp_path):
+    browser.final.update(url=URL.replace("pizza-42", "pizza-99"), problem_signals=["inactive_listing"],
+                         inactive_notice="Other store is not active")
+    with pytest.raises(ValueError, match="store path or ID mismatch"):
+        worker.capture(TARGET, tmp_path, "fixture")

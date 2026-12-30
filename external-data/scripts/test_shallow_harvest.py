@@ -82,7 +82,7 @@ def test_shallow_retry_releases_only_selected_work(tmp_path):
     assert state["unproductive_attempts"] == {unrelated: 1}
 
 
-@pytest.mark.parametrize("outcome", ["complete", "partial", "empty", "route_failure", "busy", "unavailable", "stalled"])
+@pytest.mark.parametrize("outcome", ["complete", "partial", "empty", "route_failure", "busy", "unavailable", "stalled", "inactive"])
 def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
     t = target()
     root = tmp_path/t["provider"]/t["canonical_id"]
@@ -104,6 +104,9 @@ def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
                 "status":"failed", "diagnostic":{"kind":"ordering_unavailable"}}))
             raise RuntimeError("provider reported ordering unavailable")
         (dest/"source.json").write_text('{"data":1}')
+        if outcome == "inactive":
+            return dict(items=[], inventory_complete=False, raw_path="source.json",
+                        ordering_status="inactive_listing", ordering_notice="Cafe is not active")
         return {"items": [] if outcome == "empty" else [{"name":"Falafel","price_text":"$6+"}],
                 "inventory_complete": outcome not in ("partial", "stalled"), "raw_path":"source.json", "restaurant":{},
                 "stop_reason": "scroll_stalled" if outcome == "stalled" else None}
@@ -130,6 +133,13 @@ def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
             assert not result["unproductive"] and not result.get("target_failure")
         if outcome == "stalled":
             assert result["status"] == "incomplete" and result["failure_kind"] == "menu_scroll_stalled"
+        if outcome == "inactive":
+            from report_shallow_pilot import report_row
+            assert not result["unproductive"] and not result.get("target_failure")
+            assert result["status"] == "ordering_unavailable"
+            row = report_row(tmp_path, t)
+            assert row["ordering_status"] == row["failure_kind"] == "inactive_listing"
+            assert row["ordering_notice"] == "Cafe is not active"
         if outcome in ("partial","empty","stalled"):
             assert (attempt/"partial.json").is_file()
 

@@ -80,7 +80,7 @@ from menu_daypart_policy import (
     DEFAULT_POLICY, assess_doordash_dayparting, collect_paired_daypart_assessments,
     format_utc, plan_doordash_daypart_probes,
 )
-from doordash_pickup_lookahead import pickup_slots, schedule_expression
+from doordash_pickup_lookahead import INACTIVE_PATTERN_JS, pickup_slots, schedule_expression
 from menu_observation_history import (
     new_history, make_observation, record_observation, read_history,
 )
@@ -335,6 +335,21 @@ DISCOVERY_PAGE_STATE_JS = r"""
     'this store is closed'
   ];
   var problems = phrases.filter(function(phrase) { return text.indexOf(phrase) !== -1; });
+  // A disabled store can still have cards behind its modal. Don't classify
+  // the text of a dish, a hidden dialog, or an ordinary after-hours message.
+  const inactive = __INACTIVE_PATTERN__;
+  let notice = null;
+  for (const el of document.querySelectorAll(
+      '[role=dialog], [role=alertdialog], [aria-modal=true], [data-testid^="LAYER-MANAGER-"], ' +
+      '[data-testid^="storeAvailability"], [role=alert], [role=status], h1, h2, h3, [role=heading]')) {
+    if (!el.getClientRects().length || window.getComputedStyle(el).visibility === 'hidden') continue;
+    notice = (el.innerText || '').split('\n').map(s => s.replace(/\s+/g, ' ').trim())
+      .find(line => line.length <= 180 && inactive.test(line));
+    if (notice) {
+      problems.push('inactive_listing');
+      break;
+    }
+  }
   // The store header precedes menu cards. Never use Restaurant JSON-LD here:
   // DoorDash has returned ratingCount=50 even for stores with 30k+ ratings.
   var header = text.split(/\b(?:featured items|most ordered|full menu)\b/, 1)[0];
@@ -348,11 +363,13 @@ DISCOVERY_PAGE_STATE_JS = r"""
     visible_menu_card_count: visibleCards.length,
     category_headings: Array.from(new Set(headings)).slice(0, 100),
     problem_signals: problems,
+    inactive_notice: notice || null,
     url: location.href,
     title: document.title
   });
 })()
-""".replace("__MENU_CARD_SELECTORS__", MENU_CARD_SELECTORS_JS).strip()
+""".replace("__MENU_CARD_SELECTORS__", MENU_CARD_SELECTORS_JS).replace(
+    "__INACTIVE_PATTERN__", INACTIVE_PATTERN_JS).strip()
 
 # Same-origin fetch of the endpoint the item modal uses. Confirmed live: only
 # storeId + itemId matter - the cursorContext blob, consumerId and CSRF token
@@ -787,6 +804,7 @@ def wait_for_initial_menu_render(
     latest = result.value
     outcome = ("challenge_timeout" if latest.get("challenge_signal") else
                "feed_verified_before_cards" if verified_feed else
+               "page_problem_signaled" if latest.get("inactive_notice") else
                "menu_cards_rendered" if latest.get("rendered_menu_card_count", 0) > 0 else
                "page_problem_signaled" if latest.get("problem_signals") else "timed_out_without_menu_cards")
     return latest, {
@@ -1407,7 +1425,7 @@ def harvest_source_url(
         parsed = urlsplit(url)
         if (parsed.scheme, parsed.netloc, parsed.query) != (origin.scheme, origin.netloc, origin.query):
             raise ValueError("DoorDash origin or fulfillment mismatch")
-        match = re.fullmatch(r"/store/((?:[^/]+-)?([0-9]+))(?:/([0-9]+))?", parsed.path)
+        match = re.fullmatch(r"/(?:en/)?store/((?:[^/]+-)?([0-9]+))(?:/([0-9]+))?", parsed.path)
         if not match or match[2] != store_id:
             raise ValueError("DoorDash store path or ID mismatch")
         if match[3]:

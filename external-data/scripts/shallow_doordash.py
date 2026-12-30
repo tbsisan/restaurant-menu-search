@@ -61,6 +61,16 @@ def _inventory(client, target, workdir, requested, store_id):
     if final:
         dd.harvest_source_url(store_id, live, requested, None, collection_url=final,
                               previous_collection_url=collected)
+    page = discovery["final_page"]
+    if (final and page.get("inactive_notice") and not page.get("challenge_signal")
+            and discovery["stop_reason"] == "page_problem_signaled"
+            and not {"access denied", "verify you are human"}.intersection(discovery["problem_signals"])):
+        # Keep the notice as evidence. The page may have rendered a menu
+        # behind it, but this cannot establish pickup or item absence.
+        dd.write_discovery_checkpoint(output, store_url=live, store_id=store_id, items=[],
+                                      discovery=discovery, state="inactive_listing")
+        return {"ordering_status": "inactive_listing", "ordering_notice": page["inactive_notice"],
+                "inventory_complete": False, "items": [], "raw_path": output.name}
     history = dd.update_discovery_history(
         workdir / "doordash.discovery-history.json",
         store_url=live, store_id=store_id, requested_url=requested, verified_tab_url=live,

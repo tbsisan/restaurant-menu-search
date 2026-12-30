@@ -67,6 +67,14 @@ report against the original full manifest so all prior attempts are counted.
 
 ## Interpreting the exports
 
+- A DoorDash popup saying the store “is not active” gives
+  `status=ordering_unavailable` and `ordering_status=inactive_listing`.
+  The attempt retains the notice and discovery evidence. A menu visible
+  behind the popup cannot establish pickup availability. A normal closed
+  store with a Browse menu button still follows the usual capture path.
+- BeyondMenu recognizes both “Not accepting orders” and “Not accepting
+  online orders” in visible store notices. If the menu validates and the
+  notice stays visible, the dishes remain searchable as `catalog_only`.
 - A `complete` row means pickup was verified at capture time. A `catalog_only`
   row means the menu passed inventory checks but pickup was unverified or
   online ordering was explicitly disabled. Include both in dish searches.

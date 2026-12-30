@@ -30,7 +30,7 @@
   }
   // An inactive listing can still show a pickup address and a loaded map.
   // Its notice can be mounted separately from the first screen of body text.
-  const inactive = /\bis not active[.!]?$|\bnot available on DoorDash right now\b|^this store isn['’]t available[.!]?$/i;
+  const inactive = __INACTIVE_PATTERN__;
   const status = new Set();
   for (const el of all('[role=dialog], [aria-modal=true], [data-testid^="LAYER-MANAGER-"], h1, h2, h3, [role=heading]')) {
     for (const s of el.innerText.split('\n').map(text)) {

@@ -6,7 +6,7 @@ import pytest
 import spike_doordash_network_capture as dd
 
 
-def evaluate(expression,meta='same',offscreen=False):
+def evaluate(expression,meta='same',offscreen=False,dialog='',hidden=False):
     harness=r'''
       const vm=require('vm'),fs=require('fs'),input=JSON.parse(fs.readFileSync(0,'utf8'));
       const url='https://www.doordash.com/store/test-1/?pickup=true';
@@ -20,16 +20,30 @@ def evaluate(expression,meta='same',offscreen=False):
       const window=input.meta==='missing'?{}:{__ddCollectionMeta:{url:input.meta==='same'?url:'other-store'}};
       const context={window,innerWidth:1000,innerHeight:800,location:{href:url},Node:{DOCUMENT_POSITION_FOLLOWING:4},
         document:{readyState:'complete',title:'Fixture',body:{innerText:'Taco menu\n4.4\n(4k+)\nFull Menu\n4.8 (500)'},
-          querySelectorAll:selector=>selector==='h2'?heads:selector.includes('MenuItem')?cards:[]},
+          querySelectorAll:selector=>selector==='h2'?heads:selector.includes('MenuItem')?cards:
+            selector.includes('[role=dialog]')?[{innerText:input.dialog,getClientRects:()=>input.hidden?[]:[{}]}]:[]},
         getComputedStyle:()=>({display:'block',visibility:'visible'})};
       context.window.getComputedStyle=context.getComputedStyle;
       const first=JSON.parse(vm.runInNewContext(input.expression,context));
       const second=JSON.parse(vm.runInNewContext(input.expression,context));
       process.stdout.write(JSON.stringify({first,second,browserAccumulator:'__ddItems' in window}));
     '''
-    result=subprocess.run(['node','-e',harness],input=json.dumps({'expression':expression,'meta':meta,'offscreen':offscreen}),
+    result=subprocess.run(['node','-e',harness],input=json.dumps({'expression':expression,'meta':meta,'offscreen':offscreen,
+                                                                  'dialog':dialog,'hidden':hidden}),
                           text=True,capture_output=True,check=True,timeout=10)
     return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("heading,hidden,expected", [
+    ("Sub Central Grill is not active", False, True),
+    ("Sub Central Grill is not active", True, False),
+    ("This store is currently closed", False, False),
+    ("This store isn't available for delivery", False, False),
+])
+def test_inactive_store_modal_with_menu_behind_it(heading, hidden, expected):
+    state = evaluate(dd.DISCOVERY_PAGE_STATE_JS, dialog=heading+"\nBrowse other stores", hidden=hidden)["first"]
+    assert ("inactive_listing" in state["problem_signals"]) == expected
+    assert state["inactive_notice"] == (heading if expected else None)
 
 
 def test_readiness_probe_executes_and_counts_eligible_ids():

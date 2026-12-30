@@ -1,5 +1,7 @@
 """Committed vs draft context, source agreement, address checks and mode paths."""
 import copy
+import json
+import subprocess
 from datetime import date,datetime,timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -10,6 +12,25 @@ import requests
 
 import beyondmenu_fulfillment as f
 from test_beyondmenu_catalog import URL
+
+
+def test_visible_ordering_banner_accepts_short_notice_but_not_qualified_messages():
+    # Run the actual UI expression used for both selection and catalog replay.
+    script = """
+        const banner = {}, visible = el => !el.hidden;
+        const document = {querySelectorAll: s => s.includes('.sh-online-ordering-disabled-message')
+            ? [banner] : [], body: banner};
+        const check = (innerText, hidden = false) => {
+            Object.assign(banner, {innerText, hidden});
+            return """ + f.ORDERING_NOTICE_JS + """;
+        };
+        console.log(JSON.stringify([check('Not accepting orders'), check('Not accepting orders', true),
+            check('This restaurant is not accepting online orders.'), check('Not accepting orders for delivery'),
+            check('Sorry, this restaurant is no longer accepting orders. Try another.')]));
+    """
+    assert json.loads(subprocess.check_output(['node', '-e', script])) == [
+        'Not accepting orders', None, 'This restaurant is not accepting online orders.', None,
+        'Sorry, this restaurant is no longer accepting orders']
 
 
 def public(mode='pickup',*,editing=False):

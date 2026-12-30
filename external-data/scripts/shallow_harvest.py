@@ -271,7 +271,11 @@ def run_worker(args):
                 # A background check may finish while the provider is parsing.
                 raise access.AccessStop()
             metrics["placements"] = len(doc["items"])
-            if publish(attempt, target, doc, round(time.monotonic()-started, 2), iso()):
+            if target["provider"] == "doordash" and doc.get("ordering_status") == "inactive_listing":
+                failure = "inactive_listing"
+                notice = {"availability": failure, "banner": doc["ordering_notice"],
+                          "raw_sha256": evidence(attempt, doc["raw_path"]), "raw_path": doc["raw_path"]}
+            elif publish(attempt, target, doc, round(time.monotonic()-started, 2), iso()):
                 status, code = "complete", 0
                 if doc["scope"] == "catalog_only":
                     status = "catalog_only"
@@ -314,7 +318,8 @@ def run_worker(args):
                 metrics["cleanup_failed"] = True
         metrics.update(failure_kind=failure, inventory_complete=not code,
                        duration_seconds=round(time.monotonic()-started, 2))
-        if failure in ("ordering_unavailable", "delivery_only", "menu_unavailable") and code != PROFILE_FAILURE_EXIT_CODE:
+        if (failure in ("ordering_unavailable", "delivery_only", "menu_unavailable", "inactive_listing")
+                and code != PROFILE_FAILURE_EXIT_CODE):
             status = "ordering_unavailable"
             if failure == "menu_unavailable":
                 notice = {"availability": failure, "banner": "This menu isn't available right now"}

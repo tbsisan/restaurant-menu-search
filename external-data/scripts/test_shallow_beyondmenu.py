@@ -62,8 +62,8 @@ def test_different_store_id_stops_before_visit(tmp_path, browser):
 
 
 @pytest.mark.parametrize("changed", [False, True])
-def test_recover_disabled_menu_only_with_stable_notice(tmp_path, browser, monkeypatch, changed):
-    banner = "Not accepting online orders"
+@pytest.mark.parametrize("banner", ["Not accepting online orders", "Not accepting orders"])
+def test_recover_disabled_menu_only_with_stable_notice(tmp_path, browser, monkeypatch, changed, banner):
     def disabled(*a, **kw):
         raise OrderingUnavailable(banner)
     monkeypatch.setattr(scraper, "select_order_mode", disabled)

@@ -43,7 +43,7 @@ ORDERING_NOTICE_JS=r'''(() => {
  for (const node of document.querySelectorAll(selectors)) {
    if (!visible(node)) continue;
    const text = (node.innerText||'').replace(/\s+/g,' ').trim();
-   const notice = text.match(/^(?:this restaurant is )?not accepting online orders\.?$/i) ||
+   const notice = text.match(/^(?:this restaurant is )?not accepting (?:online )?orders\.?$/i) ||
      text.match(/\b(?:sorry[,\s]+)?this restaurant is no longer accepting (?:online )?orders\b/i);
    if (notice) return notice[0];
  }
