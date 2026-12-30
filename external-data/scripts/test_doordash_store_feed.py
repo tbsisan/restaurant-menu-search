@@ -120,9 +120,82 @@ class Browser:
         self.scrolls.append(amount)
 
 
+class TallHeader(Browser):
+    """Category headings are present, but cards mount below the first viewport."""
+    def __init__(self, feed, **kwargs):
+        super().__init__(feed, **kwargs)
+        self.state.update(rendered_menu_card_count=0, category_headings=['Most Ordered', 'Pizza'])
+        self.feed_reads = self.resets = 0
+
+    def evaluate(self, tab, expression):
+        if expression == dd.RESET_COLLECTION_JS:
+            self.resets += 1
+        if expression == dd.STORE_FEED_JS:
+            self.feed_reads += 1
+            assert self.resets == self.feed_reads
+        if expression == dd.COLLECT_STEP_JS and not self.scrolls:
+            return {'items': []}
+        if expression == dd.SCROLL_STATE_JS:
+            return {'y': 400 if self.scrolls else 0, 'h': 1200, 'viewport': 800}
+        return super().evaluate(tab, expression)
+
+
 @pytest.fixture(autouse=True)
 def no_delay(monkeypatch):
     monkeypatch.setattr(dd.time, "sleep", lambda _: None)
+
+
+def test_complete_feed_before_first_card_skips_render_wait_and_scrolling():
+    browser = TallHeader(extract(apollo()))
+    items, result = dd.collect_items(browser, 'tab')
+    assert result['initial_wait']['outcome'] == 'feed_verified_before_cards'
+    assert result['initial_wait']['polls'] == 1
+    assert result['stop_reason'] == 'structured_verified'
+    assert result['structured']['rendered_cards'] == 0
+    assert browser.feed_reads == 1 and not browser.scrolls
+    assert [(i['item_id'], i['card_price']) for i in items] == [('12', '$8.50+')]
+
+
+def test_incomplete_early_feed_waits_for_cards_and_tries_again():
+    class Hydrating(TallHeader):
+        def evaluate(self, tab, expression):
+            data = super().evaluate(tab, expression)
+            if expression == dd.STORE_FEED_JS and self.feed_reads == 1:
+                return {'url': URL, 'error': 'item_count_mismatch'}
+            if expression == dd.COLLECT_STEP_JS:
+                return {'items': [self.card]}
+            return data
+    browser = Hydrating(extract(apollo()), final={'rendered_menu_card_count': 1})
+    items, result = dd.collect_items(browser, 'tab')
+    assert len(items) == 1 and result['initial_wait']['outcome'] == 'menu_cards_rendered'
+    assert browser.feed_reads == 2 and result['structured']['rendered_cards'] == 1
+    assert not browser.scrolls
+
+
+def test_failed_early_feed_falls_back_to_short_first_scroll():
+    browser = TallHeader({'url': URL, 'error': 'item_count_mismatch'})
+    items, result = dd.collect_items(browser, 'tab')
+    assert result['initial_wait']['outcome'] == 'timed_out_without_menu_cards'
+    assert browser.feed_reads == 2 and browser.scrolls[0] == 400
+    assert result['source'] == 'live_virtualized_scroll'
+    assert [i['item_id'] for i in items] == ['12']
+
+
+@pytest.mark.parametrize('final', [{'url': URL.replace('78', '99')}, {'problem_signals': ['access denied']}])
+def test_verified_early_feed_still_requires_stable_page(final):
+    browser = TallHeader(extract(apollo()), final=final)
+    items, result = dd.collect_items(browser, 'tab')
+    assert not items and result['status'] == 'incomplete' and not browser.scrolls
+
+
+def test_early_feed_daypart_respects_requested_store():
+    browser = TallHeader(extract(apollo()))
+    browser.route_verified = True
+    browser._post = lambda path, payload: None
+    items, result = dd._navigate_and_read_doordash_feed(browser, 'tab', URL, '99')
+    assert not items and result['error'] == 'store_id_mismatch' and not browser.feed_reads
+    items, result = dd._navigate_and_read_doordash_feed(browser, 'tab', URL, '42')
+    assert len(items) == 1 and browser.feed_reads == 1 and not browser.scrolls
 
 
 @pytest.mark.parametrize("layout", ["apollo", "mosaic"])

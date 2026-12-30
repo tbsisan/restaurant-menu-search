@@ -1132,7 +1132,7 @@ def test_navigate_and_read_doordash_feed_resets_collection_before_reading(monkey
             return {"reset": True}
 
     url = "https://www.doordash.com/store/test-123/456/?pickup=true"
-    monkeypatch.setattr(dd, "wait_for_initial_menu_render", lambda c, t: ({"url": url}, {"outcome": "menu_cards_rendered"}))
+    monkeypatch.setattr(dd, "wait_for_initial_menu_render", lambda c, t, **kw: ({"url": url}, {"outcome": "menu_cards_rendered"}))
     def fake_read(c, t, live, initial):
         calls.append(("read_feed", live))
         return ([{"item_id": "1", "name": "Taco"}], {"menu_id": "456"})

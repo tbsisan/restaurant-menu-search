@@ -166,6 +166,32 @@ def test_empty_bottom_is_only_a_traversal_stop_not_a_menu_completeness_claim():
     assert 'complete' not in result.progress
 
 
+def test_empty_first_screen_gives_late_cards_a_read_without_scrolling_past_them():
+    page = Page([row([], 0, 260), row([], 50, 260)])
+    blockers = Mock()
+    def settle():
+        if page.reads == 2:
+            page.frames[1] = row(['late'], 50, 260)
+    result = page.run(max_scrolls=1, settle=settle, before_read=blockers)
+    assert page.scrolls == [50] and page.reads == blockers.call_count == 3
+    assert result.items == [{'id': 'late'}]
+    assert result.progress['stop_reason'] == 'scroll_limit_reached'
+    assert result.progress['scroll_trace'][-1]['motion'] == 'initial_nudge'
+
+
+def test_initial_nudge_respects_caps_and_never_repeats_while_empty():
+    page = Page([row([], 0, 480), row([], 50, 480), row([], 120, 480)])
+    settle = Mock()
+    result = page.run(max_scrolls=2, settle=settle)
+    assert page.scrolls == [50, 70] and settle.call_count == 3
+    assert result.progress['forward_scrolls'] == 2
+    for limits, expected in [({'max_scrolls': 0}, []), ({'scroll_fraction': .3}, [30]),
+                             ({'max_scroll_pixels': 20}, [20])]:
+        page = Page([row([], 0, 480)])
+        page.run(**{'max_scrolls': 1, **limits})
+        assert page.scrolls == expected
+
+
 def test_pixel_cap_never_overrides_overlap_for_short_viewports():
     small=Page([row(['a'],0,1000)]);small.run(max_scrolls=1,max_scroll_pixels=700)
     large=Page([row(['a'],0,10000,height=2000)]);large.run(max_scrolls=1,max_scroll_pixels=700)

@@ -183,7 +183,9 @@ def discover(read_items, read_viewport, scroll, key, *, max_scrolls=60,
     """Accumulate all mounted windows and return a reason, not a completeness claim.
 
     The budget counts wheel actions; a final read always follows the last
-    allowed action. An optional provider predicate can end the scroll budget
+    allowed action. If the first window is empty, start with a short wheel
+    movement and give late cards one extra read before advancing again.
+    An optional provider predicate can end the scroll budget
     early based on the latest frame, after bottom and stall checks. It cannot
     extend max_scrolls. Bottom confirmation requires consecutive bottom reads with
     unchanged geometry and no new/updated items. Stationary mid-list failure
@@ -256,13 +258,21 @@ def discover(read_items, read_viewport, scroll, key, *, max_scrolls=60,
         return DiscoveryResult(copy.deepcopy(list(accumulated.values())),
                                copy.deepcopy({**state,'scroll_trace':trace}), error)
 
+    def observe_window():
+        if before_read:
+            before_read()
+        observation = read_items()
+        return observation, _accumulate(accumulated, observation, key, merge)
+
     try:
         while True:
-            if before_read:
-                before_read()
-            observation = read_items()
-            updated, visible, new, changed = _accumulate(accumulated, observation, key, merge)
-            accumulated = updated
+            observation, changes = observe_window()
+            if motion == 'initial_nudge' and settle and not observation.items:
+                # Let a lazy render catch up without sending a second input or
+                # counting a stationary read as evidence of a stalled scroll.
+                settle()
+                observation, changes = observe_window()
+            accumulated, visible, new, changed = changes
             state.update(frames=state['frames']+1, observed_item_count=len(accumulated))
             state['stalled_frames'] = state['stalled_frames']+1 if not new and not changed else 0
             if new or changed:
@@ -371,11 +381,13 @@ def discover(read_items, read_viewport, scroll, key, *, max_scrolls=60,
                     action(amount)
                 recovery_settle()
                 continue
-            amount = max(1,round(position.height * scroll_fraction))
+            nudge = motion == 'initial' and not accumulated and not bottom
+            fraction = min(scroll_fraction, .5) if nudge else scroll_fraction
+            amount = max(1,round(position.height * fraction))
             if max_scroll_pixels is not None:amount = min(amount,max_scroll_pixels)
             state['scrolls'] += 1
             state['forward_scrolls'] += 1
-            motion='forward'
+            motion = 'initial_nudge' if nudge else 'forward'
             scroll(amount)
             if settle:settle()
     except StopDiscovery as error:

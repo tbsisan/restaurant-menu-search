@@ -327,6 +327,24 @@ def test_grubhub_menu_refusal_ignores_hidden_and_item_notices(page):
     assert client.evaluate(tab, ORDER_MODE_STATE_JS)["menu_unavailable_banner"]
 
 
+def test_native_first_scroll_mounts_lazy_menu(page):
+    client, tab = page
+    install(client, tab, '''<body style="height:145vh"><h2>Soup</h2>
+        <div id="menu" style="margin-top:75vh"></div></body>''', '''
+        window.addEventListener('scroll', () => {
+          if (scrollY > 0 && fixtureEvents.some(e => e.type === 'wheel' && e.trusted)) {
+            document.getElementById('menu').innerHTML =
+              '<div data-testid="store-item-17"><span data-testid="rich-text">Chili</span></div>';
+          }
+        });
+    ''')
+    result = uber.scroll_until_stable(client, tab, max_passes=8)
+    frames = result['progress']['scroll_trace']
+    assert frames[0]['observed_item_count'] == 0 and frames[1]['motion'] == 'initial_nudge'
+    assert [item['item_id'] for item in result['items']] == ['17']
+    assert result['progress']['stop_reason'] == 'bottom_stable'
+
+
 def test_native_scroll_stall_restarts_with_only_the_reloaded_cards(page, monkeypatch):
     import menu_browser_interactions as ui
     client, tab = page

@@ -741,6 +741,8 @@ def wait_for_initial_menu_render(
     tab_id: str,
     timeout_s: float = 12.0,
     poll_s: float = 0.4,
+    *,
+    try_feed: Callable[[dict[str, Any]], bool] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Wait for a usable menu, giving an observed challenge its own time budget."""
     challenge_wait_s = 0.0
@@ -765,13 +767,26 @@ def wait_for_initial_menu_render(
             state = waited.value
         return state
 
+    checked_feed = verified_feed = False
+
+    def ready(state):
+        nonlocal checked_feed, verified_feed
+        if state.get("rendered_menu_card_count", 0) > 0 or state.get("problem_signals"):
+            return True
+        # A tall store header can keep every menu card off screen. Try the
+        # feed once, without parsing it every poll while the page is loading.
+        if try_feed and not checked_feed and state.get("feed_candidate") and state.get("category_headings"):
+            checked_feed = True
+            verified_feed = try_feed(state)
+        return verified_feed
+
     result = poll_until(
-        read,
-        ready=lambda state: state.get("rendered_menu_card_count", 0) > 0 or state.get("problem_signals"),
+        read, ready=ready,
         timeout_s=timeout_s, poll_s=poll_s, clock=lambda: time.monotonic() - challenge_wait_s,
     )
     latest = result.value
     outcome = ("challenge_timeout" if latest.get("challenge_signal") else
+               "feed_verified_before_cards" if verified_feed else
                "menu_cards_rendered" if latest.get("rendered_menu_card_count", 0) > 0 else
                "page_problem_signaled" if latest.get("problem_signals") else "timed_out_without_menu_cards")
     return latest, {
@@ -1025,6 +1040,28 @@ def read_store_feed(client, tab_id, url, initial_page):
         return [], {**evidence, "error": reason if re.fullmatch("[a-z_]+", reason) else "invalid_feed"}
 
 
+def _wait_for_store_menu(client, tab_id, *, store_id=None):
+    """Keep a verified early inventory, or let the normal card wait finish."""
+    early = None
+
+    def try_feed(page):
+        nonlocal early
+        live = page.get("url") or ""
+        if not live or (store_id is not None and store_id_from_url(live) != str(store_id)):
+            return False
+        reset = client.evaluate(tab_id, RESET_COLLECTION_JS)
+        if not isinstance(reset, dict) or reset.get("url") != live:
+            return False
+        items, evidence = read_store_feed(client, tab_id, live, page)
+        if not items:
+            return False
+        early = (items, evidence)
+        return True
+
+    page, wait = wait_for_initial_menu_render(client, tab_id, try_feed=try_feed)
+    return page, wait, early
+
+
 def collect_items(
     client: CamoufoxRestClient,
     tab_id: str,
@@ -1102,17 +1139,21 @@ def collect_items(
                                    restore=restore)
 
     try:
-        initial_page,initial_wait=wait_for_initial_menu_render(client,tab_id)
+        initial_page, initial_wait, early = _wait_for_store_menu(client, tab_id)
         final_page=initial_page
         if initial_wait['outcome'] in {'page_problem_signaled', 'challenge_timeout'}:
             raise StopDiscovery(initial_wait['outcome'])
-        reset=client.evaluate(tab_id,RESET_COLLECTION_JS)
-        if not isinstance(reset,dict) or not isinstance(reset.get('url'),str):
-            raise StopDiscovery('collection_state_reset_failed')
-        collection_url=reset['url']
-        candidate = []
-        if initial_page.get("feed_candidate") and not initial_page.get("problem_signals"):
-            candidate, structured = read_store_feed(client, tab_id, collection_url, initial_page)
+        if early:
+            collection_url = initial_page["url"]
+            candidate, structured = early
+        else:
+            reset = client.evaluate(tab_id, RESET_COLLECTION_JS)
+            if not isinstance(reset, dict) or not isinstance(reset.get('url'), str):
+                raise StopDiscovery('collection_state_reset_failed')
+            collection_url = reset['url']
+            candidate = []
+            if initial_page.get("feed_candidate"):
+                candidate, structured = read_store_feed(client, tab_id, collection_url, initial_page)
         if candidate:
             final_page = discovery_page_state(client, tab_id)
             if final_page.get("problem_signals"):
@@ -2694,12 +2735,16 @@ def _navigate_and_read_doordash_feed(
     if client.route_verified is not True:
         raise RuntimeError("DoorDash daypart navigation requires a verified proxy route")
     client._post(f"/tabs/{tab_id}/navigate", {"url": target_url})
-    initial_page, initial_wait = wait_for_initial_menu_render(client, tab_id)
+    initial_page, initial_wait, early = _wait_for_store_menu(client, tab_id, store_id=store_id)
     if initial_wait.get("outcome") == "challenge_timeout":
         return [], {"error": "challenge_timeout"}
+    if initial_page.get("problem_signals"):
+        return [], {"error": "page_problem_signaled"}
     live = initial_page.get("url") or ""
     if store_id_from_url(live) != str(store_id):
         return [], {"error": "store_id_mismatch", "url": live}
+    if early:
+        return early
     client.evaluate(tab_id, RESET_COLLECTION_JS)
     items, evidence = read_store_feed(client, tab_id, live, initial_page)
     return items, evidence

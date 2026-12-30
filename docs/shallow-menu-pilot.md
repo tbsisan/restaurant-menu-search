@@ -76,6 +76,14 @@ report against the original full manifest so all prior attempts are counted.
   original restaurant, category ID and heading, reads only missing item IDs
   listed as available, then returns to verify pickup before accepting them.
   The regular inventory checks still apply.
+- DoorDash checks its structured pickup menu as soon as section headings
+  appear. A verified menu can finish before the first item card appears
+  (`feed_verified_before_cards`). An incomplete feed keeps the usual
+  12-second card wait, then gets checked again before scrolling.
+- If Uber Eats, Grubhub or the DoorDash fallback starts with a scrollable
+  page and no cards, the first wheel movement is capped at half a screen.
+  If the next read is still empty, the scraper waits once and checks again
+  before moving. Look for `initial_nudge` in the scroll trace.
 - The shared browser client retries a 504 opening the IP check once after
   three seconds on the same route. Supervised runs record `egress_retry`.
   The browser must still pass all route and location checks. This retry
