@@ -15,7 +15,7 @@ from branch_probability_data import (
     page_key,
 )
 from compare_overture_osm import ROOT, normalized, valid_phones
-from marketplace_discovery.models import is_hybrid_food_counter_candidate
+from marketplace_discovery.models import is_hybrid_food_counter_candidate, is_walgreens_storefront
 from restaurant_discovery_eligibility import canadian_address
 
 from .closures import (
@@ -616,6 +616,9 @@ def load_marketplace_records(
         if not raw_name:
             return None
         name, street = clean_marketplace_name_and_street(raw_name, str(row.get("street_address") or ""))
+        # Older marketplace exports classified some pharmacies as restaurants.
+        if is_walgreens_storefront(name):
+            return None
         if not street and row.get("address"):
             street, parsed_city, parsed_zip = _extract_city_and_zip_from_us_address(str(row["address"]))
             if not city:

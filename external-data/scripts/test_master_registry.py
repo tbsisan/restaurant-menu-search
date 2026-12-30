@@ -1,6 +1,7 @@
 """Unit tests for the 15-source Downriver Master Restaurant Registry."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import sys
 
@@ -15,9 +16,23 @@ from master_registry.closures import (  # noqa: E402
     classify_osm_closure,
     classify_overture_closure,
 )
-from master_registry.loaders import DEFAULT_PATHS, tag_chains_on_records  # noqa: E402
+from master_registry.loaders import DEFAULT_PATHS, load_marketplace_records, tag_chains_on_records  # noqa: E402
 from master_registry.matcher import build_master_registry  # noqa: E402
 from master_registry.models import SourceRecord, in_downriver_bbox, is_ontario_border_city  # noqa: E402
+
+
+def test_legacy_marketplace_export_excludes_only_the_pharmacy(tmp_path):
+    rows = [
+        dict(store_id=str(i), name=name, latitude=42.2505, longitude=-83.1761,
+             street_address="1765 Fort St", is_restaurant=True, classification_reason="vertical_restaurants")
+        for i, name in enumerate(["Walgreens", "Walgreens (1765 Fort St)", "Cafe at Walgreens"])
+    ]
+    (tmp_path / "ubereats-test-restaurants.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    restaurants, hybrids = load_marketplace_records({"marketplace_dir": tmp_path})
+    assert [r.name for r in restaurants] == ["Cafe at Walgreens"]
+    assert not hybrids
 
 
 def test_osm_closure_classifiers_distinguish_disused_vs_rename():

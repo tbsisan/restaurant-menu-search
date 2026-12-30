@@ -682,6 +682,22 @@ def _make_ubereats_store(
     }
 
 
+@pytest.mark.parametrize("surface", ["homepage", "cuisine:pizza", "see_all:popular"])
+def test_ubereats_pharmacy_in_restaurant_feed(surface):
+    names = ["Walgreens", "WALGREENS PHARMACY #123", "Walgreens (1765 Fort St)", "Cafe at Walgreens"]
+    payload = {"feedItems": [
+        {"type": "REGULAR_STORE", "store": _make_ubereats_store(uuid=str(i), name=name)}
+        for i, name in enumerate(names)
+    ]}
+    stores = extract_ubereats_stores(payload, surface_label=surface)
+    assert [store.name for store in stores] == names
+    for store in stores[:-1]:
+        assert store.is_restaurant is False
+        assert store.is_retail_flag is True
+        assert store.classification_reason == "non_restaurant_name:pharmacy"
+    assert stores[-1].is_restaurant is True
+
+
 def test_ubereats_feed_search_and_exclusion_parsing():
     adapter = UberEatsBrowseAdapter()
     feed_url = "https://www.ubereats.com/_p/api/getFeedV1?localeCode=en-US"

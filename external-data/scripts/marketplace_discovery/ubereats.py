@@ -14,11 +14,11 @@ Strategy for high restaurant recall + clean retail exclusion (Option 2):
    `retail_feed`, `flowers_feed`, `pet_supplies_feed`, `baby_feed`,
    `personal_care_feed`, `electronics_feed`) to build an exact `storeUuid`
    exclusion set for any retail/convenience/liquor stores mixed into `/feed`.
-3. Browse 100%-restaurant homepage "See all" collections (`Popular in your
+3. Browse restaurant homepage "See all" collections (`Popular in your
    area`, `National favorites`, `Under $2 Delivery Fee`, `Late Night Cravings`,
    `Offers for late night`, etc.).
 4. Browse all food cuisines via `/search?pl=...&q=<Cuisine>&vertical=RESTAURANTS`,
-   which Uber Eats itself filters to 100% restaurants and enriches with
+   which Uber Eats filters toward restaurants and enriches with
    branch-disambiguated names and preview dishes.
 """
 from __future__ import annotations
@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 from .adapter import MarketplaceAdapter
-from .models import DiscoveredStore, PageInterruption, SurfaceTarget, utc_now_iso
+from .models import DiscoveredStore, PageInterruption, SurfaceTarget, is_walgreens_storefront, utc_now_iso
 
 if TYPE_CHECKING:
     from .engine import MarketplaceBrowseEngine
@@ -448,7 +448,9 @@ def _normalize_ubereats_store(
                 }
             )
 
-    # Classification signal
+    # Walgreens can appear even in the restaurant vertical with no retail tags.
+    if not forced_non_restaurant_reason and is_walgreens_storefront(name):
+        forced_non_restaurant_reason = "non_restaurant_name:pharmacy"
     if forced_non_restaurant_reason:
         is_restaurant = False
         classification_reason = forced_non_restaurant_reason
@@ -1163,7 +1165,7 @@ class UberEatsBrowseAdapter(MarketplaceAdapter):
                     )
                 )
 
-        # 2. Food cuisines searched under vertical=RESTAURANTS (0% retail leakage)
+        # 2. Food cuisines searched under vertical=RESTAURANTS
         cuisine_queries: list[tuple[str, str]] = []
         seen_norm: set[str] = set()
 

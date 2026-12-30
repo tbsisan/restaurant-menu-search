@@ -3,11 +3,21 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import re
 from typing import Any
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def is_walgreens_storefront(name: str) -> bool:
+    """Match the pharmacy itself, preserving separately named food counters."""
+    return re.fullmatch(
+        r"walgreens(?:\s+pharmacy)?(?:\s+#\d+)?(?:\s*\(\d+[^()]*\))?",
+        name.strip(),
+        re.IGNORECASE,
+    ) is not None
 
 
 @dataclass
