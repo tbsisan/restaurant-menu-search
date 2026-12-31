@@ -72,6 +72,41 @@ def test_inventory_only_includes_dayparts_and_feedback(tmp_path, visit):
     assert not list(tmp_path.rglob("*options*"))
 
 
+@pytest.mark.parametrize("case", ["recovered", "redirect", "blocked"])
+def test_blank_then_reload_requires_same_branch_and_pickup(tmp_path, visit, monkeypatch, case):
+    from types import SimpleNamespace
+    from menu_browser_interactions import _RELOAD_STATE_JS
+
+    client = gh.CamoufoxRestClient()
+    evaluate = client.evaluate.side_effect
+    def read(tab, js):
+        if js == _RELOAD_STATE_JS:
+            return dict(url=TARGET["url"], y=0, blocked=case == "blocked", title="Restaurant")
+        if js == "location.href":
+            return TARGET["url"] if case != "redirect" else "https://www.grubhub.com/restaurant/shop/99"
+        return evaluate(tab, js)
+    client.evaluate.side_effect = read
+    blank = dict(restaurant_id="12", restaurant_requests=0, menu_cards=0, category_tabs=0,
+                 document_state="complete", dialog_visible=False)
+    timeout = gh.OrderControlsTimeout(SimpleNamespace(value=blank, elapsed_s=90, attempts=90))
+    select = Mock(side_effect=[timeout, visit[2]])
+    monkeypatch.setattr(gh, "select_order_mode", select)
+    if case == "recovered":
+        doc = adapter.capture(TARGET, tmp_path, "fixture")
+        assert doc["inventory_complete"] and doc["items"][0]["name"] == "Taco"
+        assert select.call_count == 2
+        for call in select.call_args_list:
+            assert call.args[2] == "pickup" and call.kwargs["expected_restaurant_id"] == "12"
+        assert doc["control_reload"] == "no_menu_or_restaurant_request"
+    else:
+        with pytest.raises(gh.ControlFailure) as error:
+            adapter.capture(TARGET, tmp_path, "fixture")
+        assert error.value.reason == ("grubhub_branch_mismatch" if case == "redirect" else "no_menu_or_restaurant_request")
+        select.assert_called_once()
+    client.open_tab.assert_called_once()
+    assert client.refresh.call_count == int(case != "blocked")
+
+
 def test_partial_inventory_is_kept_separate(tmp_path, visit):
     header, _, _ = visit
     header["tabs"].append("Drinks")

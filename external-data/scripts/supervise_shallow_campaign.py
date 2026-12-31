@@ -16,7 +16,7 @@ import menu_challenge_policy as policy
 from menu_capture_storage import atomic_json, atomic_write
 import menu_harvest_orchestrator_core as core
 import shallow_catalog as catalog
-from shallow_batches import Campaign, DEFAULT_SIZE, MAX_SIZE, STAGES, coverage, preview
+from shallow_batches import Campaign, DEFAULT_SIZE, MAX_SIZE, STAGES, control_retries, coverage, preview
 from shallow_harvest import LOOKAHEAD_PROVIDERS, load_targets
 import supervise_shallow as pilot
 
@@ -88,7 +88,7 @@ def previous_state(root, cp):
     return pilot.refresh(path)
 
 
-def prepare(root, cp, group, state):
+def prepare(root, cp, group, state, *, requeue=frozenset()):
     number = len(cp["batches"]) + 1
     batch = directory(root, number)
     data = "".join(json.dumps(t, sort_keys=True, ensure_ascii=False) + "\n" for t in group.targets).encode()
@@ -104,6 +104,7 @@ def prepare(root, cp, group, state):
     atomic_json(state_path(batch), initial)
     cp["active"] = dict(number=number, phase=group.phase,
                         fallbacks=group.fallbacks, reassigned=group.reassigned,
+                        control_retries=[t["listing_key"] for t in group.targets if t["listing_key"] in requeue],
                         keys=[t["listing_key"] for t in group.targets],
                         sha256=hashlib.sha256(data).hexdigest())
     atomic_json(root / "campaign.json", cp)
@@ -134,12 +135,14 @@ def finish_batch(root, cp, conn, sealed, roster):
         raise ValueError(f"Worker audit failed: {errors or 'outcome totals differ'}")
     if any(h["phase"] == "checking" for h in state.get("provider_challenges", {}).values()):
         raise ValueError("Unfinished headed check")
-    outcomes, durations = Counter(), defaultdict(list)
+    outcomes, durations, retried = Counter(), defaultdict(list), []
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         check_catalog(conn, cp)
         for job in state["history"]:
             t = roster[job["target_key"]]
+            if t["listing_key"] in active.get("control_retries", []):
+                retried.append(t["listing_key"])
             expected = batch / "shallow" / t["provider"] / t["canonical_id"] / "attempts" / job["job_id"]
             if Path(job["done_file"]) != expected / "result.json":
                 raise ValueError("Receipt does not belong to this batch")
@@ -161,7 +164,7 @@ def finish_batch(root, cp, conn, sealed, roster):
     cp["batches"].append(dict(number=active["number"], phase=active["phase"], planned=len(roster),
                               lookahead=cp.get("lookahead", False),
                               sha256=active["sha256"], fallbacks=active["fallbacks"],
-                              reassigned=active["reassigned"], visits=len(checked),
+                              reassigned=active["reassigned"], visits=len(checked), control_retries=retried,
                               outcomes=dict(outcomes), finished=result["finished"],
                               stopped=result["stopped"], deferred=result["deferred"]))
     cp.update(active=None, catalog=saved)
@@ -199,7 +202,8 @@ def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, loo
             state = previous_state(root, cp)
             holds = {p for p, h in state.get("provider_challenges", {}).items() if h["phase"] == "manual"}
             seen, covered = coverage(conn)
-            group = plan.select(seen, covered, holds, through, size, cp["seconds"])
+            requeue = control_retries(conn, plan)
+            group = plan.select(seen, covered, holds, through, size, cp["seconds"], requeue=requeue)
             if not group.targets:
                 if group.held:
                     pilot.notify(root, "Remaining work requires provider review. Held providers " +
@@ -210,7 +214,7 @@ def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, loo
                 pilot.notify(root, f"Finished through {through}. {len(covered)} searchable locations in catalog. "
                              f"{missing} queued locations have exhausted their providers without a menu.")
                 return 0
-            prepare(root, cp, group, state)
+            prepare(root, cp, group, state, requeue=requeue)
         active = cp["active"]
         if active["number"] != len(cp["batches"]) + 1:
             raise ValueError("Batch number differs from checkpoint history")
@@ -268,7 +272,8 @@ def main(argv=None):
         if len(covered) < plan.expected_reuse:
             raise ValueError("Catalog is missing previously searchable locations")
         if not args.run:
-            projection = preview(plan, seen, covered, args.through, args.batch_size)
+            projection = preview(plan, seen, covered, args.through, args.batch_size,
+                                 requeue=control_retries(conn, plan))
             if args.lookahead:
                 projection["lookahead_eligible"] = {
                     provider: sum(batch["providers"].get(provider, 0) for batch in projection["batches"])

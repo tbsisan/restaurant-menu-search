@@ -319,6 +319,8 @@ def run_worker(args):
                     offered=sum(day["signal"] == "offered" for day in days.values()),
                     clock_conflicts=sum(bool(day.get("clock_conflict")) for day in days.values()))
             metrics["placements"] = len(doc["items"])
+            if provider == "grubhub" and doc.get("control_reload"):
+                metrics["control_reload"] = doc["control_reload"]
             if provider == "grubhub" and doc.get("overlap_resolution"):
                 metrics["inventory_resolution"] = doc["overlap_resolution"]["reason"]
             if target["provider"] == "doordash" and doc.get("ordering_status") == "inactive_listing":

@@ -34,7 +34,7 @@ from grubhub_options import capture_options, capture_key, read_checkpoint, write
 from grubhub_options_api import fetch_full_catalog
 from grubhub_category_recovery import revisit
 from grubhub_order_mode import output_directory, select_order_mode, PickupUnavailable, OrderControlsTimeout, ControlFailure
-from grubhub_control_evidence import save_failure
+from grubhub_control_evidence import save_failure, transient_controls
 from grubhub_harvest_batch import read_batch, select_batch, progress as batch_progress, record_discovery
 from grubhub_observation_history import prepare_history, history_path, missing_category_tabs
 from menu_capture_storage import atomic_json, capture_lock, CheckpointError, CaptureLockedError
@@ -340,11 +340,13 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
     tab_id = client.open_tab(url, lat, lon, args.timezone, **watch)
     verified_route = getattr(client, 'route_verified', False) is True
     rest_id_for_catalog = restaurant_identity(url)
+    control_reload = None
 
     def keep_failure(reason, state):
         if not collect_options and expected_mode == "pickup" and verified_route:
             try:
-                save_failure(raw_dir, client, tab_id, run_id, rest_id_for_catalog, reason, state)
+                save_failure(raw_dir, client, tab_id, run_id, rest_id_for_catalog, reason,
+                             dict(state, control_reload=control_reload))
             except OSError:
                 print("Unable to persist Grubhub control diagnostics", file=sys.stderr)
 
@@ -353,12 +355,38 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         pacing.pause('render')
 
         allow_closed_preorder = bool(getattr(args, 'allow_closed_preorder', False))
-        if expected_mode:
+        def select_mode():
             if allow_closed_preorder:
-                mode_context = select_order_mode(client, tab_id, expected_mode, allow_closed_preorder=True,
-                                                 expected_restaurant_id=rest_id_for_catalog)
-            else:
-                mode_context = select_order_mode(client, tab_id, expected_mode)
+                return select_order_mode(client, tab_id, expected_mode, allow_closed_preorder=True,
+                                         expected_restaurant_id=rest_id_for_catalog)
+            return select_order_mode(client, tab_id, expected_mode)
+
+        if expected_mode:
+            try:
+                mode_context = select_mode()
+            except OrderControlsTimeout as exc:
+                # The normal readiness wait has already elapsed. Start from
+                # scratch on this same verified tab before reading any prices.
+                if (collect_options or expected_mode != 'pickup' or not verified_route
+                        or not transient_controls(exc.reason, exc.diagnostics, rest_id_for_catalog)):
+                    raise
+
+                def restore_controls():
+                    nonlocal mode_context, control_reload
+                    control_reload = exc.reason
+                    client.wait(tab_id, timeout_ms=15000)
+                    pacing.pause('recovery_render')
+                    observed = restaurant_identity(client.evaluate(tab_id, 'location.href'))
+                    if observed != rest_id_for_catalog:
+                        raise ControlFailure('Grubhub restaurant identity mismatch', 'grubhub_branch_mismatch',
+                                             {'restaurant_id': observed})
+                    mode_context = select_mode()
+                    mode_context['control_reload'] = control_reload
+
+                if not reload_stalled_menu(client, tab_id, restore=restore_controls,
+                                           matches_url=lambda u: restaurant_identity(u) == rest_id_for_catalog,
+                                           reason='Grubhub order controls did not load'):
+                    raise
         client.dismiss_modal(tab_id)
         catalog_diagnostics = []
 
@@ -541,7 +569,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                     atomic_json(batch_path,batch_state)
 
         def reload_menu():
-            if (not verified_route or not expected_mode or not header_id or header_id != rest_id_for_catalog
+            if (control_reload or not verified_route or not expected_mode or not header_id or header_id != rest_id_for_catalog
                     or not (mode_context or {}).get('ui_verified') or mode_context.get('closed_store_preorder')
                     or attempted_keys):
                 return False

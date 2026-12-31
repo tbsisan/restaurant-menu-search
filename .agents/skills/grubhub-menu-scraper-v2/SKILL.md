@@ -155,6 +155,14 @@ When the matching restaurant's “This location is delivery-only” dialog
 offers “Switch to delivery”, acknowledge it once. End the pickup visit
 with the delivery-only notice. Never extract delivery prices as pickup.
 
+For shallow pickup visits, give the controls their usual 90 seconds.
+If the store page is still empty or has cards without ordering controls,
+the scraper can refresh the same verified tab once. It repeats branch and
+pickup checks before reading prices. A scroll stall shares this refresh
+budget. Keep `control_reload` as the reason for the refresh, even on a
+successful capture. The campaign can schedule one subsequent visit if
+the refreshed page still has a qualifying timeout.
+
 Compare category tabs with card categories after collapsing whitespace.
 Keep the original labels in the captured menu and observation history.
 

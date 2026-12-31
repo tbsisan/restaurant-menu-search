@@ -129,7 +129,12 @@ def promote(conn, attempt, target, doc):
     """Keep the original visit ID and ingestion key so re-importing its receipt is a no-op."""
     key = catalog.listing_key(target["provider"], target["url"])
     receipt = read(attempt / "result.json")
+    # A later, separately audited control retry may share the listing.
+    # Resolve this receipt only within its original batch and branch.
     rows = conn.execute("SELECT * FROM visits WHERE listing_key=?", (key,)).fetchall()
+    if any(r["canonical_id"] != target["canonical_id"] for r in rows):
+        raise ValueError("Missing or shared catalog listing")
+    rows = [r for r in rows if r["source"] == catalog._source(attempt.parent.parent)]
     if len(rows) != 1:
         raise ValueError("Missing or shared catalog listing")
     row = rows[0]

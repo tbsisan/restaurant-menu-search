@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from grubhub_control_evidence import TRANSIENT_CONTROLS, transient_controls
 from plan_shallow_campaign import BIG, SECONDS, SMALL
 from shallow_catalog import SEARCHABLE, listing_key
 from shallow_harvest import load_targets
@@ -67,13 +68,13 @@ class Campaign:
         if len(self.listings) != summary["scheduled_listings"]:
             raise ValueError("Campaign listing count differs from summary")
 
-    def select(self, seen, covered, held, through, size, seconds=None):
+    def select(self, seen, covered, held, through, size, seconds=None, *, requeue=frozenset()):
         """Use all available providers to find one menu, then consume unused depth."""
         if not 1 <= size <= MAX_SIZE or through not in STAGES:
             raise ValueError("Invalid batch size or phase")
         waiting = 0
         for phase, branches in self.primary.items():
-            retries, fresh = [], []
+            retries, fresh, revisits = [], [], []
             for cid in branches:
                 if cid in covered:
                     continue
@@ -81,17 +82,24 @@ class Campaign:
                 remaining = [self.listings[k] for k in keys if k not in seen]
                 options = [t for t in remaining if t["provider"] not in held]
                 if not options:
-                    waiting += bool(remaining)
+                    again = [self.listings[k] for k in keys if k in requeue]
+                    if again and "grubhub" not in held:
+                        revisits.append((cid, again))
+                    else:
+                        waiting += bool(remaining or again)
                     continue
                 # A failed reassignment also merits priority if the original
                 # primary is still unvisited. Consume the actual listing key.
                 (retries if len(remaining) < len(keys) else fresh).append((cid, options))
-            choices = (retries + fresh)[:size]
+            # A same-listing retry is last in its phase. Keep the normal
+            # priority for unused providers at a branch without a menu.
+            choices = (retries + fresh + revisits)[:size]
             if choices:
                 selected = _balance(choices, seconds) if seconds else {c: ts[0] for c, ts in choices}
                 jobs = [selected[c] for c, _ in choices]
                 fallback = min(size, len(retries))
-                changed = sum(t["listing_key"] != self.by_branch[t["canonical_id"]][0] for t in jobs[fallback:])
+                changed = sum(t["listing_key"] != self.by_branch[t["canonical_id"]][0]
+                              for t in jobs[fallback:fallback+len(fresh)])
                 return Selection(phase, jobs, fallbacks=fallback, reassigned=changed, held=waiting)
             if phase == through:
                 return Selection(phase, [], held=waiting)
@@ -99,9 +107,7 @@ class Campaign:
         # A fallback may have consumed a depth listing and left the original
         # primary unused. Include either, exactly once, even after a restart.
         targets = {}
-        for key in self.order:
-            if key in seen:
-                continue
+        for key in [k for k in self.order if k not in seen] + [k for k in self.order if k in requeue]:
             t = self.listings[key]
             if t["provider"] in held:
                 waiting += 1
@@ -136,12 +142,39 @@ def coverage(conn):
     return seen, covered
 
 
-def preview(campaign, seen, covered, through, size):
+def control_retries(conn, plan):
+    """The original failed visit authorizes at most one later campaign visit."""
+    eligible = set()
+    for row in conn.execute("""SELECT listing_key, canonical_id, failure_kind, metadata_json
+            FROM visits WHERE provider='grubhub' AND status='failed' AND NOT EXISTS
+            (SELECT 1 FROM visits other WHERE other.listing_key=visits.listing_key AND other.id!=visits.id)"""):
+        key, reason = row["listing_key"], row["failure_kind"]
+        target = plan.listings.get(key)
+        if (not target or target["canonical_id"] != row["canonical_id"] or reason not in TRANSIENT_CONTROLS):
+            continue
+        meta = json.loads(row["metadata_json"])
+        last = meta.get("last_attempt", {})
+        if last.get("status") != "failed" or last.get("target") != target:
+            continue
+        state = last.get("metrics", {}).get("grubhub_controls", {}).get("state", {})
+        # Older visits did not have a reload. Only explicitly reviewed
+        # legacy timeouts may enter this queue, never every old failure.
+        if (meta.get("grubhub_control_review", {}).get("retry") is True
+                and last.get("failure_kind") == "order_controls_timeout"):
+            state = meta.get("grubhub_controls", {}).get("state", {})
+        elif state.get("control_reload") not in TRANSIENT_CONTROLS or last.get("failure_kind") != reason:
+            continue
+        if transient_controls(reason, state, target.get("store_id")):
+            eligible.add(key)
+    return eligible
+
+
+def preview(campaign, seen, covered, through, size, *, requeue=frozenset()):
     """An all-success projection with no live timings, holds or fallbacks."""
-    seen, covered = set(seen), set(covered)
+    seen, covered, requeue = set(seen), set(covered), set(requeue)
     batches, counts = [], Counter()
     while True:
-        group = campaign.select(seen, covered, set(), through, size)
+        group = campaign.select(seen, covered, set(), through, size, requeue=requeue)
         if not group.targets:
             break
         batches.append(dict(phase=group.phase, jobs=len(group.targets),
@@ -149,6 +182,7 @@ def preview(campaign, seen, covered, through, size):
         counts[group.phase] += len(group.targets)
         for t in group.targets:
             seen.add(t["listing_key"])
+            requeue.discard(t["listing_key"])
             covered.add(t["canonical_id"])
     return dict(plan_sha256=campaign.digest, through=through, visits=sum(counts.values()),
                 phase_visits=dict(counts), batches=batches)

@@ -16,7 +16,7 @@ import sys
 from zoneinfo import ZoneInfo
 
 import shallow_catalog as catalog
-from shallow_batches import Campaign
+from shallow_batches import Campaign, control_retries
 from supervise_shallow_campaign import check_catalog, directory, pilot, read, state_path
 
 PROJECT = catalog.resolver.ROOT
@@ -147,6 +147,7 @@ def snapshot(plan, db, root, now=None):
         conn.execute("BEGIN")
         if cp:
             check_catalog(conn, cp)
+        requeue = control_retries(conn, plan)
         visits = list(conn.execute("""SELECT listing_key,canonical_id,restaurant,city,provider,status,failure_kind
                                     FROM visits ORDER BY id"""))
         menus = list(conn.execute("SELECT canonical_id,provider,status FROM current_menus"))
@@ -154,12 +155,21 @@ def snapshot(plan, db, root, now=None):
     # The catalog can be one commit ahead of campaign.json after an interruption.
     cutoff = cp["catalog"]["rows"] - sum(b["visits"] for b in cp["batches"]) if cp else len(visits)
     previous = visits[:cutoff]
-    current = {v["listing_key"]: v for v in visits[cutoff:]}
-    if (cutoff < 0 or len(current) != len(visits)-cutoff or current.keys() - plan.listings.keys()
+    current = visits[cutoff:]
+    counts_by_key = Counter(v["listing_key"] for v in current)
+    authorized = {k for b in [*cp.get("batches", []), cp.get("active") or {}]
+                  for k in b.get("control_retries", [])}
+    if (cutoff < 0 or counts_by_key.keys() - plan.listings.keys()
+            or any(n > 1 and (n != 2 or k not in authorized or plan.listings[k]["provider"] != "grubhub")
+                   for k, n in counts_by_key.items())
             or any(row["listing_key"] in plan.listings for row in previous)):
         raise ValueError("Visits do not match this campaign")
-    provisional = {k: v for k, v in provisional.items() if k not in current}
+    # A prior failure of the same listing isn't this batch's import.
+    imported = {v["listing_key"] for v in visits[cp["catalog"]["rows"]:]} if cp else set()
+    provisional = {k: v for k, v in provisional.items() if k not in imported}
     seen = {v["listing_key"] for v in visits} | provisional.keys()
+    requeue.difference_update(provisional)
+    pending = (plan.listings.keys() - seen) | requeue
     covered = {m["canonical_id"] for m in menus}
     reused = {v["canonical_id"] for v in previous if v["status"] in catalog.SEARCHABLE}
     if len(reused) < plan.expected_reuse:
@@ -169,8 +179,8 @@ def snapshot(plan, db, root, now=None):
     if through != "breadth":
         targets.update(plan.primary["branches"])
     unfilled = targets - covered - waiting
-    retryable = {cid for cid in unfilled if any(k not in seen for k in plan.by_branch[cid])}
-    remaining = len(plan.listings.keys()-seen) if through == "depth" else len(retryable)
+    retryable = {cid for cid in unfilled if any(k in pending for k in plan.by_branch[cid])}
+    remaining = len(pending) if through == "depth" else len(retryable)
     status, alert = run_status(batch, remaining, bool(cp))
     completed = len(current) + len(provisional)
     rate = eta = None
@@ -183,12 +193,16 @@ def snapshot(plan, db, root, now=None):
     counts = {p: Counter() for p in PROVIDERS}
     for k, t in plan.listings.items():
         counts[t["provider"]]["planned"] += 1
-        if k not in seen:
-            available[t["canonical_id"]].append(PROVIDERS[t["provider"]])
+        if k in pending:
+            counts[t["provider"]]["pending"] += 1
+            if k not in requeue:
+                available[t["canonical_id"]].append(PROVIDERS[t["provider"]])
+    for key in requeue:
+        available[plan.listings[key]["canonical_id"]].append("Grubhub retry")
     for m in menus:
         counts[m["provider"]]["menus"] += 1
     issues = []
-    for source, rows in [("pilot", previous), ("campaign", current.values()), ("batch", provisional.values())]:
+    for source, rows in [("pilot", previous), ("campaign", current), ("batch", provisional.values())]:
         for v in rows:
             p, cid = v["provider"], v["canonical_id"]
             if source != "pilot":
@@ -211,7 +225,7 @@ def snapshot(plan, db, root, now=None):
         hold = batch["holds"].get(p)
         job = batch["jobs"].get(p)
         state = hold["status"] if hold else "Working" if job else "Ready"
-        if not job and not hold and counts[p]["done"] == counts[p]["planned"]:
+        if not job and not hold and not counts[p]["pending"]:
             state = "Finished" if counts[p]["done"] else "No visits"
         providers.append(dict(key=p, name=name, state=state, job=job, hold=hold,
                               **{k: counts[p][k] for k in ("planned", "done", "failed", "menus", "pilot")}))

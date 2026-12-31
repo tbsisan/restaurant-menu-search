@@ -10,6 +10,10 @@ from menu_capture_storage import atomic_json
 
 ARTIFACT = "grubhub-order-failure.json"
 RAW = Path("pickup/menus/raw")
+TRANSIENT_CONTROLS = frozenset({
+    "no_menu_or_restaurant_request", "empty_pickup_page", "empty_delivery_page",
+    "menu_without_order_controls",
+})
 NOTICES = {
     "delivery_only": "Delivery only",
     "menu_unavailable": "This menu isn't available right now",
@@ -18,8 +22,7 @@ NOTICES = {
 }
 REASONS = set(NOTICES) | {
     "grubhub_region_unavailable", "grubhub_branch_mismatch", "delivery_menu_unavailable",
-    "menu_without_order_controls", "no_menu_or_restaurant_request",
-    "empty_delivery_page", "empty_pickup_page", "order_controls_timeout", "pickup_mode_mismatch",
+    *TRANSIENT_CONTROLS, "order_controls_timeout", "pickup_mode_mismatch",
     "pickup_switch_unconfirmed", "pickup_selection_unverified", "delivery_without_pickup_controls",
     "pickup_request_without_controls", "pickup_control_blocked", "pickup_control_disabled",
     "browser_scroll_bad_gateway", "grubhub_schedule_blocked",
@@ -55,6 +58,8 @@ def diagnostics(state):
     for key in ("offered", "actionable", "order_mode_closed", "settings_toggles"):
         if isinstance(state.get(key), list):
             values[key] = [m for m in ("PICKUP", "DELIVERY") if m in state[key]]
+    if state.get("control_reload") in TRANSIENT_CONTROLS:
+        values["control_reload"] = state["control_reload"]
     return values
 
 
@@ -72,6 +77,22 @@ def timeout_kind(state):
         if state.get("last_request_mode") == "DELIVERY":
             return "empty_delivery_page"
     return "order_controls_timeout"
+
+
+def transient_controls(reason, state, store):
+    """Missing controls alone allow recovery. An explicit notice always wins."""
+    if (not store or state.get("restaurant_id") != store or reason not in TRANSIENT_CONTROLS
+            or state.get("document_state") not in ("complete", "interactive")
+            or (state.get("restaurant_requests") and state.get("request_matches_restaurant") is False)
+            or state.get("dialog_visible") is not False or timeout_kind(state) != reason):
+        return False
+    return not any(state.get(k) for k in (
+        "menu_unavailable_banner", "listing_unavailable", "region_unavailable",
+        "delivery_only", "delivery_header", "delivery_paused", "order_settings_closed",
+        "order_mode_closed", "pickup_disabled", "pickup_header", "next_pickup_header",
+        "offered", "selected", "pickup_prompt", "out_of_range", "schedule_apply_visible",
+        "schedule_button_visible", "settings_toggles", "settings_whenfor_visible", "settings_update_visible",
+    ))
 
 
 def selection_kind(state):

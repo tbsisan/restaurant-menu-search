@@ -127,7 +127,7 @@ _RELOAD_STATE_JS = """(() => ({
 }))()"""
 
 
-def reload_stalled_menu(client, tab, *, matches_url, restore):
+def reload_stalled_menu(client, tab, *, matches_url, restore, reason="Menu scroll stalled"):
     """Refresh the verified tab once. Adapters must revalidate the active menu."""
     if getattr(client, 'route_verified', False) is not True:
         return False
@@ -142,13 +142,13 @@ def reload_stalled_menu(client, tab, *, matches_url, restore):
 
     if not inspect_page():
         return False
-    print('Menu scroll stalled. Reloading the same tab once and rechecking the menu.', flush=True)
+    print(f'{reason}. Reloading the same tab once and rechecking the menu.', flush=True)
     client.refresh(tab)
     # Let the provider handle its normal render, blocker and fulfillment checks.
     restore()
     page = inspect_page()
     if not page:
-        raise InteractionError('Cannot verify the menu page after scroll reload')
+        raise InteractionError('Cannot verify the menu page after reload')
     # Firefox can restore the old offset. Never certify a truncated second pass.
     if page['y'] > 2:
         if page.get('editable') is not False:

@@ -304,8 +304,8 @@ systemd-run --user --quiet --collect --unit="$unit" --working-directory="$PWD" \
   queue. A batch with no progress stops for review.
 - After a failed visit, a branch with no searchable menu gets priority
   for an unused provider in the next batch. Catalog-only and verified
-  partial menus count toward breadth. Unsuccessful listings never cycle
-  back into this plan. All remaining providers can be exhausted.
+  partial menus count toward breadth. The only automatic same-listing
+  retry is the Grubhub control timeout described below.
 - A frozen batch never changes in flight. Subsequent batches prefer
   smaller providers, then balance the Big Three using the latest available
   per-provider median worker duration from successful imports. Single-choice
@@ -313,6 +313,31 @@ systemd-run --user --quiet --collect --unit="$unit" --working-directory="$PWD" \
   available for a later phase. Provider holds, profile pauses and cooldowns
   survive batch boundaries. Healthy work continues while a provider is
   waiting for manual review.
+
+### Grubhub control retries
+
+Grubhub can start in delivery mode. Only capture prices after verifying
+pickup. Give the initial page 90 seconds for ordering controls. An empty
+page with no restaurant request, an empty delivery or pickup page, or a
+menu without controls can trigger one refresh in the same verified tab.
+The fresh page gets the usual readiness window. The attempt shares one
+refresh between missing controls and scroll recovery. A delivery-only
+dialog ends pickup collection even when acknowledging it changes the mode.
+
+A second qualifying timeout makes the listing eligible once in a later
+batch. The campaign checks the original branch, failure and reload evidence
+in SQLite. Explicit closure or unavailability, a region restriction, a
+blocked page and branch or mode mismatches do not qualify. Older timeouts
+need a matching reviewed diagnosis and an explicit
+`metadata_json.grubhub_control_review.retry` decision. This is the only
+exception to the reload requirement.
+
+Try unused providers and fresh branches first. A branch that gets a menu
+elsewhere keeps its Grubhub retry for the depth phase. Provider holds still
+apply. Each batch has at most one visit per branch. Its checkpoint records
+`control_retries` separately from alternative providers. Both visits count
+in the dashboard, and the full queue still counts distinct listings. The
+second visit consumes the retry even if it fails.
 
 ### Check progress
 

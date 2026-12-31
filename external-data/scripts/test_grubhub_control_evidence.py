@@ -31,6 +31,12 @@ from test_shallow_grubhub import TARGET
     (dict(restaurant_requests=0, last_request_mode=None), "no_menu_or_restaurant_request", "failed"),
     (dict(delivery_only=True), "delivery_only", "ordering_unavailable"),
     (dict(delivery_only=True, delivery_switch=True, dialog_visible=True), "delivery_only", "ordering_unavailable"),
+    (dict(order_settings_closed=False, last_request_mode="PICKUP"), "empty_pickup_page", "failed"),
+    (dict(order_settings_closed=False), "empty_delivery_page", "failed"),
+    (dict(order_settings_closed=False, restaurant_requests=0, last_request_mode=None),
+     "no_menu_or_restaurant_request", "failed"),
+    (dict(order_settings_closed=False, menu_cards=28, category_tabs=13, restaurant_requests=0, last_request_mode=None),
+     "menu_without_order_controls", "failed"),
 ])
 def test_capture_to_report(clock, tmp_path, monkeypatch, fields, reason, status):
     p = tmp_path / "grubhub" / TARGET["canonical_id"] / "attempts/one"
@@ -84,7 +90,13 @@ def test_capture_to_report(clock, tmp_path, monkeypatch, fields, reason, status)
         assert record["state"]["delivery_prompt_dismissed"] is True
     else:
         client.click.assert_not_called()
-    client.refresh.assert_not_called()
+    if fields.get("order_settings_closed") is False:
+        client.refresh.assert_called_once_with("tab")
+        assert record["state"]["control_reload"] == reason
+        assert clock[0] >= 2*modes.CONTROL_READY_TIMEOUT_S
+    else:
+        client.refresh.assert_not_called()
+        assert "control_reload" not in record["state"]
     report = report_row(tmp_path, TARGET)
     assert report["status"] == status and report["failure_kind"] == reason
     if status == "ordering_unavailable":

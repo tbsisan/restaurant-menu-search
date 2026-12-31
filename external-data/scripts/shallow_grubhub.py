@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from grubhub_capture_control import restaurant_identity
-from grubhub_control_evidence import read_failure
+from grubhub_control_evidence import TRANSIENT_CONTROLS, read_failure
 from grubhub_observation_history import missing_category_tabs
 from harvest_location import location_flags
 from orchestrate_grubhub_harvests import SCRAPER
@@ -342,6 +342,7 @@ def _read_inventory(workdir: Path, url: str, store_id: str, run_id: str) -> dict
         issue = "incomplete_inventory"
     return {
         "inventory_complete": issue is None, "inventory_issue": issue,
+        **({"control_reload": context["control_reload"]} if context.get("control_reload") in TRANSIENT_CONTROLS else {}),
         **({"pickup_closed_at_observation": True} if context.get("pickup_closed_at_observation") is True else {}),
         "conflicting_prices": conflicts, "unverified_catalog_items": unverified,
         "items": items, "restaurant": restaurant,
