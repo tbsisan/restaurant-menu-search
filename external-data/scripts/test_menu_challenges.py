@@ -110,6 +110,107 @@ def test_unresolved_challenge_alert_matches_cooldown(tmp_path, clock):
         ctx, "Challenge did not clear in 60s. Provider cooling down for 3 minutes.")
 
 
+def test_unattended_alert_and_dispatch_across_polls(setup, tmp_path, clock, monkeypatch):
+    monkeypatch.setattr(core, "official_health", lambda _: {"headless": True})
+    monkeypatch.setattr(policy, "ensure_headed", Mock(side_effect=AssertionError("headed check")))
+    state = dict(core.default_state(), unattended_until=core.time.time() + 600)
+    core.write_state(setup.state, state)
+    adapter = provider(tmp_path, "toast")
+    setup.same_restaurant_cooldown_hours = 24
+    original = adapter.load_targets
+
+    def run(index):
+        target, = original()
+        target.key = f"listing-{index}"
+        adapter.load_targets = lambda: [target]
+        core.run_dispatch(setup, [adapter], namespaced=True)
+        return core.read_state(setup.state)
+
+    first, = run(1)["jobs"].values()
+    with pytest.raises(watch.AccessStop):
+        watch.Watch(first["access"]).check(lambda _: {"spinner": True})
+    assert "Profile paused" in clock.notify.call_args.args[1]
+    receipt(first, 78)
+    state = run(2)
+    second, = state["jobs"].values()
+    assert not state["paused_profiles"]
+    hold = state["provider_challenges"]["toast"]
+    assert hold["phase"] == "profiles" and hold["profiles"] == [first["profile_id"]]
+    assert first["profile_id"] != second["profile_id"]
+    assert all(j["access"]["unattended"] and not j["access"]["headed"] for j in (first, second))
+    assert policy.eligible(state, "grubhub", ["a", "b"], {}, core.utcnow()) == ["a", "b"]
+    watch.signal(second["access"], "unresolved")
+    receipt(second, 78)
+    state = run(3)
+    assert not state["jobs"]
+    hold = state["provider_challenges"]["toast"]
+    assert hold["phase"] == "manual" and hold["reason"] == "consecutive_challenges"
+    assert not any(r["event"] in ("provider_cooldown", "headed_check_started") for r in rows(first["access"]))
+    policy.request_resume(state, "toast")
+    assert policy.apply_resumes(state) and not policy.holds(state)
+
+
+@pytest.mark.parametrize("clear", ["page_seen", "cleared"])
+def test_positive_access_resets_only_the_streak(tmp_path, clock, clear):
+    state = dict(core.default_state(), unattended_until=1)
+    def finish(name, event):
+        ctx = context(tmp_path, name, name)
+        job = dict(access=ctx, job_id=name, status="finished")
+        watch.signal(ctx, event)
+        assert policy.observe(state, job) and not policy.observe(state, job)
+        policy.finish(state, job, 1)
+
+    finish("a", "unresolved")
+    finish("b", clear)
+    finish("c", "unresolved")
+    hold = policy.holds(state)["toast"]
+    assert hold["phase"] == "profiles" and hold["profiles"] == ["a", "c"]
+    routes = {"a": "a", "another": "a", "b": "b", "c": "c"}
+    assert policy.eligible(state, "toast", list(routes), routes, core.utcnow()) == ["b"]
+    policy.request_resume(state, "toast")
+    finish("b", "unresolved")
+    assert hold["phase"] == "manual" and not policy.apply_resumes(state)
+
+
+def test_older_overlap_and_missing_page_cannot_reset_or_release_hold(tmp_path, clock, monkeypatch):
+    state = dict(core.default_state(), unattended_until=1)
+    early = dict(access=context(tmp_path, "z", "old"), job_id="z", status="finished")
+    monkeypatch.setattr(watch, "timestamp", lambda: "2026-01-01T00:00:00+00:00")
+    watch.signal(early["access"], "page_seen")
+    policy.observe(state, early)
+    first = {"access": context(tmp_path)}
+    monkeypatch.setattr(watch, "timestamp", lambda: "2026-01-01T00:01:00+00:00")
+    watch.signal(first["access"], "unresolved")
+    policy.observe(state, first)
+    policy.finish(state, early, 100)
+    policy.finish(state, dict(access=context(tmp_path), job_id="x", status="interrupted_or_failed"), 1)
+    second = {"access": context(tmp_path, "b", "two")}
+    watch.signal(second["access"], "unresolved")
+    policy.observe(state, second)
+    assert policy.holds(state)["toast"]["phase"] == "manual"
+
+
+@pytest.mark.parametrize("event", ["access_denied", "rate_limited", "inspection_inconclusive"])
+def test_unattended_direct_stops_are_still_immediate(tmp_path, event):
+    state = dict(core.default_state(), unattended_until=1)
+    ctx = context(tmp_path)
+    watch.signal(ctx, event)
+    policy.observe(state, {"access": ctx})
+    assert policy.holds(state)["toast"]["phase"] == "manual"
+
+
+def test_unattended_requires_headless_and_checks_deadline_at_launch(setup, tmp_path, monkeypatch):
+    core.write_state(setup.state, dict(core.default_state(), unattended_until=1))
+    adapter = provider(tmp_path, "toast")
+    monkeypatch.setattr(core, "official_health", lambda _: {"headless": False})
+    with pytest.raises(ValueError, match="headless"):
+        core.run_dispatch(setup, [adapter], namespaced=True)
+    monkeypatch.setattr(core, "official_health", lambda _: {"headless": True})
+    core.run_dispatch(setup, [adapter], namespaced=True)
+    assert not core.read_state(setup.state)["jobs"]
+    assert not (watch.directory(setup.state) / "launches.jsonl").exists()
+
+
 def test_concurrent_jobs_isolate_provider_and_route_aliases(tmp_path):
     contexts = [context(tmp_path), context(tmp_path, "b", "two")]
     state = core.default_state()
@@ -321,3 +422,14 @@ def test_worker_records_actual_mode_and_fails_closed_if_review_service_changed(t
         client.watch.check(lambda _: {"ready":True})
     assert watch.latest(ctx)["headless"] is False
     assert watch.latest(ctx)["browser_version"] == "fixture"
+
+
+def test_unattended_worker_rechecks_mode_before_open(tmp_path, monkeypatch):
+    ctx = dict(context(tmp_path), unattended=True)
+    response = {"headless": True}
+    monkeypatch.setattr(rest, "official_health", lambda _: response)
+    with watch.launching(ctx):
+        client = rest.CamoufoxRestClient(watch.NORMAL, "a")
+        assert client.health()
+        response["headless"] = False
+        assert not client.health()

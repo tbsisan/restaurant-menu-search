@@ -69,8 +69,12 @@ def read_batch(root, cp, plan, now):
     batch = directory(root, number)
     state = read(state_path(batch)) if number else {}
     holds = {}
+    restricted = {}
     for name, hold in state.get("provider_challenges", {}).items():
         phase = hold["phase"]
+        if phase == "profiles":
+            restricted[name] = len(hold["profiles"])
+            continue
         status = {"manual": "Review required", "checking": "Headed check", "cooldown": "Cooling down"}[phase]
         if phase == "cooldown":
             wait = int(epoch(hold["until"]) - now)
@@ -82,7 +86,7 @@ def read_batch(root, cp, plan, now):
         ctrl = optional(directory(root, entry["number"]) / "control.json")
         if "started" in ctrl:
             elapsed += max(0, epoch(entry["finished"]) - ctrl["started"])
-    result = dict(number=number, batches=len(history), elapsed=elapsed, holds=holds, health=None,
+    result = dict(number=number, batches=len(history), elapsed=elapsed, holds=holds, restricted=restricted, health=None,
                   phase=history[-1]["phase"] if history else "breadth", total=0, done=0, pending=0,
                   stopped=(root / "STOP").exists(), errors=False, stale=False, active=bool(active),
                   jobs={}, restarts=0, limited=False, stalled=False,
@@ -92,6 +96,8 @@ def read_batch(root, cp, plan, now):
         if history and history[-1].get("stopped"):
             result["stopped"] = True
         return result, {}
+    if deadline := active.get("unattended_until"):
+        result["launch_limit"] = local(deadline)
     ctrl = optional(batch / "control.json")
     health = optional(batch / "health.json")
     audit = optional(batch / "audit.json")
@@ -261,6 +267,8 @@ def snapshot(plan, db, root, now=None):
         state = hold["status"] if hold else "Working" if job else "Ready"
         if not job and not hold and not counts[p]["pending"]:
             state = "Finished" if counts[p]["done"] else "No visits"
+        if n := batch["restricted"].get(p):
+            state += f" · {n} profile{'s' if n != 1 else ''} paused"
         providers.append(dict(key=p, name=name, state=state, job=job, second=batch["jobs"].get(p+"-2"), hold=hold,
                               **{k: counts[p][k] for k in ("planned", "done", "failed", "menus", "pilot")}))
     return dict(time=local(now), status=status, alert=alert, through=through, scope=SCOPE[through],
@@ -286,12 +294,16 @@ def report(data):
     if b["active"]:
         print(f'Batch {b["number"]} · {b["phase"]} · {b["done"]}/{b["total"]} finished · '
               f'{len(b["jobs"])} in flight · {data["provisional"]} awaiting import')
+        if b.get("launch_limit"):
+            print(f'Unattended · Launch cutoff {b["launch_limit"]}')
     if totals := b["challenges"].get("all"):
         print(f'Batch {b["number"]} challenges · {totals["challenged"]}/{totals["observed"]} observed visits · '
               f'{totals["cleared"]} cleared · {totals["timed_out"]} timed out')
     for p in data["providers"]:
         if p["hold"]:
             print(f'{p["name"]} · {p["state"]} · {p["hold"]["reason"]}')
+        elif p["key"] in b["restricted"]:
+            print(f'{p["name"]} · {p["state"]}')
     print(f'{data["scope_covered"]:,}/{data["goal"]:,} locations with menus ({data["reused"]:,} reused) · '
           f'{data["dishes"]:,} dish rows · {data["exhausted"]} out of alternatives')
     unit = "visits" if data["through"] == "depth" else "locations"

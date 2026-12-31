@@ -64,7 +64,8 @@ def ready_providers(state, waiting, now):
         if due and core.parse_iso(due) > now:
             continue
         hold = state.get('provider_challenges', {}).get(name)
-        if hold and (busy.get(name) or hold['phase'] != 'cooldown' or core.parse_iso(hold['until']) > now):
+        if hold and hold['phase'] != 'profiles' and (
+                busy.get(name) or not policy.needs_headed_check(state, hold) or core.parse_iso(hold['until']) > now):
             continue
         if not policy.pending_check(state, name):
             ready.add(name)
@@ -205,7 +206,10 @@ def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozense
             stopping = 'Resource monitor stopped'
         if (root/'STOP').exists() or (campaign is not None and (campaign/'STOP').exists()):
             stopping = stopping or 'Operator stop'
-        if elapsed > MAX_AGE:
+        deadline = state.get('unattended_until')
+        if deadline and time.time() >= deadline and remaining:
+            deferred = 'Unattended time limit'
+        elif elapsed > MAX_AGE:
             if campaign is None:
                 stopping = stopping or 'Time limit'
             else:

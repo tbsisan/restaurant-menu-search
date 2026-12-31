@@ -6,6 +6,7 @@ from grubhub_control_evidence import TRANSIENT_CONTROLS
 
 ACCESS = {
     "challenge_timeout": "Security check timed out",
+    "consecutive_challenges": "Two consecutive security checks timed out on different profiles",
     "access_denied": "Access denied",
     "rate_limited": "Provider rate limit reached",
     "inspection_inconclusive": "Could not verify page access",

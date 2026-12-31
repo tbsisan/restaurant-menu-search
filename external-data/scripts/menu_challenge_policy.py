@@ -1,4 +1,4 @@
-"""Provider holds and one supervised, visible check per cooldown.
+"""Provider holds, including profile-only holds during unattended batches.
 
 Only the scheduler mutates these records. Workers publish observations even
 when the scheduler is between polls or was launched with --once.
@@ -27,6 +27,9 @@ def holds(state):
 def describe(state):
     for name, hold in state.get("provider_challenges", {}).items():
         phase = hold["phase"]
+        if phase == "profiles":
+            yield f"{name} active with paused profiles: {', '.join(hold['profiles'])}"
+            continue
         detail = {"cooldown": f"next headed check eligible at {hold['until']}",
                   "manual": f"needs --resume-provider {name}", "checking": "headed check running"}
         yield f"{name} {phase} ({hold['reason']}) routes={','.join(hold['routes'])} {detail[phase]}"
@@ -38,6 +41,15 @@ def pending_check(state, provider):
                for job in state["jobs"].values())
 
 
+def needs_headed_check(state, hold):
+    return bool(hold and hold["phase"] == "cooldown" and not state.get("unattended_until"))
+
+
+def remaining_profiles(hold, profiles, routes):
+    return [p for p in profiles if p not in hold.get("profiles", ())
+            and routes.get(p) and routes[p] not in hold["routes"]]
+
+
 def eligible(state, provider, profiles, routes, now):
     # The existing job can finish its wait. Never start a second visit in that window.
     if pending_check(state, provider):
@@ -45,18 +57,20 @@ def eligible(state, provider, profiles, routes, now):
     hold = state.get("provider_challenges", {}).get(provider)
     if not hold:
         return profiles
-    if (hold["phase"] != "cooldown" or now < dt.datetime.fromisoformat(hold["until"])
+    if hold["phase"] == "profiles":
+        return remaining_profiles(hold, profiles, routes)
+    if (not needs_headed_check(state, hold) or now < dt.datetime.fromisoformat(hold["until"])
             or any(j.get("provider") == provider for j in state["jobs"].values())):
         return []
-    return [p for p in profiles if routes.get(p) and routes[p] not in hold["routes"]]
+    return remaining_profiles(hold, profiles, routes)
 
 
 def check_route_availability(state, providers, profiles, routes, now):
     """A single-route run needs an operator instead of waiting forever."""
     for name, hold in state.get("provider_challenges", {}).items():
-        if (name in providers and hold["phase"] == "cooldown"
-                and now >= dt.datetime.fromisoformat(hold["until"])
-                and not any(routes.get(p) and routes[p] not in hold["routes"] for p in profiles)):
+        due = hold["phase"] == "profiles" or (
+            needs_headed_check(state, hold) and now >= dt.datetime.fromisoformat(hold["until"]))
+        if name in providers and due and not remaining_profiles(hold, profiles, routes):
             pause(hold, hold["context"], "no_alternate_route", alert=True)
 
 
@@ -91,9 +105,26 @@ def observe(state, job):
     })
     if ctx["route"] and ctx["route"] not in hold["routes"]:
         hold["routes"].append(ctx["route"])
+    if hold["phase"] == "manual":
+        # A late worker cannot downgrade an existing operator hold.
+        return True
     if ctx["headed"] or event != "unresolved" or not ctx["route"]:
         pause(hold, ctx, event)
+    elif state.get("unattended_until"):
+        # Keep every affected pair out of normal dispatch, even after a clear
+        # visit ends the streak. A duplicate signal isn't a second profile.
+        profiles = hold.setdefault("profiles", [])
+        if ctx["profile"] not in profiles:
+            profiles.append(ctx["profile"])
+        previous = hold.get("last_timeout")
+        hold.update(phase="profiles", cycle=ctx["visit"], context=ctx,
+                    last_timeout=ctx["profile"], timeout_at=row["at"])
+        access.journal(ctx, "profile_held", cycle=hold["cycle"], held_count=len(profiles))
+        if previous and previous != ctx["profile"]:
+            pause(hold, ctx, "consecutive_challenges", alert=True)
     else:
+        if hold["phase"] == "profiles":
+            hold.update(phase="cooldown", cycle=ctx["visit"], context=ctx, until=until.isoformat())
         # Overlapping jobs can fail in the same incident. Don't reset the
         # deadline or count those as a second, supervised check.
         access.journal(ctx, "route_held", routes=hold["routes"], cycle=hold["cycle"])
@@ -135,6 +166,13 @@ def finish(state, job, duration, *, persist=True):
         return failed
     provider = ctx["provider"]
     hold = holds(state).get(provider)
+    if (hold and hold["phase"] == "profiles" and hold.get("last_timeout")
+            and event in ("page_seen", "cleared")
+            and job["access_event"]["at"] >= hold["timeout_at"]):
+        # Only a completed visit with positive access evidence breaks the
+        # streak. An older overlapping visit may finish late.
+        hold.pop("last_timeout")
+        access.journal(ctx, "challenge_streak_reset", cycle=hold["cycle"])
     if (hold and hold["phase"] == "checking" and hold["trial"] == ctx["visit"]):
         if event in ("headed_page_clear", "cleared"):
             release(state, provider, ctx, "headed_" + ("auto_clear" if event == "cleared" else "clear"))
@@ -148,23 +186,24 @@ def finish(state, job, duration, *, persist=True):
 def request_resume(state, provider):
     """An operator request is only valid for the incident they saw."""
     hold = holds(state).get(provider)
-    if not hold or hold["phase"] != "manual":
+    if not hold or hold["phase"] not in ("manual", "profiles"):
         raise ValueError(f"{provider} is not paused for manual review")
     path = Path(hold["context"]["directory"]) / f"resume-{provider}.json"
     temporary = path.with_suffix(f".{os.getpid()}.tmp")
-    temporary.write_text(json.dumps({"cycle": hold["cycle"]}))
+    temporary.write_text(json.dumps({"cycle": hold["cycle"], "phase": hold["phase"]}))
     temporary.replace(path)
 
 
 def apply_resumes(state):
     changed = False
     for provider, hold in list(holds(state).items()):
-        if hold["phase"] != "manual":
+        if hold["phase"] not in ("manual", "profiles"):
             continue
         context = hold["context"]
         path = Path(context["directory"]) / f"resume-{provider}.json"
         if path.exists():
-            if json.loads(path.read_text()).get("cycle") == hold["cycle"]:
+            request = json.loads(path.read_text())
+            if request.get("cycle") == hold["cycle"] and request.get("phase", "manual") == hold["phase"]:
                 release(state, provider, context, "operator")
                 changed = True
             path.unlink(missing_ok=True)

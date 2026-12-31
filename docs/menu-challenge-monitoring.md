@@ -73,6 +73,8 @@ signal, trigger a hold or establish which privacy choice was made.
 
 ## What happens during a challenge
 
+The following sequence applies to attended runs.
+
 1. A worker observes its verified tab independently about once per second,
    including when the scraper is idle. A busy browser can delay reads.
    The `observation_finished` record includes the longest gap between
@@ -103,6 +105,30 @@ manual review. A failed headed service, missing alternate route or
 inconclusive headed check also requires review. An ordinary parser error or
 network timeout alone does not count as a challenge. Access holds do not
 use up the listing's ordinary failure budget.
+
+### Unattended shallow batches
+
+With [unattended mode](shallow-campaign.md#unattended-batch), the same
+60-second passive wait and alerts apply. No visible checks launch.
+Existing requests for a visible review wait for an attended batch.
+
+- An unresolved challenge ends the visit. The scheduler logs
+  `profile_held` and excludes the affected profile and aliases of its
+  route for that provider. Other providers can still use the profile.
+  The provider can continue ordinary queued work at its usual spacing.
+  There is no extra check or retry of the challenged listing.
+- A completed visit with a new clear page or automatic clearance on
+  that provider logs `challenge_streak_reset`. Prior profile holds remain.
+  A missing page or an older observation from an overlapping job cannot
+  reset the streak.
+- Two consecutive unresolved challenges on different profiles pause the
+  provider until an operator resumes it. An outright refusal, rate limit,
+  inconclusive access check or exhausted pool still requires immediate review.
+  Other providers continue.
+
+Profile restrictions survive restarts and batch changes. The existing
+`--resume-provider` command can release them after review. A release
+request for a profile restriction cannot release a later provider pause.
 
 ## Resume a provider
 

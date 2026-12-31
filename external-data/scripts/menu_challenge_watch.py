@@ -258,6 +258,9 @@ class Watch:
         signal(self.context, event, **fields)
         if self.context["headed"]:
             message = "Headed check needs review. Provider paused until resumed. Browser left open."
+        elif event == "unresolved" and self.context.get("unattended"):
+            message = (f"Challenge did not clear in {PAGE_CHALLENGE_TIMEOUT_S:g}s. "
+                       "Profile paused for this provider.")
         elif event == "unresolved":
             message = (f"Challenge did not clear in {PAGE_CHALLENGE_TIMEOUT_S:g}s. "
                        f"Provider cooling down for {PROVIDER_COOLDOWN_MINUTES} minutes.")

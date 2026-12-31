@@ -89,6 +89,22 @@ def test_post_commit_interruption_does_not_double_count(workers, monkeypatch):
     assert snapshot(w)["completed"] == len(w.calls) == 2
 
 
+def test_unattended_dashboard_distinguishes_partial_from_full_holds(workers, capsys):
+    w = workers
+    write_plan(w.plan, [listing(1), listing(2, "grubhub")])
+    w.outcomes["doordash", "dr-1"] = "unresolved"
+    snapshots = []
+    w.after = lambda *_: snapshots.append(snapshot(w))
+    assert w.run("--last-batch", "1", "--unattended-minutes", "85") == 0
+    data = snapshots[-1]
+    assert data["batch"]["launch_limit"] and not data["batch"]["holds"]
+    assert data["batch"]["restricted"] == {"doordash": 1}
+    assert data["status"] != "Provider review"
+    view.report(data)
+    text = capsys.readouterr().out
+    assert "Launch cutoff" in text and "1 profile paused" in text
+
+
 def test_manual_hold_no_raw_state_or_script_in_export(workers, capsys):
     w = workers
     name = "</script><script>alert('x')</script>"

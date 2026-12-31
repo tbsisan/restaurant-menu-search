@@ -289,6 +289,61 @@ def test_batch_age_rollover_only_consumes_audited_listings(workers, monkeypatch)
     assert w.run() == 0 and w.calls == [("doordash", "dr-1"), ("doordash", "dr-2")]
 
 
+def test_unattended_deadline_survives_restart_and_does_not_consume_pending_work(workers, monkeypatch):
+    w = workers
+    write_plan(w.plan, [listing(1), listing(2), listing(3)])
+    args = ("--unattended-minutes", "85", "--last-batch", "1", "--batch-size", "2")
+    now = SimpleNamespace(value=500)
+    timer = SimpleNamespace(time=lambda: now.value)
+    monkeypatch.setattr(runner, "time", timer)
+    monkeypatch.setattr(pilot.time, "time", timer.time)
+    w.after = Mock(side_effect=InterruptedError())
+    with pytest.raises(InterruptedError):
+        w.run(*args)
+    cp = runner.read(w.root / "campaign.json")
+    assert cp["active"]["unattended_until"] == 500 + 85 * 60
+    now.value = cp["active"]["unattended_until"]
+    with pytest.raises(ValueError, match="extend"):
+        w.run("--last-batch", "1", "--unattended-minutes", "86")
+    w.after = Mock()
+    assert w.run(*args) == 0
+    assert w.visits() == [("dr-1", "doordash", "complete")]
+    finished = runner.read(w.root / "campaign.json")["batches"][0]
+    assert finished["deferred"] == "Unattended time limit" and finished["planned"] == 2
+    assert finished["unattended_until"] == now.value
+    assert w.run(*args) == 0 and len(w.calls) == 1
+    assert w.run() == 0 and len(w.calls) == 3
+    assert "unattended_until" not in runner.read(runner.state_path(runner.directory(w.root, 2)))
+
+
+def test_unattended_skips_a_pending_headed_review_and_keeps_other_work(workers):
+    w = workers
+    write_plan(w.plan, [listing(1), listing(2), listing(3, "grubhub")])
+    w.outcomes["doordash", "dr-1"] = "unresolved"
+    assert w.run("--last-batch", "1", "--batch-size", "1") == 0
+    with pytest.raises(ValueError, match="last-batch"):
+        w.run("--unattended-minutes", "85", "--last-batch", "3")
+    assert w.run("--unattended-minutes", "85", "--last-batch", "2") == 0
+    assert w.calls == [("doordash", "dr-1"), ("grubhub", "dr-3")]
+    state = runner.read(runner.state_path(runner.directory(w.root, 2)))
+    assert state["provider_challenges"]["doordash"]["phase"] == "cooldown"
+    assert pilot.ready_providers(state, {"doordash", "grubhub"}, core.utcnow()) == {"grubhub"}
+
+
+def test_profile_holds_allow_normal_work_and_survive_batch_boundary(workers):
+    w = workers
+    write_plan(w.plan, [listing(1), listing(2, "grubhub")], [listing(3, "clover")])
+    w.outcomes["doordash", "dr-1"] = "unresolved"
+    assert w.run("--last-batch", "1", "--unattended-minutes", "85") == 0
+    assert len(w.calls) == 2
+    assert w.run() == 0
+    state = runner.read(runner.state_path(runner.directory(w.root, 2)))
+    assert state["provider_challenges"]["doordash"]["phase"] == "profiles"
+    assert pilot.ready_providers(state, {"doordash"}, core.utcnow()) == {"doordash"}
+    assert runner.main(["--root", str(w.root), "--resume-provider", "doordash"]) == 0
+    assert not pilot.refresh(runner.state_path(runner.directory(w.root, 2)))["provider_challenges"]
+
+
 def test_cooldown_state_follows_provider_into_next_batch(workers):
     w = workers
     write_plan(w.plan, [listing(1)], [listing(2, "clover")])

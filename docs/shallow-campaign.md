@@ -422,6 +422,35 @@ systemd-run --user --quiet --collect --unit="$unit" --working-directory="$PWD" \
   survive batch boundaries. Healthy work continues while a provider is
   waiting for manual review.
 
+### Unattended batch
+
+For the planned 90-minute absence, the batch 2 options are
+`--through breadth --last-batch 2 --batch-size 220 --unattended-minutes 85 --lookahead`.
+Use these in place of `--through branches` in the live command. The local
+copy in `$out/batch-0002.args` has one argument per line and omits `--run`.
+To load those arguments in Bash, use `mapfile -t options < "$out/batch-0002.args"`
+and pass `"${options[@]}"` in that position. The campaign inherits its existing
+provider spacing and job limits.
+
+Batch 1 finished 222 visits in its first 85 minutes. Its longest job took
+174 seconds. The new batch stops launching at 85 minutes or when the roster
+runs out of eligible work. The five remaining minutes are an allowance for
+workers to finish and the catalog to import. Completion time can vary.
+Unstarted listings remain in the queue.
+
+For another unattended run, set `--last-batch` to the next batch number.
+The checkpoint fixes a wall-clock deadline when the batch is prepared.
+Restarting cannot extend it or advance to a second batch. After the batch
+finishes, omit `--unattended-minutes` to return to attended operation.
+
+The regular browser service must confirm headless mode. Pending visible
+reviews wait for an attended run. A first unresolved challenge restricts
+the affected profile to other providers. Two consecutive timeouts on
+different profiles pause that provider for review. See the
+[unattended challenge rules](menu-challenge-monitoring.md#unattended-shallow-batches).
+The dashboard and terminal report show the launch cutoff and distinguish
+paused profiles from a paused provider.
+
 ### Grubhub control retries
 
 Grubhub can start in delivery mode. Only capture prices after verifying

@@ -121,6 +121,8 @@ class CamoufoxRestClient:
         # The regular service may also have been started in visible mode.
         # Keep the actual browser mode distinct from the designated review pool.
         self.watch.context.update(headless=health.get("headless"), browser_version=health.get("browserVersion"))
+        if self.watch.context.get("unattended"):
+            return not self.watch.context["headed"] and health.get("headless") is True
         return not self.watch.context["headed"] or health.get("headless") is False
 
     def _post(self, path: str, body: dict[str, Any], timeout: int = 90) -> dict:

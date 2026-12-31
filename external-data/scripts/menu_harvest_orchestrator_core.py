@@ -26,7 +26,7 @@ import requests
 import menu_challenge_policy as challenges
 import menu_challenge_watch as access
 from camoufox_rest_client import PROFILE_FAILURE_EXIT_CODE
-from camoufox_rest_health import is_official_backend
+from camoufox_rest_health import is_official_backend, official_health
 from scrape_network_policy import validate_dispatch_routes
 
 
@@ -733,8 +733,6 @@ def run_dispatch(args, providers, *, namespaced=False, profile_busy=None):
     if args.run and not args.status:
         profiles = datacenter_profile_ids(args.profile_map, args.profile_id, pool_path=getattr(args, 'pool', None))
         validate_dispatch_routes(args, profiles)
-    if args.run and not args.status and profile_busy is None and not is_official_backend(DEFAULT_CAMOUFOX_REST_SERVER):
-        raise RuntimeError('Camoufox REST with backend official-camoufox is required at http://localhost:9377; start camoufox-rest --headful or camoufox-rest')
     mutating = args.run or bool(args.unpause_profile) or args.clear_blocked_work
     with scheduler_lock(args.state, mutating):
         return _dispatch_loop(args, providers, namespaced=namespaced, profile_busy=profile_busy)
@@ -742,6 +740,12 @@ def run_dispatch(args, providers, *, namespaced=False, profile_busy=None):
 
 def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
     state = read_state(args.state)
+    if args.run and not args.status and profile_busy is None:
+        if state.get("unattended_until"):
+            if (official_health(DEFAULT_CAMOUFOX_REST_SERVER) or {}).get("headless") is not True:
+                raise ValueError("Unattended dispatch requires the official headless Camoufox service")
+        elif not is_official_backend(DEFAULT_CAMOUFOX_REST_SERVER):
+            raise RuntimeError('Camoufox REST with backend official-camoufox is required at http://localhost:9377; start camoufox-rest --headful or camoufox-rest')
     changed = False
     for profile in args.unpause_profile or []:
         if state['paused_profiles'].pop(profile, None) is not None:
@@ -945,7 +949,8 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
             provider_name = target.provider.name
             hold = state.get("provider_challenges", {}).get(provider_name)
             candidates = profile_filter(target.key)
-            if hold and args.run:
+            headed = challenges.needs_headed_check(state, hold)
+            if headed and args.run:
                 candidates = challenges.headed_candidates(hold, candidates, profile_tabs)
             if not candidates:
                 print('waiting for an available proxy route different from the preceding batch')
@@ -977,14 +982,20 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
                         if args.once:
                             return 0
                         continue
+                    deadline = state.get("unattended_until")
+                    if deadline and time.time() >= deadline:
+                        # REST profile checks can take us past the supervisor's last poll.
+                        return 0
                     context = None
                     if provider_name in access.PROVIDERS and profile_busy is None:
                         context = access.visit_context(args.state, target, mode, profile,
-                                                       routes.get(profile), headed=bool(hold))
+                                                       routes.get(profile), headed=headed)
+                        if deadline:
+                            context["unattended"] = True
                         # Assign the comparison group only after ordinary route selection.
                         # Keep the same profile lock, route, failure budget and access holds.
                         sample = state.get("shallow_pacing", {}).get("sample_routes", [])
-                        if namespace == "shallow" and not hold and context["route"] in sample:
+                        if namespace == "shallow" and not headed and context["route"] in sample:
                             context["fresh_sample"] = rng.randrange(10) == 0
                     state['_launch_sampling'] = {
                         'target_fraction': eff_fraction,
