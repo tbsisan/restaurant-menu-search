@@ -3229,6 +3229,204 @@
         "resolved_at": null,
         "notes": null
       }
+    },
+    {
+      "id": "cheezy-dearborn-grubhub-overlapping-burgers",
+      "restaurant_id": "dr-b88828aa8066",
+      "restaurant_name": "Cheezy",
+      "source": "grubhub",
+      "source_url": "https://www.grubhub.com/restaurant/cheezy-13944-michigan-ave-dearborn/9232408",
+      "type": "possible_overlapping_categories",
+      "summary": "Two Burgers category IDs in the saved Grubhub catalog contain 11 pairs with matching names, descriptions and displayed prices. Each pair has distinct item IDs.",
+      "verification_status": "confirmed_in_saved_capture",
+      "issue_status": "needs_review",
+      "severity": "unknown",
+      "recorded_at": "2026-12-30T19:45:03-05:00",
+      "evidence": {
+        "capture_path": "external-data/raw-untracked/shallow-retry-13-20261230/shallow/grubhub/dr-b88828aa8066/attempts/4e5a0d1d39f4/pickup/menus/raw/grubhub-scroll-extracted-menu-raw.json",
+        "capture_sha256": "546e2fcb0d2bc486ee7f096af6b218b39c76ea2c542a67a4f237260cfbfcc12b",
+        "capture_complete": true,
+        "captured_at": "2026-12-30T06:12:08.245763+00:00",
+        "menu_path": "external-data/raw-untracked/shallow-retry-13-20261230/shallow/grubhub/dr-b88828aa8066/attempts/4e5a0d1d39f4/pickup/menus/grubhub-menu-9232408.json",
+        "menu_sha256": "7dba75ff7470f8f68d3eda94fdd536eae1781cc252db8da1466d8db066f59598",
+        "items": [
+          {
+            "item_id": "280126009513",
+            "category": "Burgers",
+            "category_id": "280126008585",
+            "name": "Smoke Burger. W/ fries",
+            "price_text": "$12.81"
+          },
+          {
+            "item_id": "280126008961",
+            "category": "Burgers",
+            "category_id": "280126008761",
+            "name": "Smoke Burger. W/ fries",
+            "price_text": "$12.81"
+          },
+          {
+            "item_id": "280126009961",
+            "category": "Burgers",
+            "category_id": "280126008585",
+            "name": "Mushroom Burger. W/ fries",
+            "price_text": "$15.20"
+          },
+          {
+            "item_id": "280126009225",
+            "category": "Burgers",
+            "category_id": "280126008761",
+            "name": "Mushroom Burger. W/ fries",
+            "price_text": "$15.20"
+          },
+          {
+            "item_id": "280126008785",
+            "category": "Burgers",
+            "category_id": "280126008585",
+            "name": "Double Burger W/ fries",
+            "price_text": "$17.54"
+          },
+          {
+            "item_id": "280126010905",
+            "category": "Burgers",
+            "category_id": "280126008761",
+            "name": "Double Burger W/ fries",
+            "price_text": "$17.54"
+          },
+          {
+            "item_id": "280126009273",
+            "category": "Burgers",
+            "category_id": "280126008585",
+            "name": "Cheezy Burger W/ fries",
+            "price_text": "$16.37"
+          },
+          {
+            "item_id": "280126010921",
+            "category": "Burgers",
+            "category_id": "280126008761",
+            "name": "Cheezy Burger W/ fries",
+            "price_text": "$16.37"
+          },
+          {
+            "item_id": "280126009825",
+            "category": "Burgers",
+            "category_id": "280126008585",
+            "name": "Smash Burger. W/ fries",
+            "price_text": "$16.37"
+          },
+          {
+            "item_id": "280126010889",
+            "category": "Burgers",
+            "category_id": "280126008761",
+            "name": "Smash Burger. W/ fries",
+            "price_text": "$16.37"
+          },
+          {
+            "item_id": "280126008929",
+            "category": "Burgers",
+            "category_id": "280126008585",
+            "name": "Zinger crispy chicken burger. W/ fries",
+            "price_text": "$16.37"
+          },
+          {
+            "item_id": "280126009249",
+            "category": "Burgers",
+            "category_id": "280126008761",
+            "name": "Zinger crispy chicken burger. W/ fries",
+            "price_text": "$16.37"
+          },
+          {
+            "item_id": "280126010033",
+            "category": "Burgers",
+            "category_id": "280126008585",
+            "name": "Grilled chicken burger W/ fries",
+            "price_text": "$15.20"
+          },
+          {
+            "item_id": "280126009009",
+            "category": "Burgers",
+            "category_id": "280126008761",
+            "name": "Grilled chicken burger W/ fries",
+            "price_text": "$15.20"
+          },
+          {
+            "item_id": "280126010705",
+            "category": "Burgers",
+            "category_id": "280126008585",
+            "name": "Cheezy oven burger W/ fries",
+            "price_text": "$17.54"
+          },
+          {
+            "item_id": "280126008865",
+            "category": "Burgers",
+            "category_id": "280126008761",
+            "name": "Cheezy oven burger W/ fries",
+            "price_text": "$17.54"
+          },
+          {
+            "item_id": "280126009985",
+            "category": "Burgers",
+            "category_id": "280126008585",
+            "name": "Steak burger. W/ fries",
+            "price_text": "$16.37"
+          },
+          {
+            "item_id": "280126010713",
+            "category": "Burgers",
+            "category_id": "280126008761",
+            "name": "Steak burger. W/ fries",
+            "price_text": "$16.37"
+          },
+          {
+            "item_id": "280126009057",
+            "category": "Burgers",
+            "category_id": "280126008585",
+            "name": "Classic burger. W/ fries",
+            "price_text": "$13.98"
+          },
+          {
+            "item_id": "280126010617",
+            "category": "Burgers",
+            "category_id": "280126008761",
+            "name": "Classic burger. W/ fries",
+            "price_text": "$13.98"
+          },
+          {
+            "item_id": "280126010649",
+            "category": "Burgers",
+            "category_id": "280126008585",
+            "name": "Chopped Cheese burger. W/ fries",
+            "price_text": "$15.20"
+          },
+          {
+            "item_id": "280126009913",
+            "category": "Burgers",
+            "category_id": "280126008761",
+            "name": "Chopped Cheese burger. W/ fries",
+            "price_text": "$15.20"
+          }
+        ]
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-30T19:45:03-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "Codex compared the shallow export to the saved Grubhub scroll extraction. The Mushroom Burger listing has IDs 280126009961 and 280126009225. Both read $15.20. The two section records contain 14 and 12 items in the full catalog capture."
+        }
+      ],
+      "unknowns": [
+        "Daypart rules, fulfillment or modifiers may explain the overlap. Whether both sets appear together to a customer is unverified."
+      ],
+      "suggested_followup": "Check live pickup at the same service time and compare options before any outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
     }
   ]
 }
