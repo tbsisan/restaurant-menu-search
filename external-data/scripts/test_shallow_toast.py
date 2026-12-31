@@ -273,20 +273,30 @@ def test_app_duplicate_next_pickup_menu_requires_identical_catalog():
         coverage(snapshot, APP, APP)
 
 
+def unverified_discovery(page):
+    import hashlib
+
+    page["signature"] = {"readyState": "complete", "hasItemCard": True,
+                         "hasToastAsset": True, "hasFulfillmentPanel": False, "title": "Test Cafe"}
+    page["toast_app"]["pickup"] = False
+    digest = hashlib.sha256(json.dumps(page, sort_keys=True).encode()).hexdigest()
+    frame = {"extraction": {"snapshot_sha256": digest}}
+    traversal = {"phase": "finished", "stop_reason": "time_limit_reached", "stable_frames": 8,
+                 "frames": 9, "observation_trace": [frame] * 9}
+    return {"snapshot": page, "method": shallow_toast.toast_discovery.METHOD, "requested_source_url": APP,
+            "resolved_source_url": APP, "coverage": {"reasons": ["toast_app_pickup_unverified"]},
+            "complete": False, "traversal": traversal}
+
+
 @pytest.mark.parametrize("change", [None, "partial", "delivery", "other_branch", "challenge",
                                     "unstable", "wrong_guid", "changed", "wrong_exit"])
 def test_unverified_catalog_requires_stable_branch_bound_cards(tmp_path, monkeypatch, change):
-    import hashlib
-    import subprocess
     import report_shallow_pilot as report
     import shallow_harvest as worker
 
     target = app_target()
     page = app_snapshot()
-    page["signature"] = {"readyState": "complete", "hasItemCard": True,
-                         "hasToastAsset": True, "hasFulfillmentPanel": False, "title": "Test Cafe"}
     app = page["toast_app"]
-    app["pickup"] = False
     if change == "partial":
         app["pages"][0]["total"] += 1
     if change == "delivery":
@@ -295,19 +305,14 @@ def test_unverified_catalog_requires_stable_branch_bound_cards(tmp_path, monkeyp
         page["source_url"] = APP.replace("test-cafe", "another")
     if change == "wrong_guid":
         target["store_id"] = ITEM
-    digest = hashlib.sha256(json.dumps(page, sort_keys=True).encode()).hexdigest()
+    data = unverified_discovery(page)
+    traversal = data["traversal"]
     if change == "changed":
         page["cards"][-1]["price"] = "$50"
-    frame = {"extraction": {"snapshot_sha256": digest}}
-    traversal = {"phase": "finished", "stop_reason": "time_limit_reached", "stable_frames": 8,
-                 "frames": 9, "observation_trace": [frame] * 9}
     if change == "challenge":
         traversal["stop_reason"] = "challenge_timeout"
     if change == "unstable":
         traversal["observation_trace"][-2] = {"extraction": {"snapshot_sha256": "different"}}
-    data = {"snapshot": page, "method": shallow_toast.toast_discovery.METHOD, "requested_source_url": APP,
-            "resolved_source_url": APP, "coverage": {"reasons": ["toast_app_pickup_unverified"]},
-            "complete": False, "traversal": traversal}
     folder = tmp_path / "toast" / target["canonical_id"]
     attempt = folder / "attempts" / "one"
     attempt.mkdir(parents=True)
@@ -336,6 +341,63 @@ def test_unverified_catalog_requires_stable_branch_bound_cards(tmp_path, monkeyp
     result["order_mode_verified"] = True
     (folder / "menu.json").write_text(json.dumps(result))
     assert not worker.completed(folder / "menu.json", target)
+
+
+@pytest.mark.parametrize("change", [None, "corroborated_suite", "wrong_suite", "missing_suite", "wrong_city",
+                                    "wrong_street", "direction", "wrong_number", "wrong_region", "other_restaurant",
+                                    "ambiguous_id", "inconsistent_address", "other_query", "no_registry"])
+def test_catalog_without_queued_guid_requires_slug_query_and_branch(tmp_path, monkeypatch, change):
+    import shallow_harvest as worker
+
+    monkeypatch.setattr(menu_ratings, "DISCOVERY_DIR", tmp_path)
+    target = dict(app_target(), store_id=None)
+    snapshot = app_snapshot()
+    row, = snapshot["restaurants"]
+    row["name"] = "Test Cafe  - Taylor"
+    address = row["address"] = dict(streetAddress="900 Main Street", addressLocality="Taylor", addressRegion="MI")
+    if change in ("corroborated_suite", "wrong_suite", "missing_suite"):
+        target["street"] += " Ste 200"
+        if change != "missing_suite":
+            address["streetAddress"] += " Suite 400"
+            address["address2"] = "Suite 200" if change == "corroborated_suite" else "Suite 400"
+    elif change == "wrong_city":
+        address["addressLocality"] = "Detroit"
+    elif change == "wrong_street":
+        address["streetAddress"] = "900 Pine St"
+    elif change == "direction":
+        address["streetAddress"] = "900 W Main St"
+    elif change == "wrong_number":
+        address["streetAddress"] = "901 Main St"
+    elif change == "wrong_region":
+        address["addressRegion"] = "OH"
+    elif change == "other_restaurant":
+        row["name"] = "Another Cafe"
+    elif change == "ambiguous_id":
+        snapshot["restaurants"].append(dict(row, guid=ITEM))
+    elif change == "inconsistent_address":
+        snapshot["restaurants"].append(dict(row, address=dict(address, streetAddress="902 Main St")))
+    elif change == "other_query":
+        query, = snapshot["toast_app"]["pages"]
+        query["key"] = query["key"].replace(GUID, ITEM)
+    elif change == "no_registry":
+        target.pop("registry_url")
+    snapshot["restaurants"].append(deepcopy(row))
+    attempt = tmp_path / "attempts" / "one"
+    attempt.mkdir(parents=True)
+    path = attempt / "toast.json.discovery.json"
+    path.write_text(json.dumps(unverified_discovery(snapshot)))
+    doc = shallow_toast.unverified_pickup_catalog(target, path)
+    if change not in (None, "corroborated_suite"):
+        assert doc is None
+        return
+    assert doc["restaurant"]["restaurant_guid"] == GUID and target["store_id"] is None
+    assert ("provider_unit_conflict" in doc["review_flags"]) == (change == "corroborated_suite")
+    assert worker.publish(attempt, target, doc, 15, "2026-12-29T22:00:00Z")
+    assert worker.completed(tmp_path / "menu.json", target)
+    assert doc["order_mode_verified"] is False and doc["items"][0]["available"] is None
+    doc["restaurant"]["restaurant_guid"] = ITEM
+    (tmp_path / "menu.json").write_text(json.dumps(doc))
+    assert not worker.completed(tmp_path / "menu.json", target)
 
 
 @pytest.mark.parametrize("change", [

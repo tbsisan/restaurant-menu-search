@@ -83,7 +83,8 @@ def unverified_catalog(doc, target):
         return False
     restaurant = doc.get("restaurant") or {}
     if target["provider"] == "toast":
-        return bool(target.get("store_id")) and restaurant.get("restaurant_guid") == target["store_id"]
+        from shallow_toast import catalog_branch_verified
+        return catalog_branch_verified(doc, target)
     if target["provider"] == "clover":
         from clover_observation_history import source_identity
         kind, requested = source_identity(target["url"])

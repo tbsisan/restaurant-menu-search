@@ -13,6 +13,7 @@ import toast_app
 import toast_discovery
 from menu_ratings import toast_restaurant
 from menu_capture_storage import read_artifact
+from restaurant_address_matching import UNIT, compare_streets, parse_street
 from toast_capture_storage import read_toast_checkpoint
 from toast_harvest_state import FEATURED_ITEMS, checkpoint_progress
 from toast_options_api import menu_page_identity
@@ -129,14 +130,63 @@ def _placements(cards, details, app_slug):
     ]
 
 
+def _listing_flags(target, restaurant):
+    """Corroborate a new GUID with the queued restaurant and branch."""
+    def words(value):
+        return " ".join(re.findall(r"[^\W_]+", value.casefold())) if isinstance(value, str) else ""
+
+    address = restaurant.get("address")
+    name, city = words(target.get("name")), words(target.get("city"))
+    if (not name or not city or words(restaurant.get("name")) not in (name, name + " " + city)
+            or not isinstance(address, dict) or words(address.get("addressLocality")) != city
+            or words(address.get("addressRegion")) not in ("mi", "michigan")
+            or words(address.get("addressCountry", "US")) not in ("us", "usa", "united states")):
+        return None
+    expected, listed = target.get("street"), address.get("streetAddress")
+    if not isinstance(expected, str) or not isinstance(listed, str):
+        return None
+    match = compare_streets(expected, listed, city=target["city"])
+    if (not {"number", "name"}.issubset(match.agreed)
+            or set(match.missing + match.conflicting) - {"unit"}):
+        return None
+    flags = ["toast_id_from_listing"]
+    # Toast can include a suite both in the street and in a separate field.
+    # Require the explicit second line to corroborate any conflicting suite.
+    suite = parse_street(expected).unit
+    line2 = address.get("address2")
+    if line2 and (not isinstance(line2, str) or not UNIT.fullmatch(line2.strip())
+                  or not suite or parse_street(line2).unit != suite):
+        return None
+    if (match.missing or match.conflicting) and not line2:
+        return None
+    if match.conflicting:
+        flags.append("provider_unit_conflict")
+    return flags
+
+
+def catalog_branch_verified(doc, target):
+    """Check the same branch binding on publication and subsequent reads."""
+    restaurant = doc.get("restaurant") or {}
+    guid = restaurant.get("restaurant_guid")
+    if target.get("store_id"):
+        return guid == target["store_id"]
+    url = target.get("url")
+    slug = toast_app.order_slug(url)
+    flags = _listing_flags(target, restaurant)
+    return bool(guid and slug and flags and set(flags).issubset(doc.get("review_flags", []))
+                and toast_app.order_url(target.get("registry_url")) == url
+                and doc.get("source_url") == doc.get("final_url") == url
+                and doc.get("toast_branch") == {"slug": slug, "menu_guid": guid})
+
+
 def unverified_pickup_catalog(target, path):
     """Only return complete catalogs for callers replaying older failed visits."""
     doc = _stable_listing(target, path)
-    return doc if doc and doc.get("scope") == "catalog_only" else None
+    return doc if doc and doc.get("scope") == "catalog_only" and doc["inventory_complete"] else None
 
 
 def _stable_listing(target, path):
-    """Salvage a stable catalog or preserve exact visible pickup rows for review."""
+    """Salvage a stable catalog or retain partial rows with their actual pickup evidence."""
     data = json.loads(path.read_text())
     url = target["url"]
     snapshot = data["snapshot"]
@@ -163,12 +213,17 @@ def _stable_listing(target, path):
     digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True, allow_nan=False).encode()).hexdigest()
     if any(row["extraction"].get("snapshot_sha256") != digest for row in trace[-(minimum + 1):]):
         return None
-    checks = toast_discovery.coverage(snapshot, url, url, catalog_only=unverified)
-    if (partial and checks["reasons"] != reasons) or (unverified and not checks["complete"]):
+    try:
+        checks = toast_discovery.coverage(snapshot, url, url, catalog_only=unverified)
+    except ValueError:
+        # A malformed or ambiguous restaurant/query cannot authorize fallback.
+        return None
+    if checks["reasons"] != ["toast_app_partial_catalog"] and not (unverified and checks["complete"]):
         return None
     catalog = toast_app.catalog_structure(snapshot)
     guid = catalog["restaurant_guid"]
-    if not guid or guid != target.get("store_id"):
+    infer_guid = unverified and not target.get("store_id")
+    if not guid or (not infer_guid and guid != target.get("store_id")):
         return None
     cards = toast_discovery.inventory_cards(snapshot, checks)
     result = {
@@ -177,8 +232,17 @@ def _stable_listing(target, path):
         "restaurant": {**toast_restaurant(guid), **_listed_fields(snapshot, guid, toast_app.order_slug(url))},
     }
     if unverified:
-        return dict(result, scope="catalog_only", ordering_status="pickup_unverified",
-                    review_flags=["pickup_unverified"], inventory_complete=True)
+        result.update(scope="catalog_only", ordering_status="pickup_unverified", review_flags=["pickup_unverified"])
+        if infer_guid:
+            # catalog_structure already bound the one restaurant GUID for
+            # this slug to every menu query. Retain that binding for replay.
+            flags = _listing_flags(target, result["restaurant"])
+            if not flags or not target.get("registry_url"):
+                return None
+            result["toast_branch"] = {"slug": toast_app.order_slug(url), "menu_guid": guid}
+            result["review_flags"].extend(flags)
+        if checks["complete"]:
+            return dict(result, inventory_complete=True)
 
     # A featured repeat isn't evidence of a missing placement. Reconcile
     # Toast's independent per-section counts before exporting visible rows.
@@ -194,7 +258,10 @@ def _stable_listing(target, path):
     gaps = toast_app.section_shortfalls(page)
     if any(toast_app.section_shortfalls(other) != gaps for other in app["pages"][1:]):
         gaps = []
-    return dict(result, inventory_complete=False, review_flags=["toast_partial_catalog"],
+    if unverified and not gaps:
+        return None
+    result.setdefault("review_flags", []).append("toast_partial_catalog")
+    return dict(result, inventory_complete=False,
                 count_review={"reported_total": page["total"], "ordinary_rows": len(rows),
                               "section_gaps": gaps,
                               "distinct_item_ids": len({i["item_id"] for i in rows}),

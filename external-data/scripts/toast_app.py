@@ -78,8 +78,8 @@ def is_shelf(card):
 def section_shortfalls(page):
     """Localize count discrepancies using Toast's separate menu grouping index.
 
-    Only compare flat groups with matching identities and consistent subtotals.
-    A partial grouping index cannot tell us where the missing items belong.
+    A short group must be flat. Nested siblings can account for their own
+    exact totals, but cannot localize a shortfall within a nested section.
     """
     def index(rows):
         by_id = {r["guid"]: r for r in rows}
@@ -100,10 +100,12 @@ def section_shortfalls(page):
             for section in menu["groups"]:
                 group = groups.pop(section["guid"])
                 declared, shown = group["item_count"], len(section["items"])
-                if (group["nested"] is not False or group["name"] != section["name"]
+                if (type(group["nested"]) is not bool or group["name"] != section["name"]
                         or type(declared) is not int or declared < shown or not shown):
                     return []
                 if declared > shown:
+                    if group["nested"]:
+                        return []
                     gaps.append(dict(menu=menu["name"], section=section["name"], section_id=section["guid"],
                                      reported=declared, shown=shown))
                 subtotal += declared
