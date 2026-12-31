@@ -28,6 +28,8 @@ The [shallow pickup pilot](docs/shallow-menu-pilot.md) validated menus at all 50
 
 After the December 29 [150-branch run and follow-up checks](docs/shallow-menu-pilot.md#december-30-results), the search export contains 13,082 dish rows from 129 branches. The scraper verified 111 complete pickup menus. Another 17 branches supplied catalogs without verified pickup, and JP’s Trolley Stop supplied 182 flagged rows from a partial pickup menu. The remaining 21 branches have no searchable rows in this sample.
 
+The [shallow production catalog](docs/shallow-campaign.md) combines both pilots in SQLite. It contains 18,332 searchable dish rows from 179 locations. The December 30 offline plan schedules 1,342 initial visits, another 465 branches of chains, then 1,855 additional provider listings. The plan excludes the sealed test set and reserves each listing for one branch.
+
 The [menu challenge monitor](docs/menu-challenge-monitoring.md) records visits and access checks on six providers. An unresolved challenge pauses new work for that provider for ten minutes. If the next visible check also stalls, the provider stays paused for review. The [December 29 pilot](docs/menu-challenge-pilot.md) accounted for all 25 visits and validated 21 menus. The detector caught a DoorDash challenge and missed an Uber Eats redirect. The Uber fix passed local tests and still needs confirmation on a live prompt.
 
 The [shallow Clover reader](external-data/scripts/shallow_clover.py) prefers the modern storefront. If that host fails, it can save a legacy menu only when the restaurant explicitly disables online ordering. The fallback recovered 39 items at Simit House. Their pricing types remain unknown.
