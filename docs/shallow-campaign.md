@@ -55,6 +55,25 @@ Investigate the target and source artifacts before retrying.
   recorded in the menu metadata. All three count toward search coverage.
   Keep `availability_note` and provider price labels when presenting results.
 
+### Grubhub inventory checks
+
+The shallow worker verifies the branch and pickup mode and stops on an
+explicit mismatch. It preserves the raw scroll warning when it can verify
+the inventory separately. Look at `overlap_resolution.reason` in the menu.
+
+- `empty_footer_live_menu` covers the visible menu only. The final gap
+  was below the last items, the return scroll found no new cards, and
+  the observed sections, item IDs and prices match the saved menu. Other
+  dayparts remain unknown.
+- `catalog_at_scroll_limit` requires the browser to have reached the bottom
+  and every section and item ID to match that visit’s pickup catalog. Any
+  additions to the visible menu must be explicitly unavailable.
+
+Unresolved gaps, conflicting prices within a section, missing sections,
+empty menus and unverified catalog items have separate failure reasons.
+An incomplete visit retains its candidate for review.
+Replaying saved evidence separately does not rewrite the live batch audit.
+
 ## Dated pickup calendars
 
 Add `--lookahead` to the [campaign command](#supervise-a-campaign) to collect

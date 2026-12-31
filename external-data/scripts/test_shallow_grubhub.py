@@ -299,6 +299,101 @@ def test_missing_catalog_reports_both_read_failures_without_response_text(tmp_pa
         {"phase": "after_scroll", "result": "malformed_full_catalog"}]
 
 
+@pytest.mark.parametrize("kind", ["live", "capped"])
+@pytest.mark.parametrize("change", [None, "other_run", "not_bottom", "new_item", "jump",
+                                    "bad_price", "other_gap", "wrong_catalog", "unverified_mode"])
+def test_empty_footer_proof_and_scroll_limit(tmp_path, visit, monkeypatch, kind, change):
+    # Start with the real CLI's one-card visit. Add a scroll into the blank
+    # footer, one backtrack to the card, and a return to the bottom.
+    if kind == "live":
+        monkeypatch.setattr(gh, "fetch_full_catalog", lambda *a: {
+            "available": False, "reason": "no_restaurant_api_template"})
+    output = adapter.capture(TARGET, tmp_path, "fixture")
+    path = tmp_path / output["raw_path"]
+    raw = path.parent / "raw"
+    menu = json.loads(path.read_text())
+    notes = menu["extraction_notes"]
+    run = notes["run_id"]
+    trace = [
+        dict(frame=k, motion=motion, visible_item_count=n, extraction={"mounted_items": n},
+             observed_item_count=1, new_items=int(k == 1), updated_items=0, scroll_y=y,
+             viewport_height=800, at_bottom=k >= 4, stable_bottom_frames=max(0, k-4))
+        for k, (motion, n, y) in enumerate([
+            ("forward", 1, 0), ("forward", 0, 600), ("backtrack", 1, 300),
+            ("resume", 0, 700), ("forward", 0, 700)], 1)]
+    gap = dict(frame=2, previous_keys=["11"], forward_keys=[], resume_keys=[], previous_y=0,
+               forward_y=600, resume_y=700, status="unresolved", reason="frontier_not_restored",
+               backtracks=[dict(frame=3, y=300, visible_keys=["11"], anchor_overlap_count=1)])
+    if change == "new_item":
+        trace[2]["new_items"] = 1
+    if change == "not_bottom":
+        trace[-1]["at_bottom"] = False
+    if change == "jump":
+        trace[0]["viewport_height"] = 400
+    if change == "unverified_mode":
+        notes["inventory_context"]["final_selected_mode"] = None
+    notes["overlap_review_required"] = True
+    notes["traversal"].update(scroll_trace=trace, frames=len(trace), overlap_review_required=True,
+                              overlap_gaps=[gap, gap] if change == "other_gap" else [gap])
+    catalog_path = raw / "grubhub-full-catalog.json"
+    if kind == "live":
+        receipt = menu["daypart_coverage"]["slices"][0]["receipt"]
+        source_path = Path(receipt["path"])
+        source = json.loads(source_path.read_text())
+        source["extraction_notes"] = notes
+        source_path.write_text(json.dumps(source))
+        receipt["sha256"] = hashlib.sha256(source_path.read_bytes()).hexdigest()
+        if change == "wrong_catalog":
+            catalog_path.write_text("{}")
+    else:
+        notes.update(stop_reason="max_scrolls", complete=False, menu_complete=False)
+        notes["traversal"]["stop_reason"] = "scroll_limit_reached"
+        menu.pop("daypart_coverage")
+        path.unlink()
+        path = raw / f"grubhub-candidate-{run}-menu.json"
+        candidate = json.loads((raw / "grubhub-scroll-extracted-menu-raw.json").read_text())
+        candidate["capture"] = notes
+        (raw / f"grubhub-candidate-{run}-raw.json").write_text(json.dumps(candidate))
+        catalog = json.loads(catalog_path.read_text())
+        catalog["categories"][0]["item_count"] = 1
+        catalog["categories"].append(dict(name="Tacos", item_count=1))
+        catalog["item_count"] = 2
+        catalog["placements"].append(["Tacos", "99" if change == "wrong_catalog" else "11"])
+        catalog_path.write_text(json.dumps(catalog))
+    dom_path = raw / "grubhub-discovery-progress.json"
+    dom = json.loads(dom_path.read_text())
+    dom["traversal"] = notes["traversal"]
+    if change == "other_run":
+        dom["run_id"] = "other"
+    if change == "bad_price":
+        dom["items"][0]["price"] = "$88.00"
+    dom_path.write_text(json.dumps(dom))
+    path.write_text(json.dumps(menu))
+    reviewed = adapter._read_inventory(tmp_path, TARGET["url"], "12", run)
+    assert reviewed["inventory_complete"] is (change is None)
+    if change is None:
+        assert reviewed["overlap_resolution"]["reason"] == (
+            "empty_footer_live_menu" if kind == "live" else "catalog_at_scroll_limit")
+    else:
+        assert reviewed["inventory_issue"] in ("unresolved_scroll_gap", "menu_scroll_limit")
+
+
+def test_conflicting_displayed_prices_block_an_otherwise_complete_menu(tmp_path, visit):
+    output = adapter.capture(TARGET, tmp_path, "fixture")
+    path = tmp_path / output["raw_path"]
+    menu = json.loads(path.read_text())
+    items = menu["menu"]["sections"][0]["items"]
+    items.append(dict(items[0], price_text="$6.65+"))
+    notes = menu["extraction_notes"]
+    notes["item_count"] += 1
+    path.write_text(json.dumps(menu))
+    reviewed = adapter._read_inventory(tmp_path, TARGET["url"], "12", notes["run_id"])
+    assert not reviewed["inventory_complete"] and reviewed["conflicting_prices"] == 1
+    assert reviewed["inventory_issue"] == "conflicting_pickup_prices"
+    assert not adapter._price_conflicts([dict(item_id="1", section=s, price_text=p)
+                                         for s, p in [("Best Sellers", "$5"), ("Lunch", "$6")]])
+
+
 @pytest.mark.parametrize("case", ["recovered", "missing", "ambiguous", "changed", "no_budget", "unavailable"])
 def test_revisit_only_missing_pickup_cards(case):
     first = dict(id="10", name="Milk", price="$2", category_name="Snacks")

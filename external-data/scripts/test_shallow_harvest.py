@@ -98,9 +98,11 @@ def test_shallow_retry_releases_only_selected_work(tmp_path):
     assert state["unproductive_attempts"] == {unrelated: 1}
 
 
-@pytest.mark.parametrize("outcome", ["complete", "partial", "empty", "route_failure", "busy", "unavailable", "stalled", "inactive"])
+@pytest.mark.parametrize("outcome", ["complete", "partial", "empty", "route_failure", "busy", "unavailable", "stalled", "inactive", "price_conflict"])
 def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
     t = target()
+    if outcome == "price_conflict":
+        t.update(provider="grubhub", url="https://www.grubhub.com/restaurant/example/123")
     root = tmp_path/t["provider"]/t["canonical_id"]
     attempt = root/"attempts"/"one"
     attempt.mkdir(parents=True)
@@ -123,6 +125,9 @@ def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
         if outcome == "inactive":
             return dict(items=[], inventory_complete=False, raw_path="source.json",
                         ordering_status="inactive_listing", ordering_notice="Cafe is not active")
+        if outcome == "price_conflict":
+            return dict(items=[{"name": "Taco"}], inventory_complete=False, raw_path="source.json",
+                        inventory_issue="conflicting_pickup_prices", conflicting_prices=2, restaurant={})
         return {"items": [] if outcome == "empty" else [{"name":"Falafel","price_text":"$6+"}],
                 "inventory_complete": outcome not in ("partial", "stalled"), "raw_path":"source.json", "restaurant":{},
                 "stop_reason": "scroll_stalled" if outcome == "stalled" else None}
@@ -149,6 +154,9 @@ def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
             assert not result["unproductive"] and not result.get("target_failure")
         if outcome == "stalled":
             assert result["status"] == "incomplete" and result["failure_kind"] == "menu_scroll_stalled"
+        if outcome == "price_conflict":
+            assert result["status"] == "incomplete" and result["failure_kind"] == "conflicting_pickup_prices"
+            assert result["metrics"]["conflicting_prices"] == 2
         if outcome == "inactive":
             from report_shallow_pilot import report_row
             assert not result["unproductive"] and not result.get("target_failure")

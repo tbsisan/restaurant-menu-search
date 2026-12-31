@@ -311,6 +311,8 @@ def run_worker(args):
                     offered=sum(day["signal"] == "offered" for day in days.values()),
                     clock_conflicts=sum(bool(day.get("clock_conflict")) for day in days.values()))
             metrics["placements"] = len(doc["items"])
+            if provider == "grubhub" and doc.get("overlap_resolution"):
+                metrics["inventory_resolution"] = doc["overlap_resolution"]["reason"]
             if target["provider"] == "doordash" and doc.get("ordering_status") == "inactive_listing":
                 failure = "inactive_listing"
                 notice = {"availability": failure, "banner": doc["ordering_notice"],
@@ -323,6 +325,11 @@ def run_worker(args):
                         "banner": doc.get("ordering_notice"), "observed_at": doc["finished_at"]}
             else:
                 status, failure = "incomplete", "incomplete_inventory"
+                if provider == "grubhub" and doc.get("inventory_issue"):
+                    failure = doc["inventory_issue"]
+                    for field in ("conflicting_prices", "unverified_catalog_items"):
+                        if doc.get(field):
+                            metrics[field] = doc[field]
                 if doc.get("stop_reason") == "scroll_stalled":
                     failure = "menu_scroll_stalled"
                 if target["provider"] == "toast" and doc.get("count_review"):

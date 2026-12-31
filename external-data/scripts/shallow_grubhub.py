@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from grubhub_capture_control import restaurant_identity
+from grubhub_observation_history import missing_category_tabs
 from harvest_location import location_flags
 from orchestrate_grubhub_harvests import SCRAPER
 from scrape_network_policy import require_resolved_route
@@ -97,46 +98,133 @@ def _covered_overshoot(gap, trace, dom_ids):
                     and row["observed_item_count"] == len(dom_ids) for row in trace[frame + 1:]))
 
 
+def _footer_only(gaps, traversal, items):
+    """Require continuous viewport coverage from the last cards to the bottom."""
+    if len(gaps) != 1 or not _empty_footer(gaps[0], traversal, items):
+        return False
+    gap = gaps[0]
+    tail = traversal["scroll_trace"][gap["frame"] - 2:]
+    previous, forward = tail[:2]
+    backtracks = gap["backtracks"]
+    resume = len(backtracks) + 2
+    if (len(tail) <= resume or tail[resume]["motion"] != "resume"
+            or previous["scroll_y"] != gap["previous_y"] or forward["scroll_y"] != gap["forward_y"]
+            or tail[resume]["scroll_y"] != gap["resume_y"] or forward["motion"] != "forward"
+            or len(set(gap["previous_keys"])) != previous["visible_item_count"]
+            or previous["observed_item_count"] != traversal["observed_item_count"]):
+        return False
+    for step, row in zip(backtracks, tail[2:resume]):
+        visible = set(step["visible_keys"])
+        if (row["motion"] != "backtrack" or row["frame"] != step["frame"]
+                or row["scroll_y"] != step["y"] or len(visible) != row["visible_item_count"]
+                or len(visible.intersection(gap["previous_keys"])) != step["anchor_overlap_count"]):
+            return False
+    return all(abs(a["scroll_y"] - b["scroll_y"]) < min(a["viewport_height"], b["viewport_height"])
+               for a, b in zip(tail, tail[1:]))
+
+
+def _rendered_prices(rows):
+    return Counter((_section(i["category_name"]), i["id"], i.get("price")) for i in rows)
+
+
+def _price_conflicts(items):
+    # A shelf can repeat a dish from another section. Only compare the same
+    # item within one section, using displayed prices from this visit.
+    prices = {}
+    for item in items:
+        price = item.get("price_text")
+        if item.get("item_id") and price:
+            key = (_section(item["section"]), item["item_id"])
+            prices.setdefault(key, set()).add(price)
+    return sum(len(values) > 1 for values in prices.values())
+
+
 def _confirmed_overlap(menu: dict, items: list[dict], raw: Path, url: str, store_id: str) -> dict | None:
-    """Cross-check scroll warnings against the same visit's pickup catalog."""
+    """Cross-check a scroll warning against evidence from this pickup visit only."""
     notes = menu["extraction_notes"]
     traversal = notes["traversal"]
     trace = traversal["scroll_trace"]
     gaps = [g for g in traversal["overlap_gaps"] if g["status"] != "resolved"]
-    if (traversal["stop_reason"] != "bottom_stable" or not gaps
+    capped = notes["stop_reason"] == "max_scrolls" and traversal["stop_reason"] == "scroll_limit_reached"
+    if ((not capped and traversal["stop_reason"] != "bottom_stable") or not gaps
             or len(trace) != traversal["frames"] or not trace or not trace[-1]["at_bottom"]
             or any(g["status"] != "unresolved" or not 1 < g["frame"] <= len(trace)
                    or g["reason"] not in ("no_overlap_bridge", "frontier_not_restored") for g in gaps)):
         return None
 
-    # The signed-off slice is the CLI's pre-merge inventory, not a second
-    # independent API response. Verify its hash and compare exact placements.
-    slices = (menu.get("daypart_coverage") or {}).get("slices", [])
-    if len(slices) != 1 or slices[0]["kind"] != "full_catalog" or slices[0]["complete"] is not True:
-        return None
-    receipt = slices[0]["receipt"]
-    source_path = raw / "daypart-slices" / Path(receipt["path"]).name
     dom_path = raw / "grubhub-discovery-progress.json"
     catalog_path = raw / "grubhub-full-catalog.json"
-    if not all(p.is_file() for p in (source_path, dom_path, catalog_path)):
+    if not dom_path.is_file():
         return None
-    source_bytes = source_path.read_bytes()
-    if hashlib.sha256(source_bytes).hexdigest() != receipt["sha256"]:
-        return None
-    source = json.loads(source_bytes)
     dom = json.loads(dom_path.read_bytes())
-    if (source["source"] != "grubhub" or source["restaurant"] != menu["restaurant"]
-            or source["extraction_notes"] != notes or dom["source_url"] != url
-            or dom["order_mode"] != "pickup" or dom["run_id"] != notes["run_id"]
-            or dom["traversal"] != traversal):
+    if (dom["source_url"] != url or dom["order_mode"] != "pickup"
+            or dom["run_id"] != notes["run_id"] or dom["traversal"] != traversal):
         return None
 
     observed = {(_section(i["category_name"]), i["id"]) for i in dom["items"]}
     captured = {(_section(i["section"]), i["item_id"]) for i in items}
-    original = {(_section(s["name"]), i["platform_item_id"]): i
-                for s in source["menu"]["sections"] for i in s["items"]}
-    if (len(observed) != traversal["observed_item_count"] or not observed <= captured
-            or len(captured) != len(items) or captured != original.keys()):
+    if (len(observed) != traversal["observed_item_count"] or len(observed) != len(dom["items"])
+            or not observed <= captured or len(captured) != len(items)):
+        return None
+
+    # Capped runs have a raw candidate instead of a published daypart slice.
+    # A cap only qualifies at an empty footer, with an exact pickup catalog below.
+    slices = (menu.get("daypart_coverage") or {}).get("slices", [])
+    prices = Counter((_section(i["section"]), i["item_id"], i.get("price_text")) for i in items)
+    if capped:
+        candidate = raw / f"grubhub-candidate-{notes['run_id']}-raw.json"
+        if (slices or not candidate.is_file() or not catalog_path.is_file()
+                or not trace[-1].get("stable_bottom_frames")
+                or notes["inventory_context"].get("final_selected_mode") != "PICKUP"
+                or not _footer_only(gaps, traversal, items)):
+            return None
+        source_bytes = candidate.read_bytes()
+        source = json.loads(source_bytes)
+        if (any(notes.get(k) != value for k, value in source["capture"].items())
+                or source["capture"].get("run_id") != notes["run_id"]
+                or source["capture"].get("traversal") != traversal
+                or _rendered_prices(source["items"]) != prices
+                or _rendered_prices(dom["items"]) != Counter(
+                    (_section(i["section"]), i["item_id"], i.get("price_text"))
+                    for i in items if not i.get("daypart_unavailable_now"))):
+            return None
+        original = {(_section(i["category_name"]), i["id"]): i for i in source["items"]}
+        proof = {"candidate_sha256": hashlib.sha256(source_bytes).hexdigest()}
+    else:
+        if len(slices) != 1 or slices[0]["kind"] not in ("live", "full_catalog") or slices[0]["complete"] is not True:
+            return None
+        receipt = slices[0]["receipt"]
+        source_path = raw / "daypart-slices" / Path(receipt["path"]).name
+        if not source_path.is_file():
+            return None
+        source_bytes = source_path.read_bytes()
+        if hashlib.sha256(source_bytes).hexdigest() != receipt["sha256"]:
+            return None
+        source = json.loads(source_bytes)
+        if (source["source"] != "grubhub" or source["restaurant"] != menu["restaurant"]
+                or source["extraction_notes"] != notes):
+            return None
+        original = {(_section(s["name"]), i["platform_item_id"]): i
+                    for s in source["menu"]["sections"] for i in s["items"]}
+        if captured != original.keys():
+            return None
+        proof = {"slice_sha256": receipt["sha256"]}
+        if slices[0]["kind"] == "live":
+            # When no independent catalog was available, accept only the
+            # rendered menu. Never use this to override a conflicting catalog.
+            if (catalog_path.exists() or notes.get("catalog_reads") != [
+                    {"phase": phase, "result": "no_restaurant_api_template"}
+                    for phase in ("initial", "after_scroll")]
+                    or notes["inventory_context"].get("final_selected_mode") != "PICKUP"
+                    or not dom.get("category_tabs") or missing_category_tabs(dom["category_tabs"], dom["items"])
+                    or not trace[-1].get("stable_bottom_frames") or _rendered_prices(dom["items"]) != prices
+                    or any(original[section, item_id].get("price_text") != price
+                           for section, item_id, price in prices)
+                    or not _footer_only(gaps, traversal, items)):
+                return None
+            return {**proof, "reason": "empty_footer_live_menu", "frame": gaps[0]["frame"],
+                    "observed_placements": len(observed)}
+    if not catalog_path.is_file():
         return None
     # A card missing from the DOM is acceptable only when the supplemental
     # catalog explicitly marked it unavailable, not simply because it was absent.
@@ -172,7 +260,10 @@ def _confirmed_overlap(menu: dict, items: list[dict], raw: Path, url: str, store
                        or not all(isinstance(v, str) and v.strip() for v in pair) for pair in placements)
                 or {(_section(section), item) for section, item in placements} != captured):
             return None
-        resolution = {"reason": "exact_catalog_placements", "gap_frames": [g["frame"] for g in gaps]}
+        resolution = {"reason": "catalog_at_scroll_limit" if capped else "exact_catalog_placements",
+                      "gap_frames": [g["frame"] for g in gaps]}
+    elif capped:
+        return None
     elif (catalog.get("schema_version") == 1 and "placements" not in catalog
           and len(gaps) == 1 and _empty_footer(gaps[0], traversal, items)):
         resolution = {"reason": "empty_footer_confirmed_by_catalog", "frame": gaps[0]["frame"],
@@ -187,7 +278,7 @@ def _confirmed_overlap(menu: dict, items: list[dict], raw: Path, url: str, store
         resolution = {"reason": "connected_cards_confirmed_by_catalog", "gap_frames": frames}
     else:
         return None
-    return {**resolution, "slice_sha256": receipt["sha256"],
+    return {**resolution, **proof,
             "observed_placements": len(observed), "unavailable_placements": len(captured - observed),
             "category_counts": expected, "catalog_sha256": hashlib.sha256(content).hexdigest()}
 
@@ -221,21 +312,37 @@ def _read_inventory(workdir: Path, url: str, store_id: str, run_id: str) -> dict
         for section in menu["menu"]["sections"] for item in section["items"]
     ]
     resolution = None
-    if notes.get("overlap_review_required") is True and notes.get("stop_reason") == "bottom_stable":
+    conflicts = _price_conflicts(items)
+    if (not conflicts and notes.get("overlap_review_required") is True
+            and notes.get("stop_reason") in ("bottom_stable", "max_scrolls")):
         resolution = _confirmed_overlap(menu, items, menus / "raw", url, store_id)
-    complete = (
-        bool(items) and len(items) == notes.get("item_count")
-        and notes.get("complete") is True and notes.get("menu_complete") is True
-        and notes.get("stop_reason") in ("bottom_stable", "closed_store_full_catalog")
-        and notes.get("missing_categories") == [] and (notes.get("overlap_review_required") is False or resolution is not None)
-        and (notes.get("full_catalog_closed_fallback") or not any(
-            i.get("daypart_unavailable_now") and i.get("available") is True
-            and i.get("category_available") is True for i in items
-        ))
-        and notes.get("options_captured") is False and notes.get("option_items_attempted_this_run") == 0
-    )
+    capped_catalog = (resolution or {}).get("reason") == "catalog_at_scroll_limit"
+    unverified = 0 if notes.get("full_catalog_closed_fallback") else sum(
+        1 for i in items if i.get("daypart_unavailable_now") and i.get("available") is True
+        and i.get("category_available") is True)
+    issue = None
+    if not items:
+        issue = "empty_inventory"
+    elif conflicts:
+        issue = "conflicting_pickup_prices"
+    elif unverified:
+        issue = "unverified_catalog_items"
+    elif notes.get("missing_categories") != []:
+        issue = "missing_menu_sections"
+    elif notes.get("stop_reason") == "max_scrolls" and not capped_catalog:
+        issue = "menu_scroll_limit"
+    elif notes.get("overlap_review_required") is not False and not resolution:
+        issue = "unresolved_scroll_gap"
+    elif (len(items) != notes.get("item_count") or notes.get("options_captured") is not False
+          or notes.get("option_items_attempted_this_run") != 0
+          or (not capped_catalog and (notes.get("complete") is not True
+              or notes.get("menu_complete") is not True
+              or notes.get("stop_reason") not in ("bottom_stable", "closed_store_full_catalog")))):
+        issue = "incomplete_inventory"
     return {
-        "inventory_complete": complete, "items": items, "restaurant": restaurant,
+        "inventory_complete": issue is None, "inventory_issue": issue,
+        "conflicting_prices": conflicts, "unverified_catalog_items": unverified,
+        "items": items, "restaurant": restaurant,
         "hours": restaurant.get("listed_hours"), "daypart_coverage": menu.get("daypart_coverage"),
         "closed_store_preorder": notes.get("closed_store_preorder"), "stop_reason": notes["stop_reason"],
         "captured_at": menu["captured_at"], "source_url": url, "raw_path": str(path.relative_to(workdir)),
