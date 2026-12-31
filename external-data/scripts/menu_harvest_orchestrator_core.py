@@ -981,6 +981,11 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
                     if provider_name in access.PROVIDERS and profile_busy is None:
                         context = access.visit_context(args.state, target, mode, profile,
                                                        routes.get(profile), headed=bool(hold))
+                        # Assign the comparison group only after ordinary route selection.
+                        # Keep the same profile lock, route, failure budget and access holds.
+                        sample = state.get("shallow_pacing", {}).get("sample_routes", [])
+                        if namespace == "shallow" and not hold and context["route"] in sample:
+                            context["fresh_sample"] = rng.randrange(10) == 0
                     state['_launch_sampling'] = {
                         'target_fraction': eff_fraction,
                         'max_per_section': getattr(args, 'max_per_section', None),

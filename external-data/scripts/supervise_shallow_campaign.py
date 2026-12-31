@@ -23,11 +23,31 @@ import supervise_shallow as pilot
 # Keep the safety state across independent audit ledgers. Never carry a PID,
 # a finished-job history or listing-specific retry budgets into a fresh roster.
 CARRY = ("provider_challenges", "paused_profiles", "profile_cooldowns",
-         "duration_ema_seconds", "next_dispatch_at")
+         "duration_ema_seconds", "next_dispatch_at", "provider_due")
 
 
 def read(path):
     return json.loads(path.read_text())
+
+
+def checked_pacing(settings):
+    keys = {"spacing_seconds", "job_cycle", "overlap", "sample_routes"}
+    if not isinstance(settings, dict) or settings.keys() - keys:
+        raise ValueError("Unknown pacing settings")
+    spacing = settings.get("spacing_seconds")
+    cycle = settings.get("job_cycle")
+    if not (isinstance(spacing, list) and len(spacing) == 2
+            and all(type(n) is int for n in spacing) and 0 < spacing[0] <= spacing[1] < 900):
+        raise ValueError("Specify spacing_seconds as [minimum, maximum] below the idle limit")
+    if not isinstance(cycle, list) or not cycle or not all(type(n) is int and 1 <= n <= 7 for n in cycle):
+        raise ValueError("Specify job_cycle as a list of job caps between 1 and 7")
+    for key in ("overlap", "sample_routes"):
+        entries = settings.get(key, [])
+        if not isinstance(entries, list) or not all(isinstance(x, str) and x for x in entries):
+            raise ValueError(f"Invalid {key}")
+    if set(settings.get("overlap", [])) - {"grubhub", "ubereats"}:
+        raise ValueError("Only Grubhub and Uber Eats support overlapping campaign visits")
+    return settings
 
 
 def directory(root, number):
@@ -101,6 +121,8 @@ def prepare(root, cp, group, state, *, requeue=frozenset()):
     atomic_write(batch / "pickup.jsonl", data)
     initial = core.default_state()
     initial.update({k: state[k] for k in CARRY if k in state})
+    if cp.get("pacing"):
+        initial["shallow_pacing"] = cp["pacing"]
     atomic_json(state_path(batch), initial)
     cp["active"] = dict(number=number, phase=group.phase,
                         fallbacks=group.fallbacks, reassigned=group.reassigned,
@@ -180,17 +202,25 @@ def request_resume(root, provider):
     print(f"Requested {provider} resume on the next supervisor poll.")
 
 
-def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, lookahead=None):
+def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, lookahead=None,
+                pacing=None, last_batch=None):
+    if last_batch is not None and len(cp["batches"]) >= last_batch:
+        return 0
+    if pacing is None:
+        pacing = cp.get("pacing")
+    if cp["active"] and cp.get("pacing") != pacing:
+        raise ValueError("Cannot change pacing within an unfinished batch")
     if cp["active"] and STAGES.index(cp["active"]["phase"]) > STAGES.index(through):
         raise ValueError("Requested scope excludes the unfinished batch")
     if lookahead is None:
         lookahead = cp.get("lookahead", False)
     if cp["active"] and cp.get("lookahead", False) != lookahead:
         raise ValueError("Cannot change lookahead within an unfinished batch")
-    if cp.get("through") != through or cp.get("lookahead") != lookahead:
+    if cp.get("through") != through or cp.get("lookahead") != lookahead or cp.get("pacing") != pacing:
         check_catalog(conn, cp)
         cp["through"] = through
         cp["lookahead"] = lookahead
+        cp["pacing"] = pacing
         atomic_json(root / "campaign.json", cp)
     completed = 0
     while True:
@@ -221,6 +251,8 @@ def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, loo
         batch = directory(root, active["number"])
         with core.scheduler_lock(batch / "supervisor", True):
             roster = verify_batch(batch, active, plan)
+            if read(state_path(batch)).get("shallow_pacing") != pacing:
+                raise ValueError("Batch pacing differs from checkpoint")
             if not (batch / "result.json").exists():
                 if extra:
                     raise ValueError("Catalog advanced without batch result")
@@ -237,7 +269,8 @@ def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, loo
         if not latest["visits"] and latest["deferred"] not in ("Manual provider holds", "Prepared food review"):
             pilot.notify(root, "Empty batch. Stopped for review.")
             return 2
-        if max_batches is not None and completed >= max_batches:
+        if ((max_batches is not None and completed >= max_batches)
+                or (last_batch is not None and len(cp["batches"]) >= last_batch)):
             return 0
 
 
@@ -249,6 +282,8 @@ def main(argv=None):
     parser.add_argument("--through", choices=STAGES, default="branches")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_SIZE)
     parser.add_argument("--max-batches", type=int)
+    parser.add_argument("--last-batch", type=int, help="Absolute inclusive batch limit, including on service restart")
+    parser.add_argument("--pacing-file", type=Path, help="JSON launch settings, inherited on resume")
     parser.add_argument("--lookahead", action=argparse.BooleanOptionalAction, default=None,
                         help="Save dated pickup evidence on DoorDash, Uber Eats, Toast and Grubhub. "
                              "Off for new campaigns unless enabled. Resumes inherit the last setting.")
@@ -265,6 +300,9 @@ def main(argv=None):
         parser.error("Specify --plan and --db, plus --root for a live run")
     if not 1 <= args.batch_size <= MAX_SIZE or (args.max_batches is not None and args.max_batches < 1):
         parser.error("Batch size must be 1 to 500 and max batches must be positive")
+    if args.last_batch is not None and args.last_batch < 1:
+        parser.error("Last batch must be positive")
+    pacing = checked_pacing(read(args.pacing_file)) if args.pacing_file else None
     sealed = catalog.blind_set()
     plan = Campaign(args.plan, sealed)
     with closing(catalog.connect(args.db, writable=args.run)) as conn:
@@ -274,6 +312,8 @@ def main(argv=None):
         if not args.run:
             projection = preview(plan, seen, covered, args.through, args.batch_size,
                                  requeue=control_retries(conn, plan))
+            if pacing:
+                projection["pacing"] = pacing
             if args.lookahead:
                 projection["lookahead_eligible"] = {
                     provider: sum(batch["providers"].get(provider, 0) for batch in projection["batches"])
@@ -287,7 +327,8 @@ def main(argv=None):
             try:
                 cp = checkpoint_for(root, plan, args.db, conn)
                 return run_batches(root, cp, plan, conn, sealed, args.through, args.batch_size,
-                                   args.max_batches, lookahead=args.lookahead)
+                                   args.max_batches, lookahead=args.lookahead,
+                                   pacing=pacing, last_batch=args.last_batch)
             except Exception as exc:
                 pilot.notify(root, f"Campaign stopped ({type(exc).__name__}). Check the supervisor log before resuming.")
                 raise

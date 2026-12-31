@@ -41,13 +41,34 @@ def notify(root, message):
         print(json.dumps(dict(at=core.iso(), message=message, accepted=sent)), file=stream)
 
 
-def target_cap(elapsed, memory, disk):
+def target_cap(elapsed, memory, disk, cycle=(4, 5)):
     # Capacity limits apply only to new launches. Never interrupt a running worker.
     if memory < 1536 or disk < 4096:
         return 0
+    cap = cycle[int(elapsed // 60) % len(cycle)]
     if memory < 2560:
-        return 3
-    return 4 + int(elapsed // 60) % 2
+        return min(cap, 3)
+    return min(cap, 4) if memory < 3584 else cap
+
+
+def ready_providers(state, waiting, now):
+    """Treat a launch deadline as a lower bound. Never queue behind an active challenge."""
+    pacing = state.get('shallow_pacing', {})
+    overlap = pacing.get('overlap', [])
+    busy = core.active_provider_counts(state)
+    ready = set()
+    for name in waiting:
+        if busy.get(name, 0) >= (2 if name in overlap else 1):
+            continue
+        due = state.get('provider_due', {}).get(name)
+        if due and core.parse_iso(due) > now:
+            continue
+        hold = state.get('provider_challenges', {}).get(name)
+        if hold and (busy.get(name) or hold['phase'] != 'cooldown' or core.parse_iso(hold['until']) > now):
+            continue
+        if not policy.pending_check(state, name):
+            ready.add(name)
+    return ready
 
 
 def refresh(path):
@@ -104,12 +125,12 @@ def audit(root, state, roster, checked):
     return errors
 
 
-def command(root, cap, *, lookahead=False):
+def command(root, cap, *, lookahead=False, overlap=False):
     return cli.parser().parse_args([
         *(['--lookahead'] if lookahead else []),
         '--shallow','--shallow-manifest',str(root/'remaining.jsonl'),'--output-dir',str(root),
         '--order-mode','pickup','--average-concurrency',str(cap),'--max-concurrency',str(cap),
-        '--max-per-provider-concurrency','1','--continuous','--balance-providers',
+        '--max-per-provider-concurrency','2' if overlap else '1','--continuous','--balance-providers',
         '--poll-seconds','2','--max-unproductive-attempts','1',
         '--same-restaurant-cooldown-hours','24','--once','--run'])
 
@@ -118,7 +139,9 @@ def dispatch_one(root, remaining, cap, *, lookahead=False):
     atomic_write(root/'remaining.jsonl', ''.join(json.dumps(r)+'\n' for r in remaining).encode())
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        code = cli.scheduler(command(root, cap, lookahead=lookahead))
+        state = core.read_state(root/'shallow/state.json')
+        overlap = bool(state.get('shallow_pacing', {}).get('overlap'))
+        code = cli.scheduler(command(root, cap, lookahead=lookahead, overlap=overlap))
     # Do not flood the system journal with idle polling.
     for line in output.getvalue().splitlines():
         if not line.startswith(('active=','Waiting for eligible','next:','no restaurant is eligible',
@@ -147,7 +170,8 @@ def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozense
         attach(active)
         history = state['history']
         elapsed = time.time() - control['started']
-        cap = target_cap(elapsed, observer.memory_mb(), shutil.disk_usage(root).free//2**20)
+        cycle = state.get('shallow_pacing', {}).get('job_cycle', (4, 5))
+        cap = target_cap(elapsed, observer.memory_mb(), shutil.disk_usage(root).free//2**20, cycle)
         attempted = {j['target_key'] for j in [*history, *active.values()]}
         remaining = [row for key,row in roster.items() if key not in attempted and key not in food_holds]
         if not remaining and food_holds - attempted:
@@ -187,11 +211,8 @@ def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozense
             else:
                 deferred = 'Batch time limit'
         holds = state.get('provider_challenges',{})
-        busy = {j['provider'] for j in active.values()}
-        waiting = {t['provider'] for t in remaining} - busy
-        now = core.utcnow()
-        ready = {p for p in waiting if p not in holds or
-                 (holds[p]['phase']=='cooldown' and core.parse_iso(holds[p]['until'])<=now)}
+        waiting = {t['provider'] for t in remaining}
+        ready = ready_providers(state, waiting, core.utcnow())
         if not active and waiting and all(holds.get(p,{}).get('phase')=='manual' for p in waiting):
             if campaign is None:
                 stopping = stopping or 'Remaining providers require manual review'
@@ -210,7 +231,8 @@ def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozense
         if not active and (stopping or deferred or not remaining):
             break
         if not stopping and not deferred and ready and len(active)<cap:
-            if dispatch_one(root, remaining, cap, lookahead=control.get('lookahead', False)) == 2:
+            eligible = [r for r in remaining if r['provider'] in ready]
+            if dispatch_one(root, eligible, cap, lookahead=control.get('lookahead', False)) == 2:
                 stopping = 'No eligible work, check the scheduler'
             # Attach the sampler promptly, including after recovery from a supervisor exit.
             attach(core.read_state(path)['jobs'])

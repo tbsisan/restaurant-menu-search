@@ -405,7 +405,9 @@ systemd-run --user --quiet --collect --unit="$unit" --working-directory="$PWD" \
   for locations that already have a menu. Use the same root across phases.
 - Batches default to 300 distinct branches. Use `--batch-size` from 1 to
   500, the scheduler history limit. `--max-batches 1` stops the invocation
-  after finishing one batch, including a resumed batch. The existing
+  after finishing one batch, including a resumed batch. Use `--last-batch 1`
+  to stop at batch 1 even if the service restarts after the first import.
+  This is an absolute batch number in the campaign. The existing
   six-hour limit drains current workers and returns unstarted jobs to the
   queue. A batch with no progress stops for review.
 - After a failed visit, a branch with no searchable menu gets priority
@@ -444,6 +446,36 @@ apply. Each batch has at most one visit per branch. Its checkpoint records
 `control_retries` separately from alternative providers. Both visits count
 in the dashboard, and the full queue still counts distinct listings. The
 second visit consumes the retry even if it fails.
+
+### Pacing a batch
+
+The first production trial uses `--through breadth --batch-size 300
+--last-batch 1 --lookahead --pacing-file "$out/first-pace.json"`. The file
+holds the following settings, plus a private list of routes in the study.
+
+```json
+{
+  "spacing_seconds": [30, 36],
+  "job_cycle": [5, 6, 7, 6],
+  "overlap": ["ubereats", "grubhub"],
+  "sample_routes": []
+}
+```
+
+Each launch draws one wait in the inclusive range for that provider.
+The scheduler stores the next eligible start time across polls, restarts
+and batches. Other providers can start during the wait. The total job cap
+advances every minute through the cycle. Listed providers can have two
+jobs each. A pending challenge suspends new starts for that provider.
+The usual cooldowns and operator holds still apply. A review runs alone
+on its provider.
+
+An empty sample list disables the profile comparison. For listed route
+IDs, 10% of ordinary visits are randomly assigned a separate browser
+session for that visit. The launch ledger records `fresh_sample`. Selection
+happens after route assignment and before opening the page. There are
+no additional visits. Headed reviews stay outside this comparison.
+Pacing settings persist on restart and can change between batches.
 
 ### Check progress
 
@@ -496,9 +528,10 @@ health summaries, audit, coverage and reports. Completed visits enter the
 shared catalog together after the batch passes its final audit. The CSV
 export is a snapshot. Generate a fresh export to include later batches.
 
-The supervisor alternates between four and five concurrent jobs with at most
-one per provider. It samples CPU and memory every half second and records
-ten-second summaries including free disk. It caps new dispatch at three
+By default the supervisor alternates between four and five concurrent jobs
+with at most one per provider. It samples CPU and memory every half second
+and records ten-second summaries including free disk. It caps new dispatch
+at four jobs below 3,584 MiB available memory and at three
 jobs below 2,560 MiB available memory. Below 1,536 MiB available memory
 or 4,096 MiB free disk it waits for recovery. A stalled worker or an
 accounting error triggers an alert and stops dispatch for review.

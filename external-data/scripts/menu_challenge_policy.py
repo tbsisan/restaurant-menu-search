@@ -32,7 +32,16 @@ def describe(state):
         yield f"{name} {phase} ({hold['reason']}) routes={','.join(hold['routes'])} {detail[phase]}"
 
 
+def pending_check(state, provider):
+    return any(job.get("provider") == provider
+               and (job.get("access_event") or {}).get("event") in ("detected", "changed")
+               for job in state["jobs"].values())
+
+
 def eligible(state, provider, profiles, routes, now):
+    # The existing job can finish its wait. Never start a second visit in that window.
+    if pending_check(state, provider):
+        return []
     hold = state.get("provider_challenges", {}).get(provider)
     if not hold:
         return profiles

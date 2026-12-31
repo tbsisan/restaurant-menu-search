@@ -444,3 +444,15 @@ def test_grubhub_pickup_observer_is_opt_in_and_follows_egress(monkeypatch, suppo
     else:
         assert c.pickup_observation(tab) == {"error": "observer_unavailable"}
         assert post.call_count == 2
+
+
+def test_sample_session_keeps_profile_identity_and_isolates_reviews(tmp_path, monkeypatch):
+    ctx = dict(directory=str(tmp_path), visit="a"*32, fresh_sample=True, headed=False,
+               server=transport.access.NORMAL, profile="profile")
+    with transport.access.launching(ctx):
+        c = client(monkeypatch, proxy=True)
+        assert c.user_id == "profile" and c.session_key == "shallow-sample-" + ctx["visit"]
+        assert client(monkeypatch, proxy=True).session_key == c.session_key
+    with transport.access.launching(dict(ctx, headed=True, server=transport.access.HEADED)):
+        assert client(monkeypatch, proxy=True).session_key == "default"
+    assert client(monkeypatch, proxy=True).session_key == "default"

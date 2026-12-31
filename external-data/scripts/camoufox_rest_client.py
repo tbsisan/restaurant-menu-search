@@ -94,6 +94,10 @@ class CamoufoxRestClient:
                  direct_egress_resolver: Callable[[], str] | None = None) -> None:
         context = access.current(user_id)
         self.watch = access.Watch(context) if context else None
+        self.session_key = 'default'
+        if context and context.get("fresh_sample") and not context["headed"]:
+            # All opens for this visit, including any menu reload, share one session.
+            self.session_key = "shallow-sample-" + context["visit"]
         self._watched_tab = None
         self.server = context['server'] if context else server.rstrip('/')
         self.user_id = user_id
@@ -193,7 +197,7 @@ class CamoufoxRestClient:
         # Guard at the transport boundary as well as in CLI preflight.
         if not self.health():
             raise RuntimeError('Camoufox REST backend official-camoufox is required')
-        settings: dict[str, Any] = {'sessionKey': 'default', 'url': url}
+        settings: dict[str, Any] = {'sessionKey': self.session_key, 'url': url}
         direct = None
         if self.proxy:
             direct = parse_ip(self.direct_egress_resolver())

@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import subprocess
 import sys
@@ -410,6 +412,16 @@ def run_worker(args):
     return code
 
 
+def record_spacing(state, job, provider):
+    """Persist one delay per launch, including unfinished visits and batch transitions."""
+    spacing = state.get("shallow_pacing", {}).get("spacing_seconds")
+    if spacing:
+        delay = round(random.uniform(*spacing), 3)
+        due = datetime.now(timezone.utc) + timedelta(seconds=delay)
+        job["spacing_seconds"] = delay
+        state.setdefault("provider_due", {})[provider] = due.isoformat()
+
+
 def adapter(provider, group, args):
     def path(t, mode):
         return args.output_dir / provider / t.key / "menu.json"
@@ -431,6 +443,7 @@ def adapter(provider, group, args):
         job = {"job_id": job_id, "pid": proc.pid, "profile_id": profile, "mode": mode,
                "started_at": iso(), "output": str(output), "done_file": str(attempt / "result.json"),
                "log": str(log), "status": "running"}
+        record_spacing(state, job, provider)
         state["jobs"][job_id] = job
         return job
 

@@ -372,3 +372,60 @@ def test_lookahead_persists_across_restarts_and_changes_only_between_batches(wor
     assert w.lookahead == [True, True, False]
     assert pilot.command(w.root, 1, lookahead=True).lookahead
     assert not pilot.command(w.root, 1).lookahead
+
+
+def test_absolute_batch_limit_survives_a_restart(workers):
+    w = workers
+    write_plan(w.plan, [listing(1), listing(2)])
+    settings = dict(spacing_seconds=[30, 36], job_cycle=[5, 6, 7, 6], overlap=["grubhub", "ubereats"])
+    path = w.root / "pace.json"
+    path.write_text(json.dumps(settings))
+    args = ["--batch-size", "1", "--last-batch", "1", "--pacing-file", str(path)]
+    assert w.run(*args) == w.run(*args) == 0
+    assert len(w.calls) == 1
+    assert runner.read(runner.state_path(runner.directory(w.root, 1)))["shallow_pacing"] == settings
+    assert w.run("--last-batch", "2") == 0 and len(w.calls) == 2
+    assert runner.read(runner.state_path(runner.directory(w.root, 2)))["shallow_pacing"] == settings
+
+
+@pytest.mark.parametrize("bad", [dict(job_cycle=[]), dict(job_cycle=[0]), dict(spacing_seconds=[36, 30]),
+                                  dict(overlap=["doordash"]), dict(typo=2), dict(sample_routes="abc")])
+def test_bad_pacing_refused(bad):
+    with pytest.raises(ValueError):
+        runner.checked_pacing(dict(spacing_seconds=[30, 36], job_cycle=[5, 6, 7, 6]) | bad)
+
+
+def test_provider_spacing_and_pending_check_across_polls(tmp_path, monkeypatch):
+    from datetime import timedelta
+    state = core.default_state()
+    state["shallow_pacing"] = dict(spacing_seconds=[30, 36], overlap=["grubhub", "ubereats"])
+    random_wait = Mock(return_value=32)
+    monkeypatch.setattr(harvest.random, "uniform", random_wait)
+    jobs = state["jobs"]
+    jobs["a"] = dict(provider="grubhub")
+    jobs["b"] = dict(provider="doordash")
+    before = core.utcnow()
+    harvest.record_spacing(state, jobs["a"], "grubhub")
+    path = tmp_path / "state.json"
+    core.write_state(path, state)
+    state = core.read_state(path)
+    waiting = {"grubhub", "doordash", "toast"}
+    assert pilot.ready_providers(state, waiting, before + timedelta(seconds=31)) == {"toast"}
+    later = core.utcnow() + timedelta(seconds=33)
+    assert pilot.ready_providers(state, waiting, later) == {"grubhub", "toast"}
+    random_wait.assert_called_once_with(30, 36)
+    for signal in ["detected", "changed"]:
+        state["jobs"]["a"]["access_event"] = dict(event=signal)
+        assert pilot.ready_providers(state, waiting, later) == {"toast"}
+        assert pilot.policy.eligible(state, "grubhub", ["x"], {}, later) == []
+    state["jobs"]["a"]["access_event"] = dict(event="cleared")
+    assert pilot.ready_providers(state, waiting, later) == {"grubhub", "toast"}
+    state["jobs"]["c"] = dict(provider="grubhub")
+    assert pilot.ready_providers(state, waiting, later) == {"toast"}
+    assert "provider_due" in runner.CARRY
+    assert pilot.command(tmp_path, 6, overlap=True).max_per_provider_concurrency == 2
+    caps = [5, 6, 7, 6]
+    assert [pilot.target_cap(i * 60, 5500, 30000, caps) for i in range(5)] == caps + [5]
+    assert pilot.target_cap(120, 2800, 30000, caps) == 4
+    assert pilot.target_cap(120, 2048, 30000, caps) == 3
+    assert pilot.target_cap(120, 2048, 30000, [1]) == 1
