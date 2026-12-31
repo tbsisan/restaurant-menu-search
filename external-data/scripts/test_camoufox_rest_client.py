@@ -424,3 +424,23 @@ def test_strict_cleanup_propagates_failure_without_retry(monkeypatch,operation,a
     monkeypatch.setattr(transport.requests,'delete',delete)
     with pytest.raises(requests.ConnectionError):getattr(c,operation)(*args,strict=True)
     assert delete.call_count==1
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_grubhub_pickup_observer_is_opt_in_and_follows_egress(monkeypatch, supported):
+    c = client(monkeypatch, proxy=True)
+    url = "https://www.grubhub.com/restaurant/cafe/42"
+    post = Mock(side_effect=[{"tabId": "tab"}, {"observingPickup": supported},
+                             {"result": {"pickup_times": {}}}])
+    monkeypatch.setattr(c, "_post", post)
+    monkeypatch.setattr(c, "evaluate", lambda *a, **kw: "203.0.113.2")
+    tab = c.open_tab(url, 42, -83, "America/Detroit", observe_grubhub_pickup="42")
+    assert "observeGrubhubPickup" not in post.call_args_list[0].args[1]
+    assert post.call_args_list[1].args[1] == {"url": url, "observeGrubhubPickup": "42"}
+    assert c.pickup_observation("other") == {"error": "observer_unavailable"}
+    if supported:
+        assert c.pickup_observation(tab) == {"pickup_times": {}}
+        assert post.call_args.args[0] == "/tabs/tab/pickup-observation"
+    else:
+        assert c.pickup_observation(tab) == {"error": "observer_unavailable"}
+        assert post.call_count == 2

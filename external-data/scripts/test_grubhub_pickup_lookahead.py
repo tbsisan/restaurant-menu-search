@@ -255,3 +255,76 @@ def test_do_not_reopen_delivery_when_pickup_selector_is_absent():
     result = subprocess.check_output(["node", "-e", "const next = " + gh._NEXT + ";\n" + script], text=True)
     assert json.loads(result) == [{"unavailable": "no_pickup_selector"},
                                   {"unavailable": "delivery_only"}, {"click": "togglePickup"}]
+
+
+def menu_tab(evidence, states):
+    tab = MagicMock(route_verified=True, egress_evidence={"verified": True}, pickup_observer_tab="tab")
+    tab.pickup_observation.return_value = {k: evidence[k] for k in ("source", "request", "pickup_times")}
+    sequence = iter(states)
+    def evaluate(t, js, **kw):
+        if js == "location.href":
+            return URL
+        if js == "window.scrollY > 0":
+            return False
+        return next(sequence)
+    tab.evaluate.side_effect = evaluate
+    return tab
+
+
+def test_in_tab_later_picker_with_native_request(evidence, monkeypatch):
+    monkeypatch.setattr(gh.time, "sleep", lambda _: None)
+    actions = ["schedule-order-button", "whenfor-launcher", "when-for-tab-later"]
+    client = menu_tab(evidence, [*({"click": k} for k in actions), evidence["calendar"]])
+    result = gh.capture_open_pickup(client, "tab", STORE)
+    assert result["actions"] == actions
+    assert gh.interpret(dict(result, day=TARGET), STORE, DAY)["signal"] == "offered"
+    assert len(client.click.call_args_list) == 3
+    assert [c.args[1] for c in client.click.call_args_list] == [f'[data-testid="{k}"]:visible' for k in actions]
+    client.open_tab.assert_not_called()
+
+
+@pytest.mark.parametrize("control", ["apply-when-for", "switch", "togglePickup", "close-cart-edit-modal"])
+def test_menu_lookahead_never_changes_fulfillment_or_applies(control, evidence):
+    client = menu_tab(evidence, [{"click": control}])
+    result = gh.capture_open_pickup(client, "tab", STORE)
+    assert result["error"] == "unexpected_picker_control"
+    client.click.assert_not_called()
+
+
+def test_menu_lookahead_rejects_mismatched_store_and_unsupported_server(evidence):
+    client = menu_tab(evidence, [])
+    assert gh.capture_open_pickup(client, "tab", "123")["error"] == "wrong_store"
+    assert gh.capture_open_pickup(client, "other", STORE)["error"] == "observer_unavailable"
+    client.route_verified = False
+    assert gh.capture_open_pickup(client, "tab", STORE)["error"] == "unverified_route"
+    client.click.assert_not_called()
+    client.pickup_observation.assert_not_called()
+
+
+def test_existing_picker_refusal_stops_before_additional_clicks(evidence):
+    client = menu_tab(evidence, [])
+    client.pickup_observation.return_value["source"]["status"] = 429
+    assert gh.capture_open_pickup(client, "tab", STORE)["error"] == "picker_refused"
+    client.click.assert_not_called()
+
+
+def test_finish_at_bottom_returns_to_top_and_rechecks_control(evidence, monkeypatch):
+    monkeypatch.setattr(gh.time, "sleep", lambda _: None)
+    button = {"click": "schedule-order-button"}
+    client = menu_tab(evidence, [button, button, evidence["calendar"]])
+    original = client.evaluate.side_effect
+    client.evaluate.side_effect = lambda tab, js, **kw: True if js == "window.scrollY > 0" else original(tab, js)
+    result = gh.capture_open_pickup(client, "tab", STORE)
+    client.press.assert_called_once_with("tab", "Home")
+    client.click.assert_called_once()
+    assert result["returned_to_top"] and result["actions"] == ["schedule-order-button"]
+
+
+def test_no_control_after_settled_menu_does_not_guess_dates(evidence, monkeypatch):
+    clock = iter([0, 0, 1, 4, 4])
+    monkeypatch.setattr(gh, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    client = menu_tab(evidence, [False, {"closed_now": True, "controls": []}])
+    result = gh.capture_open_pickup(client, "tab", STORE)
+    assert result["error"] == "no_schedule_control"
+    assert "pickup_times" not in result and result["elapsed_s"] == 4
+    client.click.assert_not_called()

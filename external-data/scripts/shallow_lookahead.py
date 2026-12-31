@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 import doordash_pickup_lookahead as dd
 import holiday_pickup as uber
+import grubhub_pickup_lookahead as gh
 from menu_capture_storage import atomic_json
 import toast_app
 import toast_pickup_lookahead as toast
@@ -142,6 +143,45 @@ def uber_calendar(target, raw):
                 evidence_file="store-end.json", evidence_sha256=end["sha256"])
 
 
+def grubhub_calendar(target, raw):
+    menu = json.loads(raw.read_bytes())
+    store = gh.store_id_from_url(target["url"])
+    notes = menu["extraction_notes"]
+    context = notes["inventory_context"]
+    if (target.get("store_id") not in (None, store) or menu.get("source") != "grubhub"
+            or menu["restaurant"]["url"] != target["url"]
+            or not store == context["header_restaurant_id"] == context["final_restaurant_id"]
+            or context["proxy_egress_verified"] is not True or context["ui_verified"] is not True
+            or notes["order_mode"] != "pickup" or context["selected_mode"] != "pickup"):
+        return unknown("unverified_pickup")
+    evidence = notes.get("pickup_observation")
+    if not evidence:
+        return unknown("no_pickup_observation")
+    metadata = dict(observed_at=evidence.get("observed_at"), elapsed_s=evidence.get("elapsed_s"),
+                    actions=evidence["actions"])
+    status = evidence.get("source", {}).get("status")
+    if status in (401, 403, 429):
+        reason = "rate_limited" if status == 429 else "access_denied"
+        return dict(unknown(reason), http_status=status, **metadata)
+    if reason := evidence.get("error") or evidence.get("unavailable"):
+        return dict(unknown(reason), **metadata)
+    ui = evidence["calendar"]
+    today = date.fromisoformat(ui["today"])
+    horizon = ui.get("horizon")
+    if type(horizon) is not int or horizon < 1:
+        return dict(unknown("outside_verified_calendar"), **metadata)
+    # Later disables today even for open restaurants. Only evaluate the
+    # future dates within the picker's stated horizon, including gaps.
+    days = {}
+    for key in sorted(set(ui["disabled"]) | set(evidence["pickup_times"])):
+        day = date.fromisoformat(key)
+        if 1 <= (day - today).days <= horizon:
+            days[key] = gh.interpret(dict(evidence, day=key), store, day)
+    if not days:
+        return dict(unknown("outside_verified_calendar"), **metadata)
+    return dict(days=days, **metadata)
+
+
 def from_menu(target, doc, raw):
     """Purely offline. Used both by new workers and for older audited inventories."""
     if (not doc.get("inventory_complete") or doc.get("scope") == "catalog_only"
@@ -149,6 +189,8 @@ def from_menu(target, doc, raw):
         return unknown("unverified_pickup")
     if doc.get("source_url") != target["url"]:
         return unknown("store_mismatch")
+    if target["provider"] == "grubhub":
+        return grubhub_calendar(target, raw)
     if target["provider"] == "toast":
         return toast_calendar(target, doc)
     if target["provider"] == "ubereats":

@@ -244,7 +244,7 @@ def _read_inventory(workdir: Path, url: str, store_id: str, run_id: str) -> dict
     }
 
 
-def capture(target: dict, workdir: Path, profile_id: str) -> dict:
+def capture(target: dict, workdir: Path, profile_id: str, *, lookahead=False) -> dict:
     url = target["url"]
     parsed = urlsplit(url)
     store_id = restaurant_identity(url)
@@ -260,6 +260,7 @@ def capture(target: dict, workdir: Path, profile_id: str) -> dict:
         "--address", ", ".join(filter(None, (target.get("street"), target.get("city")))),
         "--url", url, "--output-dir", str(workdir), "--run-id", run_id,
         "--user", profile_id, "--order-mode", "pickup", "--no-options", "--revisit-categories",
+        *(["--lookahead"] if lookahead else []),
         *location_flags(env, "grubhub", SimpleNamespace(**target)),
     ]
     subprocess.run(command, env=env, check=True)

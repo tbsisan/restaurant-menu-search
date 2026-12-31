@@ -266,7 +266,7 @@ def test_projection_does_not_touch_catalog_or_create_a_run(workers, capsys):
     assert json.loads(capsys.readouterr().out)["phase_visits"] == {"breadth": 1, "branches": 1}
     assert runner.entry([*args, "--lookahead"]) == 0
     assert json.loads(capsys.readouterr().out)["lookahead_eligible"] == {
-        "doordash": 2, "toast": 0, "ubereats": 0}
+        "doordash": 2, "toast": 0, "ubereats": 0, "grubhub": 0}
     assert w.db.read_bytes() == before and not out.exists() and not w.calls
     with core.scheduler_lock(w.db.with_suffix(".campaign"), True):
         assert runner.entry([*args, "--run"]) == 2

@@ -1,0 +1,286 @@
+--- a/camoufox_rest/app.py
++++ b/camoufox_rest/app.py
+@@ -16,6 +16,7 @@
+
+ from . import __version__
+ from .browser import BrowserPool
++from .pickup import PickupObserver
+ from .config import APIError, normalize_profile, require_string, validate_url
+
+ POOL = web.AppKey("pool", BrowserPool)
+@@ -91,7 +92,7 @@
+         ublockEnabled=not pool.disable_ublock,
+         playwright=importlib.metadata.version("playwright"), headless=not pool.headful,
+         sessions=len(pool.sessions), tabs=len(pool.tabs), maxSessions=pool.max_sessions,
+-        maxEvaluateBytes=request.app[MAX_RESULT], compatibility="scraper-subset-v1"))
++        maxEvaluateBytes=request.app[MAX_RESULT], pickupObserver=True, compatibility="scraper-subset-v1"))
+
+
+ async def tabs(request):
+@@ -131,7 +132,7 @@
+         await pool.close_tab(tab)
+         return web.json_response({"ok": True})
+     allowed = {"GET": {"snapshot", "screenshot", "links", "cookies"},
+-               "POST": {"navigate", "evaluate", "wait", "click", "type", "press", "scroll", "back", "forward", "refresh"}}
++               "POST": {"navigate", "pickup-observation", "evaluate", "wait", "click", "type", "press", "scroll", "back", "forward", "refresh"}}
+     if action not in allowed.get(request.method, set()):
+         raise APIError(501, "Unsupported operation; see README compatibility table")
+     async with tab.session.lock:
+@@ -141,10 +142,25 @@
+         if action in {"navigate", "back", "forward", "refresh"}:
+             pool.invalidate(tab)
+             if action == "navigate":
+-                await page.goto(validate_url(data.get("url")), wait_until="domcontentloaded", timeout=milliseconds(data, 60000))
++                destination = validate_url(data.get("url"))
++                if tab.pickup_observer:
++                    tab.pickup_observer.detach()
++                    tab.pickup_observer = None
++                if "observeGrubhubPickup" in data:
++                    tab.pickup_observer = PickupObserver(page, destination, data["observeGrubhubPickup"])
++                await page.goto(destination, wait_until="domcontentloaded", timeout=milliseconds(data, 60000))
++                if tab.pickup_observer:
++                    return web.json_response(dict(ok=True, url=page.url, observingPickup=True))
+             else:
+                 method = {"back": page.go_back, "forward": page.go_forward, "refresh": page.reload}[action]
+                 await method(wait_until="domcontentloaded", timeout=milliseconds(data, 60000))
++        elif action == "pickup-observation":
++            if not tab.pickup_observer:
++                raise APIError(409, "No pickup observer on this tab")
++            result = await tab.pickup_observer.read()
++            if len(json.dumps(result)) > request.app[MAX_RESULT]:
++                raise APIError(413, "Pickup observation exceeds limit")
++            return web.json_response(dict(ok=True, result=result))
+         elif action == "evaluate":
+             expression = require_string(data.get("expression"), "expression")
+             async with asyncio.timeout(milliseconds(data, 60000) / 1000):
+--- a/camoufox_rest/browser.py
++++ b/camoufox_rest/browser.py
+@@ -39,6 +39,7 @@
+     snapshot: str | None = None
+     refs: set = field(default_factory=set)
+     pointer_pos: tuple[float, float] | None = None
++    pickup_observer: object | None = None
+
+
+ @dataclass
+--- /dev/null
++++ b/camoufox_rest/pickup.py
+@@ -0,0 +1,100 @@
++"""A tab-scoped, passive observation of Grubhub's own pickup timepicker."""
++import asyncio
++from datetime import date
++import re
++from urllib.parse import parse_qs, urlsplit
++
++from playwright.async_api import Error as PlaywrightError
++
++from .config import APIError
++
++
++def branch(url):
++    parts = urlsplit(url)
++    match = re.fullmatch(r"/restaurant/[a-zA-Z0-9_-]+/([0-9]+)/?", parts.path)
++    if match and parts.scheme == "https" and parts.netloc in ("www.grubhub.com", "grubhub.com"):
++        return match[1]
++
++
++def picker(url):
++    parts = urlsplit(url)
++    match = re.fullmatch(r"/restaurants/v4/timepicker/([0-9]+)", parts.path)
++    if parts.scheme == "https" and parts.netloc == "api-gtm.grubhub.com" and match:
++        return match[1], parse_qs(parts.query, keep_blank_values=True)
++
++
++def project(body, store):
++    # The response also contains location data. Never expose the entire object.
++    identity = dict(restaurant_id=store, order_type="standard", location_mode="PICKUP")
++    if any(body["request"][key] != value for key, value in identity.items()):
++        return {"error": "picker_identity_mismatch"}
++    times = {}
++    for day, rows in body["pickup_times"].items():
++        if date.fromisoformat(day).isoformat() != day or not isinstance(rows, list):
++            raise ValueError
++        times[day] = []
++        for row in rows:
++            hour, minutes = row["hour"], row["intervals"]
++            if (type(hour) is not int or not 0 <= hour < 24 or not isinstance(minutes, list)
++                    or any(type(n) is not int or not 0 <= n < 60 for n in minutes)):
++                raise ValueError
++            times[day].append(dict(hour=hour, intervals=minutes))
++    return dict(request=identity, pickup_times=times)
++
++
++class PickupObserver:
++    """Hold only the latest matching native request, in request order. No traffic replay."""
++    def __init__(self, page, destination, store):
++        if not isinstance(store, str) or not store or branch(destination) != store:
++            raise APIError(400, "Pickup observation requires a matching Grubhub restaurant")
++        self.page = page
++        self.store = store
++        self.latest = None
++        page.on("request", self.observe)
++        page.on("close", self.detach)
++
++    def detach(self, *_):
++        self.page.remove_listener("request", self.observe)
++        self.page.remove_listener("close", self.detach)
++        self.latest = None
++
++    def observe(self, req):
++        try:
++            if req.frame != self.page.main_frame:
++                return
++            if req.is_navigation_request():
++                self.latest = None
++                return
++            if req.method != "POST":
++                return
++            match = picker(req.url)
++            if not match:
++                return
++            self.latest = None
++            store, query = match
++            if (store == self.store == branch(self.page.url)
++                    and query.get("locationMode") == ["PICKUP"]
++                    and query.get("orderType") == ["standard"]):
++                self.latest = req
++        except (PlaywrightError, ValueError):
++            # Some requests have no frame, e.g. service workers.
++            return
++
++    async def read(self):
++        req = self.latest
++        if not req or branch(self.page.url) != self.store:
++            return {"error": "no_pickup_response"}
++        try:
++            async with asyncio.timeout(3):
++                response = await req.response()
++                if not response or response.url != req.url:
++                    return {"error": "picker_failed"}
++                source = dict(restaurant_id=self.store, standard=True, pickup=True, status=response.status)
++                result = {"source": source}
++                if response.status == 200:
++                    result.update(project(await response.json(), self.store))
++            if req is not self.latest or branch(self.page.url) != self.store:
++                return {"error": "picker_changed"}
++            return result
++        except (TimeoutError, PlaywrightError, KeyError, TypeError, ValueError, AttributeError):
++            return {"error": "picker_unreadable"}
+--- /dev/null
++++ b/tests/test_pickup.py
+@@ -0,0 +1,22 @@
++import unittest
++
++from camoufox_rest.pickup import branch, picker, project
++
++
++class ProjectionTests(unittest.TestCase):
++    def test_exact_origins_and_paths(self):
++        self.assertEqual(branch("https://www.grubhub.com/restaurant/test-1/42?abc"), "42")
++        self.assertIsNone(branch("https://grubhub.com.example.org/restaurant/test-1/42"))
++        path = "api-gtm.grubhub.com/restaurants/v4/timepicker/42"
++        self.assertIsNone(picker("https://host." + path))
++        self.assertIsNone(picker("http://" + path))
++        self.assertIsNone(picker("https://" + path + "/other"))
++
++    def test_mode_identity_and_time_types(self):
++        body = {"request": dict(restaurant_id="42", location_mode="PICKUP", order_type="standard"),
++                "pickup_times": {"2026-12-31": [dict(hour=12, intervals=[0, True])]}}
++        self.assertIn("error", project(body, "43"))
++        with self.assertRaises(ValueError):
++            project(body, "42")
++        body["request"]["location_mode"] = "DELIVERY"
++        self.assertIn("error", project(body, "42"))
+--- a/tests/test_service.py
++++ b/tests/test_service.py
+@@ -66,6 +66,45 @@
+         result = await response.json()
+         self.assertEqual(response.status, status, result)
+         return result
++
++    async def test_tab_pickup_observer(self):
++        # Fulfill every request in Playwright, including the document.
++        root = "https://www.grubhub.com/restaurant/cafe/42"
++        api = "https://api-gtm.grubhub.com/restaurants/v4/timepicker/42"
++        data = dict(userId=self.user)
++        tab = (await self.api("POST", "/tabs", dict(data, url="about:blank")))["tabId"]
++        path = f"/tabs/{tab}/"
++        page = self.service.server.app[POOL].tabs[tab].page
++
++        async def fixture(route):
++            if route.request.is_navigation_request():
++                return await route.fulfill(content_type="text/html", body="<title>Local</title>")
++            await route.fulfill(headers={"Access-Control-Allow-Origin": "*"}, json={
++                "request": {"restaurant_id": "42", "location_mode": "PICKUP", "order_type": "standard",
++                            "location": "sensitive"},
++                "pickup_times": {"2027-01-01": [{"hour": 11, "intervals": [15, 30], "extra": "sensitive"}]},
++                "delivery_times": {"secret": "sensitive"}})
++
++        await page.route("**/*", fixture)
++        read = path + "pickup-observation"
++        await self.api("POST", read, data, 409)
++        await self.api("POST", path + "navigate", dict(data, url=root, observeGrubhubPickup="12"), 400)
++        result = await self.api("POST", path + "navigate", dict(data, url=root, observeGrubhubPickup="42"))
++        self.assertTrue(result["observingPickup"])
++        await self.api("POST", read, {"userId": "other"}, 404)
++        for mode in ("PICKUP", "DELIVERY", "PICKUP"):
++            await page.evaluate("url=>fetch(url,{method:'POST'}).then(r=>r.json())",
++                                api + "?orderType=standard&locationMode=" + mode)
++            result = (await self.api("POST", read, data))["result"]
++            self.assertNotIn("sensitive", json.dumps(result))
++            if mode == "DELIVERY":
++                self.assertEqual(result, {"error": "no_pickup_response"})
++            else:
++                self.assertEqual(result["pickup_times"]["2027-01-01"], [{"hour": 11, "intervals": [15, 30]}])
++        await self.api("POST", path + "refresh", data)
++        self.assertEqual((await self.api("POST", read, data))["result"]["error"], "no_pickup_response")
++        await self.api("POST", path + "navigate", dict(data, url="about:blank"))
++        await self.api("POST", read, data, 409)
+
+     async def test_stale_executable_is_replaced_without_rebinding_profile(self):
+         pool = self.service.server.app[POOL]
+--- a/README.md
++++ b/README.md
+@@ -84,6 +84,7 @@
+ | DELETE | `/tabs/{id}` | Accepts `userId` in JSON or query; preserves cookies/fingerprint |
+ | DELETE | `/sessions/{userId}` | Closes that user's contexts, releases settings binding; preserves Firefox profile data |
+ | POST | `/tabs/{id}/navigate` | `url`; navigation preserves the existing proxy and context |
++| POST | `/tabs/{id}/pickup-observation` | Read a previously enabled Grubhub pickup observation |
+ | POST | `/tabs/{id}/evaluate` | `expression`, optional `timeout` in milliseconds; returns native JSON `result`, `resultType`, `truncated:false` |
+ | POST | `/tabs/{id}/wait` | `timeout` in milliseconds, optional `waitForNetwork`; returns `ready` |
+ | POST | `/tabs/{id}/click` | Exactly one CSS/Playwright `selector` or snapshot `ref` |
+@@ -95,6 +96,17 @@
+ | GET | `/tabs/{id}/screenshot` | PNG bytes; optional `fullPage=true` |
+ | GET | `/tabs/{id}/links` | `text`/`url` link inventory; optional `limit`/`offset` |
+ | GET | `/tabs/{id}/cookies` | Current context cookies |
++
++For a single Grubhub restaurant, a client can set `observeGrubhubPickup`
++to the numeric store ID as a string on `navigate`. A compatible service
++reports `pickupObserver: true` in health and `observingPickup: true` on
++that navigation. The tab listens for the site's own main-frame standard
++pickup timepicker POST. Reading the observation returns `result` with
++the matching restaurant ID, fulfillment mode, status and dated pickup
++minutes, or an error code. Delivery, a different store or a document
++reload invalidates an older observation. A new navigate disables the
++observer unless requested again. There is no network replay or storage
++on disk. No cookies, addresses or request bodies appear in results.
+
+ All tab operations require `userId` in JSON or query; a wrong user gets 404.
+ Snapshots use Playwright's native AI accessibility snapshot and reference
+--- a/VALIDATION.md
++++ b/VALIDATION.md
+@@ -188,3 +188,14 @@
+ inspection. Evidence lives in the restaurant run's `soft-pointer-*.png` and
+ `soft-pointer-validation.json`. The marker is a diagnostic display; it does
+ not create input events or change movement pacing.
++
++## Optional pickup response observer, December 30, 2026
++
++The new tab action was checked on the same 0.5.10b4 / 159.0-beta.45
++installation. All 13 headless tests passed. Twelve passed under virtual
++X11 with the headless-only concurrency test skipped. The observer fixture
++fulfills the document and all requests locally. It verifies tab ownership,
++the narrow pickup projection, delivery invalidation, reload and detachment.
++A direct humanized browser passed the local page test. Both idle services
++reported the capability after restart. A verified restaurant visit then
++returned the same Dec 31 and Jan 1 starts as the standalone picker reader.

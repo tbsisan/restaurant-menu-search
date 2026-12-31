@@ -56,7 +56,7 @@ def parser():
     p.add_argument('--shallow', action='store_true',
                    help='capture pickup inventories without extra item requests, one branch per manifest row')
     p.add_argument('--lookahead', action='store_true',
-                   help='Save dated pickup evidence during shallow DoorDash, Uber Eats and Toast visits')
+                   help='Save dated pickup evidence during shallow DoorDash, Uber Eats, Toast and Grubhub visits')
     p.add_argument('--shallow-manifest', type=Path,
                    help='JSONL from plan_shallow_pilot.py. In shallow mode --clear-blocked-work '
                         'only releases the selected provider rows in this manifest.')

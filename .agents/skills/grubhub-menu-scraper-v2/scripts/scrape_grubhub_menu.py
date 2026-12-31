@@ -327,7 +327,12 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         print(f"Camoufox REST service not reachable at {args.server}. Start camoufox-rest --headful (or camoufox-rest for headless); backend must be official-camoufox.", file=sys.stderr)
         sys.exit(2)
 
-    tab_id = client.open_tab(url, lat, lon, args.timezone)
+    lookahead = getattr(args, "lookahead", False)
+    if lookahead and (collect_options or expected_mode != "pickup"):
+        raise ValueError("Lookahead requires a pickup inventory without item details")
+    observation = None
+    watch = {"observe_grubhub_pickup": restaurant_identity(url)} if lookahead else {}
+    tab_id = client.open_tab(url, lat, lon, args.timezone, **watch)
     try:
         verified_route = getattr(client, 'route_verified', False) is True
         client.wait(tab_id, timeout_ms=15000)
@@ -666,6 +671,13 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                     if collect_options and not batch_mode:
                         capture_mounted(full_catalog_added_items)
 
+        if (lookahead and verified_route and bottom_stable and discovered_items and not missing_tabs
+                and rest_id_for_catalog and header_id == rest_id_for_catalog == last_scroll_state.get('restaurant_id')
+                and (mode_context or {}).get('ui_verified') and mode_context.get('selected_mode') == 'pickup'
+                and (last_scroll_state.get('selected_mode') or 'pickup').lower() == 'pickup'):
+            from grubhub_pickup_lookahead import capture_open_pickup
+            observation = capture_open_pickup(client, tab_id, rest_id_for_catalog)
+
         if batch_mode:
             discovered=list(discovered_items)
             discovery_complete=bool(discovered) and bottom_stable and not missing_tabs
@@ -735,6 +747,8 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         if collect_options:
             item['option_capture'] = option_entries.get(capture_key(url,item),{'status':'pending'})
     capture = {"complete":complete,"stop_reason":"closed_store_full_catalog" if full_catalog_closed_fallback else ("max_scrolls" if traversal.progress["stop_reason"]=="scroll_limit_reached" else traversal.progress["stop_reason"]),"traversal":traversal.progress, "missing_categories":missing_tabs,"item_count":len(raw_items),"scroll_stops":stop,"menu_complete":menu_complete,"options_captured":collect_options,"options_complete":options_complete,"options_scope":option_scope,"option_capture_methods":option_methods,"conditional_options_captured":bool(options_complete),"conditional_choices_explored":False,"option_items_attempted_this_run":option_attempts,"option_items_pending":len(unique_option_keys)-option_successes if collect_options else None,"backend":"official-camoufox","run_id":run_id,"order_mode":expected_mode,"order_mode_verified":bool(expected_mode and options_complete),"incremental_batch":batch_mode,"closed_store_preorder":bool((mode_context or {}).get("closed_store_preorder")),"full_catalog_closed_fallback":full_catalog_closed_fallback}
+    if observation is not None:
+        capture["pickup_observation"] = observation
     capture['overlap_review_required']=traversal.progress['overlap_review_required']
     if catalog_diagnostics:
         capture['catalog_reads'] = catalog_diagnostics
@@ -901,6 +915,8 @@ def main() -> None:
     parser.add_argument("--max-stalls", type=int, default=3, help="Consecutive unchanged bottom confirmations with stable page geometry")
     parser.add_argument("--max-scrolls", type=int, default=60, help="Native wheel action budget; includes a final observation afterward")
     parser.add_argument('--no-options',action='store_true',help='Inventory cards only; mark options as not captured')
+    parser.add_argument('--lookahead', action='store_true',
+                        help='Read future pickup dates in the existing verified inventory tab')
     parser.add_argument('--max-option-items',type=int,default=0,help='Capture options for at most this many items this run (0 = unlimited)')
     parser.add_argument('--no-resume',action='store_true',help='Ignore prior successful option checkpoints')
     args = parser.parse_args()

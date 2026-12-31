@@ -30,7 +30,7 @@ from resolve_proxy_env import load_export_file, resolve_profile
 from scrape_network_policy import require_resolved_route
 
 
-LOOKAHEAD_PROVIDERS = ("doordash", "ubereats", "toast")
+LOOKAHEAD_PROVIDERS = ("doordash", "ubereats", "toast", "grubhub")
 
 
 def validate_target(t):
@@ -292,12 +292,12 @@ def run_worker(args):
             adapter = importlib.import_module("shallow_" + target["provider"])
             enabled = getattr(args, "lookahead", False)
             provider = target["provider"]
-            options = {"lookahead": True} if enabled and provider == "doordash" else {}
+            options = {"lookahead": True} if enabled and provider in ("doordash", "grubhub") else {}
             doc = adapter.capture(target, attempt, args.profile_id, **options)
             if access.latest(access.current(args.profile_id)).get("event") in access.TERMINAL:
                 # A background check may finish while the provider is parsing.
                 raise access.AccessStop()
-            if (enabled and provider in ("toast", "ubereats") and doc.get("inventory_complete")
+            if (enabled and provider in ("toast", "ubereats", "grubhub") and doc.get("inventory_complete")
                     and doc.get("scope") != "catalog_only"):
                 import shallow_lookahead as calendars
                 doc["pickup_calendar"] = calendars.collect(

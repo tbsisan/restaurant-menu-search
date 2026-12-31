@@ -182,7 +182,9 @@ class CamoufoxRestClient:
                 raise access.AccessStop()
             attempt += 1
 
-    def open_tab(self, url: str, lat: float, lon: float, timezone_id: str) -> str:
+    def open_tab(self, url: str, lat: float, lon: float, timezone_id: str, *,
+                 observe_grubhub_pickup: str | None = None) -> str:
+        self.pickup_observer_tab = None
         self._end_observation()
         if self.watch and self.watch.stopped:
             raise access.AccessStop()
@@ -218,7 +220,12 @@ class CamoufoxRestClient:
                     access.journal(self.watch.context, "egress_verified",
                                    verified=bool((self.egress_evidence or {}).get("verified")))
                 try:
-                    self._post(f'/tabs/{tab}/navigate', {'url': url})
+                    navigation = {"url": url}
+                    if observe_grubhub_pickup:
+                        navigation["observeGrubhubPickup"] = observe_grubhub_pickup
+                    response = self._post(f'/tabs/{tab}/navigate', navigation)
+                    if observe_grubhub_pickup and response.get("observingPickup") is True:
+                        self.pickup_observer_tab = tab
                 except requests.RequestException:
                     # A timed-out navigation can leave a visible interstitial.
                     if self.watch and url not in EGRESS_URLS:
@@ -231,6 +238,11 @@ class CamoufoxRestClient:
                 self.close_tab(tab)
                 raise
         return tab
+
+    def pickup_observation(self, tab: str) -> dict:
+        if not self.route_verified or getattr(self, "pickup_observer_tab", None) != tab:
+            return {"error": "observer_unavailable"}
+        return self._post(f"/tabs/{tab}/pickup-observation", {}, timeout=8)["result"]
 
     def verify_proxy_egress(self, tab: str, direct_ip: str) -> str:
         """Check the same browser context before it can reach a target site."""

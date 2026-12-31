@@ -58,7 +58,7 @@ Investigate the target and source artifacts before retrying.
 ## Dated pickup calendars
 
 Add `--lookahead` to the [campaign command](#supervise-a-campaign) to collect
-pickup dates during complete DoorDash, Uber Eats and Toast visits. The
+pickup dates during complete DoorDash, Uber Eats, Toast and Grubhub visits. The
 offline projection with this flag counts eligible visits by provider.
 New campaigns default to off. Restarts inherit the setting. Use
 `--no-lookahead` between batches to turn it off. Changing the setting
@@ -72,6 +72,14 @@ does not revisit existing menus or change provider priority.
   difference in minutes and preserves the local start when its label agrees.
 - Toast reads the branch's takeout schedule. Dated service hours and
   override descriptions are separate from selectable pickup times.
+- Grubhub uses the [Camoufox pickup observer](../tools/camoufox-rest/README.md)
+  in the existing menu tab. After menu traversal, it checks the Later
+  calendar against the site's own standard pickup response. The menu
+  worker may already have used Grubhub's default preorder time to reveal a
+  closed store's menu. The calendar check never applies another time.
+  Today uses a separate tab and stays unknown. The future horizon comes
+  from the picker. A missing control, absent observer or conflicting
+  store or mode leaves availability unverified.
 - Other providers follow their usual menu path. A missing or unreadable
   calendar leaves the menu usable. Access refusals still trigger the
   existing alerts and holds.
@@ -90,7 +98,7 @@ The CSV includes one row per visit and requested local date. Omit
 `--date` to include every observed date, plus a blank date when an
 attempt returned no calendar. `--replay-saved` also checks the original
 files for older complete Uber Eats and Toast menus. It keeps the original
-visit time, skips older DoorDash visits without a calendar and leaves
+visit time, skips older DoorDash and Grubhub visits without a calendar and leaves
 the catalog unchanged. Use a fresh destination filename.
 
 Read `offered` as selectable pickup times observed during the visit.

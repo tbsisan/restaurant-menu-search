@@ -246,7 +246,7 @@ def main(argv=None):
     parser.add_argument("--batch-size", type=int, default=DEFAULT_SIZE)
     parser.add_argument("--max-batches", type=int)
     parser.add_argument("--lookahead", action=argparse.BooleanOptionalAction, default=None,
-                        help="Save dated pickup evidence on DoorDash, Uber Eats and Toast. "
+                        help="Save dated pickup evidence on DoorDash, Uber Eats, Toast and Grubhub. "
                              "Off for new campaigns unless enabled. Resumes inherit the last setting.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--run", action="store_true", help="Enable live dispatch and checkpoint imports")

@@ -416,3 +416,43 @@ def test_grubhub_scroll_recovery_reverifies_menu_and_reloads_catalog(tmp_path, v
         assert catalog.call_count == 2
         traversal = json.loads((tmp_path / doc["raw_path"]).read_text())["extraction_notes"]["traversal"]
         assert traversal["scroll_reload"]["outcome"] == "bottom_reached"
+
+
+@pytest.mark.parametrize("outcome", ["ok", "wrong_store", "absent", "refused", "stale"])
+def test_optional_schedule_is_separate_from_verified_menu(visit, tmp_path, monkeypatch, outcome):
+    import shallow_lookahead as calendars
+    import grubhub_pickup_lookahead as reader
+
+    today, eve, holiday = "2026-12-30", "2026-12-31", "2027-01-01"
+    observed = dict(store_id="12", actions=["when-for-tab-later"], elapsed_s=3.2,
+                    calendar=dict(mode="pickup", today=today, timezone="America/Detroit", horizon=2,
+                                  disabled={today: True, eve: False, holiday: True}),
+                    request=dict(restaurant_id="12", location_mode="PICKUP", order_type="standard"),
+                    source=dict(restaurant_id="12", status=200, pickup=True, standard=True),
+                    pickup_times={eve: [dict(hour=9, intervals=[30, 45])]})
+    if outcome == "wrong_store":
+        observed["request"]["restaurant_id"] = "13"
+    if outcome == "absent":
+        observed = dict(actions=[], error="no_schedule_control")
+    if outcome == "refused":
+        observed.update(error="picker_refused", source=dict(status=403))
+    if outcome == "stale":
+        observed["calendar"]["timezone"] = "America/Chicago"
+    read = Mock(return_value=observed)
+    monkeypatch.setattr(reader, "capture_open_pickup", read)
+    doc = adapter.capture(TARGET, tmp_path, "fixture", lookahead=True)
+    assert doc["inventory_complete"] and len(doc["items"]) == 2
+    read.assert_called_once()
+    assert read.call_args.args[1:] == ("tab", "12")
+    raw = tmp_path / doc["raw_path"]
+    result = calendars.collect("grubhub", calendars.from_menu, TARGET, doc, raw)
+    assert today not in result["days"]
+    if outcome == "ok":
+        assert result["days"][eve]["starts"] == ["09:30", "09:45"]
+        assert result["days"][holiday]["signal"] == "disabled"
+    elif outcome == "refused":
+        assert result["http_status"] == 403 and result["reason"] == "access_denied"
+    elif outcome == "absent":
+        assert not result["days"] and result["reason"] == "no_schedule_control"
+    else:
+        assert result["days"][eve]["signal"] == result["days"][holiday]["signal"] == "unknown"

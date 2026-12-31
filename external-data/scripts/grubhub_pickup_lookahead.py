@@ -319,3 +319,100 @@ def interpret(evidence: dict, store_id: str, day: date) -> dict:
         return unknown("outside_verified_calendar")
     except (KeyError, TypeError, ValueError, AttributeError):
         return unknown("incomplete_picker")
+
+
+# After a verified menu traversal the page has already loaded and settled on
+# pickup. Only expose the Later calendar. Never apply a time, switch mode or
+# click into a cart from this optional check.
+_CALENDAR_CONTROLS = frozenset({"schedule-order-button", "whenfor-launcher",
+                                "when-for-tab-later", "clear-when-for-btn"})
+
+
+def capture_open_pickup(client, tab, store_id):
+    """Collect the UI half of the proof and the site's own response in the menu tab."""
+    import json
+    from datetime import datetime, timezone
+
+    started = time.monotonic()
+    evidence = dict(store_id=store_id, actions=[], observed_at=datetime.now(timezone.utc).isoformat())
+    actions = evidence["actions"]
+
+    def state():
+        return client.evaluate(tab, f"({_NEXT})({json.dumps(actions)})", timeout=5)
+
+    def failed(reason):
+        evidence["error"] = reason
+        return evidence
+
+    def observe():
+        response = client.pickup_observation(tab)
+        if response.get("source", {}).get("status") in (401, 403, 429):
+            evidence.update(source=response["source"], error="picker_refused")
+        return response
+
+    try:
+        if not client.route_verified or not (client.egress_evidence or {}).get("verified"):
+            return failed("unverified_route")
+        if getattr(client, "pickup_observer_tab", None) != tab:
+            return failed("observer_unavailable")
+        if store_id_from_url(client.evaluate(tab, "location.href")) != store_id:
+            return failed("wrong_store")
+        # Catch a refusal from a closed-store picker already seen during menu setup.
+        observe()
+        if "error" in evidence:
+            return evidence
+        deadline = started + 20
+        transition = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            ui = state()
+            if not ui:
+                if time.monotonic() >= transition:
+                    controls = client.evaluate(tab, f"({_CONTROLS})({json.dumps(store_id)})", timeout=5)
+                    evidence["picker_state"] = controls
+                    evidence["error"] = "no_schedule_control" if not actions else "picker_timeout"
+                    observe()
+                    return evidence
+                time.sleep(.25)
+                continue
+            if "error" in ui or "unavailable" in ui:
+                evidence.update(ui)
+                return evidence
+            if store_id_from_url(client.evaluate(tab, "location.href")) != store_id:
+                return failed("wrong_store")
+            control = ui.get("click")
+            if not control:
+                if ui.get("mode") != "pickup":
+                    return failed("wrong_mode")
+                evidence["calendar"] = ui
+                response = observe()
+                if store_id_from_url(client.evaluate(tab, "location.href")) != store_id:
+                    return failed("wrong_store")
+                if "error" not in evidence:
+                    evidence.update(response)
+                return evidence
+            if control not in _CALENDAR_CONTROLS or control in actions:
+                return failed("unexpected_picker_control")
+            evidence["control"] = control
+            if control == "schedule-order-button" and not actions and not evidence.get("returned_to_top"):
+                # After scrolling a virtualized menu, centering the opener
+                # automatically can leave it behind the sticky category bar.
+                if client.evaluate(tab, "window.scrollY > 0", timeout=5):
+                    client.press(tab, "Home")
+                    evidence["returned_to_top"] = True
+                    time.sleep(.8)
+                    transition = time.monotonic() + 4
+                    continue
+            client.click(tab, f'[data-testid="{control}"]:visible', timeout_ms=5000)
+            actions.append(control)
+            time.sleep(.6)
+            transition = time.monotonic() + 4
+        evidence["error"] = "picker_timeout"
+    except Exception as exc:
+        # Preserve the verified menu on missing controls or a transport error.
+        # AccessStop derives from SystemExit and still terminates the visit.
+        evidence.update(error="picker_unavailable", failure=type(exc).__name__)
+        if getattr(exc, "response", None) is not None:
+            evidence["transport_status"] = exc.response.status_code
+    finally:
+        evidence["elapsed_s"] = round(time.monotonic() - started, 3)
+    return evidence
