@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 from contextlib import closing
 
@@ -62,6 +63,45 @@ def test_search_and_export_merge_history_and_preserve_provider_metadata(tmp_path
         assert sorted(r["dish"] for r in csv.DictReader(f)) == ["'=Chicken curry", "Almond chicken"]
     with pytest.raises(FileExistsError):
         catalog.export(db, dest)
+
+
+def test_reviewed_pickup_prices_are_rebuildable_and_scoped_to_exact_capture(tmp_path, db, monkeypatch):
+    target = dict(TARGET, provider="grubhub", store_id="12", url="https://www.grubhub.com/restaurant/cafe/12")
+    drink = dict(section="Drinks", item_id="33", name="Latte", price_text="$6.65+", raw_text="Latte $6.65+")
+    other = dict(drink, section="Specials", price_text="$5.95+", raw_text="Latte $5.95+")
+    partial = dict(target=target, source_url=target["url"], scope="pickup_inventory", captured_at="2026-12-31T01:00:00Z",
+                   items=[drink, other], inventory_complete=False, order_mode="pickup", order_mode_verified=True,
+                   ordering_status="pickup_verified", raw_sha256="original", raw_path="original.json")
+    fresh = dict(partial, inventory_complete=True, captured_at="2026-12-31T13:00:00Z", raw_sha256="retry",
+                 items=[dict(other, section="Drinks"), dict(other, price_text="$5.95"), dict(drink, item_id="44")])
+    menu = tmp_path / "menu.json"
+    menu.write_text(json.dumps(fresh))
+    changes = [["Drinks", "33", "Latte", "$6.65+", "$5.95+"]]
+    review = dict(canonical_id=target["canonical_id"], store_id="12", pickup_menu=menu.name,
+                  pickup_menu_sha256=hashlib.sha256(menu.read_bytes()).hexdigest(), rows=1,
+                  changes_sha256=hashlib.sha256(json.dumps(changes).encode()).hexdigest())
+    reviews = tmp_path / "reviews.json"
+    reviews.write_text(json.dumps({"original": review}))
+    monkeypatch.setattr(catalog, "PRICE_REVIEWS", reviews)
+    monkeypatch.setattr(catalog.resolver, "DEFAULT_RAW_UNTRACKED", tmp_path)
+    monkeypatch.setattr(catalog, "_report_inventory", lambda *_: (None, partial, [], []))
+    for _ in range(2):
+        assert catalog.ingest(db, tmp_path, target, EMPTY) == "partial"
+    results = list(catalog.search(db, "latte"))
+    assert len(results) == 2 and {r["displayed_price"] for r in results} == {"$5.95+"}
+    assert all(json.loads(r["item_json"])["raw_text"] == "Latte $5.95+" for r in results)
+    meta = json.loads(db.execute("SELECT metadata_json FROM visits").fetchone()[0])
+    assert meta["price_correction"]["captured_at"] == fresh["captured_at"]
+    assert drink["price_text"] == "$6.65+"
+    untouched = dict(partial, raw_sha256="unrelated")
+    assert catalog.reviewed_pickup_prices(target, untouched) is untouched
+    with pytest.raises(ValueError, match="branch and mode"):
+        catalog.reviewed_pickup_prices(target, dict(partial, order_mode="delivery"))
+    with pytest.raises(ValueError, match="reviewed placements"):
+        catalog.reviewed_pickup_prices(target, dict(partial, items=[dict(drink, item_id="99")]))
+    menu.write_text("{}")
+    with pytest.raises(ValueError, match="menu changed"):
+        catalog.reviewed_pickup_prices(target, partial)
 
 
 def test_tampered_publication_rolls_back_whole_import(tmp_path, db):

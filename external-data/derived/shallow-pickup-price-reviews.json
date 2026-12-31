@@ -1,0 +1,11 @@
+{
+  "1c669563836b8edf59bf2ca8493e82b94257927b95c87c4073777a35a3fc5698": {
+    "issue": "starbucks-woodhaven-grubhub-refreshers-display-prices",
+    "canonical_id": "dr-1c6d31eacea2",
+    "store_id": "8308584",
+    "pickup_menu": "grubhub-inventory-recheck-20261231-141434/starbucks-repeat/shallow/grubhub/dr-1c6d31eacea2/menu.json",
+    "pickup_menu_sha256": "62315ef07967f0a361b4129907bbd6369ae8bd26e1a522b5e634a3e580aecab8",
+    "rows": 49,
+    "changes_sha256": "d8ee0af5ea34fc07e6e25572f463bf7f45671289464efbaf1ab37a9a77029435"
+  }
+}

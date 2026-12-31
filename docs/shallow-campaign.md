@@ -44,6 +44,14 @@ Investigate the target and source artifacts before retrying.
 - `items` preserves each provider row and its original item JSON, including
   dayparts, promotions, options indicators and rating evidence. Provider
   IDs can repeat across sections. Row counts are not unique dish counts.
+  A [reviewed pickup price correction](../external-data/derived/shallow-pickup-price-reviews.json)
+  can replace the displayed price and corresponding card text in the
+  catalog. The original files remain unchanged. Keep the verified retry
+  under `external-data/raw-untracked` when rebuilding. The importer checks
+  the original capture hash, the retry file hash, the branch and the exact
+  set of price changes. See `visits.metadata_json.price_correction` for
+  the retry timestamp. The Woodhaven Starbucks correction covers 49 rows
+  in visit 224 and preserves the partial menu's original 222 placements.
 - `current_menus` selects the latest searchable observation per registry
   branch and provider. `dishes` joins those menus to the corresponding rows.
   SQLite FTS5 searches name, description and section by word prefix.

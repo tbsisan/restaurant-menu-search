@@ -19,6 +19,7 @@ from report_shallow_pilot import _report_inventory, dish_note
 from shallow_harvest import LOOKAHEAD_PROVIDERS, evidence, load_targets, provider_listing, validate_target
 
 SEARCHABLE = ("complete", "catalog_only", "partial")
+PRICE_REVIEWS = Path(__file__).resolve().parents[1] / "derived/shallow-pickup-price-reviews.json"
 
 
 def listing_key(provider, url):
@@ -126,6 +127,44 @@ def _closed_signal(provider, folder, doc):
     return None
 
 
+def reviewed_pickup_prices(target, doc):
+    """Replay only audited price changes, keeping the original visit and its set of rows."""
+    if target["provider"] != "grubhub" or doc.get("inventory_complete") is not False:
+        return doc
+    review = json.loads(PRICE_REVIEWS.read_bytes()).get(doc.get("raw_sha256"))
+    if not review:
+        return doc
+    path = resolver.DEFAULT_RAW_UNTRACKED / review["pickup_menu"]
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != review["pickup_menu_sha256"]:
+        raise ValueError("Reviewed pickup menu changed")
+    pickup = json.loads(data)
+    if (target["canonical_id"] != review["canonical_id"] or target["store_id"] != review["store_id"]
+            or pickup.get("target") != target or pickup.get("inventory_complete") is not True
+            or any(d.get("source_url") != target["url"] or d.get("order_mode") != "pickup"
+                   or d.get("ordering_status") != "pickup_verified" or d.get("order_mode_verified") is not True
+                   for d in (doc, pickup))):
+        raise ValueError("Reviewed pickup menu does not match the verified branch and mode")
+
+    def key(item):
+        return item["section"], item["item_id"], item["name"]
+
+    verified = {key(i): i for i in pickup["items"]}
+    if len(verified) != len(pickup["items"]):
+        raise ValueError("Ambiguous placement in reviewed pickup menu")
+    items, changes = [], []
+    for item in doc["items"]:
+        match = verified.get(key(item))
+        if match and item["price_text"].rstrip("+") != match["price_text"].rstrip("+"):
+            changes.append([*key(item), item["price_text"], match["price_text"]])
+            item = dict(item, price_text=match["price_text"], raw_text=match["raw_text"])
+        items.append(item)
+    digest = hashlib.sha256(json.dumps(sorted(changes), ensure_ascii=False).encode()).hexdigest()
+    if len(changes) != review["rows"] or digest != review["changes_sha256"]:
+        raise ValueError("Pickup price changes differ from the reviewed placements")
+    return dict(doc, items=items, price_correction=dict(review, captured_at=pickup["captured_at"]))
+
+
 def _item_rows(visit, doc, closed):
     for item in doc["items"]:
         section = " | ".join(item.get("sections") or []) or item.get("section")
@@ -181,6 +220,11 @@ def ingest(conn, root, target, sealed, *, expected=None):
     flags.extend(doc.get("review_flags", []))
     failure = last.get("failure_kind") if not full else None
     notice = (last.get("metrics") or {}).get("ordering_availability") or {}
+    # The identity describes the archived receipt, independent of later price reviews.
+    identity = hashlib.sha256(json.dumps([cid, key, when, status, digest, failure, doc],
+                                         sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    if partial:
+        doc = reviewed_pickup_prices(target, doc)
     metadata = {k: v for k, v in doc.items() if k not in ("target", "items")}
     closed = _closed_signal(pr, folder, doc)
     if closed:
@@ -202,8 +246,6 @@ def ingest(conn, root, target, sealed, *, expected=None):
                 raise ValueError("Recovered partial inventory disagrees with evidence")
             return "partial"
     # Identical re-imports, including copied run directories, add no duplicate dishes.
-    identity = hashlib.sha256(json.dumps([cid, key, when, status, digest, failure, doc],
-                                         sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     record = dict(identity=identity, canonical_id=cid, provider=pr, listing_key=key,
                   restaurant=target["name"], city=target.get("city"), street=target.get("street"),
                   menu_url=target["url"], provider_name=listing["provider_name"],

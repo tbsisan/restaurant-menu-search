@@ -150,6 +150,7 @@ def promote(conn, attempt, target, doc):
         doc["failure_kind"] = doc.get("inventory_issue") or receipt["failure_kind"]
         if "raw_sha256" not in doc:
             doc["raw_sha256"] = harvest.evidence(attempt, (attempt.parent.parent / doc["raw_path"]).resolve())
+        doc = catalog.reviewed_pickup_prices(target, doc)
     count = len(doc["items"])
     change = dict(job=attempt.name, visit=row["id"], provider=target["provider"], name=target["name"],
                   original=receipt["status"], status=status, rows=count, sha256=doc["raw_sha256"])

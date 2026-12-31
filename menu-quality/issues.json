@@ -3435,9 +3435,9 @@
       "source": "grubhub",
       "source_url": "https://www.grubhub.com/restaurant/starbucks-22850-allen-rd-woodhaven/8308584",
       "type": "displayed_price_changed_during_visit",
-      "summary": "During one Woodhaven visit the rendered cards for 12 Refreshers and 14 Energy Refreshers showed two prices each. The correct pickup prices are unknown.",
-      "verification_status": "confirmed_in_saved_capture",
-      "issue_status": "needs_review",
+      "summary": "Woodhaven Starbucks pickup visit 224 included 49 delivery-priced rows. The catalog now uses verified pickup prices for those rows. The price difference came from the ordering mode.",
+      "verification_status": "confirmed_live_by_agent",
+      "issue_status": "resolved",
       "severity": "unknown",
       "recorded_at": "2026-12-31T13:24:26-05:00",
       "evidence": {
@@ -3562,12 +3562,66 @@
           "recorded_at": "2026-12-31T13:24:26-05:00",
           "method": "operator_report",
           "finding": "The operator saw $6.65 at the store and could not find a mode chooser or the $5.95 price."
+        },
+        {
+          "recorded_at": "2026-12-31T19:16:34Z",
+          "method": "shallow_pickup_recheck",
+          "capture_path": "external-data/raw-untracked/grubhub-inventory-recheck-20261231-141434/shallow/grubhub/dr-1c6d31eacea2/attempts/0631a3ee278f/pickup/menus/raw/grubhub-discovery-progress.json",
+          "capture_sha256": "5726bef87803474dde4740d9ab0658486c982098c8b057eee49085665e44ea38",
+          "finding": "A jump from y=14,022 to y=43,059 skipped both drink sections. None of the 26 disputed items appeared on cards. This visit could not test their displayed prices."
+        },
+        {
+          "recorded_at": "2026-12-31T14:18:13.247960-05:00",
+          "method": "live_pickup_category_check",
+          "capture_path": "external-data/raw-untracked/grubhub-inventory-recheck-20261231-141434/starbucks-refreshers/verification.json",
+          "capture_sha256": "7664a0cb6eac5637b3de767456c94d4774a87695dca9b375e4560040f1882eb1",
+          "screenshot_path": "external-data/raw-untracked/grubhub-inventory-recheck-20261231-141434/starbucks-refreshers/section-1-2.png",
+          "screenshot_sha256": "191250601392b4f8240331456676629dbb14ed1ebd6b7d9ab455cdfd88d1aefc",
+          "finding": "Visited both Grubhub category tabs with pickup selected throughout. All 28 visible cards matched the explicit pickup amounts. All 26 disputed item and section IDs matched the first amount in item_prices_in_observation_order, including $5.95+ for item 276841191361."
+        },
+        {
+          "recorded_at": "2026-12-31T19:20:46Z",
+          "method": "shallow_pickup_recheck_and_card_comparison",
+          "capture_path": "external-data/raw-untracked/grubhub-inventory-recheck-20261231-141434/starbucks-repeat/shallow/grubhub/dr-1c6d31eacea2/attempts/8a9e368bdc72/pickup/menus/raw/grubhub-discovery-progress.json",
+          "capture_sha256": "d27a1dc26e8eda7bc725739ee703fc4183d5174bca95e553ccdb33805560369e",
+          "artifact": "external-data/raw-untracked/grubhub-inventory-recheck-20261231-141434/starbucks-price-comparison.json",
+          "artifact_sha256": "e3eb09854e4315fd0cd0a3614788564ff6035accae5759d484b1158a49b96c40",
+          "finding": "The second automated retry ended in pickup with no conflicting prices. The original 194 comparable cards before the jump agreed. All 74 comparable prices at or after it were higher by $0.20 to $0.90. The original partial menu excluded 26 conflicts but retained 48 higher rows across 46 other item IDs. Of those 48, the first retry reached 42 and repeated the higher price on all 42. The comparison artifact lists affected IDs and prices."
+        },
+        {
+          "recorded_at": "2026-12-31T14:42:24.479-05:00",
+          "method": "headed_same_branch_fulfillment_comparison",
+          "capture_path": "external-data/raw-untracked/grubhub-inventory-recheck-20261231-141434/starbucks-headed/delivery-prices.json",
+          "capture_sha256": "7a31a9bb9034cdc3ffb08778434c3c7ea28fde0d9cc40050fee4bf1385c9b95d",
+          "artifact": "external-data/raw-untracked/grubhub-inventory-recheck-20261231-141434/starbucks-headed/woodhaven-price-audit.csv",
+          "artifact_sha256": "ff865c381d844d96488c63202341457f5d33d6963f9f3bcb8c85724ac53a24de",
+          "finding": "The delivery response for 8308584 contained both delivery_price and pickup_price for all 74 compared section and item pairs. On the same page, item 276841191361 showed $6.65+ with a delivery fee and Switch to pickup. Activating the button by keyboard restored the Pickup selector. The same card then showed $5.95+. The pointer click alone did not change the mode."
+        },
+        {
+          "recorded_at": "2026-12-31T14:58:43.144-05:00",
+          "method": "headed_pickup_catalog_and_saved_card_replay",
+          "capture_path": "external-data/raw-untracked/grubhub-inventory-recheck-20261231-141434/starbucks-headed/pickup-price-check.json",
+          "capture_sha256": "d8fbb5a93a68d991fb560d1f67c186b2893d479f4368aae022105b750c57ad57",
+          "artifact": "external-data/raw-untracked/grubhub-inventory-recheck-20261231-141434/starbucks-headed/woodhaven-price-audit-revised.csv",
+          "artifact_sha256": "933899e7826c8e5c85a7cc2413fb3d8590704c011f6890a24d8b3267f6be1301",
+          "url_comparison": "external-data/raw-untracked/grubhub-inventory-recheck-20261231-141434/starbucks-headed/url-comparison.jsonl",
+          "url_comparison_sha256": "4ae6c24b92707ab2083dfcf093cdb59c336d1f3b5757a6207e53e9615dbbb41a",
+          "finding": "The registered and canonical URLs stayed the same across Pickup, Delivery and Pickup. All 326 placements in this branch’s pickup response had distinct pickup and delivery amounts. The original visit had 75 cards matching delivery, the first retry 43 and the clean pickup retry zero. The first comparison omitted item 271015622257, which appeared in the clean retry’s pickup catalog but had no visible card. The original partial menu retained $6.15 for that sandwich, compared with $5.45 for pickup. Verified 49 affected rows against catalog visit 224. The first retry also had a delivery price of $4.95 for 274792860001, compared with $4.35 for pickup."
+        },
+        {
+          "recorded_at": "2026-12-31T20:08:46.599974+00:00",
+          "method": "catalog_pickup_price_correction",
+          "capture_path": "external-data/derived-untracked/shallow-production/woodhaven-starbucks-pickup-correction-224.json",
+          "capture_sha256": "b74febed678dac22a35d8dfd833a8f32f8d866d323650ae46c032a66c66cbc17",
+          "artifact": "external-data/derived/shallow-pickup-price-reviews.json",
+          "artifact_sha256": "523739c44e3a5f2835e8f3ead5720c67c4aee26d57e873ab353d85a09f0b9528",
+          "finding": "Corrected 49 section placements for 47 item IDs using the verified pickup retry, including the $5.45 sandwich from the pickup catalog. Verified all 49 through search, export, import and recovery replay. Visit 224 retains 222 rows. The 26 disputed items remain excluded. Original evidence is unchanged."
         }
       ],
       "unknowns": [
-        "The interface may have changed fulfillment pricing while loading. These prices appeared at different stages and do not establish a restaurant pricing error."
+        "The original pickup capture lost its selector. The headed visit started in delivery, so the trigger for losing pickup during the original scroll remains unknown."
       ],
-      "suggested_followup": "Verify the same branch and selected mode on a later visit, and compare the displayed amounts with explicit pickup prices before any outreach.",
+      "suggested_followup": "Verify the new scraper checks on the next scheduled pickup visit. No restaurant outreach is indicated.",
       "outreach": {
         "status": "not_contacted",
         "contact": null,
@@ -3575,8 +3629,8 @@
         "notes": []
       },
       "resolution": {
-        "resolved_at": null,
-        "notes": null
+        "resolved_at": "2026-12-31T20:08:46.599974+00:00",
+        "notes": "Corrected the catalog using the same branch’s verified pickup prices. No change to the restaurant listing was needed."
       }
     }
   ]
