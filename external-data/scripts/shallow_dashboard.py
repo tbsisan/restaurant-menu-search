@@ -170,6 +170,9 @@ def snapshot(plan, db, root, now=None):
     seen = {v["listing_key"] for v in visits} | provisional.keys()
     requeue.difference_update(provisional)
     pending = ((plan.listings.keys() - seen) | requeue) - plan.excluded_keys
+    # A later hold stops new work. Keep visits already made in both the
+    # numerator and denominator of the campaign progress report.
+    skipped = plan.excluded_keys - seen
     covered = {m["canonical_id"] for m in menus}
     reused = {v["canonical_id"] for v in previous if v["status"] in catalog.SEARCHABLE}
     if len(reused) < plan.expected_reuse:
@@ -192,7 +195,7 @@ def snapshot(plan, db, root, now=None):
     available = defaultdict(list)
     counts = {p: Counter() for p in PROVIDERS}
     for k, t in plan.listings.items():
-        if k in plan.excluded_keys:
+        if k in skipped:
             continue
         counts[t["provider"]]["planned"] += 1
         if k in pending:
@@ -240,7 +243,8 @@ def snapshot(plan, db, root, now=None):
                 scope_covered=len((reused | targets) & covered), dishes=dishes,
                 menus=dict(Counter(m["status"] for m in menus)), issues=issues[::-1],
                 failed=sum(p["failed"] for p in providers), pilot=sum(p["pilot"] for p in providers),
-                planned=len(plan.order), prepared_food_holds=len(plan.food_holds))
+                planned=len(plan.listings) - len(skipped), prepared_food_holds=len(plan.food_holds),
+                prepared_food_held_listings=len(plan.excluded_keys))
 
 
 def report(data):
@@ -250,8 +254,8 @@ def report(data):
         print("Check the audit and supervisor log before restarting.")
     if b["stale"]:
         print("No recent health report. Job status may be outdated.")
-    if data["prepared_food_holds"]:
-        print(f'{data["prepared_food_holds"]} held for prepared menu review')
+    if data["prepared_food_held_listings"]:
+        print(f'Listings held for prepared menu review · {data["prepared_food_held_listings"]}')
     if b["active"]:
         print(f'Batch {b["number"]} · {b["phase"]} · {b["done"]}/{b["total"]} finished · '
               f'{len(b["jobs"])} in flight · {data["provisional"]} awaiting import')

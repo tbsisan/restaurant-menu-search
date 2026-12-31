@@ -221,7 +221,7 @@ function render(d) {
   $('run').textContent=join([b.active && 'Batch '+b.number+' ('+b.phase+')',b.active && b.done+'/'+b.total+' finished',
     b.active && Object.keys(b.jobs).length+' in flight',b.pending && b.pending+' awaiting audit',
     d.provisional && d.provisional+' awaiting import',d.exhausted && d.exhausted+' locations out of alternatives',
-    d.prepared_food_holds && d.prepared_food_holds+' held for prepared menu review',
+    d.prepared_food_held_listings && 'Listings held for prepared menu review · '+d.prepared_food_held_listings,
     d.rate && d.rate+' visits/hour',b.restarts && b.restarts+' restarts']);
   $('health').textContent=h ? join(['CPU '+h.cpu_mean_pct+'% (peak '+h.cpu_peak_pct+'%)',
     fmt(h.min_available_mb)+' MiB available',fmt(h.disk_free_mb)+' MiB free on disk',h.time]) : '';

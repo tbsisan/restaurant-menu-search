@@ -136,3 +136,66 @@ def test_quarterly_review_includes_unregistered_and_new_channels_without_release
     assert "2027-03-30,Hot sandwich" in report.read_text()
     notify.assert_called_once()
     assert food.on_hold(row)
+
+
+@pytest.fixture
+def split_store(hold):
+    hold.update(scope="listing")
+    kitchen = dict(hold, name="The Mini-Mart Kitchen", decision="listed",
+                   listings={"doordash": listing(903)["url"]})
+    kitchen.pop("next_review")
+    food.REVIEWS.write_text(json.dumps([hold, kitchen]))
+    food.reviews.cache_clear()
+    retail = dict(listing(901, "grubhub"), canonical_id=hold["canonical_id"])
+    meals = dict(listing(903), canonical_id=hold["canonical_id"])
+    return retail, meals
+
+
+def test_listing_hold_spares_the_kitchen_and_its_review(split_store, tmp_path):
+    retail, meals = split_store
+    row = venue(meals)
+    row["ordering_channels"].update(venue(retail)["ordering_channels"])
+    for info in row["ordering_channels"].values():
+        info["discovered_via"] = "registry"
+    assert not food.on_hold(row) and not food.on_hold(meals)
+    assert food.on_hold(retail) and food.on_hold(listing(902))
+    assert food.on_hold(dict(retail, canonical_id="dr-new"))
+    assert not food.on_hold(dict(meals, name="The Mini-Mart", city="Taylor", street="100 W Oak Ave"))
+    assert not target_for(row, "grubhub") and target_for(row, "doordash")
+    candidates, review = planner.resolve([row], INDEXES, EMPTY)
+    assert [t["provider"] for t in candidates] == ["doordash"]
+    assert [(t["provider"], t["reason"]) for t in review] == [("grubhub", food.REASON)]
+    assert planner.write_plan(tmp_path / "new", candidates, review, [])["location_dispositions"] == {"breadth": 1}
+    registry = tmp_path / "registry.jsonl"
+    registry.write_text(json.dumps(row))
+    checks = food.recheck_rows(date(2027, 3, 31), registry, tmp_path)
+    assert len(checks) == 2 and all(c["due"] and c["url"] != meals["url"] for c in checks)
+
+
+def test_direct_queue_keeps_only_the_kitchen_marketplace(split_store, tmp_path):
+    retail, meals = split_store
+    row = _make_venue(meals["canonical_id"], "The Mini-Mart", "Taylor",
+                      {t["provider"]: {"store_url": t["url"]} for t in (retail, meals, listing(904, "clover"))})
+    registry = tmp_path / "registry.jsonl"
+    registry.write_text(json.dumps(row))
+    plan = direct.plan_harvest_queue(registry, cohort_path=tmp_path / "cohort", pds_path=tmp_path / "pds",
+        menu_scraping_dir=tmp_path, raw_untracked_dir=tmp_path, artifacts_dir=tmp_path)
+    assert [x["channel"] for x in plan["venues"][0]["big3_channels"]] == ["doordash"]
+
+
+def test_retail_primary_replaced_by_kitchen_even_on_resume(split_store, workers):
+    retail, meals = split_store
+    w = workers
+    plan = Campaign(write_plan(w.plan, [retail], [], [meals]), EMPTY)
+    assert plan.excluded_keys == {retail["listing_key"]} and not plan.food_holds
+    assert plan.select(set(), set(), set(), "breadth", 10).targets == [meals]
+    assert not plan.select({meals["listing_key"]}, set(), set(), "depth", 10,
+                           requeue={retail["listing_key"]}).targets
+    view = snapshot(w)
+    assert view["prepared_food_held_listings"] == view["goal"] == view["remaining"] == view["planned"] == 1
+    with closing(catalog.connect(w.db)) as conn:
+        cp = runner.checkpoint_for(w.root, plan, w.db, conn)
+    runner.prepare(w.root, cp, Selection("breadth", [retail]), core.default_state())
+    assert w.run("--through", "depth") == 0
+    assert w.calls == [("doordash", meals["canonical_id"])]
+    assert snapshot(w)["remaining"] == 0

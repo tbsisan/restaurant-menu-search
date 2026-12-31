@@ -9,7 +9,7 @@ from pathlib import Path
 
 from grubhub_control_evidence import TRANSIENT_CONTROLS, transient_controls
 from plan_shallow_campaign import BIG, SECONDS, SMALL
-from prepared_food_reviews import held_branches
+from prepared_food_reviews import held_branches, on_hold
 from shallow_catalog import SEARCHABLE, listing_key
 from shallow_harvest import load_targets
 
@@ -70,8 +70,10 @@ class Campaign:
             raise ValueError("Campaign listing count differs from summary")
         # Retain the signed-off roster for checking old receipts. Apply newer
         # branch decisions only to scheduling, including depth and retries.
-        self.food_holds = held_branches(self.listings.values())
-        self.excluded_keys = {key for key, t in self.listings.items() if t["canonical_id"] in self.food_holds}
+        branches_on_hold = held_branches(self.listings.values())
+        self.excluded_keys = {key for key, t in self.listings.items()
+                              if t["canonical_id"] in branches_on_hold or on_hold(t)}
+        self.food_holds = {cid for cid, keys in self.by_branch.items() if self.excluded_keys.issuperset(keys)}
         for phase, branches in self.primary.items():
             self.primary[phase] = [cid for cid in branches if cid not in self.food_holds]
         self.order = [k for k in self.order if k not in self.excluded_keys]
@@ -87,10 +89,10 @@ class Campaign:
                 if cid in covered:
                     continue
                 keys = self.by_branch[cid]
-                remaining = [self.listings[k] for k in keys if k not in seen]
+                remaining = [self.listings[k] for k in keys if k not in seen and k not in self.excluded_keys]
                 options = [t for t in remaining if t["provider"] not in held]
                 if not options:
-                    again = [self.listings[k] for k in keys if k in requeue]
+                    again = [self.listings[k] for k in keys if k in requeue and k not in self.excluded_keys]
                     if again and "grubhub" not in held:
                         revisits.append((cid, again))
                     else:
@@ -194,5 +196,5 @@ def preview(campaign, seen, covered, through, size, *, requeue=frozenset()):
             requeue.discard(t["listing_key"])
             covered.add(t["canonical_id"])
     return dict(plan_sha256=campaign.digest, through=through, visits=sum(counts.values()),
-                prepared_food_holds=len(campaign.food_holds),
+                prepared_food_holds=len(campaign.food_holds), prepared_food_held_listings=len(campaign.excluded_keys),
                 phase_visits=dict(counts), batches=batches)

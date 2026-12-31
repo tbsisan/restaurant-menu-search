@@ -1324,7 +1324,7 @@ def plan_harvest_queue(
     limit: int | None = None,
 ) -> dict[str, Any]:
     """Build ranked harvest queue entries and summary stats from the Downriver Master Registry."""
-    from prepared_food_reviews import on_hold
+    from prepared_food_reviews import hold_scope, on_hold
 
     rows = [json.loads(line) for line in registry_path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
@@ -1352,7 +1352,8 @@ def plan_harvest_queue(
             continue
 
         direct_names = [ch for ch in channels if ch not in BIG3_SET and ch != "merchant_website"]
-        big3_names = [ch for ch in channels if ch in BIG3_SET]
+        big3_names = [ch for ch in channels if ch in BIG3_SET
+                      and not on_hold(dict(channels[ch] or {}, provider=ch))]
         if not direct_names or not big3_names:
             continue
 
@@ -1409,8 +1410,9 @@ def plan_harvest_queue(
             big3_resolved.append(entry)
         big3_resolved.sort(key=_big3_sort_key)
 
-        if any(on_hold(dict(provider=e["channel"], url=e.get("url"), store_id=e.get("store_id")))
-               for e in big3_resolved):
+        holds = {e["channel"]: hold_scope(dict(e, provider=e["channel"])) for e in big3_resolved}
+        big3_resolved = [e for e in big3_resolved if not holds[e["channel"]]]
+        if not big3_resolved or "branch" in holds.values():
             continue
         ready_direct = [d for d in direct_resolved if d["supported_orchestrator"] and d.get("url")]
         supported_direct_any = [d for d in direct_resolved if d["supported_orchestrator"]]

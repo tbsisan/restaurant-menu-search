@@ -26,6 +26,46 @@
     }
   },
   {
+    "name": "Smokey's",
+    "street": "10391 W Jefferson Ave",
+    "city": "River Rouge",
+    "canonical_id": "dr-2ddd207600f4",
+    "reviewed": "2026-12-31",
+    "decision": "hold",
+    "next_review": "2027-03-31",
+    "evidence": "Operator confirmed hot food and found menu photos online. Neither Grubhub nor DoorDash listed prepared items for ordering.",
+    "listings": {
+      "grubhub": "https://www.grubhub.com/restaurant/smokeys-10391-w-jefferson-ave-river-rouge/13691632",
+      "doordash": "https://www.doordash.com/convenience/store/26094155/"
+    }
+  },
+  {
+    "name": "Cosmo's Liquor",
+    "street": "10700 W Jefferson Ave",
+    "city": "River Rouge",
+    "reviewed": "2026-12-31",
+    "decision": "hold",
+    "scope": "listing",
+    "next_review": "2027-03-31",
+    "evidence": "Operator found convenience items on Grubhub and a separate DoorDash liquor storefront. The kitchen sells prepared food through a different DoorDash listing at this address.",
+    "listings": {
+      "grubhub": "https://www.grubhub.com/restaurant/cosmos-liquor-10700-w-jefferson-ave-river-rouge/9022312",
+      "doordash": "https://www.doordash.com/convenience/store/50379129/"
+    }
+  },
+  {
+    "name": "Cosmos Market Kitchen",
+    "street": "10700 W Jefferson Ave",
+    "city": "River Rouge",
+    "canonical_id": "dr-1384e51aa970",
+    "reviewed": "2026-12-31",
+    "decision": "listed",
+    "evidence": "Operator confirmed a separate DoorDash kitchen menu. Saved DoorDash discovery features egg rolls and a chicken shawarma bowl.",
+    "listings": {
+      "doordash": "https://www.doordash.com/store/34614101/"
+    }
+  },
+  {
     "name": "Mike's Party Store",
     "street": "24623 Michigan Ave",
     "city": "Dearborn",

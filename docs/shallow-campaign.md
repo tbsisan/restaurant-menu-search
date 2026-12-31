@@ -290,9 +290,16 @@ Keep the business and its ordering links in discovery. Record the reviewed
 branch, storefront URLs, date, evidence and decision in
 [`prepared-food-reviews.json`](../external-data/derived/prepared-food-reviews.json).
 
-- `hold` excludes the branch from routine menu collection across providers.
-  Ecorse Mini Mart sells sandwiches in store. Sip Sip Liquor Shop serves hot
-  food. Their reviewed listings showed no prepared dishes online.
+- `hold` normally excludes the branch from routine menu collection across
+  providers. Ecorse Mini Mart, Sip Sip Liquor Shop and Smokey’s sell prepared
+  food in person. The operator found photos of Smokey’s menu, but its ordering
+  platforms showed only retail goods.
+- Use `"scope": "listing"` on a hold to restrict it to the exact provider and
+  store IDs in `listings`. Cosmo’s Liquor has two such listings. The separate
+  Cosmos Market Kitchen DoorDash menu at the same address remains eligible,
+  even when its registry record also includes the held Grubhub liquor listing.
+  If only one storefront starts selling prepared food, move just that link to
+  a separate `listed` record and keep the other links on the review list.
 - `listed` records positive evidence. One prepared item is enough. Mike’s Party
   Store has pizza under Hot Food, and Art’s Liquor Shoppe has hot pizzas.
   Keep all categories on standard restaurant menus for now.
@@ -303,8 +310,10 @@ branch, storefront URLs, date, evidence and decision in
 The planners match a branch ID, a provider and store ID, or a normalized
 business name, street address (including unit) and city together. A matching
 name or shared address alone is insufficient. A new shallow plan records
-`prepared_food_hold` in `locations.csv` and `no_online_prepared_menu` in
-`excluded.csv`. On restart the supervisor applies current holds to pending
+`no_online_prepared_menu` in `excluded.csv` for each withheld listing.
+Locations with an eligible alternative can still be scheduled. A location
+entirely on hold gets `prepared_food_hold` in `locations.csv` when it has
+no previous menu. On restart the supervisor applies current holds to pending
 work, alternatives, retries and depth without changing frozen files or
 deleting earlier receipts. Restart the dashboard after editing the decisions.
 

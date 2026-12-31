@@ -21,7 +21,7 @@ import shallow_observer as observer
 from menu_capture_storage import atomic_json, atomic_write
 from menu_challenge_audit import reconcile
 from shallow_harvest import load_targets
-from prepared_food_reviews import held_branches
+from prepared_food_reviews import held_branches, on_hold
 
 # Keep alerts and recovery finite, even after a service restart.
 STALL = 600
@@ -129,7 +129,7 @@ def dispatch_one(root, remaining, cap, *, lookahead=False):
 
 def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozenset()):
     path = root/'shallow/state.json'
-    food_holds = {key for key, row in roster.items() if row["canonical_id"] in excluded}
+    food_holds = {key for key, row in roster.items() if row["canonical_id"] in excluded or on_hold(row)}
     checked, monitors, warned = {}, {}, set()
     metrics = threading.Thread(target=observer.observe_resources, args=(root,stop),daemon=True)
     metrics.start()

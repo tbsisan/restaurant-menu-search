@@ -26,7 +26,7 @@ HOLDOUT = Path(__file__).resolve().parents[1] / "raw-untracked/holdout15-2026122
 def target_for(row, provider):
     """No legacy enrichment or fallback to guessed URLs from other branches."""
     info = row["ordering_channels"].get(provider)
-    if not info or not info.get("store_url") or on_hold(row):
+    if not info or not info.get("store_url") or on_hold(row) or on_hold(dict(info, provider=provider)):
         return None
     raw = info["store_url"]
     if provider == "toast" and urlsplit(raw).hostname == "toast.app":

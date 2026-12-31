@@ -123,7 +123,7 @@ def resolve(rows, indexes, sealed):
             if not info:
                 continue
             base = dict(canonical_id=cid, name=row["canonical_name"], city=row["city"], provider=pr)
-            if hold:
+            if hold or food.on_hold(dict(info, provider=pr)):
                 review.append(dict(base, url=info.get("store_url"), reason=food.REASON,
                                    flags=[], rejected_target=True))
                 continue
@@ -165,7 +165,7 @@ def select_listings(candidates, history):
     # A storefront may have been identified only after URL enrichment.
     held = food.held_branches(candidates)
     for t in candidates:
-        if t["canonical_id"] in held:
+        if t["canonical_id"] in held or food.on_hold(t):
             skipped[t["canonical_id"], t["provider"]] = (food.REASON, None)
             continue
         groups[t["listing_key"]].append(t)

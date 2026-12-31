@@ -51,8 +51,12 @@ def reviews():
         reviewed = date.fromisoformat(r["reviewed"])
         if r["decision"] == "hold" and date.fromisoformat(r["next_review"]) <= reviewed:
             raise ValueError("Next prepared-food review must follow the last check")
-        keys = [(by_address, _address(r))]
-        if r.get("canonical_id"):
+        scope = r.get("scope", "branch")
+        if scope not in ("branch", "listing") or not _address(r):
+            raise ValueError("Invalid prepared-food scope or address")
+        # Different storefronts at a single address can sell different inventories.
+        keys = [(by_address, _address(r))] if scope == "branch" else []
+        if scope == "branch" and r.get("canonical_id"):
             keys.append((by_id, r["canonical_id"]))
         for provider, url in r["listings"].items():
             keys.append((by_listing, _listing(provider, url)))
@@ -79,19 +83,29 @@ def review_for(row):
         key = provider, str(info.get("store_id") or "")
         link = _listing(provider, info.get("store_url") or info.get("url"))
         for match in (by_listing.get(key), by_listing.get(link)):
+            if match and match.get("scope") == "listing" and provider != row.get("provider"):
+                # A registry row can include multiple channels. Only a specific
+                # target may match a listing-only decision.
+                continue
             if match and match["decision"] == "hold":
                 return match
             found = found or match
     return found
 
 
+def hold_scope(row):
+    review = review_for(row)
+    if review and review["decision"] == "hold":
+        return review.get("scope", "branch")
+
+
 def on_hold(row):
-    return (review_for(row) or {}).get("decision") == "hold"
+    return hold_scope(row) is not None
 
 
 def held_branches(targets):
-    """One recognized storefront places the branch on hold across providers."""
-    return {t["canonical_id"] for t in targets if on_hold(t)}
+    """Only branch-wide holds propagate to other providers."""
+    return {t["canonical_id"] for t in targets if hold_scope(t) == "branch"}
 
 
 def recheck_rows(today, registry=DEFAULT_REGISTRY, discovery=LOCAL / "marketplace-discovery"):
