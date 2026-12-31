@@ -81,11 +81,12 @@ PRAGMA user_version=1;
 """
 
 
-def connect(path, *, create=False):
+def connect(path, *, create=False, writable=False):
     path = Path(path)
     if create:
         path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path.resolve().as_uri() + ("?mode=rwc" if create else "?mode=ro"), uri=True)
+    mode = "rwc" if create else "rw" if writable else "ro"
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     version = conn.execute("PRAGMA user_version").fetchone()[0]

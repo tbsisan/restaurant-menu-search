@@ -125,7 +125,7 @@ def dispatch_one(root, remaining, cap):
     return code
 
 
-def launch_once(root, roster, control, stop):
+def launch_once(root, roster, control, stop, *, campaign=None):
     path = root/'shallow/state.json'
     checked, monitors, warned = {}, {}, set()
     metrics = threading.Thread(target=observer.observe_resources, args=(root,stop),daemon=True)
@@ -137,6 +137,7 @@ def launch_once(root, roster, control, stop):
                 monitors[jid] = thread
                 thread.start()
     last_change, previous, stopping = time.monotonic(), None, None
+    deferred = None
     while True:
         state = refresh(path)
         active = state['jobs']
@@ -173,8 +174,13 @@ def launch_once(root, roster, control, stop):
                 print(core.iso(), f'finished={len(history)}/{len(roster)} active={len(active)} cap={cap}', flush=True)
         if not metrics.is_alive():
             stopping = 'Resource monitor stopped'
-        if elapsed > MAX_AGE or (root/'STOP').exists():
-            stopping = 'Time limit or operator stop'
+        if (root/'STOP').exists() or (campaign is not None and (campaign/'STOP').exists()):
+            stopping = stopping or 'Operator stop'
+        if elapsed > MAX_AGE:
+            if campaign is None:
+                stopping = stopping or 'Time limit'
+            else:
+                deferred = 'Batch time limit'
         holds = state.get('provider_challenges',{})
         busy = {j['provider'] for j in active.values()}
         waiting = {t['provider'] for t in remaining} - busy
@@ -182,8 +188,11 @@ def launch_once(root, roster, control, stop):
         ready = {p for p in waiting if p not in holds or
                  (holds[p]['phase']=='cooldown' and core.parse_iso(holds[p]['until'])<=now)}
         if not active and waiting and all(holds.get(p,{}).get('phase')=='manual' for p in waiting):
-            stopping = 'Remaining providers require manual review'
-        if not active and remaining and time.monotonic()-last_change > 900:
+            if campaign is None:
+                stopping = stopping or 'Remaining providers require manual review'
+            else:
+                deferred = 'Manual provider holds'
+        if not active and remaining and not deferred and time.monotonic()-last_change > 900:
             stopping = 'No dispatch for 15 minutes'
         if not cap and 'low' not in warned:
             notify(root, 'Low memory or disk space. Waiting before launching new work.')
@@ -193,9 +202,9 @@ def launch_once(root, roster, control, stop):
         if stopping and 'stop' not in warned:
             notify(root, stopping+'. No further launches.')
             warned.add('stop')
-        if not active and (stopping or not remaining):
+        if not active and (stopping or deferred or not remaining):
             break
-        if not stopping and ready and len(active)<cap:
+        if not stopping and not deferred and ready and len(active)<cap:
             if dispatch_one(root,remaining,cap)==2:
                 stopping = 'No eligible work, check the scheduler'
             # Attach the sampler promptly, including after recovery from a supervisor exit.
@@ -214,14 +223,15 @@ def launch_once(root, roster, control, stop):
         code = access.report(path)
     counts = Counter(row['result'] for row in final.values())
     result = dict(finished=core.iso(), planned=len(roster), counts=dict(counts),
-                  errors=errors, stopped=stopping, restarts=control['starts']-1)
+                  errors=errors, stopped=stopping, deferred=deferred,
+                  report_code=code, restarts=control['starts']-1)
     atomic_json(root/'result.json', result)
     notify(root, f"{len(final)}/{len(roster)} visits finished, {counts['complete']+counts['catalog_only']} menus, "
-                 f"{len(errors)} accounting errors. "+(stopping or "Reports ready."))
+                 f"{len(errors)} accounting errors. "+(stopping or deferred or "Reports ready."))
     return 2 if errors or stopping or code else 0
 
 
-def supervise(root):
+def supervise(root, *, campaign=None):
     path = root/'control.json'
     manifest = root/'pickup.jsonl'
     digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
@@ -244,7 +254,7 @@ def supervise(root):
         notify(root, f"Supervisor restarted ({control['starts']-1}/{RESTART_LIMIT}). Checking receipts.")
     stop = threading.Event()
     try:
-        return launch_once(root, roster, control, stop)
+        return launch_once(root, roster, control, stop, campaign=campaign)
     finally:
         stop.set()
 

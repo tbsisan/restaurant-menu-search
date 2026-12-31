@@ -1,6 +1,6 @@
 # Downriver shallow menu campaign
 
-These tools run offline. They read the master registry, local URL evidence
+Planning and catalog tools read the master registry, local URL evidence
 and verified [shallow pickup captures](shallow-menu-pilot.md). Planning and
 database imports never open a browser or dispatch work.
 
@@ -92,14 +92,105 @@ can use another provider. Retrying that same listing is a separate decision.
    failures and up to two branches per chain. Favor different towns when
    available. Existing searchable branches count toward the two.
 2. `branches` covers the remaining branches separately.
-3. `depth-1` and later phases visit additional providers. If a later
-   supervisor promotes a job for fallback, it must consume its listing
-   key so the depth phase skips that job.
+3. `depth-1` and later phases visit additional providers. When a fallback uses a depth listing, the supervisor records its
+   actual listing key in SQLite and skips it during depth.
 
 Within each phase assign constrained locations first. Prefer Toast,
 Clover and BeyondMenu in that order. For the remaining locations, choose
 the marketplace with the shortest projected workload after adding the job.
 The initial weights come from elapsed job medians in the Dec 29 pilot,
 34 seconds for DoorDash, 56 for Uber Eats and 67 for Grubhub. These values
-are scheduling estimates. Pauses, retries and live rebalancing belong to
-the supervisor.
+are initial scheduling estimates.
+
+## Supervise a campaign
+
+Run this projection from the repository root. It reads the plan and catalog
+without starting browsers or creating a run directory. It assumes success
+on every remaining visit. It ignores active jobs and temporary holds.
+
+```bash
+out=external-data/derived-untracked/shallow-production
+runner=external-data/scripts/supervise_shallow_campaign.py
+root=external-data/raw-untracked/shallow-production
+.venv/bin/python "$runner" --db "$out/catalog.sqlite" --plan "$out/plan" --through depth
+```
+
+For live collection use the configured official headless Camoufox service and
+the existing datacenter profiles. The same shallow worker checks egress before
+store navigation. Verify the service has room for five jobs. The profile,
+proxy, challenge and browser rules in [the pilot](shallow-menu-pilot.md)
+still apply.
+
+### Live start or restart
+
+The following command **launches live visits**. Use it only for an authorized
+run. The transient user service survives a terminal disconnect. It permits
+two automatic restarts for unexpected exits. There is no login startup.
+
+```bash
+unit=restaurant-shallow-campaign
+systemd-run --user --quiet --collect --unit="$unit" --working-directory="$PWD" \
+  --property=Type=exec --property=KillMode=process --property=UMask=0077 \
+  --property=Restart=on-failure --property=RestartSec=8s \
+  --property=RestartPreventExitStatus=2 --property=RestartForceExitStatus=SIGTERM \
+  --property=StartLimitIntervalSec=infinity --property=StartLimitBurst=3 \
+  --setenv="PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+  --setenv="DISPLAY=$DISPLAY" --property=UnsetEnvironment=WAYLAND_DISPLAY \
+  "$PWD/.venv/bin/python" -u "$PWD/$runner" --db "$out/catalog.sqlite" \
+  --plan "$out/plan" --root "$root" --through branches --run
+```
+
+- `--through breadth` covers independents, early chain branches and their
+  alternative providers. The default `--through branches` includes the other
+  branches. Use `--through depth` to continue through other unused listings
+  for locations that already have a menu. Use the same root across phases.
+- Batches default to 300 distinct branches. Use `--batch-size` from 1 to
+  500, the scheduler history limit. `--max-batches 1` stops the invocation
+  after finishing one batch, including a resumed batch. The existing
+  six-hour limit drains current workers and returns unstarted jobs to the
+  queue. A batch with no progress stops for review.
+- After a failed visit, a branch with no searchable menu gets priority
+  for an unused provider in the next batch. Catalog-only and verified
+  partial menus count toward breadth. Unsuccessful listings never cycle
+  back into this plan. All remaining providers can be exhausted.
+- A frozen batch never changes in flight. Subsequent batches prefer
+  smaller providers, then balance the Big Three using the latest available
+  per-provider median worker duration from successful imports. Single-choice
+  branches are assigned first. A reassignment leaves the original listing
+  available for a later phase. Provider holds, profile pauses and cooldowns
+  survive batch boundaries. Healthy work continues while a provider is
+  waiting for manual review.
+
+### Check progress, stop and recover
+
+`journalctl --user -u "$unit" -n 30` shows recent launches and failures.
+`$root/campaign.json` records the current batch, plan digest, catalog
+checkpoint, completed batches, outcomes and timing estimates. Each
+`batch-NNNN` directory holds its frozen roster, scheduler state, alerts,
+health summaries, audit, coverage and reports. Completed visits enter the
+shared catalog together after the batch passes its final audit. The CSV
+export is a snapshot. Generate a fresh export to include later batches.
+
+The supervisor alternates between four and five concurrent jobs with at most
+one per provider. It samples CPU and memory every half second and records
+ten-second summaries including free disk. It caps new dispatch at three
+jobs below 2,560 MiB available memory. Below 1,536 MiB available memory
+or 4,096 MiB free disk it waits for recovery. A stalled worker or an
+accounting error triggers an alert and stops dispatch for review.
+
+Use `touch "$root/STOP"` to stop new launches and drain active workers.
+Allow the supervisor to finish saving results. After reviewing the stop,
+remove only that marker and repeat the launch with the same database,
+plan and root. The supervisor rechecks in-flight workers and their receipts.
+An interruption after a database commit can replay the import without
+duplicating dishes. Missing evidence, changed plans and inconsistent
+checkpoint history stop the campaign. Investigate the affected batch before
+restarting. Avoid deleting the state or switching to a fresh root mid-run.
+
+A [manual provider hold](menu-challenge-monitoring.md) requires an explicit
+operator decision. For example, to release a reviewed Toast incident, run
+`.venv/bin/python "$runner" --root "$root" --resume-provider toast`.
+The signal is specific to that incident. It takes effect on the next poll
+and starts no workers itself. If the process exited because only held
+providers remained, repeat the live launch after requesting the release.
+Exit code 2 means review or an operator stop. The service will not restart it.

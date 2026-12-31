@@ -30,6 +30,8 @@ After the December 29 [150-branch run and follow-up checks](docs/shallow-menu-pi
 
 The [shallow production catalog](docs/shallow-campaign.md) combines both pilots in SQLite. It contains 18,332 searchable dish rows from 179 locations. The December 30 offline plan schedules 1,342 initial visits, another 465 branches of chains, then 1,855 additional provider listings. The plan excludes the sealed test set and reserves each listing for one branch.
 
+The [campaign supervisor](docs/shallow-campaign.md#supervise-a-campaign) runs in batches of up to 300 locations by default. It imports each audited batch into SQLite, tries unused providers for missing menus and preserves provider holds across restarts. The live campaign has not started.
+
 The [menu challenge monitor](docs/menu-challenge-monitoring.md) records visits and access checks on six providers. An unresolved challenge pauses new work for that provider for ten minutes. If the next visible check also stalls, the provider stays paused for review. The [December 29 pilot](docs/menu-challenge-pilot.md) accounted for all 25 visits and validated 21 menus. The detector caught a DoorDash challenge and missed an Uber Eats redirect. The Uber fix passed local tests and still needs confirmation on a live prompt.
 
 The [shallow Clover reader](external-data/scripts/shallow_clover.py) prefers the modern storefront. If that host fails, it can save a legacy menu only when the restaurant explicitly disables online ordering. The fallback recovered 39 items at Simit House. Their pricing types remain unknown.

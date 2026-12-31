@@ -2,6 +2,7 @@
 from collections import Counter
 from pathlib import Path
 import json
+import shutil
 import threading
 from urllib.parse import urlsplit
 
@@ -123,6 +124,7 @@ def observe_resources(root, stop):
             state = root/'shallow/state.json'
             jobs = len(json.loads(state.read_text())['jobs']) if state.exists() else 0
             row = dict(at=access.timestamp(), jobs=jobs, min_available_mb=minimum,
+                       disk_free_mb=shutil.disk_usage(root).free // 2**20,
                        cpu_mean_pct=round(total/max(1,count),1), cpu_peak_pct=round(peak,1))
             for mode, server in [('normal', access.NORMAL), ('headed', access.HEADED)]:
                 try:

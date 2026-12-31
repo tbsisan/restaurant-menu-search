@@ -1,0 +1,154 @@
+"""Read a frozen shallow campaign and select the next disjoint group of visits."""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+
+from plan_shallow_campaign import BIG, SECONDS, SMALL
+from shallow_catalog import SEARCHABLE, listing_key
+from shallow_harvest import load_targets
+
+STAGES = ("breadth", "branches", "depth")
+DEFAULT_SIZE = 300
+# One independent launch ledger per batch must fit the scheduler's retained history.
+MAX_SIZE = 500
+
+
+@dataclass
+class Selection:
+    phase: str
+    targets: list[dict]
+    fallbacks: int = 0
+    reassigned: int = 0
+    held: int = 0
+
+
+class Campaign:
+    def __init__(self, plan: Path, sealed):
+        source = (plan / "summary.json").read_bytes()
+        self.digest = hashlib.sha256(source).hexdigest()
+        summary = json.loads(source)
+        self.listings = {}
+        self.by_branch = defaultdict(list)
+        self.primary = {s: [] for s in STAGES[:2]}
+        self.order = []
+        self.expected_reuse = summary["reused_locations"]
+        phases = summary["phases"]
+        names = [*self.primary, *(f"depth-{i}" for i in range(1, len(phases) + 1))]
+        if not phases or phases.keys() - set(names):
+            raise ValueError("Unknown or empty campaign phases")
+        branch_providers = set()
+        for phase in names:
+            if phase not in phases:
+                continue
+            path = plan / (phase + ".jsonl")
+            jobs = load_targets(path)
+            if (hashlib.sha256(path.read_bytes()).hexdigest() != phases[phase]["sha256"]
+                    or len(jobs) != phases[phase]["jobs"]):
+                raise ValueError(f"Changed campaign manifest {phase}")
+            for job in jobs:
+                t = job.row
+                cid, provider = t["canonical_id"], t["provider"]
+                key = listing_key(provider, t["url"])
+                if (key != t["listing_key"] or key in self.listings or cid in sealed[0] or key in sealed[1]
+                        or (cid, provider) in branch_providers):
+                    raise ValueError(f"Duplicate, sealed or mismatched listing for {cid} on {provider}")
+                if phase in self.primary:
+                    if cid in self.by_branch:
+                        raise ValueError(f"Two primary visits for {cid}")
+                    self.primary[phase].append(cid)
+                branch_providers.add((cid, provider))
+                self.listings[key] = t
+                self.order.append(key)
+                self.by_branch[cid].append(key)
+        if len(self.listings) != summary["scheduled_listings"]:
+            raise ValueError("Campaign listing count differs from summary")
+
+    def select(self, seen, covered, held, through, size, seconds=None):
+        """Use all available providers to find one menu, then consume unused depth."""
+        if not 1 <= size <= MAX_SIZE or through not in STAGES:
+            raise ValueError("Invalid batch size or phase")
+        waiting = 0
+        for phase, branches in self.primary.items():
+            retries, fresh = [], []
+            for cid in branches:
+                if cid in covered:
+                    continue
+                keys = self.by_branch[cid]
+                remaining = [self.listings[k] for k in keys if k not in seen]
+                options = [t for t in remaining if t["provider"] not in held]
+                if not options:
+                    waiting += bool(remaining)
+                    continue
+                # A failed reassignment also merits priority if the original
+                # primary is still unvisited. Consume the actual listing key.
+                (retries if len(remaining) < len(keys) else fresh).append((cid, options))
+            choices = (retries + fresh)[:size]
+            if choices:
+                selected = _balance(choices, seconds) if seconds else {c: ts[0] for c, ts in choices}
+                jobs = [selected[c] for c, _ in choices]
+                fallback = min(size, len(retries))
+                changed = sum(t["listing_key"] != self.by_branch[t["canonical_id"]][0] for t in jobs[fallback:])
+                return Selection(phase, jobs, fallbacks=fallback, reassigned=changed, held=waiting)
+            if phase == through:
+                return Selection(phase, [], held=waiting)
+
+        # A fallback may have consumed a depth listing and left the original
+        # primary unused. Include either, exactly once, even after a restart.
+        targets = {}
+        for key in self.order:
+            if key in seen:
+                continue
+            t = self.listings[key]
+            if t["provider"] in held:
+                waiting += 1
+                continue
+            targets.setdefault(t["canonical_id"], t)
+            if len(targets) == size:
+                break
+        return Selection("depth", list(targets.values()), held=waiting)
+
+
+def _balance(choices, seconds):
+    """Rebalance only unstarted jobs, using measured campaign times when available."""
+    load = Counter()
+    result = {}
+    for cid, options in sorted(choices, key=lambda pair: len(pair[1])):
+        by_provider = {t["provider"]: t for t in options}
+        pr = next((p for p in SMALL if p in by_provider), None)
+        if not pr:
+            pr = min((p for p in BIG if p in by_provider),
+                     key=lambda p: load[p] + seconds.get(p, SECONDS[p]))
+            load[pr] += seconds.get(pr, SECONDS[pr])
+        result[cid] = by_provider[pr]
+    return result
+
+
+def coverage(conn):
+    seen, covered = set(), set()
+    for row in conn.execute("SELECT canonical_id, listing_key, status FROM visits"):
+        seen.add(row["listing_key"])
+        if row["status"] in SEARCHABLE:
+            covered.add(row["canonical_id"])
+    return seen, covered
+
+
+def preview(campaign, seen, covered, through, size):
+    """An all-success projection with no live timings, holds or fallbacks."""
+    seen, covered = set(seen), set(covered)
+    batches, counts = [], Counter()
+    while True:
+        group = campaign.select(seen, covered, set(), through, size)
+        if not group.targets:
+            break
+        batches.append(dict(phase=group.phase, jobs=len(group.targets),
+                            providers=dict(Counter(t["provider"] for t in group.targets))))
+        counts[group.phase] += len(group.targets)
+        for t in group.targets:
+            seen.add(t["listing_key"])
+            covered.add(t["canonical_id"])
+    return dict(plan_sha256=campaign.digest, through=through, visits=sum(counts.values()),
+                phase_visits=dict(counts), batches=batches)
