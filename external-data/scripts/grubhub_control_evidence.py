@@ -19,6 +19,7 @@ NOTICES = {
     "menu_unavailable": "This menu isn't available right now",
     "grubhub_listing_unavailable": "Not available on Grubhub right now",
     "pickup_closed_now": "Pickup closed at observation",
+    "pickup_preorder_only": "Preorder offered with no current pickup menu",
 }
 REASONS = set(NOTICES) | {
     "grubhub_region_unavailable", "grubhub_branch_mismatch", "delivery_menu_unavailable",
@@ -45,13 +46,15 @@ def diagnostics(state):
                 "schedule_apply_visible", "schedule_button_visible", "preorder_applied",
                 "settings_whenfor_visible", "settings_update_visible",
                 "pickup_switched", "clicked", "pickup_disabled", "delivery_paused",
-                "delivery_switch", "delivery_switch_clicked", "delivery_prompt_dismissed"):
+                "delivery_switch", "delivery_switch_clicked", "delivery_prompt_dismissed", "empty_after_scroll"):
         if type(state.get(key)) is bool:
             values[key] = state[key]
     if state.get("document_state") in ("loading", "interactive", "complete"):
         values["document_state"] = state["document_state"]
     if re.fullmatch(r"[0-9]{1,24}", str(state.get("restaurant_id"))):
         values["restaurant_id"] = str(state["restaurant_id"])
+    if re.fullmatch(r"(?:1[0-2]|[1-9]):[0-5]\d[ap]m", str(state.get("preorder_time"))):
+        values["preorder_time"] = state["preorder_time"]
     for key in ("last_request_mode", "selected", "settings_selected"):
         if state.get(key) in ("PICKUP", "DELIVERY", None):
             values[key] = state.get(key)
@@ -87,7 +90,7 @@ def transient_controls(reason, state, store):
             or state.get("dialog_visible") is not False or timeout_kind(state) != reason):
         return False
     return not any(state.get(k) for k in (
-        "menu_unavailable_banner", "listing_unavailable", "region_unavailable",
+        "menu_unavailable_banner", "listing_unavailable", "region_unavailable", "preorder_time",
         "delivery_only", "delivery_header", "delivery_paused", "order_settings_closed",
         "order_mode_closed", "pickup_disabled", "pickup_header", "next_pickup_header",
         "offered", "selected", "pickup_prompt", "out_of_range", "schedule_apply_visible",
@@ -148,8 +151,9 @@ def read_failure(workdir, run_id, store):
         # Never promote an error code alone to an ordering notice.
         if kind == "delivery_only" and not delivery_only(state):
             return None
-        if (kind in {"pickup_closed_now", "menu_unavailable", "grubhub_listing_unavailable",
-                     "delivery_menu_unavailable"} and terminal_reason(state) != kind):
+        if (kind in {"pickup_closed_now", "pickup_preorder_only", "menu_unavailable", "grubhub_listing_unavailable",
+                     "delivery_menu_unavailable"} and
+                (empty_menu_reason(state) if state.get("empty_after_scroll") else terminal_reason(state)) != kind):
             return None
         return VisitFailure(kind, state)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -162,6 +166,28 @@ def delivery_only(state):
         and not state.get("pickup_prompt") and not state.get("pickup_header")
         and state.get("request_matches_restaurant") and state.get("last_request_mode") == "DELIVERY"
     )
+
+
+def empty_menu_reason(state):
+    """Only after verified pickup, stable bottom and an unsuccessful catalog fallback."""
+    if (state.get("empty_after_scroll") is not True or not state.get("restaurant_id")
+            or state.get("document_state") != "complete" or state.get("dialog_visible") is not False
+            or state.get("menu_cards") != 0 or state.get("category_tabs") != 0
+            or state.get("selected") != "PICKUP" or state.get("last_request_mode") == "DELIVERY"
+            or (state.get("restaurant_requests") and not state.get("request_matches_restaurant"))
+            or any(state.get(k) for k in ("blocked", "out_of_range", "region_unavailable", "delivery_only",
+                                          "delivery_header", "pickup_prompt", "schedule_apply_visible",
+                                          "schedule_button_visible", "settings_toggles", "settings_whenfor_visible",
+                                          "settings_update_visible"))):
+        return None
+    if state.get("listing_unavailable"):
+        return "grubhub_listing_unavailable"
+    if "PICKUP" in (state.get("order_mode_closed") or []):
+        return "pickup_closed_now"
+    if state.get("menu_unavailable_banner"):
+        return "menu_unavailable"
+    if state.get("preorder_time"):
+        return "pickup_preorder_only"
 
 
 def terminal_reason(state, wanted="PICKUP", *, preorder_applied=False):

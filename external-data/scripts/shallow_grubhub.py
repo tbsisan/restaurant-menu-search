@@ -15,6 +15,7 @@ import uuid
 
 from grubhub_capture_control import restaurant_identity
 from grubhub_control_evidence import TRANSIENT_CONTROLS, read_failure
+from grubhub_inventory import price_disputes, retail_counts
 from grubhub_observation_history import missing_category_tabs
 from harvest_location import location_flags
 from orchestrate_grubhub_harvests import SCRAPER
@@ -25,7 +26,7 @@ def _section(text: str) -> str:
     return " ".join(text.casefold().split())
 
 
-def _empty_footer(gap, traversal, items):
+def _empty_footer(gap, traversal, items, dom_ids=()):
     """Only the final stretch is empty. Older captures lack catalog item IDs."""
     trace = traversal["scroll_trace"]
     frame = gap["frame"]
@@ -39,8 +40,20 @@ def _empty_footer(gap, traversal, items):
     # Large blank footers can keep every backtrack below the last item.
     # In that case require a completely empty tail, even off screen.
     rejoined = any(b["anchor_overlap_count"] for b in backtracks)
-    if any(set(b["visible_keys"]) - anchors or (not rejoined and b["visible_keys"]) for b in backtracks):
-        return False
+    for step in backtracks:
+        visible = set(step["visible_keys"])
+        if not rejoined and visible:
+            return False
+        if visible - anchors:
+            # A native wheel can overshoot *upwards* past the last shelf.
+            # Extra cards must be the immediately preceding, already recorded
+            # cards. Only a uniquely identified, fully visible suffix counts.
+            if (not dom_ids or len(dom_ids) != len(set(dom_ids))
+                    or step["y"] >= gap["previous_y"] or not anchors < visible
+                    or set(dom_ids[-len(anchors):]) != anchors
+                    or set(dom_ids[-len(visible):]) != visible
+                    or trace[step["frame"] - 1]["extraction"]["mounted_items"] != len(visible)):
+                return False
     for row in trace[frame - 1:]:
         if row["new_items"] or row["updated_items"] or row["observed_item_count"] != traversal["observed_item_count"]:
             return False
@@ -99,9 +112,9 @@ def _covered_overshoot(gap, trace, dom_ids):
                     and row["observed_item_count"] == len(dom_ids) for row in trace[frame + 1:]))
 
 
-def _footer_only(gaps, traversal, items):
+def _footer_only(gaps, traversal, items, dom_ids=()):
     """Require continuous viewport coverage from the last cards to the bottom."""
-    if len(gaps) != 1 or not _empty_footer(gaps[0], traversal, items):
+    if len(gaps) != 1 or not _empty_footer(gaps[0], traversal, items, dom_ids):
         return False
     gap = gaps[0]
     tail = traversal["scroll_trace"][gap["frame"] - 2:]
@@ -129,15 +142,7 @@ def _rendered_prices(rows):
 
 
 def _price_conflicts(items):
-    # A shelf can repeat a dish from another section. Only compare the same
-    # item within one section, using displayed prices from this visit.
-    prices = {}
-    for item in items:
-        price = item.get("price_text")
-        if item.get("item_id") and price:
-            key = (_section(item["section"]), item["item_id"])
-            prices.setdefault(key, set()).add(price)
-    return sum(len(values) > 1 for values in prices.values())
+    return len(price_disputes(items))
 
 
 def _confirmed_overlap(menu: dict, items: list[dict], raw: Path, url: str, store_id: str) -> dict | None:
@@ -221,9 +226,11 @@ def _confirmed_overlap(menu: dict, items: list[dict], raw: Path, url: str, store
                     or not trace[-1].get("stable_bottom_frames") or _rendered_prices(dom["items"]) != prices
                     or any(original[section, item_id].get("price_text") != price
                            for section, item_id, price in prices)
-                    or not _footer_only(gaps, traversal, items)):
+                    or not _footer_only(gaps, traversal, items, [i["id"] for i in dom["items"]])):
                 return None
-            return {**proof, "reason": "empty_footer_live_menu", "frame": gaps[0]["frame"],
+            revisited = any(set(b["visible_keys"]) - set(gaps[0]["previous_keys"]) for b in gaps[0]["backtracks"])
+            return {**proof, "reason": "known_footer_cards" if revisited else "empty_footer_live_menu",
+                    "frame": gaps[0]["frame"],
                     "observed_placements": len(observed)}
     if not catalog_path.is_file():
         return None
@@ -313,7 +320,9 @@ def _read_inventory(workdir: Path, url: str, store_id: str, run_id: str) -> dict
         for section in menu["menu"]["sections"] for item in section["items"]
     ]
     resolution = None
-    conflicts = _price_conflicts(items)
+    disputes = price_disputes(items)
+    conflicts = len(disputes)
+    retail = retail_counts(items)
     if (not conflicts and notes.get("overlap_review_required") is True
             and notes.get("stop_reason") in ("bottom_stable", "max_scrolls")):
         resolution = _confirmed_overlap(menu, items, menus / "raw", url, store_id)
@@ -326,6 +335,9 @@ def _read_inventory(workdir: Path, url: str, store_id: str, run_id: str) -> dict
         issue = "empty_inventory"
     elif conflicts:
         issue = "conflicting_pickup_prices"
+    elif retail and (unverified or notes.get("missing_categories") or notes.get("stop_reason") == "max_scrolls"
+                     or (notes.get("overlap_review_required") and not resolution)):
+        issue = "oversized_retail_inventory"
     elif unverified:
         issue = "unverified_catalog_items"
     elif notes.get("missing_categories") != []:
@@ -345,6 +357,9 @@ def _read_inventory(workdir: Path, url: str, store_id: str, run_id: str) -> dict
         **({"control_reload": context["control_reload"]} if context.get("control_reload") in TRANSIENT_CONTROLS else {}),
         **({"pickup_closed_at_observation": True} if context.get("pickup_closed_at_observation") is True else {}),
         "conflicting_prices": conflicts, "unverified_catalog_items": unverified,
+        **({"price_disputes": disputes, "price_observations": notes.get("price_observations", [])} if disputes else {}),
+        **({"retail_inventory": retail, "review_flags": ["retail_inventory_review"]} if retail else {}),
+        **({"scroll_budget": notes["scroll_budget"]} if "scroll_budget" in notes else {}),
         "items": items, "restaurant": restaurant,
         "hours": restaurant.get("listed_hours"), "daypart_coverage": menu.get("daypart_coverage"),
         "closed_store_preorder": notes.get("closed_store_preorder"), "stop_reason": notes["stop_reason"],
@@ -369,8 +384,13 @@ def rendered_subset(target, attempt, saved, raw):
             or notes.get("stop_reason") not in ("bottom_stable", "max_scrolls", "scroll_stalled")):
         return None
     doc = _read_inventory(attempt, url, store_id, run)
+    # A changed completeness decision does not rewrite an archived partial
+    # receipt on import. Keep its original status and verify the cards below.
+    if (doc.get("overlap_resolution") or {}).get("reason") == "known_footer_cards" and doc["inventory_complete"]:
+        doc.update(inventory_complete=False, inventory_issue="unresolved_scroll_gap", overlap_resolution=None)
     if (doc["inventory_issue"] not in {"unresolved_scroll_gap", "unverified_catalog_items",
-            "conflicting_pickup_prices", "missing_menu_sections", "menu_scroll_limit", "incomplete_inventory"}
+            "conflicting_pickup_prices", "oversized_retail_inventory", "missing_menu_sections",
+            "menu_scroll_limit", "incomplete_inventory"}
             or attempt / doc["raw_path"] != raw or doc["items"] != saved["items"]
             or len(doc["items"]) != notes["item_count"]):
         return None
@@ -414,7 +434,7 @@ def capture(target: dict, workdir: Path, profile_id: str, *, lookahead=False) ->
         sys.executable, str(SCRAPER), "--restaurant-slug", store_id, "--restaurant-name", target["name"],
         "--address", ", ".join(filter(None, (target.get("street"), target.get("city")))),
         "--url", url, "--output-dir", str(workdir), "--run-id", run_id,
-        "--user", profile_id, "--order-mode", "pickup", "--no-options", "--revisit-categories",
+        "--user", profile_id, "--order-mode", "pickup", "--no-options", "--revisit-categories", "--adaptive-inventory",
         *(["--lookahead"] if lookahead else []),
         *location_flags(env, "grubhub", SimpleNamespace(**target)),
     ]

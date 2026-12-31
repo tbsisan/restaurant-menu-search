@@ -34,7 +34,9 @@ from grubhub_options import capture_options, capture_key, read_checkpoint, write
 from grubhub_options_api import fetch_full_catalog
 from grubhub_category_recovery import revisit
 from grubhub_order_mode import output_directory, select_order_mode, PickupUnavailable, OrderControlsTimeout, ControlFailure
-from grubhub_control_evidence import save_failure, transient_controls
+from grubhub_control_evidence import diagnostics, empty_menu_reason, save_failure, transient_controls
+from grubhub_inventory import ScrollBudget, category_budget, label, retail_counts
+from grubhub_order_mode import ORDER_MODE_STATE_JS
 from grubhub_harvest_batch import read_batch, select_batch, progress as batch_progress, record_discovery
 from grubhub_observation_history import prepare_history, history_path, missing_category_tabs
 from menu_capture_storage import atomic_json, capture_lock, CheckpointError, CaptureLockedError
@@ -43,7 +45,7 @@ from menu_ratings import grubhub_restaurant_rating, stamp_feedback
 from menu_browser_interactions import dismiss_blockers, InteractionError, MenuScroll, poll_until, reload_stalled_menu
 from menu_capture_control import Pacing, run_capture
 from grubhub_capture_control import capture_attempt, describe_attempt, recover_detail_context, restaurant_identity
-from menu_virtualized_discovery import discover, Observation, Viewport, StopDiscovery
+from menu_virtualized_discovery import discover, Observation, OverlapPolicy, Viewport, StopDiscovery
 
 # Must stay in sync with the "Extraction Snippet" section of ../SKILL.md.
 EXTRACT_JS = r"""
@@ -486,15 +488,24 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 raise ValueError(f"Grubhub {expected_mode} mode mismatch during {phase} "
                                  f"(selected={selected!r})")
 
+        price_reads = {}
+        read_number = 0
+
         def read_items():
+            nonlocal read_number
             result=poll_until(lambda:client.evaluate(tab_id,EXTRACT_JS),
                 ready=lambda value:isinstance(value,list) and all(isinstance(item,dict) and item.get('id') for item in value),
                 timeout_s=2,poll_s=.3,max_attempts=3)
             if not result.ready:raise StopDiscovery('item_extraction_invalid')
             # Read mode in the same DOM snapshot as the cards, before they
             # can enter a checkpoint or trigger a detail capture.
+            read_number += 1
             for item in result.value:
                 check_mode(item.get('selected_mode'), 'item extraction')
+                if not collect_options and expected_mode == 'pickup' and item.get('price') and item.get('category_name'):
+                    key = label(item['category_name']), item['id']
+                    price_reads.setdefault(key, {}).setdefault(item['price'], dict(
+                        read=read_number, selected=item.get('selected_mode'), visible=item.get('in_viewport')))
             visible={str(item['id']) for item in result.value if item.get('in_viewport',True)}
             items=[{k:v for k,v in item.items() if k not in ('in_viewport','selected_mode')} for item in result.value]
             return Observation(items,{'mounted_items':len(items),'scroll_input':scroll.last_input},visible)
@@ -591,14 +602,21 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                     raise StopDiscovery('menu_changed_after_reload')
                 category_tabs, store_rating = tabs, rating
                 prefetched_full_catalog = prefetch_catalog('after_reload')
+                price_reads.clear()
                 scroll.reset()
 
             return reload_stalled_menu(client, tab_id, matches_url=lambda u: restaurant_identity(u) == header_id,
                                        restore=restore)
 
         discovery_started_at=datetime.now(timezone.utc).isoformat()
+        adaptive = bool(getattr(args, 'adaptive_inventory', False) and not collect_options
+                        and expected_mode == 'pickup' and verified_route)
+        large_retail = retail_counts((prefetched_full_catalog or {}).get('items') or [])
+        budget = ScrollBudget(args.max_scrolls, args.max_stalls, adaptive and not large_retail)
         traversal=discover(read_items,read_position,scroll.forward,dedupe_key,
-            max_scrolls=args.max_scrolls,stable_bottom_frames=args.max_stalls,
+            max_scrolls=budget.ceiling, scroll_limit_reached=budget.reached, stable_bottom_frames=args.max_stalls,
+            overlap_policy=(OverlapPolicy(max_backtracks=4, allow_connected_overshoot=True)
+                            if adaptive and not large_retail else OverlapPolicy()),
             before_read=lambda:client.dismiss_modal(tab_id),on_progress=checkpoint_discovery,
             on_items=capture_mounted if collect_options and not batch_mode else None,
             scroll_back=scroll.back, reload_on_stall=reload_menu,
@@ -657,10 +675,12 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                         traversal.progress.update(category_recovery=reports, observed_item_count=len(discovered_items))
                         save_dom(discovered_items, traversal.progress)
 
+                    allowance = category_budget(fc, discovered_items, budget.limit - traversal.progress['scrolls'],
+                                                adaptive)
                     recovery = revisit(
                         client, tab_id, header_id, fc, discovered_items, read_items=read_items,
                         read_position=read_position, settle=lambda: pacing.pause('overlap_recovery'),
-                        budget=args.max_scrolls - traversal.progress['scrolls'], checkpoint=recovery_checkpoint)
+                        budget=allowance, checkpoint=recovery_checkpoint)
                     if recovery:
                         missing_tabs = missing_category_tabs(category_tabs, discovered_items)
                         discovery_evidence = record_discovery(
@@ -734,6 +754,19 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                             atomic_json(batch_path, batch_state)
                     if collect_options and not batch_mode:
                         capture_mounted(full_catalog_added_items)
+
+        if (not discovered_items and not category_tabs and bottom_stable and not collect_options
+                and expected_mode == 'pickup' and verified_route and header_id
+                and rest_id_for_catalog == header_id == last_scroll_state.get('restaurant_id')
+                and (mode_context or {}).get('ui_verified') is True
+                and mode_context.get('selected_mode') == 'pickup'):
+            state = diagnostics(client.evaluate(tab_id, ORDER_MODE_STATE_JS))
+            check_branch(state.get('restaurant_id'))
+            check_mode(state.get('selected'), 'empty menu check')
+            state['empty_after_scroll'] = True
+            reason = empty_menu_reason(state)
+            if reason:
+                raise ControlFailure('Grubhub has no current pickup menu', reason, state)
 
         if (lookahead and verified_route and bottom_stable and discovered_items and not missing_tabs
                 and rest_id_for_catalog and header_id == rest_id_for_catalog == last_scroll_state.get('restaurant_id')
@@ -821,6 +854,18 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
     if observation is not None:
         capture["pickup_observation"] = observation
     capture['overlap_review_required']=traversal.progress['overlap_review_required']
+    if adaptive:
+        capture['scroll_budget'] = dict(initial=args.max_scrolls, limit=budget.limit,
+                                        ceiling=budget.ceiling, retail=bool(large_retail))
+    conflicts = [dict(section=section, item_id=item_id, observations=prices)
+                 for (section, item_id), prices in price_reads.items() if len(prices) > 1]
+    if conflicts:
+        if full_catalog_verified and fc.get('restaurant_id') == header_id:
+            for conflict in conflicts:
+                conflict['catalog_pickup_prices'] = sorted({
+                    i['price'] for i in fc['items'] if i.get('explicit_pickup_price')
+                    and i['id'] == conflict['item_id'] and label(i.get('category_name')) == conflict['section']})
+        capture['price_observations'] = conflicts
     if catalog_diagnostics:
         capture['catalog_reads'] = catalog_diagnostics
     if not collect_options:
@@ -984,7 +1029,10 @@ def main() -> None:
     parser.add_argument("--server", default="http://localhost:9377")
     parser.add_argument("--user", default="", help="Camoufox REST profile id (default: grubhub-<slug>)")
     parser.add_argument("--max-stalls", type=int, default=3, help="Consecutive unchanged bottom confirmations with stable page geometry")
-    parser.add_argument("--max-scrolls", type=int, default=60, help="Native wheel action budget; includes a final observation afterward")
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument("--max-scrolls", type=int, default=60, help="Native wheel action budget; includes a final observation afterward")
+    limits.add_argument("--adaptive-inventory", action="store_true",
+                        help="Extend long pickup traversals and budget expanded categories separately")
     parser.add_argument('--no-options',action='store_true',help='Inventory cards only; mark options as not captured')
     parser.add_argument('--lookahead', action='store_true',
                         help='Read future pickup dates in the existing verified inventory tab')

@@ -3427,6 +3427,157 @@
         "resolved_at": null,
         "notes": null
       }
+    },
+    {
+      "id": "starbucks-woodhaven-grubhub-refreshers-display-prices",
+      "restaurant_id": "dr-1c6d31eacea2",
+      "restaurant_name": "Starbucks Coffee Company",
+      "source": "grubhub",
+      "source_url": "https://www.grubhub.com/restaurant/starbucks-22850-allen-rd-woodhaven/8308584",
+      "type": "displayed_price_changed_during_visit",
+      "summary": "During one Woodhaven visit the rendered cards for 12 Refreshers and 14 Energy Refreshers showed two prices each. The correct pickup prices are unknown.",
+      "verification_status": "confirmed_in_saved_capture",
+      "issue_status": "needs_review",
+      "severity": "unknown",
+      "recorded_at": "2026-12-31T13:24:26-05:00",
+      "evidence": {
+        "capture_path": "external-data/raw-untracked/shallow-production/batch-0001/shallow/grubhub/dr-1c6d31eacea2/attempts/3efdc6e7e493/pickup/menus/raw/grubhub-discovery-progress.json",
+        "capture_sha256": "51ebfd5886138fc0fa4387ab2a79094162ebd765d4fbf64409714ec52a62a15f",
+        "captured_at": "2026-12-31T04:35:58.118667+00:00",
+        "store_id": "8308584",
+        "item_prices_in_observation_order": {
+          "276841191361": [
+            "$5.95+",
+            "$6.65+"
+          ],
+          "271946186289": [
+            "$5.95+",
+            "$6.65+"
+          ],
+          "275805590233": [
+            "$5.95+",
+            "$6.65+"
+          ],
+          "272064587529": [
+            "$5.95+",
+            "$6.65+"
+          ],
+          "366112035488": [
+            "$6.85+",
+            "$7.65+"
+          ],
+          "276841191041": [
+            "$5.95+",
+            "$6.65+"
+          ],
+          "271946185601": [
+            "$5.95+",
+            "$6.65+"
+          ],
+          "276411414625": [
+            "$5.95+",
+            "$6.65+"
+          ],
+          "272064587241": [
+            "$5.05+",
+            "$5.65+"
+          ],
+          "366112034792": [
+            "$6.15+",
+            "$6.85+"
+          ],
+          "276841190921": [
+            "$5.05+",
+            "$5.65+"
+          ],
+          "271946185761": [
+            "$5.05+",
+            "$5.65+"
+          ],
+          "276841191297": [
+            "$6.55+",
+            "$7.35+"
+          ],
+          "366112035744": [
+            "$7.35+",
+            "$8.25+"
+          ],
+          "326828869456": [
+            "$6.55+",
+            "$7.35+"
+          ],
+          "276841191537": [
+            "$6.55+",
+            "$7.35+"
+          ],
+          "276841191345": [
+            "$6.55+",
+            "$7.35+"
+          ],
+          "276841190969": [
+            "$6.55+",
+            "$7.35+"
+          ],
+          "366112035712": [
+            "$7.35+",
+            "$8.25+"
+          ],
+          "276841191617": [
+            "$6.55+",
+            "$7.35+"
+          ],
+          "276841191665": [
+            "$6.55+",
+            "$7.35+"
+          ],
+          "326828869768": [
+            "$6.55+",
+            "$7.35+"
+          ],
+          "276841191545": [
+            "$5.85+",
+            "$6.55+"
+          ],
+          "366112035040": [
+            "$6.75+",
+            "$7.45+"
+          ],
+          "276841191321": [
+            "$5.85+",
+            "$6.55+"
+          ],
+          "276841191193": [
+            "$5.85+",
+            "$6.55+"
+          ]
+        }
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2026-12-31T13:24:26-05:00",
+          "method": "saved_capture_inspection",
+          "finding": "Same native item IDs and section IDs, two amounts in the displayed card text. Item 276841191361 changed from $5.95+ to $6.65+. Pickup was verified at the start. The final radio selection was absent."
+        },
+        {
+          "recorded_at": "2026-12-31T13:24:26-05:00",
+          "method": "operator_report",
+          "finding": "The operator saw $6.65 at the store and could not find a mode chooser or the $5.95 price."
+        }
+      ],
+      "unknowns": [
+        "The interface may have changed fulfillment pricing while loading. These prices appeared at different stages and do not establish a restaurant pricing error."
+      ],
+      "suggested_followup": "Verify the same branch and selected mode on a later visit, and compare the displayed amounts with explicit pickup prices before any outreach.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
     }
   ]
 }

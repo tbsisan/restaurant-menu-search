@@ -270,6 +270,8 @@ def normalize_full_catalog_payload(payload, restaurant_id, expected_mode=None):
                 'name': str(raw_item.get('name') or '').strip(),
                 'description': str(raw_item.get('description') or '').strip(),
                 'price': price_text,
+                **({'explicit_pickup_price': True} if expected_mode == 'pickup'
+                   and raw_item.get('pickup_price') and price_text else {}),
                 'category_id': cat_id or cat_name,
                 'category_name': cat_name or cat_id,
                 'button_text': '',

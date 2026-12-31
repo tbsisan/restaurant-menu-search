@@ -96,6 +96,35 @@ the inventory separately. Look at `overlap_resolution.reason` in the menu.
 - `catalog_at_scroll_limit` requires the browser to have reached the bottom
   and every section and item ID to match that visit’s pickup catalog. Any
   additions to the visible menu must be explicitly unavailable.
+- `known_footer_cards` covers a wheel movement that returned above the last
+  section. The additional cards must be the immediately preceding, already
+  observed items. IDs must be unambiguous and the rest of the page empty.
+
+Shallow Grubhub visits use `--adaptive-inventory`. After 60 scroll actions,
+the scraper estimates the remaining distance once, with a ceiling of 120
+actions on the main page. A restaurant section with more than 50 items can
+get a separate expansion allowance. On return the scraper verifies the
+restaurant and pickup again. An explicit `--max-scrolls` selects a fixed
+budget instead. The extension and the extra backtracking apply only to
+shallow pickup visits. Check `scroll_budget` and `category_recovery` in
+the capture for the limits and actual results.
+
+After a stable empty traversal and catalog fallback, the worker can report
+`pickup_closed_now`, `menu_unavailable` or `pickup_preorder_only` from a
+matching branch with pickup selected. A preorder time is saved in
+`metrics.grubhub_controls.state.preorder_time`. It indicates an advertised
+future time. Empty pages without an explicit message remain inconclusive.
+
+For conflicting prices, compare the displayed amounts in `price_disputes`
+with the order of reads, selected mode, visibility and any explicit catalog
+pickup amounts in `price_observations`. The affected placements stay out of
+partial search results even if one amount matches the supplemental catalog.
+
+Treat `oversized_retail_inventory` as a request to check prepared food
+coverage. The initial rule requires 400 or more placements with a majority
+in at least two retail aisles. These stores retain ordinary scroll limits.
+Verified items can still enter partial results. The flag never creates a
+prepared-food hold or excludes a category by itself.
 
 Unresolved gaps, conflicting prices within a section, missing sections,
 empty menus and unverified catalog items have separate failure reasons.

@@ -127,6 +127,11 @@ ORDER_MODE_STATE_JS = r'''(() => {
    .some(el=>!el.closest('article,[role="dialog"],[data-testid="modal-backdrop"]') && el.children.length===0 &&
      el.getClientRects().length && getComputedStyle(el).visibility==='visible' &&
      /^this menu isn['’]t available right now[.!]?$/i.test((el.textContent||'').trim()));
+ const preorderTime=!document.querySelector('article.restaurant-menu-item') &&
+   [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,p,span,div')]
+   .find(el=>/^preorder for (?:1[0-2]|[1-9]):[0-5]\d\s*[ap]m$/i.test(el.textContent.trim())
+      && visible(el) && !el.closest('article,[role="dialog"],aside'))
+   ?.textContent.trim().split(/for /i).pop().replace(/\s/g,'').toLowerCase();
  const deliveryPaused=[...document.querySelectorAll('[data-testid="restaurant-order-settings"],[data-testid="order-method-subtext"]')]
    .some(el=>visible(el) && /delivery is paused due to high demand/i.test(el.innerText));
  // A timeout can mean a loading shell, an unexpected destination, or a rendered
@@ -157,7 +162,7 @@ ORDER_MODE_STATE_JS = r'''(() => {
    delivery_header:deliveryHeader,
    request_matches_restaurant:sameRestaurant,
    out_of_range:outOfRange, delivery_only:!!deliveryPrompt, delivery_switch:deliverySwitches.length===1,
-   order_mode_closed:orderModeClosed, menu_unavailable_banner:menuUnavailableBanner,
+   order_mode_closed:orderModeClosed, menu_unavailable_banner:menuUnavailableBanner, preorder_time:preorderTime,
    listing_unavailable:listingUnavailable, region_unavailable:regionUnavailable,
    pickup_disabled:pickupDisabled, delivery_paused:deliveryPaused,
    order_settings_closed:orderSettingsClosed,

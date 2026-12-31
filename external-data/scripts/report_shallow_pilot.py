@@ -179,7 +179,7 @@ def report_row(root, target):
     reason = last.get("failure_kind")
     notice = last.get("metrics", {}).get("ordering_availability") or {}
     if reason in ("ordering_unavailable", "pickup_unavailable", "delivery_only", "menu_unavailable", "inactive_listing",
-                  "pickup_closed_now", "grubhub_listing_unavailable"):
+                  "pickup_closed_now", "pickup_preorder_only", "grubhub_listing_unavailable"):
         status = "ordering_unavailable"
     elif reason in ("inventory_incomplete", "incomplete_inventory", "toast_partial_catalog"):
         status = "incomplete"
@@ -210,7 +210,7 @@ def report_row(root, target):
                             menu["ordering_status"] if status == "catalog_only" else
                             "pickup_verified" if status == "complete" else
                             reason if reason in ("delivery_only", "menu_unavailable", "inactive_listing",
-                                                 "pickup_closed_now", "grubhub_listing_unavailable") else
+                                                 "pickup_closed_now", "pickup_preorder_only", "grubhub_listing_unavailable") else
                             "pickup_disabled" if status == "ordering_unavailable" and notice.get("availability") == "pickup_disabled" else
                             "ordering_unavailable" if status == "ordering_unavailable" else ""),
         "ordering_notice": (notice.get("banner", "")

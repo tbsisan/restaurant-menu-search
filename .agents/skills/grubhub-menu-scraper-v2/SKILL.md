@@ -166,6 +166,13 @@ the refreshed page still has a qualifying timeout.
 Compare category tabs with card categories after collapsing whitespace.
 Keep the original labels in the captured menu and observation history.
 
+The shallow adapter enables `--adaptive-inventory` for long pickup menus.
+It can extend the main traversal once and reserve a separate allowance for
+expanded sections. Use `--max-scrolls` alone for a fixed budget. Keep a
+disputed price out of search until the same placement can be verified.
+Review the [inventory checks](../../../docs/shallow-campaign.md#grubhub-inventory-checks)
+for footer evidence, retail review and empty pickup menus with preorder times.
+
 ## Extraction Snippet
 
 Run this via Camoufox REST `/evaluate` after each scroll stop. It returns only mounted sections/items, not the page HTML:

@@ -341,7 +341,7 @@ def run_worker(args):
                 metrics["partial_sha256"] = evidence(attempt, "partial.json")
                 if provider == "grubhub" and doc.get("inventory_issue"):
                     failure = doc["inventory_issue"]
-                    for field in ("conflicting_prices", "unverified_catalog_items"):
+                    for field in ("conflicting_prices", "unverified_catalog_items", "retail_inventory", "scroll_budget"):
                         if doc.get(field):
                             metrics[field] = doc[field]
                 if doc.get("stop_reason") == "scroll_stalled":
@@ -395,7 +395,7 @@ def run_worker(args):
         metrics.update(failure_kind=failure, inventory_complete=not code,
                        duration_seconds=round(time.monotonic()-started, 2))
         if (failure in ("ordering_unavailable", "delivery_only", "menu_unavailable", "inactive_listing",
-                        "pickup_closed_now", "grubhub_listing_unavailable")
+                        "pickup_closed_now", "pickup_preorder_only", "grubhub_listing_unavailable")
                 and code != PROFILE_FAILURE_EXIT_CODE):
             status = "ordering_unavailable"
             if failure == "menu_unavailable":

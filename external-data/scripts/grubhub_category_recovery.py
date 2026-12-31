@@ -129,7 +129,8 @@ def revisit(client, tab, store_id, catalog, observed, *, read_items, read_positi
         category_id = candidates[0]['id'].removeprefix('menuNavCategory')
         footer = 'restaurant-menu-section-footer-' + category_id
         wanted = missing[name]
-        report = dict(category=name, missing_before=len(wanted), recovered=[], scrolls=0)
+        report = dict(category=name, missing_before=len(wanted), recovered=[], scrolls=0,
+                      budget_at_start=max(0, budget - sum(r['scrolls'] for r in reports)))
         reports.append(report)
         client.click(tab, 'li[role="tab"]#' + candidates[0]['id'])
         settle()
@@ -150,7 +151,15 @@ def revisit(client, tab, store_id, catalog, observed, *, read_items, read_positi
                     wanted.remove(card['id'])
             report['remaining'] = len(wanted)
             checkpoint(reports)
-            if not wanted or not here:
+            if not wanted:
+                break
+            if not here:
+                # A tab jump may first show the previous section or a skeleton.
+                # Give the destination one more render before giving up.
+                if not report.get('waited_for_section') and not report['scrolls']:
+                    report['waited_for_section'] = True
+                    settle()
+                    continue
                 break
             if state.get('more', []).count(footer) == 1 and not report.get('expanded'):
                 client.click(tab, f'[data-testid="{footer}"] button:has-text("View more items")')

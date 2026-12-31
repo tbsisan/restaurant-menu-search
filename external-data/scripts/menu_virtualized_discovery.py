@@ -41,6 +41,7 @@ class Observation:
 class OverlapPolicy:
     backtrack_fraction: float = .3
     max_backtracks: int = 2
+    allow_connected_overshoot: bool = False
 
     def __post_init__(self):
         if (isinstance(self.backtrack_fraction,bool) or not isinstance(self.backtrack_fraction,(int,float)) or
@@ -316,6 +317,16 @@ def discover(read_items, read_viewport, scroll, key, *, max_scrolls=60,
                             if connected & window:connected.update(window)
                     reached=abs(position.y-gap['frontier_y'])<=geometry_tolerance
                     bridged=bool(visible & connected) and (not gap['forward'] or bool(gap['forward'] & connected))
+                    # Native wheel steps can pass the requested pixel. Require an
+                    # intermediate frame linking the anchor to cards still
+                    # visible on resumption. A blank tail can never qualify.
+                    if (overlap_policy.allow_connected_overshoot and not reached and quiet
+                            and 0 < position.y-gap['frontier_y'] < position.height
+                            and gap['event']['previous_y'] < previous.y < gap['frontier_y']
+                            and previous_visible & gap['anchor']
+                            and visible & previous_visible & gap['forward']):
+                        reached = True
+                        gap['event']['connected_overshoot'] = True
                     gap['event'].update(resume_y=position.y,resume_keys=log_keys(visible),
                         status='resolved' if reached and bridged else 'unresolved',
                         reason=None if reached and bridged else ('frontier_not_restored' if not reached else 'no_overlap_bridge'))
