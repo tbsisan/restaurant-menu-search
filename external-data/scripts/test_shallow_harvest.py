@@ -204,7 +204,8 @@ def test_profile_configuration_refuses_residential_and_requires_credentials(tmp_
         sh.route_environment(args)
 
 
-def test_mixed_runner_schedules_once_then_stops_on_inventory(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lookahead", [False, True])
+def test_mixed_runner_schedules_once_then_stops_on_inventory(tmp_path, monkeypatch, lookahead):
     manifest = tmp_path / "roster.jsonl"
     manifest.write_text(json.dumps(target()))
     profile_map = tmp_path / "profiles.json"
@@ -219,6 +220,8 @@ def test_mixed_runner_schedules_once_then_stops_on_inventory(tmp_path, monkeypat
     args = ["--shallow", "--shallow-manifest", str(manifest), "--output-dir", str(tmp_path),
             "--profile-map", str(profile_map), "--pool", str(pool), "--secrets", str(secrets),
             "--average-concurrency", "1", "--continuous", "--once", "--run"]
+    if lookahead:
+        args.append("--lookahead")
     jobs = []
     def fake_process(command, **kwargs):
         jobs.append(command)
@@ -226,6 +229,7 @@ def test_mixed_runner_schedules_once_then_stops_on_inventory(tmp_path, monkeypat
     monkeypatch.setattr(sh.subprocess, "Popen", fake_process)
     assert scheduler(parser().parse_args(args)) == 0
     command, = jobs
+    assert ("--lookahead" in command) is lookahead
     assert not any("fraction" in x or "per-section" in x for x in command)
     root = tmp_path / "shallow"
     attempt = root / "doordash" / "dr-123" / "attempts"

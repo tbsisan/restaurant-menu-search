@@ -72,7 +72,7 @@ def test_restart_excludes_finished_and_running_visits(tmp_path,monkeypatch):
                       status='complete',finished_at=pilot.core.iso(),metrics={},unproductive=False))
     with pytest.raises(InterruptedError):
         pilot.supervise(tmp_path)
-    dispatch.assert_called_once_with(tmp_path,[records[2]],5)
+    dispatch.assert_called_once_with(tmp_path, [records[2]], 5, lookahead=False)
     dispatch.reset_mock()
     # Even a crash in the gap between spawning and recording the PID cannot cause a replay.
     (path.parent/'doordash/dr-2/attempts/orphan').mkdir(parents=True)

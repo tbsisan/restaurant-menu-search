@@ -5,7 +5,7 @@ import argparse
 from collections import Counter
 from contextlib import closing
 import csv
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -16,7 +16,7 @@ import sys
 import plan_downriver_harvest_queue as resolver
 from plan_shallow_pilot import HOLDOUT, read_rows
 from report_shallow_pilot import _report_inventory, dish_note
-from shallow_harvest import evidence, load_targets, provider_listing, validate_target
+from shallow_harvest import LOOKAHEAD_PROVIDERS, evidence, load_targets, provider_listing, validate_target
 
 SEARCHABLE = ("complete", "catalog_only", "partial")
 
@@ -283,6 +283,58 @@ def export(conn, dest):
             writer.writerow([csv_safe(row[k]) for k in fields])
 
 
+def _saved_calendar(row, doc):
+    import shallow_lookahead as calendars
+
+    folder = resolver.ROOT / row["source"]
+    raw = folder / row["raw_path"]
+    if evidence(folder, row["raw_path"]) != row["raw_sha256"]:
+        return calendars.unknown("inventory_digest_mismatch")
+    if row["provider"] == "toast":
+        schedule = json.loads(raw.read_bytes())["harvest"].get("ordering_schedule")
+        if schedule != doc.get("hours"):
+            return calendars.unknown("schedule_mismatch")
+    return calendars.from_menu(json.loads(row["target_json"]), doc, raw)
+
+
+def export_calendars(conn, dest, dates=(), replay_saved=False):
+    """Export observations, including inconclusive dates, without changing catalog history."""
+    import shallow_lookahead as calendars
+
+    requested = sorted({day.isoformat() for day in dates})
+    rows = conn.execute("""SELECT * FROM visits WHERE status='complete'
+                            ORDER BY canonical_id, provider, observed_at, id""")
+    with dest.open("x", newline="", encoding="utf-8-sig") as stream:
+        out = csv.writer(stream)
+        out.writerow(["visit_id", "canonical_id", "restaurant", "city", "provider", "menu_url",
+                      "observed_at", "source", "pickup_date", "timezone", "signal", "reason",
+                      "start_count", "first_start", "last_start", "starts", "pickup_windows",
+                      "service_hours", "override", "clock_conflict", "clock_offsets_minutes"])
+        for row in rows:
+            if row["provider"] not in LOOKAHEAD_PROVIDERS:
+                continue
+            doc = json.loads(row["metadata_json"])
+            calendar = doc.get("pickup_calendar")
+            source = "captured"
+            if not calendar:
+                if not replay_saved or row["provider"] not in ("toast", "ubereats"):
+                    continue
+                calendar = calendars.collect(row["provider"], _saved_calendar, row, doc)
+                source = "saved_inventory"
+            days = calendar["days"]
+            for key in requested or sorted(days) or [""]:
+                day = days.get(key, {})
+                starts = day.get("starts", [])
+                values = [row["id"], row["canonical_id"], row["restaurant"], row["city"], row["provider"],
+                          row["menu_url"], calendar.get("observed_at") or row["observed_at"], source,
+                          key, calendar["timezone"], day.get("signal", "unknown"),
+                          day.get("reason") or calendar.get("reason") or "date_not_observed", len(starts),
+                          starts[0] if starts else "", starts[-1] if starts else "", " ".join(starts),
+                          json.dumps(day.get("windows", [])), json.dumps(day.get("hours", [])),
+                          day.get("override"), day.get("clock_conflict"), json.dumps(day.get("clock_offsets_minutes", []))]
+                out.writerow(map(csv_safe, values))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", required=True, type=Path)
@@ -292,6 +344,12 @@ def main(argv=None):
     run.add_argument("--manifest", type=Path, required=True)
     run.add_argument("--root", type=Path, required=True, help="Directory containing the provider folders")
     sub.add_parser("export").add_argument("dest", type=Path)
+    calendars = sub.add_parser("export-calendars", help="Dated pickup evidence by visit and local date")
+    calendars.add_argument("dest", type=Path)
+    calendars.add_argument("--date", action="append", type=date.fromisoformat, default=[],
+                           help="YYYY-MM-DD, repeatable. Defaults to all observed dates")
+    calendars.add_argument("--replay-saved", action="store_true",
+                           help="Also read existing Uber Eats and Toast evidence from disk")
     find = sub.add_parser("search")
     find.add_argument("text")
     find.add_argument("--limit", type=int, default=25)
@@ -299,6 +357,8 @@ def main(argv=None):
     with closing(connect(args.db, create=args.command in ("seed", "import-run"))) as conn:
         if args.command == "export":
             export(conn, args.dest)
+        elif args.command == "export-calendars":
+            export_calendars(conn, args.dest, args.date, args.replay_saved)
         elif args.command == "search":
             out = csv.writer(sys.stdout)
             for row in search(conn, args.text, args.limit):

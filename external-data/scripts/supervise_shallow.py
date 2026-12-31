@@ -103,8 +103,9 @@ def audit(root, state, roster, checked):
     return errors
 
 
-def command(root, cap):
+def command(root, cap, *, lookahead=False):
     return cli.parser().parse_args([
+        *(['--lookahead'] if lookahead else []),
         '--shallow','--shallow-manifest',str(root/'remaining.jsonl'),'--output-dir',str(root),
         '--order-mode','pickup','--average-concurrency',str(cap),'--max-concurrency',str(cap),
         '--max-per-provider-concurrency','1','--continuous','--balance-providers',
@@ -112,11 +113,11 @@ def command(root, cap):
         '--same-restaurant-cooldown-hours','24','--once','--run'])
 
 
-def dispatch_one(root, remaining, cap):
+def dispatch_one(root, remaining, cap, *, lookahead=False):
     atomic_write(root/'remaining.jsonl', ''.join(json.dumps(r)+'\n' for r in remaining).encode())
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        code = cli.scheduler(command(root, cap))
+        code = cli.scheduler(command(root, cap, lookahead=lookahead))
     # Do not flood the system journal with idle polling.
     for line in output.getvalue().splitlines():
         if not line.startswith(('active=','Waiting for eligible','next:','no restaurant is eligible',
@@ -205,7 +206,7 @@ def launch_once(root, roster, control, stop, *, campaign=None):
         if not active and (stopping or deferred or not remaining):
             break
         if not stopping and not deferred and ready and len(active)<cap:
-            if dispatch_one(root,remaining,cap)==2:
+            if dispatch_one(root, remaining, cap, lookahead=control.get('lookahead', False)) == 2:
                 stopping = 'No eligible work, check the scheduler'
             # Attach the sampler promptly, including after recovery from a supervisor exit.
             attach(core.read_state(path)['jobs'])
@@ -231,7 +232,7 @@ def launch_once(root, roster, control, stop, *, campaign=None):
     return 2 if errors or stopping or code else 0
 
 
-def supervise(root, *, campaign=None):
+def supervise(root, *, campaign=None, lookahead=None):
     path = root/'control.json'
     manifest = root/'pickup.jsonl'
     digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
@@ -241,6 +242,10 @@ def supervise(root, *, campaign=None):
         raise ValueError('The audit must fit in scheduler history')
     control = (json.loads(path.read_text()) if path.exists() else
                dict(sha256=digest, started=time.time(), starts=0))
+    if lookahead is not None:
+        if control['starts'] and control.get('lookahead', False) != lookahead:
+            raise ValueError('Cannot change lookahead within an unfinished batch')
+        control['lookahead'] = lookahead
     if control['sha256'] != digest:
         raise ValueError('Frozen roster changed')
     if (root/'result.json').exists() or (root/'STOP').exists():
@@ -262,6 +267,7 @@ def supervise(root, *, campaign=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root',type=Path)
+    parser.add_argument('--lookahead', action='store_true', default=None)
     parser.add_argument('--run',action='store_true',required=True)
     args = parser.parse_args()
     root = args.root.resolve()
@@ -269,7 +275,7 @@ def main():
         parser.error('Missing run directory')
     try:
         with core.scheduler_lock(root/'supervisor',True):
-            return supervise(root)
+            return supervise(root, lookahead=args.lookahead)
     except (ValueError, FileNotFoundError, KeyError) as exc:
         notify(root, f'Configuration or state error ({type(exc).__name__}). Review before restart.')
         raise SystemExit(2) from exc

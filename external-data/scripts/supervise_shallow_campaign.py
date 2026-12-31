@@ -17,7 +17,7 @@ from menu_capture_storage import atomic_json, atomic_write
 import menu_harvest_orchestrator_core as core
 import shallow_catalog as catalog
 from shallow_batches import Campaign, DEFAULT_SIZE, MAX_SIZE, STAGES, coverage, preview
-from shallow_harvest import load_targets
+from shallow_harvest import LOOKAHEAD_PROVIDERS, load_targets
 import supervise_shallow as pilot
 
 # Keep the safety state across independent audit ledgers. Never carry a PID,
@@ -159,6 +159,7 @@ def finish_batch(root, cp, conn, sealed, roster):
     # the exact same roster, receipts and unique visit identities.
     cp["seconds"].update({p: median(times) for p, times in durations.items()})
     cp["batches"].append(dict(number=active["number"], phase=active["phase"], planned=len(roster),
+                              lookahead=cp.get("lookahead", False),
                               sha256=active["sha256"], fallbacks=active["fallbacks"],
                               reassigned=active["reassigned"], visits=len(checked),
                               outcomes=dict(outcomes), finished=result["finished"],
@@ -176,12 +177,17 @@ def request_resume(root, provider):
     print(f"Requested {provider} resume on the next supervisor poll.")
 
 
-def run_batches(root, cp, plan, conn, sealed, through, size, max_batches):
+def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, lookahead=None):
     if cp["active"] and STAGES.index(cp["active"]["phase"]) > STAGES.index(through):
         raise ValueError("Requested scope excludes the unfinished batch")
-    if cp.get("through") != through:
+    if lookahead is None:
+        lookahead = cp.get("lookahead", False)
+    if cp["active"] and cp.get("lookahead", False) != lookahead:
+        raise ValueError("Cannot change lookahead within an unfinished batch")
+    if cp.get("through") != through or cp.get("lookahead") != lookahead:
         check_catalog(conn, cp)
         cp["through"] = through
+        cp["lookahead"] = lookahead
         atomic_json(root / "campaign.json", cp)
     completed = 0
     while True:
@@ -215,7 +221,7 @@ def run_batches(root, cp, plan, conn, sealed, through, size, max_batches):
                 if extra:
                     raise ValueError("Catalog advanced without batch result")
                 print(core.iso(), batch.name, active["phase"], len(roster), "jobs", flush=True)
-                code = pilot.supervise(batch, campaign=root)
+                code = pilot.supervise(batch, campaign=root, lookahead=lookahead)
                 if not (batch / "result.json").is_file():
                     return code or 2  # Unreaped workers or restart limit. Keep this batch active.
             reason = finish_batch(root, cp, conn, sealed, roster)
@@ -239,6 +245,9 @@ def main(argv=None):
     parser.add_argument("--through", choices=STAGES, default="branches")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_SIZE)
     parser.add_argument("--max-batches", type=int)
+    parser.add_argument("--lookahead", action=argparse.BooleanOptionalAction, default=None,
+                        help="Save dated pickup evidence on DoorDash, Uber Eats and Toast. "
+                             "Off for new campaigns unless enabled. Resumes inherit the last setting.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--run", action="store_true", help="Enable live dispatch and checkpoint imports")
     mode.add_argument("--resume-provider", choices=pilot.access.PROVIDERS)
@@ -259,7 +268,12 @@ def main(argv=None):
         if len(covered) < plan.expected_reuse:
             raise ValueError("Catalog is missing previously searchable locations")
         if not args.run:
-            print(json.dumps(preview(plan, seen, covered, args.through, args.batch_size), indent=2))
+            projection = preview(plan, seen, covered, args.through, args.batch_size)
+            if args.lookahead:
+                projection["lookahead_eligible"] = {
+                    provider: sum(batch["providers"].get(provider, 0) for batch in projection["batches"])
+                    for provider in LOOKAHEAD_PROVIDERS}
+            print(json.dumps(projection, indent=2))
             return 0
         root = args.root.resolve()
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -267,7 +281,8 @@ def main(argv=None):
               core.scheduler_lock(root / "campaign", True)):
             try:
                 cp = checkpoint_for(root, plan, args.db, conn)
-                return run_batches(root, cp, plan, conn, sealed, args.through, args.batch_size, args.max_batches)
+                return run_batches(root, cp, plan, conn, sealed, args.through, args.batch_size,
+                                   args.max_batches, lookahead=args.lookahead)
             except Exception as exc:
                 pilot.notify(root, f"Campaign stopped ({type(exc).__name__}). Check the supervisor log before resuming.")
                 raise

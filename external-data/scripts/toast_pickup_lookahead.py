@@ -204,7 +204,23 @@ def interpret(evidence: dict, store_id: str, day: date, *, expected_guid: str | 
         if (evidence["store_id"] != store_id
                 or ("requested_url" in evidence and store_id_from_url(evidence["requested_url"]) != store_id)
                 or not _matches_storefront(evidence["resolved_url"], store_id, expected_guid, expected_host)
-                or not evidence["restaurant_guid"] or evidence["behavior"] != "TAKE_OUT"
+                or not evidence["restaurant_guid"]):
+            return unknown("unverified_takeout")
+        return interpret_schedule(evidence, day, require_service_date=bool(
+            expected_host and urlsplit(evidence["resolved_url"]).hostname == expected_host))
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return unknown("invalid_calendar")
+
+
+def interpret_schedule(evidence: dict, day: date, *, require_service_date=False) -> dict:
+    """Project one business date after the caller has verified the branch and storefront."""
+    ui = {"ui": evidence["ui"]} if "ui" in evidence else {}
+
+    def unknown(reason):
+        return {"signal": "unknown", "reason": reason, "starts": [], **ui}
+
+    try:
+        if (evidence["behavior"] != "TAKE_OUT"
                 or evidence["timezone"] not in {"America/New_York", "America/Detroit"}):
             return unknown("unverified_takeout")
         if day.isoformat() in evidence.get("invalid_service_dates", ()):
@@ -213,8 +229,7 @@ def interpret(evidence: dict, store_id: str, day: date, *, expected_guid: str | 
         schedules = [d for d in evidence["daily_schedules"] if d["date"] == day.isoformat()]
         if len(schedules) > 1:
             return unknown("duplicate_service_date")
-        if (not schedules and expected_host is not None
-                and urlsplit(evidence["resolved_url"]).hostname == expected_host):
+        if not schedules and require_service_date:
             return unknown("missing_service_date")
         hours, override = [], None
         if schedules:

@@ -37,6 +37,7 @@ def browser(monkeypatch):
 
 def test_capture_preserves_card_fields_hours_and_inventory_only(browser, tmp_path):
     result = worker.capture(TARGET, tmp_path, "fixture")
+    assert "pickup_calendar" not in result
     assert result["inventory_complete"]
     assert result["restaurant"]["rating"] == 4.6
     restaurant = result["restaurant"]
@@ -131,3 +132,46 @@ def test_inactive_modal_cannot_override_changed_branch(browser, tmp_path):
                          inactive_notice="Other store is not active")
     with pytest.raises(ValueError, match="store path or ID mismatch"):
         worker.capture(TARGET, tmp_path, "fixture")
+
+
+def test_same_tab_calendar_keeps_literal_url_and_each_date(browser, tmp_path):
+    import doordash_pickup_lookahead as reader
+    from test_doordash_pickup_lookahead import CALENDAR, row, slot, view
+
+    original = browser.evaluate
+    calls = []
+
+    def evaluate(tab, expression):
+        assert tab == "tab"
+        if expression == "location.href":
+            return URL
+        if expression.startswith("(" + reader._STOREFRONT):
+            return view()
+        if expression == reader.schedule_expression(URL, "42"):
+            calls.append(expression)
+            return dict(schedule_url=CALENDAR, status=200, available_days=[
+                row(day=24, disabled=True), row(slot(), slot(start="14:00", end="14:10",
+                                                             label="9:00 AM-9:10 AM"))])
+        return original(tab, expression)
+
+    browser.evaluate = evaluate
+    result = worker.capture(TARGET, tmp_path, "fixture", lookahead=True)
+    assert result["inventory_complete"] and len(calls) == 1
+    calendar = result["pickup_calendar"]
+    assert calendar["days"]["2026-12-24"]["signal"] == "disabled"
+    assert calendar["days"]["2026-12-25"]["starts"] == ["08:00", "09:00"]
+    saved = json.loads((tmp_path / calendar["evidence_file"]).read_text())
+    assert len(saved["available_days"][1]["time_windows"]) == 2
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), {"error": "calendar_unavailable", "status": 429}])
+def test_failed_optional_request_keeps_inventory(browser, tmp_path, monkeypatch, error):
+    import doordash_pickup_lookahead as reader
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(reader, "capture_open_pickup", Mock(side_effect=[error]))
+    result = worker.capture(TARGET, tmp_path, "fixture", lookahead=True)
+    assert result["inventory_complete"] and len(result["items"]) == 1
+    calendar = result["pickup_calendar"]
+    assert not calendar["days"]
+    assert calendar["reason"] == ("rate_limited" if isinstance(error, dict) else "calendar_read_failed")

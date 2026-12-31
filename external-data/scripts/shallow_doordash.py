@@ -7,7 +7,7 @@ from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
 from scrape_network_policy import require_capture_proxy
 
 
-def capture(target: dict, workdir: Path, profile_id: str) -> dict:
+def capture(target: dict, workdir: Path, profile_id: str, *, lookahead=False) -> dict:
     requested = target["url"]
     store_id = str(target.get("store_id") or dd.store_id_from_url(requested) or "")
     # Check the exact destination before navigation, including the numeric branch ID.
@@ -17,7 +17,7 @@ def capture(target: dict, workdir: Path, profile_id: str) -> dict:
     client = CamoufoxRestClient("http://localhost:9377", profile_id)
     require_capture_proxy(client.proxy, "DoorDash shallow menu")
     try:
-        return _inventory(client, target, workdir, requested, store_id)
+        return _inventory(client, target, workdir, requested, store_id, lookahead=lookahead)
     finally:
         # The outer shallow worker owns cleanup. Finish the independent
         # observer before that worker reads the last signal and closes tabs.
@@ -25,7 +25,7 @@ def capture(target: dict, workdir: Path, profile_id: str) -> dict:
             client.watch.shutdown()
 
 
-def _inventory(client, target, workdir, requested, store_id):
+def _inventory(client, target, workdir, requested, store_id, *, lookahead=False):
     # open_tab checks the official backend and browser egress before navigation.
     # Keep this tab throughout discovery, even if the page opens another tab.
     try:
@@ -81,7 +81,7 @@ def _inventory(client, target, workdir, requested, store_id):
                     and discovery["observed_item_count"] == len(items))
     dd.write_discovery_checkpoint(output, store_url=live, store_id=store_id, items=items,
                                   discovery=discovery, state="complete" if complete else "incomplete")
-    return {
+    result = {
         "inventory_complete": complete,
         "items": [{**item, "price_text": item.get("card_price")} for item in items],
         "restaurant": {"store_id": store_id, **discovery.get("restaurant", {})},
@@ -96,3 +96,8 @@ def _inventory(client, target, workdir, requested, store_id):
         "stop_reason": discovery["stop_reason"],
         "warnings": snapshot["warnings"],
     }
+    if lookahead and complete:
+        import shallow_lookahead as calendars
+        result["pickup_calendar"] = calendars.collect("doordash", calendars.doordash,
+                                                       client, tab, store_id, workdir)
+    return result

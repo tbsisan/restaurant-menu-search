@@ -13,7 +13,7 @@ from pickup_navigation import goto_storefront
 LOCAL = ZoneInfo("America/Detroit")
 ORIGIN = "https://www.doordash.com"
 STORE_PATH = re.compile(
-    r"/(?:en-US/)?(?:convenience/)?store/(?:[^/\\]+-)?([1-9][0-9]*)(?:/[0-9]+)?/?"
+    r"/(?:en(?:-US)?/)?(?:convenience/)?store/(?:[^/\\]+-)?([1-9][0-9]*)(?:/[0-9]+)?/?"
 )
 SCHEDULE = ORIGIN + "/unified-gateway/schedule/v1/schedule_availability"
 
@@ -224,6 +224,36 @@ def schedule_expression(page_url: str, store_id: str) -> str:
     return f"({_SCHEDULE_READ})({json.dumps({'store': page_url, 'url': _calendar_url(store_id)})})"
 
 
+def capture_open_pickup(client, tab: str, store_id: str) -> dict:
+    """Read all dates from the already verified shallow tab. No navigation or mode change."""
+    if not client.route_verified or not (client.egress_evidence or {}).get("verified"):
+        return {"error": "unverified_route"}
+    # Keep the literal href for the in-page guard. The inventory URL strips a trailing slash.
+    href = client.evaluate(tab, "location.href")
+    if not href.startswith(ORIGIN + "/") or store_id_from_url(href) != store_id:
+        return {"error": "store_mismatch"}
+    view = client.evaluate(tab, f"({_STOREFRONT})({json.dumps(store_id)})")
+    view["observed_at"] = datetime.now(LOCAL).isoformat()
+    if view.get("store_id") != store_id:
+        return {"error": "store_mismatch"}
+    error = _control_error(view, "pickup")
+    if error:
+        return {"error": error}
+    calendar = client.evaluate(tab, schedule_expression(href, store_id))
+    if "error" in calendar:
+        return calendar
+    if client.evaluate(tab, "location.href") != href:
+        return {"error": "store_changed"}
+    days = calendar["available_days"]
+    stamps = sorted(_stamp(row) for row in days)
+    if not stamps:
+        return {"error": "empty_calendar"}
+    return dict(day=stamps[0].isoformat(), comparison_days=[d.isoformat() for d in stamps[1:]],
+                mode="pickup", store_url=href.split("?")[0].split("#")[0], storefront=view,
+                pickup_selected=True, status=calendar["status"], schedule_url=calendar["schedule_url"],
+                available_days=_compact(days, stamps[0], stamps[1:]))
+
+
 def pickup_slots(calendar: dict) -> dict[date, list[tuple[datetime, datetime]]]:
     """Every dated pickup slot in a full calendar response, in Detroit time."""
     if calendar.get("mode", "pickup") != "pickup" or calendar.get("delivery_selected"):
@@ -262,7 +292,8 @@ def _period(item, day):
     return start, end
 
 
-def _ranges(periods, day):
+def merge_windows(periods, day):
+    """Merge touching local pickup intervals without filling breaks in service."""
     merged = []
     for start, end in sorted(periods):
         if merged and start <= merged[-1][1]:
@@ -341,4 +372,4 @@ def _calendar_result(rows, day, mode):
         return _empty("no_verified_times")
     return {"signal": "offered", "reason": f"{mode}_windows",
             "starts": sorted({start.strftime("%H:%M") for start, _ in calendar[day]}),
-            "windows": _ranges(calendar[day], day)}
+            "windows": merge_windows(calendar[day], day)}

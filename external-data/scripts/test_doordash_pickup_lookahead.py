@@ -42,6 +42,7 @@ def view(mode="pickup", **overrides):
 
 @pytest.mark.parametrize("url", [
     STORE, "https://doordash.com/store/test-42/?pickup=true",
+    "https://www.doordash.com/en/store/pizza-42/78/?pickup=true",
     "https://www.doordash.com/store/test-grill-42/888/?pickup=true#top",
     "https://www.doordash.com/convenience/store/42/",
 ])

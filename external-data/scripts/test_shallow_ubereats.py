@@ -72,6 +72,13 @@ def test_native_inventory_publication(captured, tmp_path):
     assert not (tmp_path / "pickup/menu.json").exists()
 
 
+def test_optional_calendar_from_real_worker_inventory_without_picker(captured, tmp_path):
+    import shallow_lookahead as calendars
+
+    result = calendars.from_menu(TARGET, captured, tmp_path / captured["raw_path"])
+    assert result == calendars.unknown("missing_pickup_picker")
+
+
 def test_rejects_missing_proxy_and_conflicting_id_before_launch(monkeypatch, tmp_path):
     launch = Mock()
     monkeypatch.setattr(adapter.subprocess, "run", launch)

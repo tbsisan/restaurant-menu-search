@@ -55,6 +55,8 @@ def parser():
                           help='Summarize observed visits and challenges in this state and exit.')
     p.add_argument('--shallow', action='store_true',
                    help='capture pickup inventories without extra item requests, one branch per manifest row')
+    p.add_argument('--lookahead', action='store_true',
+                   help='Save dated pickup evidence during shallow DoorDash, Uber Eats and Toast visits')
     p.add_argument('--shallow-manifest', type=Path,
                    help='JSONL from plan_shallow_pilot.py. In shallow mode --clear-blocked-work '
                         'only releases the selected provider rows in this manifest.')
@@ -156,6 +158,8 @@ def scheduler(args):
     if getattr(args, 'shallow', False):
         from shallow_harvest import dispatch
         return dispatch(args)
+    if getattr(args, 'lookahead', False):
+        raise ValueError('--lookahead requires --shallow')
     if getattr(args, 'shallow_manifest', None):
         raise ValueError('--shallow-manifest requires --shallow')
     providers=[]

@@ -55,6 +55,51 @@ Investigate the target and source artifacts before retrying.
   recorded in the menu metadata. All three count toward search coverage.
   Keep `availability_note` and provider price labels when presenting results.
 
+## Dated pickup calendars
+
+Add `--lookahead` to the [campaign command](#supervise-a-campaign) to collect
+pickup dates during complete DoorDash, Uber Eats and Toast visits. The
+offline projection with this flag counts eligible visits by provider.
+New campaigns default to off. Restarts inherit the setting. Use
+`--no-lookahead` between batches to turn it off. Changing the setting
+does not revisit existing menus or change provider priority.
+
+- DoorDash makes one read in the existing verified pickup tab. It saves
+  the dated windows in `doordash.pickup-calendar.json` beside the discovery
+  file. It never changes the order time or sweeps scheduled menus.
+- Uber Eats reads the final verified ASAP pickup response. A timestamp
+  may disagree with the local time on the picker. The export flags the
+  difference in minutes and preserves the local start when its label agrees.
+- Toast reads the branch's takeout schedule. Dated service hours and
+  override descriptions are separate from selectable pickup times.
+- Other providers follow their usual menu path. A missing or unreadable
+  calendar leaves the menu usable. Access refusals still trigger the
+  existing alerts and holds.
+
+Each observation is available in `menu.json` and SQLite
+`visits.metadata_json` under `pickup_calendar`. To export a read-only
+comparison from the repository root, run
+
+```bash
+out=external-data/derived-untracked/shallow-production
+.venv/bin/python external-data/scripts/shallow_catalog.py --db "$out/catalog.sqlite" \
+  export-calendars "$out/new-year.csv" --replay-saved --date 2026-12-31 --date 2027-01-01
+```
+
+The CSV includes one row per visit and requested local date. Omit
+`--date` to include every observed date, plus a blank date when an
+attempt returned no calendar. `--replay-saved` also checks the original
+files for older complete Uber Eats and Toast menus. It keeps the original
+visit time, skips older DoorDash visits without a calendar and leaves
+the catalog unchanged. Use a fresh destination filename.
+
+Read `offered` as selectable pickup times observed during the visit.
+`disabled` indicates a disabled date or an explicit Toast override without
+service. A gap (`not_listed`), missing date or hours alone cannot establish
+closure. First and last starts describe available slots, which can be
+split into multiple periods or shortened by prep time. Confirm actual
+holiday hours separately.
+
 ## Generate a campaign
 
 ```bash

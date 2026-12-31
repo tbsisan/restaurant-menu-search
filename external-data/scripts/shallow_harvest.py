@@ -30,6 +30,9 @@ from resolve_proxy_env import load_export_file, resolve_profile
 from scrape_network_policy import require_resolved_route
 
 
+LOOKAHEAD_PROVIDERS = ("doordash", "ubereats", "toast")
+
+
 def validate_target(t):
     if t["provider"] not in QUOTAS or not re.fullmatch(r"[A-Za-z0-9_-]+", t["canonical_id"]):
         raise ValueError("Invalid shallow target")
@@ -273,6 +276,7 @@ def run_worker(args):
     started = time.monotonic()
     status, failure, code = "failed", None, 1
     notice = None
+    calendar = {}
     target = json.loads((attempt / "target.json").read_text())
     owned = False
     metrics = {}
@@ -286,10 +290,24 @@ def run_worker(args):
                 raise RuntimeError("Profile busy")
             owned = True
             adapter = importlib.import_module("shallow_" + target["provider"])
-            doc = adapter.capture(target, attempt, args.profile_id)
+            enabled = getattr(args, "lookahead", False)
+            provider = target["provider"]
+            options = {"lookahead": True} if enabled and provider == "doordash" else {}
+            doc = adapter.capture(target, attempt, args.profile_id, **options)
             if access.latest(access.current(args.profile_id)).get("event") in access.TERMINAL:
                 # A background check may finish while the provider is parsing.
                 raise access.AccessStop()
+            if (enabled and provider in ("toast", "ubereats") and doc.get("inventory_complete")
+                    and doc.get("scope") != "catalog_only"):
+                import shallow_lookahead as calendars
+                doc["pickup_calendar"] = calendars.collect(
+                    provider, calendars.from_menu, target, doc, attempt / doc["raw_path"])
+            calendar = doc.get("pickup_calendar", {})
+            if calendar:
+                days = calendar["days"]
+                metrics["pickup_calendar"] = dict(days=len(days), reason=calendar.get("reason"),
+                    offered=sum(day["signal"] == "offered" for day in days.values()),
+                    clock_conflicts=sum(bool(day.get("clock_conflict")) for day in days.values()))
             metrics["placements"] = len(doc["items"])
             if target["provider"] == "doordash" and doc.get("ordering_status") == "inactive_listing":
                 failure = "inactive_listing"
@@ -330,6 +348,11 @@ def run_worker(args):
         if observation.get("event") in access.TERMINAL:
             failure = access.failure_kind(observation["event"])
             status, code = "failed", access.EXIT_BLOCKED
+        elif context and calendar.get("http_status") in (401, 403, 429):
+            # The last, optional request was refused. Keep the completed inventory
+            # and still notify the operator and stop dispatch under the access policy.
+            access.Watch(context).record_stop(calendar["reason"], kind="pickup_calendar",
+                                              http_status=calendar["http_status"])
         if owned:
             try:
                 close_current_tab_only(args.profile_id)
@@ -367,6 +390,8 @@ def adapter(provider, group, args):
         command = [sys.executable, str(Path(__file__).resolve()), "--profile-id", profile,
                    "--attempt", str(attempt), "--pool", str(args.pool),
                    "--profile-map", str(args.profile_map), "--secrets", str(args.secrets)]
+        if getattr(args, "lookahead", False) and provider in LOOKAHEAD_PROVIDERS:
+            command.append("--lookahead")
         with log.open("w") as sink:
             proc = subprocess.Popen(command, stdout=sink, stderr=subprocess.STDOUT, start_new_session=True)
         job = {"job_id": job_id, "pid": proc.pid, "profile_id": profile, "mode": mode,
@@ -410,4 +435,5 @@ if __name__ == "__main__":
     for arg in ("attempt", "pool", "profile-map", "secrets"):
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--profile-id", required=True)
+    parser.add_argument("--lookahead", action="store_true")
     raise SystemExit(run_worker(parser.parse_args()))

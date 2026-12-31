@@ -87,6 +87,7 @@ class Workers:
         self.plan = root / "plan"
         self.db = root / "catalog.sqlite"
         self.calls = []
+        self.lookahead = []
         self.outcomes = {}
         self.after = lambda *args: None
         catalog.connect(self.db, create=True).close()
@@ -99,7 +100,8 @@ class Workers:
         with closing(catalog.connect(self.db)) as db:
             return [tuple(r) for r in db.execute("SELECT canonical_id,provider,status FROM visits ORDER BY id")]
 
-    def dispatch(self, root, remaining, cap):
+    def dispatch(self, root, remaining, cap, *, lookahead=False):
+        self.lookahead.append(lookahead)
         path = runner.state_path(root)
         state = core.read_state(path)
         hold = state.get("provider_challenges", {})
@@ -262,6 +264,9 @@ def test_projection_does_not_touch_catalog_or_create_a_run(workers, capsys):
     before = w.db.read_bytes()
     assert runner.entry(args) == 0
     assert json.loads(capsys.readouterr().out)["phase_visits"] == {"breadth": 1, "branches": 1}
+    assert runner.entry([*args, "--lookahead"]) == 0
+    assert json.loads(capsys.readouterr().out)["lookahead_eligible"] == {
+        "doordash": 2, "toast": 0, "ubereats": 0}
     assert w.db.read_bytes() == before and not out.exists() and not w.calls
     with core.scheduler_lock(w.db.with_suffix(".campaign"), True):
         assert runner.entry([*args, "--run"]) == 2
@@ -350,3 +355,20 @@ def test_resource_record_includes_disk_and_subsecond_memory_minimum(tmp_path, mo
     assert health["disk_free_mb"] == 5120 and health["min_available_mb"] == 1400
     assert health["cpu_peak_pct"] == 90 and health["cpu_mean_pct"] == 70
     assert all(args == (0.5,) for args, _ in stop.wait.call_args_list)
+
+
+def test_lookahead_persists_across_restarts_and_changes_only_between_batches(workers):
+    w = workers
+    write_plan(w.plan, [listing(1), listing(2), listing(3)])
+    w.after = Mock(side_effect=InterruptedError)
+    with pytest.raises(InterruptedError):
+        w.run("--lookahead", "--batch-size", "1")
+    with pytest.raises(ValueError, match="lookahead"):
+        w.run("--no-lookahead")
+    w.after = lambda *args: None
+    assert w.run("--max-batches", "2", "--batch-size", "1") == 0
+    assert w.lookahead == [True, True]
+    assert w.run("--no-lookahead") == 0
+    assert w.lookahead == [True, True, False]
+    assert pilot.command(w.root, 1, lookahead=True).lookahead
+    assert not pilot.command(w.root, 1).lookahead
