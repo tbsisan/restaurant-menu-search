@@ -101,6 +101,15 @@ def test_plain_refusal_separate_manual_review(tmp_path, clock, code, event):
     assert policy.holds(state)["toast"]["reason"] == event
 
 
+def test_unresolved_challenge_alert_matches_cooldown(tmp_path, clock):
+    ctx = context(tmp_path)
+    with pytest.raises(watch.AccessStop):
+        watch.Watch(ctx).check(lambda _: {"spinner": True})
+    assert clock.now == 60
+    clock.notify.assert_called_once_with(
+        ctx, "Challenge did not clear in 60s. Provider cooling down for 3 minutes.")
+
+
 def test_concurrent_jobs_isolate_provider_and_route_aliases(tmp_path):
     contexts = [context(tmp_path), context(tmp_path, "b", "two")]
     state = core.default_state()
@@ -113,7 +122,7 @@ def test_concurrent_jobs_isolate_provider_and_route_aliases(tmp_path):
     assert hold["routes"] == ["one", "two"]
     assert hold["cycle"] == contexts[0]["visit"]
     until = dt.datetime.fromisoformat(hold["until"])
-    assert until == dt.datetime.fromisoformat(watch.latest(contexts[0])["at"]) + dt.timedelta(minutes=10)
+    assert until == dt.datetime.fromisoformat(watch.latest(contexts[0])["at"]) + dt.timedelta(minutes=3)
     routes = {"a": "one", "alias": "one", "b": "two", "c": "three"}
     def eligible(p, now):
         return policy.eligible(state, p, list(routes)+["unknown"], routes, now)

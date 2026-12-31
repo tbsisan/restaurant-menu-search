@@ -21,6 +21,7 @@ PROVIDERS = ("doordash", "toast", "grubhub", "ubereats", "clover", "beyondmenu")
 ENV = "MENU_HARVEST_VISIT"
 NORMAL = "http://localhost:9377"
 HEADED = "http://127.0.0.1:9389"
+PROVIDER_COOLDOWN_MINUTES = 3
 TERMINAL = {"unresolved", "access_denied", "rate_limited", "inspection_inconclusive"}
 EXIT_BLOCKED = 78
 
@@ -256,7 +257,8 @@ class Watch:
         if self.context["headed"]:
             message = "Headed check needs review. Provider paused until resumed. Browser left open."
         elif event == "unresolved":
-            message = "Challenge did not clear in 60s. Provider cooling down for 10 minutes."
+            message = (f"Challenge did not clear in {PAGE_CHALLENGE_TIMEOUT_S:g}s. "
+                       f"Provider cooling down for {PROVIDER_COOLDOWN_MINUTES} minutes.")
         else:
             message = "Access issue needs review: " + event.replace("_", " ")
         notify(self.context, message)

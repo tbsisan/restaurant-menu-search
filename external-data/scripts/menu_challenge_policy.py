@@ -17,7 +17,7 @@ import requests
 
 import menu_challenge_watch as access
 
-COOLDOWN = dt.timedelta(minutes=10)
+COOLDOWN = dt.timedelta(minutes=access.PROVIDER_COOLDOWN_MINUTES)
 
 
 def holds(state):

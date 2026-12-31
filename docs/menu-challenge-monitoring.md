@@ -82,8 +82,9 @@ signal, trigger a hold or establish which privacy choice was made.
    An unresolved challenge triggers a desktop alert and holds that
    provider and route.
    Other providers continue. Already running jobs can finish. Additional
-   timeouts in those jobs add held routes without restarting the ten minutes.
-2. After ten minutes, the next eligible job on that provider runs alone
+   timeouts in those jobs add held routes without restarting the cooldown.
+2. Three minutes after the first unresolved challenge, the next eligible
+   job on that provider runs alone
    in a visible browser on a different configured datacenter route. Normal
    eligibility and restaurant cooldowns still apply. The separate official
    Camoufox service uses port 9389 and its own persistent profiles. It starts
