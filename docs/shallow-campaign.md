@@ -74,6 +74,49 @@ empty menus and unverified catalog items have separate failure reasons.
 An incomplete visit retains its candidate for review.
 Replaying saved evidence separately does not rewrite the live batch audit.
 
+### Offline corrections for an imported batch
+
+With the campaign stopped between batches, preview the selected worker
+attempts. Use the job IDs from the batch audit. These are the five reviewed
+Grubhub menus, The Oak Barrel on Toast and the Uber Eats diagnosis for
+10 Pins of Trenton in the first production batch.
+
+```bash
+root=external-data/raw-untracked/shallow-production
+.venv/bin/python "$scripts/recover_shallow_menus.py" \
+  --db "$db" --root "$root" --plan "$out/plan" --batch 1 \
+  --jobs ae8973abbb44 5af7b98281c6 d03e705f9d9c 87564663701a 7ae1c5c13b0c \
+         4446c8b8aed0 6d831ef9578e
+```
+
+Preview rolls back the transaction. Add `--apply` to save all changes
+together after review. Keep a backup of the database and campaign checkpoint.
+The tool takes the campaign locks, verifies the roster, checks the original
+worker audit and replays the provider checks from the same attempt. No
+browser opens. A changed receipt or a menu with no verifiable rows aborts
+the group unless the correction only reclassifies a failure.
+Running the same correction twice adds no rows. If interrupted just after
+the database commit, repeat the command to finish the matching checkpoint.
+
+The original visit ID and import identity remain stable. The original
+outcome stays in the batch audit and in `metadata_json.last_attempt`.
+The catalog shows the corrected status, item rows and `metadata_json.recovery`.
+The checkpoint records menu corrections separately from the supervisor's
+original outcome totals. A diagnosis alone leaves the visit failed.
+
+- Full Grubhub recovery requires a verified resolution of a scroll warning,
+  the original evidence digest and identical item rows. Calendar evidence
+  is read from that visit if the batch used lookahead.
+- Toast can retain a menu with an initially missing store ID when the
+  registered slug, restaurant record and menu query identify one branch
+  and its name and address agree. A conflicting suite requires corroboration
+  from the separate unit field and retains a review flag. The menu remains
+  catalog-only with pickup unverified. An unresolved count gap prevents full recovery.
+- For scheduled Uber Eats pickup the URL, selected store and request
+  times must agree on the same local date and minute window. A confirmed
+  conflict is reported as `scheduled_pickup_time_mismatch`. The earlier
+  absence of immediate pickup controls is retained in the evidence.
+
 ## Dated pickup calendars
 
 Add `--lookahead` to the [campaign command](#supervise-a-campaign) to collect

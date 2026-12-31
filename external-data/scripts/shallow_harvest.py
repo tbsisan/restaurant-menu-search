@@ -166,7 +166,8 @@ def review_branch(doc, target):
         doc.setdefault("review_flags", []).append("provider_street_differs")
 
 
-def publish(attempt, target, doc, duration, finished_at):
+def prepare_publication(attempt, target, doc, duration, finished_at):
+    """Validate and annotate a capture without modifying its on-disk evidence."""
     root = attempt.parent.parent
     digest = evidence(attempt, doc["raw_path"])
     valid = inventory_valid(doc)
@@ -195,7 +196,12 @@ def publish(attempt, target, doc, duration, finished_at):
     doc["raw_path"] = str((attempt / doc["raw_path"]).relative_to(root))
     if not valid:
         doc["inventory_complete"] = False
-    atomic_json(root / "menu.json" if valid else attempt / "partial.json", doc)
+    return valid
+
+
+def publish(attempt, target, doc, duration, finished_at):
+    valid = prepare_publication(attempt, target, doc, duration, finished_at)
+    atomic_json(attempt.parent.parent / "menu.json" if valid else attempt / "partial.json", doc)
     return valid
 
 
