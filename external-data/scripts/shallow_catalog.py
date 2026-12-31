@@ -156,8 +156,9 @@ def ingest(conn, root, target, sealed, *, expected=None):
     status = ("partial" if partial else "catalog_only" if full and full["scope"] == "catalog_only"
               else "complete" if full else last["status"])
     if expected:
-        expected_rows = int(expected.get("partial_pickup_rows") or expected.get("menu_rows") or 0)
-        expected_status = "partial" if expected.get("partial_pickup_rows") else expected["status"]
+        subset = expected.get("partial_pickup_rows") or expected.get("partial_catalog_rows")
+        expected_rows = int(subset or expected.get("menu_rows") or 0)
+        expected_status = "partial" if subset else expected["status"]
         if (len((doc or {}).get("items", [])) != expected_rows
                 or (doc and status != expected_status)
                 or (not doc and expected_status in SEARCHABLE)):
@@ -178,8 +179,6 @@ def ingest(conn, root, target, sealed, *, expected=None):
     listing = provider_listing(doc, pr)
     flags.extend(target.get("review_flags", []))
     flags.extend(doc.get("review_flags", []))
-    if partial:
-        flags.append("toast_partial_catalog")
     failure = last.get("failure_kind") if not full else None
     notice = (last.get("metrics") or {}).get("ordering_availability") or {}
     metadata = {k: v for k, v in doc.items() if k not in ("target", "items")}
@@ -188,6 +187,20 @@ def ingest(conn, root, target, sealed, *, expected=None):
         metadata["closed_at_observation_source"] = closed
     if not doc:
         metadata = {"last_attempt": last}
+    if partial:
+        # An offline correction keeps its original visit identity. Replaying
+        # that receipt via import-run must not insert a second visit.
+        for prior in conn.execute("""SELECT * FROM visits WHERE canonical_id=? AND listing_key=?
+                                     AND status='partial' AND json_extract(metadata_json,'$.recovery') IS NOT NULL""",
+                                  (cid, key)):
+            recovered = json.loads(prior["metadata_json"])
+            if recovered.get("last_attempt") != last:
+                continue
+            stored = conn.execute("SELECT item_json FROM items WHERE visit_id=? ORDER BY id", (prior["id"],))
+            if (prior["raw_sha256"] != digest or prior["ordering_status"] != doc["ordering_status"]
+                    or [json.loads(i[0]) for i in stored] != doc["items"]):
+                raise ValueError("Recovered partial inventory disagrees with evidence")
+            return "partial"
     # Identical re-imports, including copied run directories, add no duplicate dishes.
     identity = hashlib.sha256(json.dumps([cid, key, when, status, digest, failure, doc],
                                          sort_keys=True, ensure_ascii=False).encode()).hexdigest()

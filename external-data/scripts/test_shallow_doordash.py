@@ -111,7 +111,21 @@ def test_partial_capture_retains_evidence(browser, tmp_path):
     browser.final.update(problem_signals=["something went wrong"])
     result = worker.capture(TARGET, tmp_path, "fixture")
     assert not result["inventory_complete"]
+    assert not result.get("partial_items_verified")
     assert json.loads((tmp_path / result["raw_path"]).read_text())["state"] == "incomplete"
+
+
+def test_coverage_only_warning_keeps_verified_cards(browser, tmp_path, monkeypatch):
+    update = dd.update_discovery_history
+
+    def coverage_warning(*args, **kwargs):
+        history = update(*args, **kwargs)
+        history["snapshots"][-1]["absence_supported"] = False
+        return history
+
+    monkeypatch.setattr(dd, "update_discovery_history", coverage_warning)
+    result = worker.capture(TARGET, tmp_path, "fixture")
+    assert not result["inventory_complete"] and result["partial_items_verified"]
 
 
 @pytest.mark.parametrize("late", [False, True])

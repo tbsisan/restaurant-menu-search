@@ -267,28 +267,3 @@ def _stable_listing(target, path):
                               "distinct_item_ids": len({i["item_id"] for i in rows}),
                               "featured_repeats": repeats, "gap": gap,
                               "gap_matches_featured_repeats": gap == repeats == len(featured)})
-
-
-def verified_visible_rows(target, attempt):
-    """Replay a short, stable pickup page for search only. Never mark the job complete."""
-    from shallow_harvest import evidence
-
-    try:
-        saved = json.loads((attempt / "partial.json").read_text())
-        raw = attempt / "toast.json.discovery.json"
-        if (saved["target"] != target or saved["inventory_complete"] is not False
-                or saved.get("ordering_notice") or not saved.get("finished_at")
-                or saved["scope"] != "pickup_inventory" or saved["order_mode_verified"] is not True
-                or saved["ordering_status"] != "pickup_verified" or saved["order_mode"] != "pickup"
-                or saved["raw_path"] != str(raw.relative_to(attempt.parent.parent))
-                or saved["raw_sha256"] != evidence(attempt, raw.name)):
-            return None
-        replay = _stable_listing(target, raw)
-        if (not replay or not replay.get("count_review", {}).get("section_gaps")
-                or saved["items"] != replay["items"] or saved["count_review"] != replay["count_review"]
-                or any(not str(i.get("price_text") or "").strip() for i in replay["items"])):
-            return None
-        return dict(replay, ordering_status="pickup_verified", scope="pickup_inventory",
-                    finished_at=saved["finished_at"], raw_path=saved["raw_path"])
-    except (KeyError, TypeError, AttributeError, ValueError, OSError):
-        return None

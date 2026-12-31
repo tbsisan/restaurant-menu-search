@@ -107,7 +107,13 @@ def test_rejects_mixed_capture_evidence(captured, tmp_path):
     doc = json.loads(original)
     doc["menu"]["sections"][0]["items"].pop()
     path.write_text(json.dumps(doc))
-    assert not adapter._read_inventory(tmp_path, URL, STORE)["inventory_complete"]
+    result = adapter._read_inventory(tmp_path, URL, STORE)
+    assert not result["inventory_complete"] and not result.get("partial_items_verified")
+    doc = json.loads(original)
+    doc["extraction_notes"]["dom_coverage"]["complete"] = False
+    path.write_text(json.dumps(doc))
+    result = adapter._read_inventory(tmp_path, URL, STORE)
+    assert not result["inventory_complete"] and result["partial_items_verified"]
 
 
 @pytest.mark.parametrize("change", ["valid", "wrong_url", "unverified", "delivery", "generic_failure", "access",

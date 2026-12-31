@@ -96,6 +96,13 @@ def _inventory(client, target, workdir, requested, store_id, *, lookahead=False)
         "stop_reason": discovery["stop_reason"],
         "warnings": snapshot["warnings"],
     }
+    if (not complete and collected and final and not discovery.get("problem_signals")
+            and not page.get("challenge_signal") and not page.get("inactive_notice")
+            and discovery["stop_reason"] != "page_problem_signaled"
+            and discovery["observed_item_count"] == len(items)):
+        # Pickup URLs and branch identity were checked at both ends of
+        # collection. A coverage warning cannot establish item absence.
+        result["partial_items_verified"] = True
     if lookahead and complete:
         import shallow_lookahead as calendars
         result["pickup_calendar"] = calendars.collect("doordash", calendars.doordash,

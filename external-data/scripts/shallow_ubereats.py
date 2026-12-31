@@ -101,17 +101,19 @@ def _read_inventory(workdir: Path, url: str, store_id: str) -> dict:
             items.append({**item, "item_id": item["platform_item_id"], "section": section["name"],
                           "menu_name": menu_names.get(section["menu_uuid"])})
     checks = notes["inventory_checks"]
-    complete = (
+    rows_verified = (
         bool(items) and notes.get("status") == "inventory_only"
-        and notes.get("inventory_complete") is True and notes.get("inventory_stable") is True
+        and notes.get("inventory_stable") is True
         and checks.get("complete") is True and checks.get("item_occurrences") == len(items)
-        and notes["dom_coverage"].get("complete") is True
-        and notes["traversal"]["progress"].get("stop_reason") == "bottom_stable"
         and notes.get("options_attempted") == 0
         and all(i.get("options_capture_status") == "not_requested" for i in items)
     )
+    complete = (rows_verified and notes.get("inventory_complete") is True
+                and notes["dom_coverage"].get("complete") is True
+                and notes["traversal"]["progress"].get("stop_reason") == "bottom_stable")
     return {
         "inventory_complete": complete, "items": items, "restaurant": restaurant,
+        **({"partial_items_verified": True} if rows_verified and not complete else {}),
         "hours": hours, "daypart_assessment": notes.get("daypart_assessment"),
         "ordering_availability": notes.get("ordering_availability"), "order_time": request["time"],
         "observed_at": menu["captured_at"], "source_url": url, "raw_path": str(INVENTORY),

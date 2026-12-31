@@ -332,6 +332,7 @@ def run_worker(args):
                         "banner": doc.get("ordering_notice"), "observed_at": doc["finished_at"]}
             else:
                 status, failure = "incomplete", "incomplete_inventory"
+                metrics["partial_sha256"] = evidence(attempt, "partial.json")
                 if provider == "grubhub" and doc.get("inventory_issue"):
                     failure = doc["inventory_issue"]
                     for field in ("conflicting_prices", "unverified_catalog_items"):

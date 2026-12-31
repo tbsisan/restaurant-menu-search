@@ -156,3 +156,36 @@ def test_scheduled_failure_relabels_without_accepting_menu(workers):
         assert json.loads(row["metadata_json"])["last_attempt"]["failure_kind"] == "pickup_control_missing"
         assert not list(db.execute("SELECT * FROM items"))
         assert check_catalog(db, cp) == 0
+
+
+def test_recover_legacy_toast_rows_without_claiming_pickup(workers):
+    from test_shallow_toast import app_target, app_snapshot, unverified_discovery, MENU, GROUP
+
+    w = workers
+    t = app_target()
+    t["listing_key"] = catalog.listing_key(t["provider"], t["url"])
+    write_plan(w.plan, [t])
+    w.outcomes["toast", t["canonical_id"]] = "toast_partial_catalog"
+    assert w.run() == 0
+    root = w.root / "batch-0001/shallow"
+    p = root / "toast" / t["canonical_id"] / "attempts/id-1"
+    recovery.atomic_json(p / "target.json", t)
+    snapshot = app_snapshot()
+    page, = snapshot["toast_app"]["pages"]
+    page.update(total=2, groupings=[dict(guid=MENU, name="Lunch", item_count=2, children=[
+        dict(guid=GROUP, name="Featured Items", item_count=2, nested=False)])])
+    recovery.atomic_json(p / "toast.json.discovery.json", unverified_discovery(snapshot))
+    with closing(catalog.connect(w.db, writable=True)) as db:
+        def apply():
+            return recovery.recover(db, w.root, read(w.root / "campaign.json"), 1,
+                                    ["id-1"], Campaign(w.plan, EMPTY), apply=True)
+        correction, = apply()
+        assert correction["status"] == "partial" and correction["rows"] == 1
+        assert apply() == []
+        with db:
+            catalog.ingest(db, root, t, EMPTY)
+        row, = catalog.search(db, "Soup")
+        assert row["menu_status"] == "partial" and row["ordering_status"] == "pickup_unverified"
+        assert row["availability_note"] == "pickup unverified; sold out"
+        assert check_catalog(db, read(w.root / "campaign.json")) == 0
+        assert not (p / "partial.json").exists()

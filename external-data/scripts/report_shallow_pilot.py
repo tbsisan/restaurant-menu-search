@@ -17,6 +17,7 @@ import re
 from statistics import median
 
 from shallow_harvest import completed, failure_kind, load_targets, provider_listing
+from shallow_partial import verified_subset
 
 
 def _present(value):
@@ -162,11 +163,9 @@ def _report_inventory(folder, target):
     # Use the same scope, target, item and raw artifact hash checks as resume.
     menu = _read(menu_file) if completed(menu_file, target) else {}
     partial = None
-    if not menu_file.exists() and target["provider"] == "toast" and attempts:
+    if not menu_file.exists() and attempts:
         latest, directory = attempts[-1]
-        if latest.get("status") == "incomplete" and latest.get("failure_kind") == "toast_partial_catalog":
-            from shallow_toast import verified_visible_rows
-            partial = verified_visible_rows(target, directory)
+        partial = verified_subset(target, directory, latest)
     return menu, partial, [row for row, _ in attempts], flags
 
 
@@ -204,8 +203,9 @@ def report_row(root, target):
         **{key: target.get(key) for key in ("provider", "canonical_id", "name", "city", "street", "url")},
         **provider_listing(menu or partial or {}, target["provider"]),
         "status": status,
-        "ordering_status": (menu["ordering_status"] if status == "catalog_only" else
-                            "pickup_verified" if status == "complete" or partial else
+        "ordering_status": (partial["ordering_status"] if partial else
+                            menu["ordering_status"] if status == "catalog_only" else
+                            "pickup_verified" if status == "complete" else
                             reason if reason in ("delivery_only", "menu_unavailable", "inactive_listing") else
                             "pickup_disabled" if status == "ordering_unavailable" and notice.get("availability") == "pickup_disabled" else
                             "ordering_unavailable" if status == "ordering_unavailable" else ""),
@@ -221,10 +221,11 @@ def report_row(root, target):
         "attempt_seconds": round(sum(a["duration_seconds"] for a in attempts), 2) if attempts else None,
         "capture_seconds": menu.get("duration_seconds"),
         "raw_path": (menu or partial or {}).get("raw_path"),
-        "partial_pickup_rows": len(partial["items"]) if partial else None,
+        "partial_pickup_rows": (len(partial["items"]) if partial and partial["scope"] == "pickup_inventory" else None),
+        "partial_catalog_rows": (len(partial["items"]) if partial and partial["scope"] == "catalog_only" else None),
         "section_shortfalls": " | ".join(
             f"{g['menu']} / {g['section']} ({g['shown']} of {g['reported']})"
-            for g in partial["count_review"]["section_gaps"]) if partial else "",
+            for g in (partial or {}).get("count_review", {}).get("section_gaps", [])),
         "review_flags": "; ".join(dict.fromkeys(flags)),
         **metrics,
     }
@@ -284,6 +285,8 @@ def summarize(label, rows):
                      f"{total('shelf_ids')} on shelves, {total('hours_observed')} with hours")
     if total("partial_pickup_rows"):
         progress += f", {total('partial_pickup_rows')} additional pickup rows from incomplete menus"
+    if total("partial_catalog_rows"):
+        progress += f", {total('partial_catalog_rows')} additional catalog rows with pickup unverified"
     print(progress)
 
 

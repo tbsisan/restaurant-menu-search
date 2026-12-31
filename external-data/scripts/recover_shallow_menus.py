@@ -15,6 +15,7 @@ import menu_harvest_orchestrator_core as core
 import shallow_catalog as catalog
 import shallow_harvest as harvest
 import shallow_lookahead as calendar
+from shallow_partial import toast_subset, verified_subset
 import supervise_shallow_campaign as campaign
 from shallow_batches import Campaign
 from supervise_shallow_campaign import read
@@ -23,6 +24,10 @@ from supervise_shallow_campaign import read
 def replay(attempt, target, receipt, lookahead):
     """Run the current provider checks on the original files, never a hand-edited menu."""
     provider = target["provider"]
+    if receipt["status"] == "incomplete":
+        subset = verified_subset(target, attempt, receipt)
+        if subset:
+            return subset
     if provider == "grubhub" and receipt["status"] == "incomplete":
         from shallow_grubhub import _read_inventory
         previous = read(attempt / "partial.json")
@@ -41,6 +46,10 @@ def replay(attempt, target, receipt, lookahead):
           and receipt["failure_kind"] in ("toast_pickup_unverified", "toast_partial_catalog")):
         from shallow_toast import unverified_pickup_catalog
         doc = unverified_pickup_catalog(target, attempt / "toast.json.discovery.json")
+        if not doc and receipt["failure_kind"] == "toast_partial_catalog" and not (attempt / "partial.json").exists():
+            subset = toast_subset(target, attempt, receipt)
+            if subset:
+                return subset
         if not doc or doc.get("ordering_status") != "pickup_unverified":
             raise ValueError("Unresolved Toast inventory")
     elif (provider == "ubereats" and receipt["status"] == "failed"
@@ -73,12 +82,21 @@ def promote(conn, attempt, target, doc):
             or meta.get("last_attempt") != receipt or receipt["target"] != target):
         raise ValueError("Original catalog visit differs from the batch receipt")
     status = {"catalog_only": "catalog_only", "pickup_inventory": "complete", "failed": "failed"}[doc["scope"]]
+    if doc.get("inventory_complete") is False:
+        if not doc["items"] or not doc.get("review_flags"):
+            raise ValueError("Unverified partial menu")
+        status = "partial"
+        doc["failure_kind"] = doc.get("inventory_issue") or receipt["failure_kind"]
+        if "raw_sha256" not in doc:
+            doc["raw_sha256"] = harvest.evidence(attempt, (attempt.parent.parent / doc["raw_path"]).resolve())
     count = len(doc["items"])
     change = dict(job=attempt.name, visit=row["id"], provider=target["provider"], name=target["name"],
                   original=receipt["status"], status=status, rows=count, sha256=doc["raw_sha256"])
     stored = conn.execute("SELECT item_json FROM items WHERE visit_id=? ORDER BY id", (row["id"],)).fetchall()
-    if status == "failed":
+    if status in ("failed", "partial"):
         change["failure_kind"] = doc["failure_kind"]
+    if status == "partial":
+        change.update(ordering_status=doc["ordering_status"], excluded=doc.get("excluded_rows", {}))
     if meta.get("recovery") == change and row["status"] == status:
         if (row["raw_sha256"] != change["sha256"] or row["raw_path"] != doc["raw_path"]
                 or row["failure_kind"] != doc.get("failure_kind")

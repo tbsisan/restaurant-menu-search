@@ -400,6 +400,66 @@ def test_catalog_without_queued_guid_requires_slug_query_and_branch(tmp_path, mo
     assert not worker.completed(tmp_path / "menu.json", target)
 
 
+@pytest.mark.parametrize("change", [None, "short_nested", "wrong_subtotal", "mismatched_cards"])
+def test_unverified_partial_localizes_flat_shortfall_with_balanced_nested_sibling(tmp_path, monkeypatch, change):
+    import shallow_harvest as worker
+    import report_shallow_pilot as reporter
+    import shallow_catalog as catalog
+    import recover_shallow_menus as recovery
+    from contextlib import closing
+
+    monkeypatch.setattr(menu_ratings, "DISCOVERY_DIR", tmp_path)
+    snapshot = app_snapshot()
+    page, = snapshot["toast_app"]["pages"]
+    group, = page["menus"][0]["groups"]
+    sibling = dict(group, guid=GUID, name="Nested")
+    page["menus"][0]["groups"].append(sibling)
+    snapshot["headings"].append(dict(section_id=GUID, name="Nested"))
+    if change != "mismatched_cards":
+        snapshot["cards"].append(dict(snapshot["cards"][-1], section_id=GUID, section="Nested"))
+    page.update(count=2, total=3, groupings=[
+        dict(guid=MENU, name="Lunch", item_count=4 if change == "wrong_subtotal" else 3, children=[
+            dict(guid=GROUP, name=group["name"], item_count=2, nested=change == "short_nested"),
+            dict(guid=GUID, name="Nested", item_count=1, nested=True)])])
+    target = app_target()
+    root = tmp_path / "toast" / target["canonical_id"]
+    attempt = root / "attempts" / "one"
+    attempt.mkdir(parents=True)
+    path = attempt / "toast.json.discovery.json"
+    path.write_text(json.dumps(unverified_discovery(snapshot)))
+    assert shallow_toast.unverified_pickup_catalog(target, path) is None
+    doc = shallow_toast._stable_listing(target, path)
+    if change:
+        assert doc is None
+        return
+    assert doc["count_review"]["section_gaps"] == [
+        dict(menu="Lunch", section=group["name"], section_id=GROUP, reported=2, shown=1)]
+    assert not worker.publish(attempt, target, doc, 15, "2026-12-29T22:00:00Z")
+    assert doc["scope"] == "catalog_only" and not doc["order_mode_verified"]
+    assert all(i["available"] is None for i in doc["items"])
+    assert (attempt / "partial.json").exists() and not (root / "menu.json").exists()
+    receipt = dict(target=target, status="incomplete", failure_kind="toast_partial_catalog",
+                   duration_seconds=15, finished_at="2026-12-29T22:00:00Z")
+    (attempt / "result.json").write_text(json.dumps(receipt))
+    report = reporter.report_row(tmp_path, target)
+    assert report["status"] == "incomplete" and report["ordering_status"] == "pickup_unverified"
+    assert report["partial_catalog_rows"] == 2 and not report["partial_pickup_rows"]
+    with closing(catalog.connect(tmp_path / "db.sqlite", create=True)) as db:
+        assert catalog.ingest(db, tmp_path, target, (set(), set()), expected=report) == "partial"
+        rows = list(db.execute("select * from dishes"))
+        assert len(rows) == 2
+        for row in rows:
+            assert row["menu_status"] == "partial" and row["ordering_status"] == "pickup_unverified"
+            assert "pickup unverified" in row["availability_note"]
+            assert json.loads(row["item_json"])["available"] is None
+    partial = attempt / "partial.json"
+    partial.write_text(json.dumps(dict(doc, ordering_status="pickup_verified")))
+    assert reporter.report_row(tmp_path, target)["partial_catalog_rows"] is None
+    partial.unlink()
+    historical = recovery.replay(attempt, target, dict(receipt, status="failed"), False)
+    assert historical["items"] == doc["items"] and historical["inventory_complete"] is False
+
+
 @pytest.mark.parametrize("change", [
     None, "missing_group", "pickup_missing", "price_diff", "unstable", "different_total",
     "localized", "tampered_raw", "tampered_rows", "stale", "unpriced", "nested", "bad_total", "duplicate",
@@ -478,4 +538,5 @@ def test_partial_pickup_keeps_verified_rows_separate_from_featured_items(tmp_pat
     assert result["status"] == "incomplete" and result["partial_pickup_rows"] == 1
     assert result["section_shortfalls"] == "Lunch / Featured Items (1 of 2)"
     assert row["dish"] == "Soup" and row["ordering_status"] == "pickup_verified"
-    assert row["availability_note"] == "sold out" and row["review_flags"] == "toast_partial_catalog"
+    assert row["availability_note"] == "sold out"
+    assert row["review_flags"] == "toast_partial_catalog; provider_street_differs"

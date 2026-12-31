@@ -50,10 +50,38 @@ Investigate the target and source artifacts before retrying.
   A later failed visit leaves the last usable menu searchable. Check
   `observed_at` and `visits` before interpreting pickup availability.
 - `complete` means pickup inventory was verified during the visit.
-  `catalog_only` preserves unavailable or unverified ordering status.
-  `partial` means a verified subset of Toast items, with missing sections
-  recorded in the menu metadata. All three count toward search coverage.
-  Keep `availability_note` and provider price labels when presenting results.
+  `catalog_only` retains a complete catalog with unavailable or unverified
+  ordering. `partial` retains individually verified rows from an incomplete
+  menu. All three count toward search coverage.
+- Use `ordering_status` separately to decide which menus have pickup
+  evidence. A partial menu can have verified or unverified pickup.
+  Preserve each item's `availability_note` and displayed price. Even a
+  verified pickup visit can include sold-out items.
+
+### Searching partial menus
+
+Keep the worker result incomplete for diagnostics and retries. The importer
+can index items without creating a successful worker receipt or `menu.json`.
+An absent dish on a partial menu has unknown availability. In pilot reports
+`partial_pickup_rows` and `partial_catalog_rows` count these subsets separately.
+
+For a subset, require a matching branch and attempt, original raw evidence,
+native item ID, name and price label. Withhold conflicting versions of a
+placement in the same section. Missing fields or uncorroborated items
+only exclude those rows. Review `excluded_rows`, the original failure
+and any section gaps in the visit metadata. Empty subsets stay out of search.
+
+- Toast replays a stable store listing and its section counts. If pickup
+  could not be verified, the items keep unknown availability and their
+  original catalog flags. The menu cannot establish pickup hours.
+- Grubhub compares section, item ID, name and price to cards actually
+  rendered during the same pickup run. A supplemental catalog alone
+  cannot supply items for a partial menu. A grocery section triggers
+  a review flag for potential retail listings.
+- DoorDash and Uber Eats can retain verified rows when only menu coverage
+  is uncertain. New worker receipts record a digest of the partial file.
+  Clover and BeyondMenu still require their existing adapter evidence
+  before returning an inventory.
 
 ### Grubhub inventory checks
 
@@ -71,7 +99,7 @@ the inventory separately. Look at `overlap_resolution.reason` in the menu.
 
 Unresolved gaps, conflicting prices within a section, missing sections,
 empty menus and unverified catalog items have separate failure reasons.
-An incomplete visit retains its candidate for review.
+An incomplete visit retains its candidate even when a subset enters search.
 Replaying saved evidence separately does not rewrite the live batch audit.
 
 ### Offline corrections for an imported batch
@@ -87,6 +115,15 @@ root=external-data/raw-untracked/shallow-production
   --db "$db" --root "$root" --plan "$out/plan" --batch 1 \
   --jobs ae8973abbb44 5af7b98281c6 d03e705f9d9c 87564663701a 7ae1c5c13b0c \
          4446c8b8aed0 6d831ef9578e
+```
+
+The second review recovered partial menus from two Toast and six Grubhub
+visits. Run the same preview command with these job IDs in place of the
+first group.
+
+```bash
+--jobs f57e418cc366 bfdaa96fb9c5 3efdc6e7e493 07cf5ced4a0e \
+       4cd31b0fcf50 89a48152c0b9 4ddfcf5e19b8 82dae70031cd
 ```
 
 Preview rolls back the transaction. Add `--apply` to save all changes
@@ -111,7 +148,8 @@ original outcome totals. A diagnosis alone leaves the visit failed.
   registered slug, restaurant record and menu query identify one branch
   and its name and address agree. A conflicting suite requires corroboration
   from the separate unit field and retains a review flag. The menu remains
-  catalog-only with pickup unverified. An unresolved count gap prevents full recovery.
+  catalog-only with pickup unverified. A short section can supply partial
+  rows after its counts have been checked.
 - For scheduled Uber Eats pickup the URL, selected store and request
   times must agree on the same local date and minute window. A confirmed
   conflict is reported as `scheduled_pickup_time_mismatch`. The earlier

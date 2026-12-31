@@ -351,6 +351,51 @@ def _read_inventory(workdir: Path, url: str, store_id: str, run_id: str) -> dict
     }
 
 
+def rendered_subset(target, attempt, saved, raw):
+    """Verify each placement against the cards mounted during this pickup visit."""
+    from shallow_harvest import evidence, prepare_publication
+    from shallow_partial import select_rows
+
+    notes = json.loads(raw.read_bytes())["extraction_notes"]
+    url = target["url"]
+    store_id = restaurant_identity(url)
+    run = notes["run_id"]
+    if (not store_id or target.get("store_id") not in (None, store_id)
+            or not re.fullmatch("[0-9a-f]{32}", run)
+            or notes.get("options_captured") is not False or notes.get("option_items_attempted_this_run") != 0
+            or notes.get("stop_reason") not in ("bottom_stable", "max_scrolls", "scroll_stalled")):
+        return None
+    doc = _read_inventory(attempt, url, store_id, run)
+    if (doc["inventory_issue"] not in {"unresolved_scroll_gap", "unverified_catalog_items",
+            "conflicting_pickup_prices", "missing_menu_sections", "menu_scroll_limit", "incomplete_inventory"}
+            or attempt / doc["raw_path"] != raw or doc["items"] != saved["items"]
+            or len(doc["items"]) != notes["item_count"]):
+        return None
+    path = Path("pickup/menus/raw/grubhub-discovery-progress.json")
+    digest = evidence(attempt, path)
+    dom = json.loads((attempt / path).read_bytes())
+    if (dom["run_id"] != run or dom["traversal"] != notes["traversal"]
+            or dom["order_mode"] != "pickup" or dom["source_url"] != url
+            or len(dom["items"]) != notes["traversal"]["observed_item_count"]):
+        return None
+    cards = {(c["category_id"], _section(c["category_name"]), c["id"], c["name"], c.get("price"))
+             for c in dom["items"]}
+
+    def rendered(item):
+        return (not item.get("daypart_unavailable_now") and bool(item.get("source_category_id"))
+                and (item["source_category_id"], _section(item["section"]), item["item_id"],
+                     item["name"], item["price_text"]) in cards)
+
+    if prepare_publication(attempt, target, doc, saved["duration_seconds"], saved["finished_at"]):
+        return None
+    doc["observed_cards_sha256"] = digest
+    doc.setdefault("review_flags", []).extend(["partial_inventory", doc["inventory_issue"]])
+    subset = select_rows(doc, rendered)
+    if subset and any(_section(i["section"]) in ("grocery", "groceries") for i in subset["items"]):
+        subset["review_flags"].append("grocery_section_review")
+    return subset
+
+
 def capture(target: dict, workdir: Path, profile_id: str, *, lookahead=False) -> dict:
     url = target["url"]
     parsed = urlsplit(url)

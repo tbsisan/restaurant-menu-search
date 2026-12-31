@@ -79,6 +79,36 @@ def test_partial_inventory_is_kept_separate(tmp_path, visit):
     assert not output["inventory_complete"] and "candidate" in output["raw_path"]
 
 
+def test_missing_section_keeps_rendered_cards_only(tmp_path, visit):
+    import shallow_harvest as worker
+    from report_shallow_pilot import report_row
+    from shallow_partial import verified_subset
+
+    header, _, _ = visit
+    header["tabs"].append("Drinks")
+    attempt = tmp_path / "grubhub" / TARGET["canonical_id"] / "attempts/one"
+    attempt.mkdir(parents=True)
+    doc = adapter.capture(TARGET, attempt, "fixture")
+    finished = "2026-12-30T17:00:00Z"
+    assert not worker.publish(attempt, TARGET, doc, 10, finished)
+    receipt = dict(target=TARGET, status="incomplete", failure_kind="missing_menu_sections",
+                   duration_seconds=10, finished_at=finished)
+    (attempt / "result.json").write_text(json.dumps(receipt))
+    subset = verified_subset(TARGET, attempt, receipt)
+    assert subset and subset["inventory_complete"] is False
+    assert [i["name"] for i in subset["items"]] == ["Taco"]
+    assert subset["ordering_status"] == "pickup_verified"
+    row = report_row(tmp_path, TARGET)
+    assert row["partial_pickup_rows"] == 1 and row["partial_catalog_rows"] is None
+    assert not (attempt.parent.parent / "menu.json").exists()
+    progress = attempt / "pickup/menus/raw/grubhub-discovery-progress.json"
+    dom = json.loads(progress.read_bytes())
+    for changed in (dict(dom, run_id="other"), dict(dom, order_mode="delivery"),
+                    dict(dom, items=[dict(dom["items"][0], price="$0.01")])):
+        progress.write_text(json.dumps(changed))
+        assert verified_subset(TARGET, attempt, receipt) is None
+
+
 @pytest.mark.parametrize("part,key,value", [
     (0, "url", "https://www.grubhub.com/restaurant/other/99"),
     (1, "page_url", "https://www.grubhub.com/restaurant/other/99"),
