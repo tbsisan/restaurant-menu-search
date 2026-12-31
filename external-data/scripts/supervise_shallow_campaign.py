@@ -177,6 +177,12 @@ def request_resume(root, provider):
 
 
 def run_batches(root, cp, plan, conn, sealed, through, size, max_batches):
+    if cp["active"] and STAGES.index(cp["active"]["phase"]) > STAGES.index(through):
+        raise ValueError("Requested scope excludes the unfinished batch")
+    if cp.get("through") != through:
+        check_catalog(conn, cp)
+        cp["through"] = through
+        atomic_json(root / "campaign.json", cp)
     completed = 0
     while True:
         extra = check_catalog(conn, cp)
@@ -202,8 +208,6 @@ def run_batches(root, cp, plan, conn, sealed, through, size, max_batches):
         active = cp["active"]
         if active["number"] != len(cp["batches"]) + 1:
             raise ValueError("Batch number differs from checkpoint history")
-        if STAGES.index(active["phase"]) > STAGES.index(through):
-            raise ValueError("Requested scope excludes the unfinished batch")
         batch = directory(root, active["number"])
         with core.scheduler_lock(batch / "supervisor", True):
             roster = verify_batch(batch, active, plan)

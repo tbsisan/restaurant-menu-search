@@ -1,0 +1,344 @@
+"""Read-only local progress report for the Downriver shallow campaign."""
+from __future__ import annotations
+
+import argparse
+import base64
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import datetime, timezone
+from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import re
+import sqlite3
+import sys
+from zoneinfo import ZoneInfo
+
+import shallow_catalog as catalog
+from shallow_batches import Campaign
+from supervise_shallow_campaign import check_catalog, directory, pilot, read, state_path
+
+PROJECT = catalog.resolver.ROOT
+OUT = PROJECT / "external-data/derived-untracked/shallow-production"
+ROOT = PROJECT / "external-data/raw-untracked/shallow-production"
+DETROIT = ZoneInfo("America/Detroit")
+PROVIDERS = dict(doordash="DoorDash", ubereats="Uber Eats", grubhub="Grubhub",
+                 toast="Toast", clover="Clover", beyondmenu="BeyondMenu")
+SCOPE = dict(breadth="First locations", branches="All branches", depth="All providers")
+REFRESH = 10
+STALE = 3 * REFRESH
+MIN_SAMPLE = 10
+
+
+def optional(path):
+    return read(path) if path.is_file() else {}
+
+
+def epoch(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def local(seconds):
+    return datetime.fromtimestamp(seconds, DETROIT).strftime("%b %-d, %-I:%M:%S %p %Z")
+
+
+def label(value):
+    # Only publish short classification codes. Never print free-text diagnostics.
+    return value.replace("_", " ").capitalize() if re.fullmatch("[a-z0-9_]{1,70}", value or "") else "Check log"
+
+
+def read_batch(root, cp, plan, now):
+    active = cp.get("active")
+    history = cp.get("batches", [])
+    number = active["number"] if active else len(history)
+    batch = directory(root, number)
+    state = read(state_path(batch)) if number else {}
+    holds = {}
+    for name, hold in state.get("provider_challenges", {}).items():
+        phase = hold["phase"]
+        status = {"manual": "Review required", "checking": "Headed check", "cooldown": "Cooling down"}[phase]
+        if phase == "cooldown":
+            wait = int(epoch(hold["until"]) - now)
+            status = f"Cooldown · {1 + (wait-1)//60} min" if wait > 0 else "Check due"
+        holds[name] = dict(phase=phase, status=status, reason=label(hold.get("reason")))
+
+    elapsed = 0
+    for entry in history:
+        ctrl = optional(directory(root, entry["number"]) / "control.json")
+        if "started" in ctrl:
+            elapsed += max(0, epoch(entry["finished"]) - ctrl["started"])
+    result = dict(number=number, batches=len(history), elapsed=elapsed, holds=holds, health=None,
+                  phase=history[-1]["phase"] if history else "breadth", total=0, done=0, pending=0,
+                  stopped=(root / "STOP").exists(), errors=False, stale=False, active=bool(active),
+                  jobs={}, restarts=0, limited=False, stalled=False)
+    if not active:
+        if history and history[-1].get("stopped"):
+            result["stopped"] = True
+        return result, {}
+    ctrl = optional(batch / "control.json")
+    health = optional(batch / "health.json")
+    audit = optional(batch / "audit.json")
+    outcome = optional(batch / "result.json")
+    started = ctrl.get("started", state_path(batch).stat().st_mtime)
+    end = epoch(outcome["finished"]) if outcome else now
+    last = epoch(health["at"]) if health else started
+    result.update(phase=active["phase"], total=len(active["keys"]), done=len(state["history"]),
+                  pending=len(state["history"]) - len(audit.get("jobs", {})),
+                  stopped=result["stopped"] or (batch / "STOP").exists() or bool(outcome.get("stopped")),
+                  errors=bool(audit.get("errors") or outcome.get("errors") or outcome.get("report_code")),
+                  stale=now - last > STALE, elapsed=elapsed + max(0, end-started),
+                  restarts=max(0, ctrl.get("starts", 1)-1))
+    if health:
+        sample = {k: health[k] for k in ("min_available_mb", "disk_free_mb", "cpu_mean_pct", "cpu_peak_pct")}
+        sample["time"] = local(last)
+        sample["cap"] = pilot.target_cap(last-started, sample["min_available_mb"], sample["disk_free_mb"])
+        result.update(health=sample, limited=not sample["cap"])
+    roster = {(t["provider"] + ":" + t["canonical_id"]): t for t in (plan.listings[k] for k in active["keys"])}
+    for job in state["jobs"].values():
+        t = roster[job["target_key"]]
+        age = max(0, int(now-epoch(job["started_at"])))
+        result["jobs"][t["provider"]] = dict(name=t["name"], city=t.get("city"), seconds=age)
+        result["stalled"] |= age >= pilot.STALL
+    provisional = {}
+    for job in state["history"]:
+        receipt = audit.get("jobs", {}).get(job["job_id"])
+        if receipt:
+            t = roster[job["target_key"]]
+            provisional[t["listing_key"]] = dict(restaurant=t["name"], city=t.get("city"),
+                canonical_id=t["canonical_id"], provider=t["provider"], status=receipt["result"],
+                failure_kind=receipt.get("failure"))
+    return result, provisional
+
+
+def run_status(batch, remaining, started):
+    if batch["errors"]:
+        return "Audit failed", True
+    if batch["stopped"]:
+        return ("Stopping" if batch["jobs"] and not batch["stale"] else "Stopped"), True
+    if batch["stale"]:
+        return "Health report overdue", True
+    if batch["stalled"]:
+        return "Long-running job", True
+    if batch["limited"]:
+        return "Resource limit", True
+    if any(h["phase"] == "manual" for h in batch["holds"].values()):
+        return "Provider review", True
+    if batch["active"]:
+        if batch["done"] == batch["total"]:
+            return "Checking batch", False
+        return ("Running" if batch["health"] else "Awaiting health report"), False
+    if not remaining:
+        return "Scope complete", False
+    return ("At checkpoint" if started else "Not started"), False
+
+
+def snapshot(plan, db, root, now=None):
+    """Use a single SQLite read transaction. Never refresh, reap or signal jobs."""
+    now = datetime.now(timezone.utc).timestamp() if now is None else now
+    cp = optional(root / "campaign.json")
+    if cp and (cp["version"] != 1 or cp["plan"] != plan.digest or cp["database"] != str(db.resolve())):
+        raise ValueError("Plan or catalog does not match checkpoint")
+    if not cp and any(root.glob("batch-*")):
+        raise ValueError("Missing campaign checkpoint")
+    batch, provisional = read_batch(root, cp, plan, now)
+    through = cp.get("through", "depth" if batch["phase"] == "depth" else "branches")
+    with closing(catalog.connect(db)) as conn:
+        conn.execute("BEGIN")
+        if cp:
+            check_catalog(conn, cp)
+        visits = list(conn.execute("""SELECT listing_key,canonical_id,restaurant,city,provider,status,failure_kind
+                                    FROM visits ORDER BY id"""))
+        menus = list(conn.execute("SELECT canonical_id,provider,status FROM current_menus"))
+        dishes = conn.execute("SELECT count(*) FROM items WHERE visit_id IN (SELECT id FROM current_menus)").fetchone()[0]
+    # The catalog can be one commit ahead of campaign.json after an interruption.
+    cutoff = cp["catalog"]["rows"] - sum(b["visits"] for b in cp["batches"]) if cp else len(visits)
+    previous = visits[:cutoff]
+    current = {v["listing_key"]: v for v in visits[cutoff:]}
+    if (cutoff < 0 or len(current) != len(visits)-cutoff or current.keys() - plan.listings.keys()
+            or any(row["listing_key"] in plan.listings for row in previous)):
+        raise ValueError("Visits do not match this campaign")
+    provisional = {k: v for k, v in provisional.items() if k not in current}
+    seen = {v["listing_key"] for v in visits} | provisional.keys()
+    covered = {m["canonical_id"] for m in menus}
+    reused = {v["canonical_id"] for v in previous if v["status"] in catalog.SEARCHABLE}
+    if len(reused) < plan.expected_reuse:
+        raise ValueError("Catalog is missing previous menus")
+    waiting = {v["canonical_id"] for v in provisional.values() if v["status"] in catalog.SEARCHABLE}
+    targets = set(plan.primary["breadth"])
+    if through != "breadth":
+        targets.update(plan.primary["branches"])
+    unfilled = targets - covered - waiting
+    retryable = {cid for cid in unfilled if any(k not in seen for k in plan.by_branch[cid])}
+    remaining = len(plan.listings.keys()-seen) if through == "depth" else len(retryable)
+    status, alert = run_status(batch, remaining, bool(cp))
+    completed = len(current) + len(provisional)
+    rate = eta = None
+    if completed >= MIN_SAMPLE and batch["elapsed"] >= 60 and not batch["stale"]:
+        rate = round(completed * 3600 / batch["elapsed"], 1)
+        if status == "Running" and remaining and not batch["holds"]:
+            eta = local(now + remaining * batch["elapsed"] / completed)
+
+    available = defaultdict(list)
+    counts = {p: Counter() for p in PROVIDERS}
+    for k, t in plan.listings.items():
+        counts[t["provider"]]["planned"] += 1
+        if k not in seen:
+            available[t["canonical_id"]].append(PROVIDERS[t["provider"]])
+    for m in menus:
+        counts[m["provider"]]["menus"] += 1
+    issues = []
+    for source, rows in [("pilot", previous), ("campaign", current.values()), ("batch", provisional.values())]:
+        for v in rows:
+            p, cid = v["provider"], v["canonical_id"]
+            if source != "pilot":
+                counts[p]["done"] += 1
+            if v["status"] in catalog.SEARCHABLE:
+                continue
+            counts[p]["pilot" if source == "pilot" else "failed"] += 1
+            if cid in covered:
+                follow = "Menu saved"
+            elif cid in waiting:
+                follow = "Awaiting import"
+            elif available[cid]:
+                follow = "Remaining · " + ", ".join(available[cid])
+            else:
+                follow = "No queued alternative"
+            issues.append(dict(provider=p, restaurant=v["restaurant"], city=v["city"] or "",
+                               reason=label(v["failure_kind"] or v["status"]), source=source, follow=follow))
+    providers = []
+    for p, name in PROVIDERS.items():
+        hold = batch["holds"].get(p)
+        job = batch["jobs"].get(p)
+        state = hold["status"] if hold else "Working" if job else "Ready"
+        if not job and not hold and counts[p]["done"] == counts[p]["planned"]:
+            state = "Finished" if counts[p]["done"] else "No visits"
+        providers.append(dict(key=p, name=name, state=state, job=job, hold=hold,
+                              **{k: counts[p][k] for k in ("planned", "done", "failed", "menus", "pilot")}))
+    return dict(time=local(now), status=status, alert=alert, through=through, scope=SCOPE[through],
+                batch=batch, providers=providers, completed=completed, remaining=remaining,
+                rate=rate, eta=eta, provisional=len(provisional), exhausted=len(unfilled-retryable),
+                covered=len(covered), reused=len(reused), goal=len(reused | targets),
+                scope_covered=len((reused | targets) & covered), dishes=dishes,
+                menus=dict(Counter(m["status"] for m in menus)), issues=issues[::-1],
+                failed=sum(p["failed"] for p in providers), pilot=sum(p["pilot"] for p in providers),
+                planned=len(plan.listings))
+
+
+def report(data):
+    b = data["batch"]
+    print(f'{data["status"]} · {data["scope"]} · {data["time"]}')
+    if b["errors"]:
+        print("Check the audit and supervisor log before restarting.")
+    if b["stale"]:
+        print("No recent health report. Job status may be outdated.")
+    if b["active"]:
+        print(f'Batch {b["number"]} · {b["phase"]} · {b["done"]}/{b["total"]} finished · '
+              f'{len(b["jobs"])} in flight · {data["provisional"]} awaiting import')
+    for p in data["providers"]:
+        if p["hold"]:
+            print(f'{p["name"]} · {p["state"]} · {p["hold"]["reason"]}')
+    print(f'{data["scope_covered"]:,}/{data["goal"]:,} locations with menus ({data["reused"]:,} reused) · '
+          f'{data["dishes"]:,} dish rows · {data["exhausted"]} out of alternatives')
+    unit = "visits" if data["through"] == "depth" else "locations"
+    finish = data["eta"] or ("pending" if data["remaining"] or b["active"] else "done")
+    pace = f'{data["rate"]} visits/h · ' if data["rate"] else ""
+    print(f'{data["completed"]:,} new visits · {data["remaining"]:,} {unit} left · {pace}ETA {finish}')
+    reasons = Counter(i["reason"] for i in data["issues"] if i["source"] != "pilot")
+    print(f'{data["failed"]} unsuccessful visits · {data["pilot"]} earlier pilot issues excluded')
+    if reasons:
+        print(" · ".join(f"{reason} ({count})" for reason, count in reasons.most_common(4)))
+    print("Full queue · " + " · ".join(f'{p["name"]} {p["done"]}/{p["planned"]}'
+                                       + (f' ({p["failed"]} failed)' if p["failed"] else "")
+                                       for p in data["providers"]))
+    if b["health"]:
+        h = b["health"]
+        print(f'CPU {h["cpu_mean_pct"]}% (peak {h["cpu_peak_pct"]}%) · '
+              f'{h["min_available_mb"]:,} MiB available · {h["disk_free_mb"]:,} MiB free · {h["time"]}')
+
+
+def page(data, live=False):
+    template = Path(__file__).with_suffix(".html").read_text()
+    assets = PROJECT / "mockups/search"
+    license_file = assets / "figtree-license.txt"
+    if not live and license_file.is_file():
+        notice = escape(license_file.read_text())
+        template = template.replace("</body>", f'<template id="font-license">{notice}</template>\n</body>')
+    for token, path, kind in [("LOGO", "logos/bite.svg", "image/svg+xml"), ("FONT", "figtree.woff2", "font/woff2")]:
+        asset = assets / path
+        available = asset.is_file() and (token != "FONT" or license_file.is_file())
+        url = f"data:{kind};base64,{base64.b64encode(asset.read_bytes()).decode()}" if available else ""
+        template = template.replace(f"@{token}@", url)
+    config = json.dumps(dict(data=data, refresh=REFRESH if live else 0), allow_nan=False)
+    return template.replace("@CONFIG@", config.replace("<", r"\u003c"))
+
+
+def server(port, load):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            allowed = {f"{host}:{self.server.server_port}" for host in ("localhost", "127.0.0.1")}
+            if self.headers.get("Host") not in allowed:
+                return self.send_error(403)
+            if self.path not in ("/", "/status.json"):
+                return self.send_error(404)
+            html = self.path == "/"
+            try:
+                data = load()
+                body = (page(data, True) if html else json.dumps(data, allow_nan=False)).encode()
+            except (KeyError, ValueError, OSError, sqlite3.Error):
+                return self.send_error(503, "Check local catalog and campaign checkpoint")
+            self.send_response(200)
+            self.send_header("Content-Type", ("text/html" if html else "application/json") + "; charset=utf-8")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
+                             "style-src 'unsafe-inline'; font-src data:; img-src data:; connect-src 'self'; "
+                             "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", type=Path, default=OUT / "plan")
+    parser.add_argument("--db", type=Path, default=OUT / "catalog.sqlite")
+    parser.add_argument("--root", type=Path, default=ROOT)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--serve", type=int, nargs="?", const=8791, metavar="PORT", help="Serve on loopback only")
+    mode.add_argument("--html", type=Path, help="Write a standalone snapshot to a new path")
+    mode.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    plan = Campaign(args.plan, catalog.blind_set())
+
+    def load():
+        return snapshot(plan, args.db, args.root)
+
+    data = load()
+    if args.serve is not None:
+        with server(args.serve, load) as http:
+            print(f"Dashboard at http://127.0.0.1:{http.server_port}/", flush=True)
+            try:
+                http.serve_forever()
+            except KeyboardInterrupt:
+                pass
+    elif args.html:
+        with args.html.open("x", encoding="utf-8") as stream:
+            stream.write(page(data))
+    elif args.json:
+        print(json.dumps(data, indent=2, allow_nan=False))
+    else:
+        report(data)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+        sys.exit(f"Cannot read progress: {exc}")

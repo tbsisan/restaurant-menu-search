@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Downriver menu collection · nommmm</title>
+<link rel="icon" href="data:,">
+<style>
+@font-face {font-family:Figtree;src:url('@FONT@') format('woff2');font-weight:300 900;font-display:swap}
+:root {
+  --paper:#fffdf9; --ink:#241f1b; --muted:#5f5953; --rule:#d7d2c9; --wash:#f4f0e9;
+  --red:#af2814; --green:#116342; --yellow:#ffdd94;
+  font:16px/1.4 Figtree,system-ui,sans-serif; font-variant-numeric:tabular-nums;
+  color:var(--ink); background:var(--paper); scrollbar-color:var(--muted) var(--wash)
+}
+* {box-sizing:border-box}
+::selection {color:var(--ink);background:var(--yellow)}
+:focus-visible {outline:3px solid var(--red); outline-offset:3px}
+[hidden] {display:none!important}
+body {max-width:71rem; margin:auto; padding:0 4% 4rem}
+header,.line,.tools,.title {display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap}
+header {min-height:4.3rem;border-bottom:2px solid var(--ink);font-size:.9rem;color:var(--muted)}
+.brand {display:flex;align-items:center;gap:1rem;color:var(--ink);font-weight:650}
+.brand img {width:8.1rem;display:block}
+.brand b {color:var(--red);font-size:1.45rem}
+h1,h2,p {margin:0}
+h1 {font-size:clamp(1.65rem,4vw,2.12rem);line-height:1.15;letter-spacing:-.035em}
+h2 {font-size:1.35rem;letter-spacing:-.02em}
+.title {margin:1.55rem 0 1.1rem}
+#status {font-weight:750;display:flex;align-items:center;gap:.5rem;font-size:1.07rem}
+#status::before {content:"";width:.62rem;height:.62rem;border-radius:50%;background:currentColor}
+.green {color:var(--green)}
+.red {color:var(--red);font-weight:700}
+.note,small {color:var(--muted);font-size:.9rem}
+small {display:block;font-weight:450}
+.notice {background:#fff0ce;padding:.6rem .8rem;font-weight:620;margin:.65rem 0;overflow-wrap:anywhere}
+#offline {color:var(--paper);background:var(--red)}
+#summary {display:flex;gap:1.1rem;justify-content:space-between;flex-wrap:wrap}
+.metric {font-weight:600}
+.metric strong {display:block;font-size:1.56rem;line-height:1.25;font-weight:750;letter-spacing:-.02em}
+.metric span {color:var(--muted);font-size:.91rem;font-weight:520}
+progress {display:block;width:100%;height:.53rem;margin:1rem 0 .64rem;border:none;appearance:none;
+  color:var(--green);background:var(--wash);accent-color:var(--green)}
+progress::-webkit-progress-bar {background:var(--wash)}
+progress::-webkit-progress-value {background:var(--green)}
+progress::-moz-progress-bar {background:var(--green)}
+#run,#health {margin-top:.4rem;overflow-wrap:anywhere}
+section + section {margin-top:1.8rem}
+table {width:100%;border-collapse:collapse;text-align:left;font-size:.97rem;margin-top:.55rem}
+th,td {padding:.48rem .65rem;border-bottom:1px solid var(--rule);overflow-wrap:anywhere}
+th {background:var(--wash);color:var(--muted);font-size:.86rem;font-weight:650}
+thead {border-top:1px solid var(--ink)}
+td:first-child {font-weight:660}
+.num {text-align:right}
+#providers .num {width:12%}
+#providers tbody tr:hover,#providers tr.selected {background:#fff4dd}
+button,input,select {font:inherit;color:var(--ink);background:var(--paper);border:1px solid var(--muted);
+  border-radius:.3rem;padding:.48rem .65rem;min-width:0;max-width:100%;caret-color:var(--red)}
+input::placeholder {color:var(--muted)}
+button,select {cursor:pointer}
+button:hover,select:hover {background:var(--wash)}
+#providers button,.link {border:none;padding:.2rem 0;background:transparent;
+  text-decoration:underline;text-underline-offset:.21em;text-decoration-color:var(--muted)}
+#providers button:hover,.link:hover,[aria-pressed=true] {color:var(--red);text-decoration-color:currentColor}
+#providers td:first-child {width:18%}
+#providers td:nth-child(2) {width:24%}
+#detail {scroll-margin-top:1.5rem}
+.tools {justify-content:flex-start;margin:.75rem 0;font-size:.95rem;gap:.6rem}
+.tools input {flex:1;min-width:min(14rem,100%)}
+#issues {table-layout:fixed}
+#issues th:first-child {width:30%}
+#issues th:nth-child(2) {width:16%}
+#empty {padding:1.5rem 0;border-block:1px solid var(--rule);text-align:center;color:var(--muted)}
+#more {margin:1rem auto;display:block}
+#legend {margin-top:.65rem}
+@media(max-width:750px) {
+  body {padding-inline:4vw}
+  header {padding:.65rem 0;gap:.1rem;font-size:.82rem}
+  .brand img {width:6.9rem}
+  .title {margin:1.25rem 0 .9rem;gap:.6rem}
+  #summary {display:grid;grid-template-columns:1fr 1fr;gap:.7rem}
+  .metric strong {font-size:1.3rem}
+  .metric span,.note,small {font-size:.85rem}
+  th,td {padding:.55rem .3rem}
+  #providers {font-size:.9rem}
+  #providers td:first-child {width:30%}
+  #providers td:nth-child(2) {width:31%}
+  #providers .num {width:auto}
+  #providers .extra {display:none}
+  button,input,select {min-width:44px;min-height:44px}
+  #providers td:first-child {padding-block:.17rem}
+  #providers button {text-align:left}
+  .line {gap:.3rem}
+  .tools {font-size:1rem}
+  .tools select {flex:auto}
+  #issues,#issues tbody,#issues td {display:block}
+  #issues thead {display:none}
+  #issues tr {display:grid;grid-template-columns:1fr auto;border-top:1px solid var(--rule);padding:.65rem 0}
+  #issues td {padding:.1rem;border:none}
+  #issues td:nth-child(n+3) {grid-column:1/-1}
+  #issues td:last-child {color:var(--muted);font-size:.91rem}
+}
+@media(max-width:375px) {
+  #providers {font-size:.83rem}
+  #providers th {font-size:.8rem}
+  .brand {gap:.55rem}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><img src="@LOGO@" alt="nommmm" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><b hidden>nommmm</b>Menu collection</div>
+  <div id="fresh"></div>
+</header>
+<p id="offline" class="notice" role="alert" hidden>Refresh failed. Showing the last report. Check the dashboard server and campaign files.</p>
+<main>
+  <section id="overview" aria-labelledby="name">
+    <div class="title"><h1 id="name">Downriver restaurants</h1><div id="status" role="status"></div></div>
+    <div id="alerts" class="notice" role="alert" hidden></div>
+    <div id="summary"></div>
+    <progress id="coverage" aria-label="Locations with saved menus"></progress>
+    <div class="line note"><p id="saved"></p><p id="scope"></p></div>
+    <p id="run"></p><p id="health" class="note"></p>
+  </section>
+  <section aria-labelledby="providerTitle">
+    <div class="line"><h2 id="providerTitle">Providers</h2><span class="note">Select a provider to review unsuccessful visits.</span></div>
+    <table id="providers" aria-label="Provider progress">
+      <thead><tr><th>Provider</th><th>Status</th><th class="num">Visits</th><th class="num">Failed</th>
+        <th class="num extra">Saved menus</th><th class="num extra">Full queue</th><th class="num extra">Pilot issues</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <p class="note" id="legend"></p>
+  </section>
+  <section id="detail" aria-labelledby="issueTitle">
+    <div class="line"><h2 id="issueTitle">Unsuccessful visits</h2><div class="note" id="matches" role="status"></div></div>
+    <div class="tools">
+      <select id="source" aria-label="Visit period"><option value="campaign">This campaign</option><option value="pilot">Earlier pilots</option></select>
+      <select id="provider" aria-label="Filter provider"><option value="">All providers</option></select>
+      <input type="search" id="query" placeholder="Search restaurant, town or issue" aria-label="Search restaurant, town or issue">
+      <button id="reset" class="link">Reset</button>
+    </div>
+    <table id="issues" aria-label="Unsuccessful visits">
+      <thead><tr><th>Restaurant</th><th>Provider</th><th>Issue</th><th>Other providers</th></tr></thead><tbody></tbody>
+    </table>
+    <p id="empty" hidden></p>
+    <button id="more" hidden>Show more</button>
+  </section>
+</main>
+<script id="config" type="application/json">@CONFIG@</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const {data,refresh} = JSON.parse($('config').textContent);
+let current = data, limit = 50, automaticPeriod = true;
+const fmt = n => n.toLocaleString('en-US');
+const join = parts => parts.filter(Boolean).join(' · ');
+const text = (el, value, cls='') => {
+  el.textContent = value;
+  el.className = cls;
+  return el;
+};
+const node = (tag, value, cls) => text(document.createElement(tag),value,cls);
+const names = new Map();
+const rows = new Map();
+const prefix = provider => provider ? names.get(provider) : 'All providers';
+function reset() {
+  automaticPeriod = true;
+  $('provider').value = '';
+  $('query').value = '';
+  $('source').value = current.batch.active || current.completed ? 'campaign' : 'pilot';
+  filter();
+}
+for (const p of data.providers) {
+  names.set(p.key,p.name);
+  $('provider').add(new Option(p.name,p.key));
+  const row = $('providers').tBodies[0].insertRow();
+  rows.set(p.key,row);
+  const button = node('button',p.name);
+  button.setAttribute('aria-label','Review '+p.name+' visits');
+  button.onclick = () => {
+    $('provider').value = p.key;
+    $('query').value = '';
+    filter();
+    $('source').focus({preventScroll:true});
+    $('detail').scrollIntoView();
+  };
+  row.insertCell().append(button);
+  for (let i=0;i<6;i++) row.insertCell();
+}
+function render(d) {
+  current = d;
+  if (automaticPeriod && (d.batch.active || d.completed)) $('source').value = 'campaign';
+  const b = d.batch, h = b.health;
+  $('fresh').textContent = (refresh ? 'Read ' : 'Snapshot · ')+d.time;
+  text($('status'),d.status,d.alert ? 'red' : b.active || !d.remaining ? 'green' : 'note');
+  const notices = d.providers.filter(p=>p.hold).map(p=>join([p.name,p.state,p.hold.reason]));
+  if (b.errors) notices.unshift('Audit failed. Check the supervisor log before restarting.');
+  if (b.stale) notices.unshift('No recent health report. Check the supervisor before trusting job status.');
+  if (b.limited) notices.unshift('Low memory or disk space. New jobs are on hold.');
+  if (b.stalled) notices.unshift('At least one job has been running for 10 minutes or longer.');
+  if (b.stopped) notices.unshift('Dispatch stopped. Check the supervisor log before restarting.');
+  $('alerts').hidden = !notices.length;
+  $('alerts').replaceChildren(...notices.map(s=>node('p',s)));
+  const metrics = [
+    [fmt(d.scope_covered)+' / '+fmt(d.goal),'Locations with menus','green'],
+    [fmt(d.completed),'New provider visits'],
+    [fmt(d.failed),'Unsuccessful visits',d.failed?'red':''],
+    [d.eta ? d.eta.split(', ')[1].replace(/:\d\d /,' ') : d.remaining || b.active ? 'Pending' : 'Done',
+     d.eta ? 'Estimated finish · '+d.eta.split(',')[0] : 'Estimated finish']
+  ];
+  $('summary').replaceChildren(...metrics.map(([v,k,cls])=>{
+    const el=node('div','','metric');
+    el.append(node('strong',v,cls),node('span',k));
+    return el;
+  }));
+  $('coverage').max=d.goal||1;
+  $('coverage').value=d.scope_covered;
+  $('saved').textContent=join([fmt(d.reused)+' reused',fmt(d.dishes)+' saved dish rows',
+    fmt(d.menus.complete||0)+' complete menus',fmt(d.menus.catalog_only||0)+' catalog only',fmt(d.menus.partial||0)+' partial']);
+  $('scope').textContent=join([d.scope,fmt(d.remaining)+(d.through==='depth'?' visits':' locations')+' left']);
+  $('run').textContent=join([b.active && 'Batch '+b.number+' ('+b.phase+')',b.active && b.done+'/'+b.total+' finished',
+    b.active && Object.keys(b.jobs).length+' in flight',b.pending && b.pending+' awaiting audit',
+    d.provisional && d.provisional+' awaiting import',d.exhausted && d.exhausted+' locations out of alternatives',
+    d.rate && d.rate+' visits/hour',b.restarts && b.restarts+' restarts']);
+  $('health').textContent=h ? join(['CPU '+h.cpu_mean_pct+'% (peak '+h.cpu_peak_pct+'%)',
+    fmt(h.min_available_mb)+' MiB available',fmt(h.disk_free_mb)+' MiB free on disk',h.time]) : '';
+  for (const p of d.providers) {
+    const c=rows.get(p.key).cells;
+    text(c[1],p.state,p.hold?'red':p.job?'green':'');
+    if (p.job) c[1].append(node('small',join([p.job.name,p.job.city,p.job.seconds+'s'])));
+    text(c[2],fmt(p.done),'num');
+    text(c[3],fmt(p.failed),'num'+(p.failed?' red':''));
+    [p.menus,p.planned,p.pilot].forEach((v,i)=>text(c[4+i],fmt(v),'num extra'));
+  }
+  $('legend').textContent='Visits and failures cover this campaign. Saved menus include earlier pilots. The full queue includes '+fmt(d.planned)+' listings across all phases.';
+  $('source').options[0].text='This campaign ('+d.failed+')';
+  $('source').options[1].text='Earlier pilots ('+d.pilot+')';
+  showIssues();
+}
+function showIssues() {
+  const key=$('provider').value, pilot=$('source').value==='pilot', q=$('query').value.trim().toLowerCase();
+  for (const [k,row] of rows) {
+    row.classList.toggle('selected',key===k);
+    row.querySelector('button').setAttribute('aria-pressed',String(key===k));
+  }
+  const matches=current.issues.filter(i=>(i.source==='pilot')===pilot && (!key || key===i.provider)
+    && join([i.restaurant,i.city,i.reason,i.follow]).toLowerCase().includes(q));
+  const body=$('issues').tBodies[0];
+  body.replaceChildren();
+  for (const i of matches.slice(0,limit)) {
+    const row=body.insertRow();
+    text(row.insertCell(),i.restaurant).append(node('small',i.city));
+    text(row.insertCell(),prefix(i.provider));
+    const problem=text(row.insertCell(),i.reason);
+    if (i.source==='batch') problem.append(node('small','Awaiting import'));
+    text(row.insertCell(),i.follow,i.follow==='Menu saved'?'green':'');
+  }
+  $('matches').textContent=prefix(key)+' · '+Math.min(limit,matches.length)+' of '+matches.length;
+  $('more').hidden=matches.length<=limit;
+  $('issues').hidden=!matches.length;
+  $('empty').hidden=!!matches.length;
+  $('empty').textContent=q?'No matches. Try another search.':key?'No unsuccessful visits for '+prefix(key)+' in this period.':
+    pilot?'No pilot issues recorded.':'No unsuccessful visits in this campaign.';
+}
+function filter() {limit=50;showIssues()}
+$('reset').onclick=reset;
+$('more').onclick=()=>{limit+=50;showIssues()};
+$('source').onchange=()=>{automaticPeriod=false;filter()};
+$('provider').onchange=$('query').oninput=filter;
+reset();
+render(data);
+async function update() {
+  try {
+    const response=await fetch('/status.json',{signal:AbortSignal.timeout(8000)});
+    if (!response.ok) throw Error();
+    render(await response.json());
+    $('offline').hidden=true;
+  } catch {
+    $('offline').hidden=false;
+  } finally {
+    setTimeout(update,refresh*1000);
+  }
+}
+if(refresh) setTimeout(update,refresh*1000);
+</script>
+</body>
+</html>

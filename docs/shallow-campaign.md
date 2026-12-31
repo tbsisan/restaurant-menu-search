@@ -161,7 +161,48 @@ systemd-run --user --quiet --collect --unit="$unit" --working-directory="$PWD" \
   survive batch boundaries. Healthy work continues while a provider is
   waiting for manual review.
 
-### Check progress, stop and recover
+### Check progress
+
+From the repository root, run either command. They read the catalog, plan and
+saved supervisor files without starting a worker. The first prints a short
+report. The second serves the [local dashboard](http://127.0.0.1:8791/).
+
+```bash
+.venv/bin/python external-data/scripts/shallow_dashboard.py
+.venv/bin/python external-data/scripts/shallow_dashboard.py --serve
+```
+
+The dashboard listens on this computer only. It refreshes every ten seconds.
+Closing the tab or stopping the dashboard leaves the campaign alone. Press
+Ctrl+C to stop a foreground server. For a transient user service named
+`shallow-progress`, use `systemctl --user stop shallow-progress`.
+Use `--serve PORT` for another port, `--json` for the underlying report or
+`--html progress.html` for a private, standalone snapshot at a new path.
+Use the same `--db`, `--plan` and `--root` as the supervisor for nondefault
+campaigns. Keep the plan unchanged while the dashboard is running.
+
+- **Locations with menus** counts distinct branches with searchable menus
+  in the selected scope, including reused pilot menus. The saved rows update
+  only after a batch commits. Multiple providers can supply one location.
+- **Visits** counts new visits in the campaign, including audited results
+  awaiting import. An incomplete result can still become a verified partial
+  menu at import. The full queue includes all planned listings through depth.
+  Select a provider to inspect issues and available alternatives. Earlier
+  pilot failures stay separate. A later success leaves prior issues visible
+  with a “Menu saved” note.
+- The supervisor saves its requested scope in `campaign.json`. Before launch
+  the report assumes all branches. Through breadth and branches, remaining
+  work counts one visit per uncovered location with a provider left to try.
+  Further failures can add visits. Through depth, it counts every unused
+  listing. Locations out of alternatives stay visible in the totals.
+- The finish estimate uses observed visits per hour across batches, excluding
+  gaps between batches. It needs at least ten visits and a minute of batch
+  time. Estimates are approximate as the provider mix changes. They pause
+  during provider holds, stops, audit problems or resource warnings. An active
+  batch with no health report for 30 seconds triggers a warning. Times use
+  Detroit local time.
+
+### Stop and recover
 
 `journalctl --user -u "$unit" -n 30` shows recent launches and failures.
 `$root/campaign.json` records the current batch, plan digest, catalog
