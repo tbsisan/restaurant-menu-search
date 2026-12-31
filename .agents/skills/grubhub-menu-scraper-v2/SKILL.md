@@ -126,10 +126,17 @@ pickup work when the restaurant ID and run ID match. A missing mode control
 or a timeout alone cannot establish that a restaurant is delivery-only.
 
 Some pickup-only locations have no fulfillment radio buttons. When Grubhub
-shows the pickup-only dialog, use its “Switch to pickup” button once. Verify
-that the dialog closed, the pickup-only header is visible and a fresh request
-for that restaurant acknowledges pickup. The header can appear while the
-current request still specifies delivery.
+shows the pickup-only dialog, use its “Switch to pickup” button once. Wait
+for the dialog and any scheduling overlays to close. Verify a fresh pickup
+request for that restaurant and the visible pickup-only header. After hours,
+the same header can change to “Closed” with “Next pickup at” and a time.
+The header can appear while the current request still specifies delivery.
+Treat the time as a future pickup opportunity. It gives no assurance that
+pickup is available now.
+
+Check the selected method with each group of mounted items and each scroll
+position, even when there are no cards. Stop on a conflicting selection
+before saving any further prices. Radios can disappear during scrolling.
 
 Compare category tabs with card categories after collapsing whitespace.
 Keep the original labels in the captured menu and observation history.
@@ -139,7 +146,9 @@ Keep the original labels in the captured menu and observation history.
 Run this via Camoufox REST `/evaluate` after each scroll stop. It returns only mounted sections/items, not the page HTML:
 
 ```js
-Array.from(document.querySelectorAll('article.restaurant-menu-item')).map(article => {
+(() => {
+const mode = document.querySelector('input[name="orderMethod"]:checked')?.value;
+return Array.from(document.querySelectorAll('article.restaurant-menu-item')).map(article => {
   const btn = article.querySelector('button.restaurant-menu-item__button') || article;
   const wrapper = article.closest('[data-testid^="Item"]');
   const testid = wrapper ? wrapper.getAttribute('data-testid') : '';
@@ -158,6 +167,7 @@ Array.from(document.querySelectorAll('article.restaurant-menu-item')).map(articl
     ? 'Best Sellers'
     : (wrapper ? (wrapper.getAttribute('impressionid') || '') : '');
   return {
+    selected_mode: mode,
     // The button's own impressionid is the item id directly — prefer it over
     // parsing the wrapper's data-testid, and fall back only if it's missing.
     id: btn.getAttribute('impressionid') || wrapperItemId || '',
@@ -175,6 +185,7 @@ Array.from(document.querySelectorAll('article.restaurant-menu-item')).map(articl
       || (text.match(/\$[\d.]+\+?/) || [''])[0],
   };
 });
+})()
 ```
 
 Category ids for "Best Sellers"-style pinned sections, and possibly others, may not be numeric (`popularItems`, or a name-slug) — capture whatever string is there rather than requiring digits, since a strict numeric regex silently drops the item id too, not just the category. `impressionid` means different things depending on which element you read it from (item id on the button, category name on the wrapper) — don't assume it's the same field everywhere on the page. Confirm selectors on the live page before depending on them; see `references/grubhub-virtualized-menu-layout.md` for the layout this was learned from and how to re-derive it if Grubhub's markup has changed.

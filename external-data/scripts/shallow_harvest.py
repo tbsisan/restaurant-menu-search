@@ -239,6 +239,8 @@ def failure_kind(attempt, fallback):
             text = f.read().lower()
         if b"challenge timed out" in text:
             return "challenge_timeout"
+        if b"grubhub restaurant identity mismatch" in text:
+            return "grubhub_branch_mismatch"
         if any(s in text for s in (b"pickup_unavailable", b"pickup is unavailable", b"pickup is not available")):
             return "pickup_unavailable"
         if b"grubhub pickup unavailable: this location is delivery-only" in text:

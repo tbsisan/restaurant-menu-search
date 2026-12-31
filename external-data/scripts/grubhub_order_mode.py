@@ -63,6 +63,11 @@ ORDER_MODE_STATE_JS = r'''(() => {
  const singleHeader=document.querySelector('[data-testid="single-order-method-available-header"]');
  const singleHeaderText=singleHeader?.getClientRects().length ? singleHeader.innerText.trim() : '';
  const pickupHeader=/^Pickup only\b/i.test(singleHeaderText);
+ // At pickup-only stores the heading changes to Closed after the switch.
+ // Only the visible fulfillment subtext still identifies which mode it is.
+ const subtext=singleHeader?.querySelector('[data-testid="order-method-subtext"]');
+ const nextPickupHeader=/^Closed\b/i.test(singleHeaderText) && !!subtext?.getClientRects().length &&
+   getComputedStyle(subtext).visibility==='visible' && /^Next pickup at\s+\d/i.test(subtext.innerText.trim());
  const deliveryHeader=/^Delivery only\b/i.test(singleHeaderText);
  const outOfRange=!!rangeButton&&(()=>{
    const r=rangeButton.getBoundingClientRect();
@@ -127,6 +132,7 @@ ORDER_MODE_STATE_JS = r'''(() => {
  return {...diagnostics,selected:inputs.find(e=>e.checked)?.value||null,last_request_mode:acknowledged,
    offered:inputs.map(e=>e.value),actionable,
    pickup_prompt:!!pickupPrompt,pickup_switch:switches.length===1,pickup_header:pickupHeader,
+   next_pickup_header:nextPickupHeader, document_origin_ms:performance.timeOrigin,
    delivery_header:deliveryHeader,
    request_matches_restaurant:sameRestaurant,
    out_of_range:outOfRange, delivery_only:deliveryOnly,
@@ -157,6 +163,7 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
     wanted=mode.upper();opposite='DELIVERY' if wanted=='PICKUP' else 'PICKUP'
     clicked=False;range_clicked=False;selected_at=None;settled_at=None
     switched_after=None
+    next_pickup_ack=None
     radio_ready_at=None
     preorder_applied=False
     preorder_opened=False
@@ -185,6 +192,13 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
                 and state.get('request_matches_restaurant') and state.get('last_request_mode')=='PICKUP'
                 and (switched_after is None or state.get('restaurant_requests', 0)>switched_after))
 
+    def verified_next_pickup(state):
+        return (mode == 'pickup' and state.get('next_pickup_header')
+                and not state.get('offered') and not state.get('pickup_prompt')
+                and not state.get('dialog_visible') and not state.get('blocked')
+                and not state.get('delivery_header') and not state.get('out_of_range')
+                and next_pickup_ack is not None)
+
     def verified_delivery_only(state):
         # Grubhub also renders single-order-method-available-header="Delivery only"
         # without an interactive modal (e.g. Oyaki Sushi). Require restaurant-matched
@@ -203,6 +217,9 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
         return bool(
             allow_closed_preorder
             and state.get('order_settings_closed')
+            and not state.get('next_pickup_header')
+            and (switched_after is None or state.get('restaurant_requests', 0) > switched_after)
+            and (not expected_restaurant_id or state.get('restaurant_id') == str(expected_restaurant_id))
             and not state.get('offered')
             and not state.get('pickup_prompt')
             and not state.get('dialog_visible')
@@ -233,17 +250,36 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
         return False
 
     def read_state():
+        nonlocal next_pickup_ack
         state=client.evaluate(tab,ORDER_MODE_STATE_JS)
         if not isinstance(state,dict):raise RuntimeError('Cannot inspect Grubhub order mode')
         if mode=='pickup' and verified_delivery_only(state):
             raise PickupUnavailable('Grubhub pickup unavailable: this location is delivery-only')
+        # Grubhub can clear resource timing entries while its two scheduler
+        # screens close. Retain a witnessed pickup request only for this
+        # continuous next-pickup header, restaurant and document.
+        if mode == 'pickup':
+            store = state.get('restaurant_id')
+            document = (store, state.get('document_origin_ms'))
+            if (not state.get('next_pickup_header') or not store or not document[1]
+                    or (expected_restaurant_id and store != str(expected_restaurant_id))
+                    or (state.get('pickup_prompt') and switched_after is None)
+                    or state.get('offered') or state.get('delivery_header')):
+                next_pickup_ack = None
+            elif state.get('restaurant_requests') or state.get('last_request_mode'):
+                fresh = switched_after is None or state.get('restaurant_requests', 0) > switched_after
+                matched = state.get('request_matches_restaurant') and state.get('last_request_mode') == 'PICKUP'
+                next_pickup_ack = document if fresh and matched else None
+            elif next_pickup_ack != document or state.get('restaurant_requests') != 0:
+                next_pickup_ack = None
         return state
 
     # The splash page can be fully loaded long before the restaurant request.
     # Keep that read-only wait separate from the shorter transition budget.
     controls=poll_until(read_state, ready=lambda state: bool(
         state.get('offered') or state.get('out_of_range') or state.get('blocked') or verified_delivery_only(state)
-        or state.get('pickup_switch') or verified_pickup_only(state) or verified_closed_no_preorder(state)
+        or state.get('pickup_switch') or verified_pickup_only(state) or verified_next_pickup(state)
+        or verified_closed_no_preorder(state)
         or (allow_closed_preorder and (state.get('schedule_apply_visible') or state.get('schedule_button_visible')))),
         timeout_s=CONTROL_READY_TIMEOUT_S, poll_s=1)
     if not controls.ready:
@@ -345,6 +381,7 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
         now=time.monotonic()
         verified_single = (
             verified_pickup_only(state)
+            or verified_next_pickup(state)
             or (mode=='delivery' and verified_delivery_only(state) and not state.get('dialog_visible'))
             or verified_closed_no_preorder(state)
         )
@@ -390,6 +427,8 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
         client._grubhub_request_since=client.evaluate(tab,'performance.now()')
         if preorder_applied:
             mode_evidence='closed_store_preorder'
+        elif verified_next_pickup(state):
+            mode_evidence='next_pickup_header_and_request'
         elif verified_closed_no_preorder(state):
             mode_evidence='closed_no_preorder_verified_request'
         elif verified_pickup_only(state):
@@ -398,7 +437,8 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
             mode_evidence='delivery_only_header_and_request'
         else:
             mode_evidence='native_radio'
-        summary={'selected_mode':mode,'ui_verified':True,'last_restaurant_request_mode':state.get('last_request_mode'),
+        acknowledged = 'PICKUP' if verified_next_pickup(state) else state.get('last_request_mode')
+        summary={'selected_mode':mode,'ui_verified':True,'last_restaurant_request_mode':acknowledged,
                  'mode_evidence':mode_evidence}
         if preorder_applied:
             summary['closed_store_preorder']=True
@@ -412,7 +452,10 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
                        f"delivery_header={state.get('delivery_header')}, "
                        f"last_request_mode={state.get('last_request_mode')}, "
                        f"blocked={state.get('blocked')}, clicked={clicked}, "
-                       f"preorder_applied={preorder_applied})")
+                       f"preorder_applied={preorder_applied}, pickup_switched={switched_after is not None}, "
+                       f"next_pickup_header={state.get('next_pickup_header')}, "
+                       f"request_matches_restaurant={state.get('request_matches_restaurant')}, "
+                       f"menu_cards={state.get('menu_cards')}, dialog_visible={state.get('dialog_visible')})")
 
 
 def close_owned_item(client,tab):

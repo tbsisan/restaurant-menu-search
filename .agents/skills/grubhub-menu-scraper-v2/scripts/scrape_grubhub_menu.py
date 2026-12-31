@@ -46,7 +46,9 @@ from menu_virtualized_discovery import discover, Observation, Viewport, StopDisc
 
 # Must stay in sync with the "Extraction Snippet" section of ../SKILL.md.
 EXTRACT_JS = r"""
-JSON.stringify(Array.from(document.querySelectorAll('article.restaurant-menu-item')).map(article => {
+(() => {
+const mode = document.querySelector('input[name="orderMethod"]:checked')?.value;
+return JSON.stringify(Array.from(document.querySelectorAll('article.restaurant-menu-item')).map(article => {
   const btn = article.querySelector('button.restaurant-menu-item__button') || article;
   const wrapper = article.closest('[data-testid^="Item"]');
   const testid = wrapper ? wrapper.getAttribute('data-testid') : '';
@@ -61,6 +63,7 @@ JSON.stringify(Array.from(document.querySelectorAll('article.restaurant-menu-ite
     : (wrapper ? (wrapper.getAttribute('impressionid') || '') : '');
   const r=article.getBoundingClientRect();
   return {
+    selected_mode:mode,
     in_viewport:r.width>0&&r.height>0&&r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth&&getComputedStyle(article).visibility!=='hidden',
     id: btn.getAttribute('impressionid') || wrapperItemId || '',
     category_id: categorySegment || '',
@@ -73,7 +76,8 @@ JSON.stringify(Array.from(document.querySelectorAll('article.restaurant-menu-ite
     price: (article.querySelector('[data-testid="menu-item-price"]') || {}).innerText
       || (text.match(/\$[\d.]+\+?/) || [''])[0],
   };
-}))
+}));
+})()
 """.strip()
 
 SCROLL_STATE_JS = (
@@ -389,6 +393,16 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         if not tabs_read.ready:raise RuntimeError('Cannot inspect Grubhub category tabs')
         category_tabs, store_rating, header_id=tabs_read.value
 
+        def check_branch(observed):
+            # A chain may redirect to a different location on mode selection.
+            # Keep the final inventory check too, including for missing IDs.
+            if (not collect_options and expected_mode == 'pickup' and rest_id_for_catalog
+                    and observed and observed != rest_id_for_catalog):
+                raise ValueError(f"Grubhub restaurant identity mismatch "
+                                 f"(requested={rest_id_for_catalog}, observed={observed})")
+
+        check_branch(header_id)
+
         def capture_item(key,item):
             pacing.pause('item')
             def checkpoint_attempt(outcome,attempts):
@@ -429,13 +443,24 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 raise RuntimeError('Option capture left an item dialog open; checkpoint saved')
             return outcome
 
+        def check_mode(selected, phase):
+            # Radios may unmount on scroll or be absent at pickup-only stores.
+            # A visible change of method invalidates the whole price inventory.
+            if expected_mode and selected and str(selected).lower() != expected_mode:
+                raise ValueError(f"Grubhub {expected_mode} mode mismatch during {phase} "
+                                 f"(selected={selected!r})")
+
         def read_items():
             result=poll_until(lambda:client.evaluate(tab_id,EXTRACT_JS),
                 ready=lambda value:isinstance(value,list) and all(isinstance(item,dict) and item.get('id') for item in value),
                 timeout_s=2,poll_s=.3,max_attempts=3)
             if not result.ready:raise StopDiscovery('item_extraction_invalid')
+            # Read mode in the same DOM snapshot as the cards, before they
+            # can enter a checkpoint or trigger a detail capture.
+            for item in result.value:
+                check_mode(item.get('selected_mode'), 'item extraction')
             visible={str(item['id']) for item in result.value if item.get('in_viewport',True)}
-            items=[{k:v for k,v in item.items() if k!='in_viewport'} for item in result.value]
+            items=[{k:v for k,v in item.items() if k not in ('in_viewport','selected_mode')} for item in result.value]
             return Observation(items,{'mounted_items':len(items),'scroll_input':scroll.last_input},visible)
 
         last_scroll_state: dict[str, Any] = {}
@@ -453,13 +478,16 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                               timeout_s=2,poll_s=.3,max_attempts=3)
             if not result.ready:raise StopDiscovery('scroll_state_invalid')
             value=result.value
+            branch_id = restaurant_identity(value.get('page_url') or '')
+            check_branch(branch_id)
+            check_mode(value.get('selected_mode'), 'scroll check')
             vp=viewport_from_scroll_state(value)
             at_bottom=vp.y + vp.height >= vp.total - 8
             scroll.observe(vp.y, allow_page_down=not at_bottom
                            and value.get('body_overflow') not in ('hidden', 'clip')
                            and value.get('dialogs') == 0)
             last_scroll_state = {
-                'restaurant_id': restaurant_identity(value.get('page_url') or ''),
+                'restaurant_id': branch_id,
                 'selected_mode': value.get('selected_mode'),
                 'max_y': value.get('max_y'),
                 'body_overflow': value.get('body_overflow'),

@@ -142,6 +142,70 @@ def test_pickup_only_prompt_does_not_switch_requested_delivery(clock):
     assert not client.clicks
 
 
+class ClosedPickupClient(PickupOnlyClient):
+    """Unagi and Koja replace "Pickup only" with "Closed / Next pickup at ...".
+
+    The scheduler can outlive the browser's resource timing entries.
+    """
+    def __init__(self, clock, *, ack=None, after=None):
+        super().__init__(clock)
+        self.ack = ack or {}
+        self.after = after or {}
+        self.scheduled = False
+
+    def evaluate(self, tab, js):
+        state = super().evaluate(tab, js)
+        if js == 'performance.now()':
+            return state
+        state.update(restaurant_id='12661072', document_origin_ms=123, menu_cards=8)
+        if self.clicks:
+            state.update(pickup_header=False, next_pickup_header=True, order_settings_closed=True,
+                         dialog_visible=not self.scheduled, blocked=not self.scheduled,
+                         schedule_apply_visible=not self.scheduled, schedule_apply_text='pickup')
+            state.update(self.ack)
+            if self.scheduled:
+                state.update(self.after)
+        return state
+
+    def dismiss_modal(self, tab):
+        if self.clicks and not self.scheduled:
+            self.scheduled = True
+            return True
+        return False
+
+
+@pytest.mark.parametrize('cleared', [False, True])
+def test_next_pickup_header_after_switch_and_scheduler(clock, cleared):
+    after = dict(restaurant_requests=0, last_request_mode=None, request_matches_restaurant=False) if cleared else {}
+    client = ClosedPickupClient(clock, after=after)
+    result = modes.select_order_mode(client, 'tab', 'pickup', allow_closed_preorder=True,
+                                     expected_restaurant_id='12661072')
+    assert client.clicks == [modes.PICKUP_ONLY_SWITCH] and client.scheduled
+    assert result['mode_evidence'] == 'next_pickup_header_and_request'
+    assert result['last_restaurant_request_mode'] == 'PICKUP'
+    assert result['ui_verified'] and not result.get('closed_store_preorder')
+
+
+@pytest.mark.parametrize('ack,after', [
+    ({'restaurant_id':'999'}, {}),
+    ({'request_matches_restaurant':False}, {}),
+    ({'restaurant_requests':1}, {}),
+    ({'last_request_mode':'DELIVERY'}, {}),
+    ({}, {'last_request_mode':'DELIVERY', 'restaurant_requests':3}),
+    ({}, {'document_origin_ms':124, 'restaurant_requests':0, 'last_request_mode':None}),
+    ({}, {'restaurant_requests':0, 'last_request_mode':None, 'next_pickup_header':False}),
+    ({}, {'dialog_visible':True}),
+    ({}, {'offered':['DELIVERY']}),
+])
+def test_next_pickup_header_cannot_mask_conflicting_or_missing_proof(clock, ack, after):
+    client = ClosedPickupClient(clock, ack=ack, after=after)
+    with pytest.raises(RuntimeError, match='did not settle'):
+        modes.select_order_mode(client, 'tab', 'pickup', allow_closed_preorder=True,
+                                expected_restaurant_id='12661072')
+    assert client.clicks == [modes.PICKUP_ONLY_SWITCH]
+    assert client._grubhub_api_templates == {'1':'old-context'}
+
+
 def test_delivery_only_overrides_remembered_pickup_request(clock):
     client=Client(clock)
     client.evaluate=lambda *_: {'offered': [], 'delivery_only': True, 'last_request_mode':'PICKUP'}

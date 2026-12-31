@@ -16,6 +16,13 @@ def target():
             "store_id": "123", "url": "https://www.doordash.com/store/cafe-123/?pickup=true"}
 
 
+def test_grubhub_branch_mismatch_survives_subprocess_error(tmp_path):
+    (tmp_path / "worker.log").write_text(
+        "ValueError: Grubhub restaurant identity mismatch (requested=12, observed=99)\n"
+        "subprocess.CalledProcessError: exit status 1")
+    assert sh.failure_kind(tmp_path, "CalledProcessError") == "grubhub_branch_mismatch"
+
+
 def test_roster_excludes_flagged_aliases_and_holdout():
     def branch(n):
         return {"canonical_id": str(n), "canonical_name": "Cafe " + str(n), "sources_present": ["google"],

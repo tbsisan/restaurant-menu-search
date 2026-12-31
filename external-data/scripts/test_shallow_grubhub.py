@@ -92,6 +92,44 @@ def test_redirect_or_wrong_mode_rejected(tmp_path, visit, part, key, value):
         adapter.capture(TARGET, tmp_path, "fixture")
 
 
+def test_redirected_branch_stops_before_menu_scroll(tmp_path, visit):
+    header, _, _ = visit
+    header["url"] = "https://www.grubhub.com/restaurant/other/99"
+    client = gh.CamoufoxRestClient()
+    with pytest.raises(ValueError, match="restaurant identity mismatch .*requested=12, observed=99"):
+        adapter.capture(TARGET, tmp_path, "fixture")
+    assert all(call.args[1] != gh.EXTRACT_JS for call in client.evaluate.call_args_list)
+    client.scroll.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["item extraction", "scroll check"])
+def test_delivery_mid_scroll_stops_before_another_frame(tmp_path, visit, phase):
+    client = gh.CamoufoxRestClient()
+    evaluate = client.evaluate.side_effect
+    reads = 0
+
+    def change_method(tab, js):
+        nonlocal reads
+        result = evaluate(tab, js)
+        if js == gh.EXTRACT_JS:
+            reads += 1
+            if reads == 2:
+                if phase == "item extraction":
+                    return [dict(result[0], id="delivery-price", selected_mode="DELIVERY")]
+                return []  # Koja's last scroll had no mounted items.
+        if js == gh.SCROLL_STATE_JS and reads == 2 and phase == "scroll check":
+            return dict(result, selected_mode="DELIVERY")
+        return result
+
+    client.evaluate.side_effect = change_method
+    with pytest.raises(ValueError, match="pickup mode mismatch during " + phase):
+        adapter.capture(TARGET, tmp_path, "fixture")
+    assert reads == 2
+    progress = json.loads(next(tmp_path.rglob("grubhub-discovery-progress.json")).read_text())
+    assert [item["id"] for item in progress["items"]] == ["11"]
+    assert not progress["complete"] and not list(tmp_path.rglob("grubhub-menu-*.json"))
+
+
 def test_bad_target_or_missing_route_never_launches(tmp_path, monkeypatch):
     monkeypatch.setattr(adapter.subprocess, "run", lambda *a, **kw: pytest.fail("must not run"))
     with pytest.raises(ValueError, match="registered"):
