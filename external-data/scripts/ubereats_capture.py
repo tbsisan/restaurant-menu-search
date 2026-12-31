@@ -10,6 +10,7 @@ import re
 import time
 import uuid
 from collections import Counter
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -86,6 +87,16 @@ MODE_TARGET_JS = r'''(() => {
 
 class ModeSelectionFailed(InteractionError):
     """The requested mode never settled after the normal readiness checks."""
+
+
+class ScheduledPickupTimeMismatch(ModeSelectionFailed):
+    """A scheduled read could not be tied to the requested local pickup window."""
+    def __init__(self, source, requested, observed):
+        super().__init__(f'Uber Eats pickup summary time mismatch ({source})')
+        # Preserve enough evidence to diagnose the next failure without storing
+        # the entire bootstrap or unrelated URL parameters in a diagnostic.
+        self.detail = {'source': source, 'requested': _time_evidence(requested),
+                       'observed': _time_evidence(observed)}
 
 
 class ScheduledOrderingUnavailable(InteractionError):
@@ -238,6 +249,58 @@ def select_mode(client, tab, mode, dismiss):
         f'blocker={last_blocker or "none"}, clicks={clicks}, click_timeouts={timeouts})')
 
 
+def _scheduled_window(when):
+    """Recognize only an explicit day and minute interval, never infer a missing bound."""
+    if (not isinstance(when, dict) or when.get('scheduled') is not True
+            or when.get('asap', False) is not False
+            or when.keys() - {'scheduled', 'date', 'startTime', 'endTime', 'asap'}):
+        return None
+    day = when.get('date')
+    try:
+        if date.fromisoformat(day).isoformat() != day:
+            return None
+    except (TypeError, ValueError):
+        return None
+    minutes = []
+    for bound in ('startTime', 'endTime'):
+        value = when.get(bound)
+        if isinstance(value, str) and re.fullmatch(r'[0-9]{1,4}', value):
+            value = int(value)
+        if type(value) is not int:
+            return None
+        minutes.append(value)
+    start, end = minutes
+    if 0 <= start < end <= 1440:
+        return (day, start, end)
+    return None
+
+
+def _time_evidence(when):
+    if isinstance(when, dict) and when.get('asap') is True:
+        return 'asap'
+    return _scheduled_window(when) or 'unrecognized'
+
+
+def same_order_time(left, right):
+    """Allow equivalent integer and decimal string minutes for scheduled orders only."""
+    if any(isinstance(t, dict) and t.get('scheduled') is True for t in (left, right)):
+        slot = _scheduled_window(left)
+        return slot is not None and slot == _scheduled_window(right)
+    return left == right
+
+
+def _verify_pickup_window(url, requested, loaded):
+    query = parse_qs(urlsplit(url).query, keep_blank_values=True)
+    if (query.get('diningMode') != ['PICKUP']
+            or any(len(query.get(key, ())) != 1 for key in ('d', 'st', 'et'))):
+        raise ScheduledPickupTimeMismatch('page parameters', requested, None)
+    page = dict(scheduled=True, date=query['d'][0], startTime=query['st'][0], endTime=query['et'][0])
+    if not same_order_time(requested, page):
+        raise ScheduledPickupTimeMismatch('page window', requested, page)
+    if not same_order_time(requested, loaded):
+        raise ScheduledPickupTimeMismatch('store query', requested, loaded)
+
+
 def bootstrap_context(queries, expected_id, mode):
     if not isinstance(queries, list):
         raise RuntimeError('Uber Eats store bootstrap is unavailable')
@@ -255,7 +318,11 @@ def bootstrap_context(queries, expected_id, mode):
     body = copy.deepcopy(query[1])
     if not isinstance(body.get('time'), dict) or not body['time']:
         raise RuntimeError('Store request has no explicit order-time context')
-    if global_context.get('deliveryTime') != body['time']:
+    page_time = global_context.get('deliveryTime')
+    if not same_order_time(page_time, body['time']):
+        if mode == 'pickup' and any(isinstance(t, dict) and t.get('scheduled') is True
+                                    for t in (page_time, body['time'])):
+            raise ScheduledPickupTimeMismatch('page/store order time', body['time'], page_time)
         raise RuntimeError('Store request and page order times disagree')
     return {'order_mode': mode, 'store_uuid': expected_id, 'request_body': body,
             'query_key': query, 'verification_basis': 'selected_ui_and_reloaded_bootstrap_and_fresh_request'}
@@ -308,25 +375,35 @@ def read_store(client, tab, context):
     if not isinstance(state, dict) or state.get('selected') != [context['order_mode'].upper()]:
         raise RuntimeError('UI order mode changed during capture')
     summary = state.get('pickup_summary')
-    if summary:
-        # A summary has no native checked state. Require the page's actual
-        # store request to agree with the mode and time we are about to read.
+    scheduled_pickup = (context['order_mode'] == 'pickup'
+                        and context.get('verification_basis') == 'closed_store_scheduled_fallback')
+    if summary or scheduled_pickup:
+        # The scheduled fallback constructs a request, and a summary has no
+        # native checked state. Both need an independent check of the page's
+        # actual order time before any request is sent.
         if (context['order_mode'] != 'pickup' or store_id_from_url(state['url']) != context['store_uuid']
                 or state.get('ordering_banner')):
             raise ModeSelectionFailed('Uber Eats pickup summary context mismatch')
         queries = client.evaluate(tab, BOOTSTRAP_JS)
         loaded = bootstrap_context(queries, context['store_uuid'], 'pickup')
         when = context['request_body']['time']
-        if loaded['request_body']['time'] != when or (summary == 'scheduled' and when.get('scheduled') is not True):
+        if summary == 'estimate' and scheduled_pickup:
+            raise ScheduledPickupTimeMismatch('live estimate', when, None)
+        if summary == 'scheduled' or scheduled_pickup:
+            _verify_pickup_window(state['url'], when, loaded['request_body']['time'])
+        elif loaded['request_body']['time'] != when:
             raise ModeSelectionFailed('Uber Eats pickup summary time mismatch')
-        if not any(q['queryKey'] == loaded['query_key'] and _confirmed_pickup(q['data']) for q in queries):
+        store = next(q['data'] for q in queries if q['queryKey'] == loaded['query_key']
+                     and q['data'].get('uuid') == context['store_uuid'])
+        if (summary or 'supportedDiningModes' in store) and not _confirmed_pickup(store):
             raise ModeSelectionFailed('Uber Eats pickup summary lacks matching selection')
     result = post_read(client, tab, 'getStoreV1', context['request_body'])
-    if result['response']['body']['data'].get('uuid') != context['store_uuid']:
+    store = result['response']['body']['data']
+    if store.get('uuid') != context['store_uuid']:
         raise RuntimeError('Store response identity mismatch')
+    if (summary or (scheduled_pickup and 'supportedDiningModes' in store)) and not _confirmed_pickup(store):
+        raise ModeSelectionFailed('Uber Eats pickup summary changed during capture')
     if summary:
-        if not _confirmed_pickup(result['response']['body']['data']):
-            raise ModeSelectionFailed('Uber Eats pickup summary changed during capture')
         result['pickup_summary'] = summary
     if state.get('ordering_banner') and store_id_from_url(state['url']) == context['store_uuid']:
         result['ordering_banner'] = state['ordering_banner']

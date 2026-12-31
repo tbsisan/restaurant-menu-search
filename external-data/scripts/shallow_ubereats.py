@@ -19,23 +19,44 @@ SCRAPER = Path(__file__).with_name("scrape_ubereats_menu.py")
 INVENTORY = Path("pickup/menu-inventory.json")
 
 
-def failed_ordering_notice(workdir, target):
-    """Recognize an explicit pickup refusal from the current worker's evidence."""
+def _pickup_evidence(workdir, target, status):
+    """Use only the matching store, mode and route from this attempt."""
     try:
         evidence = json.loads((workdir / "evidence/pickup/notes.json").read_text())
-        notice = evidence["ordering_availability"]
         store_id = store_id_from_url(target["url"])
-        if (evidence["status"] == "ordering_unavailable" and evidence["requested_url"] == target["url"]
+        if (evidence["status"] == status and evidence["requested_url"] == target["url"]
                 and evidence["proxy_egress_verified"] is True and evidence["route"] == "proxy"
                 and evidence["backend"] == "official-camoufox" and evidence["order_mode"] == "pickup"
                 and store_id_from_url(evidence["page"]["url"]) == store_id
-                and target.get("store_id") in (None, store_id)
-                and notice["order_mode"] == "pickup" and notice["banner"].strip()
+                and target.get("store_id") in (None, store_id)):
+            return evidence
+    except (OSError, KeyError, AttributeError, TypeError, ValueError):
+        pass
+    return None
+
+
+def scheduled_pickup_failure(workdir, target):
+    """A failed scheduled fallback is more specific than the initial missing controls."""
+    evidence = _pickup_evidence(workdir, target, "failed")
+    if evidence and (evidence.get("error_type") == "ScheduledPickupTimeMismatch"
+                     or evidence.get("closed_fallback_error") == "ModeSelectionFailed: Uber Eats pickup summary time mismatch"):
+        return "scheduled_pickup_time_mismatch"
+    return None
+
+
+def failed_ordering_notice(workdir, target):
+    """Recognize an explicit pickup refusal from the current worker's evidence."""
+    evidence = _pickup_evidence(workdir, target, "ordering_unavailable")
+    if not evidence:
+        return None
+    try:
+        notice = evidence["ordering_availability"]
+        if (notice["order_mode"] == "pickup" and notice["banner"].strip()
                 and (notice["availability"] in ("not_accepting_orders", "pickup_unavailable")
                      or (notice["availability"] == "pickup_disabled"
                          and notice.get("evidence") in ("disabled_attribute", "not_allowed_cursor")))):
             return notice
-    except (OSError, KeyError, AttributeError, TypeError, ValueError):
+    except (KeyError, AttributeError, TypeError):
         pass
     return None
 

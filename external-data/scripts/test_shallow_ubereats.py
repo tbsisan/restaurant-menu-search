@@ -110,7 +110,8 @@ def test_rejects_mixed_capture_evidence(captured, tmp_path):
     assert not adapter._read_inventory(tmp_path, URL, STORE)["inventory_complete"]
 
 
-@pytest.mark.parametrize("change", ["valid", "wrong_url", "unverified", "delivery", "generic_failure", "access"])
+@pytest.mark.parametrize("change", ["valid", "wrong_url", "unverified", "delivery", "generic_failure", "access",
+                                    "schedule", "legacy_schedule", "schedule_wrong_branch"])
 def test_worker_carries_explicit_unavailability_to_report(tmp_path, monkeypatch, change):
     from types import SimpleNamespace
     import subprocess
@@ -130,6 +131,15 @@ def test_worker_carries_explicit_unavailability_to_report(tmp_path, monkeypatch,
                  "status": "failed" if change == "generic_failure" else "ordering_unavailable",
                  "page": {"url": URL if change != "wrong_url" else "https://www.ubereats.com/store/other/11111111-1111-1111-1111-111111111111"},
                  "proxy_egress_verified": change != "unverified", "order_mode": "pickup", "ordering_availability": notice}
+        if "schedule" in change:
+            notes.pop("ordering_availability")
+            notes.update(status="failed", error_type="ScheduledPickupTimeMismatch")
+            if change == "legacy_schedule":
+                notes.update(error_type="ModeSelectionFailed",
+                             closed_fallback_error="ModeSelectionFailed: Uber Eats pickup summary time mismatch")
+            if change == "schedule_wrong_branch":
+                notes["page"]["url"] = URL.rsplit("/", 1)[0] + "/11111111-1111-1111-1111-111111111111"
+            (attempt / "worker.log").write_text("Uber Eats order mode did not settle to pickup (offered=none)")
         sh.atomic_json(attempt / "evidence/pickup/notes.json", notes)
         if change == "access":
             (attempt / "worker.log").write_text("challenge timed out")
@@ -146,3 +156,6 @@ def test_worker_carries_explicit_unavailability_to_report(tmp_path, monkeypatch,
         assert row["status"] == "ordering_unavailable" and row["ordering_notice"] == banner
     else:
         assert row["status"] == "failed" and not row["ordering_notice"]
+        if "schedule" in change:
+            assert row["failure_kind"] == ("pickup_control_missing" if change == "schedule_wrong_branch"
+                                           else "scheduled_pickup_time_mismatch")

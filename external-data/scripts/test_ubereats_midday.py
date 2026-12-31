@@ -351,3 +351,93 @@ def test_scheduled_pickup_summary_requires_selected_mode_and_matching_time(monke
     monkeypatch.setattr(capture, 'post_read', Mock(return_value={'response': {'body': {'data':store}}}))
     ctx = dict(store_uuid=store_id, order_mode='pickup', request_body=query[1])
     assert capture.read_store(client, 'tab', ctx)['pickup_summary'] == 'scheduled'
+
+
+@pytest.mark.parametrize('problem', [None, 'native', 'asap', 'other_date', 'missing_end', 'bad_minute',
+                                     'conflict', 'changed_end', 'different_page', 'duplicate', 'delivery',
+                                     'changed_global', 'wrong_branch', 'disabled', 'unselected', 'native_stale',
+                                     'estimate', 'native_delivery'])
+def test_scheduled_pickup_window_matches_url_and_both_query_times(monkeypatch, problem):
+    # Ten Pins' saved URL and visible slot, with synthetic bootstrap variants.
+    url = 'https://www.ubereats.com/store/ten-pins-of-trenton/a6u7KK38ULGkD-9zvwRHrA'
+    store = capture.store_id_from_url(url)
+    scheduled = url + '?diningMode=PICKUP&d=2026-12-31&st=930&et=960&ps=1'
+    requested = dict(scheduled=True, date='2026-12-31', startTime=930, endTime=960)
+    actual = dict(requested, startTime='930', endTime='960', asap=False)
+    if problem in ('asap', 'native_stale'):
+        actual = {'asap': True}
+    elif problem == 'other_date':
+        actual['date'] = '2027-01-01'
+    elif problem == 'missing_end':
+        del actual['endTime']
+    elif problem == 'bad_minute':
+        actual['startTime'] = '930.5'
+    elif problem == 'conflict':
+        actual['asap'] = True
+    elif problem == 'changed_end':
+        actual['endTime'] = 975
+    global_time = dict(requested) if problem in (None, 'native') else dict(actual)
+    if problem == 'changed_global':
+        global_time['endTime'] = 975
+    branch = capture.store_id_from_url(URL) if problem == 'wrong_branch' else store
+    mode = 'DELIVERY' if problem == 'delivery' else 'PICKUP'
+    open_store = tiny_store()['data']
+    open_store.update(uuid=branch, supportedDiningModes=[
+        dict(mode='PICKUP', isAvailable=problem != 'disabled', isSelected=problem != 'unselected')])
+    if problem == 'native_delivery':
+        open_store['supportedDiningModes'] = [dict(mode='DELIVERY', isAvailable=True, isSelected=True)]
+    query = dict(queryKey=['getStoreV1', dict(storeUuid=branch, diningMode=mode, time=actual),
+                           dict(diningMode=mode, deliveryTime=global_time)], data=open_store)
+    initial = dict(queryKey=['getStoreV1', dict(storeUuid=store), {}],
+                   data=dict(uuid=store, hours=[dict(dayRange='Thursday', sectionHours=[
+                       dict(sectionTitle='Menu', startTime=900, endTime=1260)])]))
+    client = Mock(route_verified=True)
+    def evaluate(tab, js):
+        if js == capture.BOOTSTRAP_JS:
+            return [query if client._post.called else initial]
+        assert js == capture.MODE_STATE_JS
+        if not client._post.called:
+            return dict(url=url)
+        location = scheduled
+        if problem == 'different_page':
+            location = location.replace('st=930', 'st=900')
+        if problem == 'duplicate':
+            location += '&st=930'
+        summary = None if (problem or '').startswith('native') else 'scheduled'
+        return dict(url=location, offered=[], selected=['PICKUP'],
+                    pickup_summary='estimate' if problem == 'estimate' else summary)
+    client.evaluate.side_effect = evaluate
+    post = Mock(return_value={'response': {'body': {'data': open_store}}})
+    monkeypatch.setattr(capture, 'post_read', post)
+    now = datetime(2026, 12, 31, 0, 8, tzinfo=ZoneInfo('America/Detroit'))
+    def read():
+        return capture.scheduled_closed_fallback(client, 'tab', url, 'pickup', Mock(), observed_at=now)
+    if problem in (None, 'native'):
+        context, _ = read()
+        assert context['request_body']['time'] == requested
+        post.assert_called_once_with(client, 'tab', 'getStoreV1', context['request_body'])
+    else:
+        with pytest.raises(RuntimeError):
+            read()
+        post.assert_not_called()
+    client._post.assert_called_once_with('/tabs/tab/navigate', {'url': scheduled})
+
+
+def test_failed_schedule_reports_time_disagreement_instead_of_original_controls(tmp_path, monkeypatch):
+    args, _ = run_capture(tmp_path, monkeypatch)
+    args.allow_closed_scheduled = True
+    first = capture.ModeSelectionFailed('Uber Eats order mode did not settle to pickup')
+    wanted = dict(scheduled=True, date='2026-12-31', startTime=930, endTime=960)
+    second = capture.ScheduledPickupTimeMismatch('store query', wanted, {'asap': True})
+    monkeypatch.setattr(capture, 'verified_context', Mock(side_effect=first))
+    monkeypatch.setattr(capture, 'failed_mode_notice', Mock(return_value=None))
+    monkeypatch.setattr(capture, 'scheduled_closed_fallback', Mock(side_effect=second))
+    with pytest.raises(capture.ScheduledPickupTimeMismatch):
+        scraper.scrape(args)
+    notes = json.loads((tmp_path/'evidence/pickup/notes.json').read_text())
+    assert notes['initial_mode_error'] == str(first)
+    assert notes['error_type'] == 'ScheduledPickupTimeMismatch'
+    assert notes['scheduled_pickup_time_mismatch'] == {
+        'source': 'store query', 'requested': ['2026-12-31', 930, 960], 'observed': 'asap'}
+    assert not notes['order_mode_verified']
+    assert not (tmp_path/'pickup/menu.json').exists()

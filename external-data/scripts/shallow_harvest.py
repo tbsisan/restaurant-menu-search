@@ -341,10 +341,12 @@ def run_worker(args):
         failure = failure_kind(attempt, type(exc).__name__)
         if (target["provider"] == "ubereats" and isinstance(exc, subprocess.CalledProcessError)
                 and exc.returncode == 2 and failure != "challenge_timeout"):
-            from shallow_ubereats import failed_ordering_notice
+            from shallow_ubereats import failed_ordering_notice, scheduled_pickup_failure
             notice = failed_ordering_notice(attempt, target)
             if notice:
                 failure = "ordering_unavailable"
+            else:
+                failure = scheduled_pickup_failure(attempt, target) or failure
         if isinstance(exc, BrowserProfileError) or getattr(exc, "returncode", None) == PROFILE_FAILURE_EXIT_CODE:
             code = PROFILE_FAILURE_EXIT_CODE
     finally:

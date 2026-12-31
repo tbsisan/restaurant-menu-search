@@ -459,6 +459,8 @@ def _scrape_locked(args, client):
         observed_local_now = datetime.now(ZoneInfo(args.timezone))
         try:
             context, store_raw = capture.verified_context(client, tab_id, args.url, mode, close_known_modals)
+        except capture.ScheduledPickupTimeMismatch:
+            raise
         except capture.ModeSelectionFailed as error:
             try:
                 notice = capture.failed_mode_notice(client, tab_id, args.url, mode, observed_local_now)
@@ -481,6 +483,12 @@ def _scrape_locked(args, client):
                 except capture.ScheduledOrderingUnavailable as unavail_err:
                     notes['ordering_availability'] = state['last_run']['ordering_availability'] = unavail_err.notice
                     notes['status'] = 'ordering_unavailable'
+                    raise
+                except capture.ScheduledPickupTimeMismatch as mismatch:
+                    # A missing ASAP control can be normal after closing. Keep
+                    # that original observation, but report the later conflict.
+                    notes['initial_mode_error'] = str(error)
+                    notes['closed_fallback_error'] = f'{type(mismatch).__name__}: {mismatch}'
                     raise
                 except (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as fb_error:
                     notes['closed_fallback_error'] = f'{type(fb_error).__name__}: {fb_error}'
@@ -886,6 +894,8 @@ def _scrape_locked(args, client):
             notes.update(status='failed', complete=False)
         notes['error_type'] = type(exc).__name__
         notes['error'] = str(exc)
+        if isinstance(exc, capture.ScheduledPickupTimeMismatch):
+            notes['scheduled_pickup_time_mismatch'] = exc.detail
         status = 'ordering_unavailable' if notes['status'] == 'ordering_unavailable' else 'failed'
         state['last_run'].update(status=status, error=type(exc).__name__, finished_at=checkpoints.now())
         capture.save_json(state_path, state)

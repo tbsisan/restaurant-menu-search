@@ -241,7 +241,7 @@ def traverse_menus(client, tab, store, context, *, scroll_menu, dismiss, max_scr
                      'Uber Eats mode missing after scroll reload')
             verify_context()
             fresh = capture.bootstrap_context(client.evaluate(tab, capture.BOOTSTRAP_JS), expected, mode)
-            if fresh['request_body']['time'] != context['request_body']['time']:
+            if not capture.same_order_time(fresh['request_body']['time'], context['request_body']['time']):
                 raise InteractionError('Uber Eats order time changed after scroll reload')
             if len(menus) > 1 and current_menu() != menu['uuid']:
                 raise InteractionError('Uber Eats active menu changed after scroll reload')
@@ -298,7 +298,7 @@ def traverse_menus(client, tab, store, context, *, scroll_menu, dismiss, max_scr
                                                               context['store_uuid'], context['order_mode'])
                         except RuntimeError as exc:
                             raise InteractionError('Cannot verify linked Uber Eats menu context') from exc
-                        if fresh['request_body']['time'] != context['request_body']['time']:
+                        if not capture.same_order_time(fresh['request_body']['time'], context['request_body']['time']):
                             raise InteractionError('Uber Eats order time changed during menu switch')
             verify_context()
             scanning = True
