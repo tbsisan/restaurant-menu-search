@@ -5,10 +5,12 @@ No navigation, new visit, or change to worker evidence. Preview by default.
 from __future__ import annotations
 
 import argparse
+import ast
 from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
+import re
 
 from menu_capture_storage import atomic_json
 import menu_harvest_orchestrator_core as core
@@ -21,9 +23,63 @@ from shallow_batches import Campaign
 from supervise_shallow_campaign import read
 
 
+def grubhub_diagnosis(attempt, target, receipt):
+    """Explain legacy control failures using only that attempt's recorded observations."""
+    from grubhub_capture_control import restaurant_identity
+    from grubhub_control_evidence import RAW, diagnostics, selection_kind, timeout_kind
+
+    path = attempt / "worker.log"
+    with path.open("rb") as log:
+        log.seek(max(0, path.stat().st_size - 16384))
+        text = log.read().decode(errors="replace")
+    store = restaurant_identity(target["url"])
+    failure = receipt["failure_kind"]
+    if (not store or store != target.get("store_id") or target["url"] not in text
+            or str(attempt) not in text or "'--order-mode', 'pickup'" not in text
+            or "challenge timed out" in text.lower()):
+        raise ValueError("Missing matching Grubhub worker log")
+    proof = {}
+    if failure == "order_controls_timeout":
+        line, = re.findall(r"^grubhub_order_mode\.OrderControlsTimeout: [^{\n]+(\{[^\n]{1,1024}\})$", text, re.M)
+        state = diagnostics(ast.literal_eval(line))
+        if state.get("restaurant_id") != store:
+            raise ValueError("Unrelated Grubhub timeout")
+        reason = timeout_kind(state)
+    elif failure == "pickup_selection_unverified":
+        mode, = re.findall(r"^RuntimeError: Grubhub order mode did not settle to pickup "
+                           r"\(selected=None, offered=\[\], actionable=\[\], pickup_header=False, "
+                           r"delivery_header=False, last_request_mode=(PICKUP|DELIVERY), "
+                           r"blocked=False, clicked=False, preorder_applied=False(?:, pickup_switched=False, "
+                           r"next_pickup_header=False, [^\n]*dialog_visible=False)?\)$", text, re.M)
+        state = dict(last_request_mode=mode, offered=[], selected=None)
+        reason = selection_kind(state)
+    elif failure == "CalledProcessError" and re.search(r"502 Server Error: [^\n]*/tabs/[^/\s]+/scroll", text):
+        progress = attempt / RAW / "grubhub-discovery-progress.json"
+        dom = read(progress)
+        observed = dom["scroll_diagnostics"]["restaurant_id"]
+        if (dom["source_url"] != target["url"] or dom["order_mode"] != "pickup"
+                or dom["traversal"]["stop_reason"] != "browser_error"
+                or not re.fullmatch(r"[a-f0-9]{32}", dom["run_id"])
+                or f"'--run-id', '{dom['run_id']}'" not in text
+                or not re.fullmatch(r"[0-9]+", observed) or observed == store):
+            raise ValueError("No proof of a Grubhub redirect")
+        reason = "grubhub_branch_mismatch"
+        state = dict(restaurant_id=observed)
+        proof = dict(secondary="browser_scroll_bad_gateway", progress_sha256=harvest.evidence(attempt, progress))
+    else:
+        raise ValueError("Unsupported Grubhub diagnosis")
+    if reason == failure:
+        raise ValueError("No more specific Grubhub diagnosis")
+    return dict(scope="failed", items=[], failure_kind=reason, finished_at=receipt["finished_at"],
+                raw_path=str(path.relative_to(attempt.parent.parent)), raw_sha256=harvest.evidence(attempt, path),
+                grubhub_controls=dict(state=state, **proof))
+
+
 def replay(attempt, target, receipt, lookahead):
     """Run the current provider checks on the original files, never a hand-edited menu."""
     provider = target["provider"]
+    if provider == "grubhub" and receipt["status"] == "failed":
+        return grubhub_diagnosis(attempt, target, receipt)
     if receipt["status"] == "incomplete":
         subset = verified_subset(target, attempt, receipt)
         if subset:
@@ -100,6 +156,7 @@ def promote(conn, attempt, target, doc):
     if meta.get("recovery") == change and row["status"] == status:
         if (row["raw_sha256"] != change["sha256"] or row["raw_path"] != doc["raw_path"]
                 or row["failure_kind"] != doc.get("failure_kind")
+                or meta.get("grubhub_controls") != doc.get("grubhub_controls")
                 or [json.loads(i[0]) for i in stored] != doc["items"]):
             raise ValueError("Previous recovery does not match saved evidence")
         return None

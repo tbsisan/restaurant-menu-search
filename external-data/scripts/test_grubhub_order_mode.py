@@ -182,6 +182,7 @@ def test_next_pickup_header_after_switch_and_scheduler(clock, cleared):
                                      expected_restaurant_id='12661072')
     assert client.clicks == [modes.PICKUP_ONLY_SWITCH] and client.scheduled
     assert result['mode_evidence'] == 'next_pickup_header_and_request'
+    assert result['pickup_closed_at_observation']
     assert result['last_restaurant_request_mode'] == 'PICKUP'
     assert result['ui_verified'] and not result.get('closed_store_preorder')
 
@@ -376,6 +377,7 @@ def test_closed_no_preorder_accepts_only_matching_request_mode(clock):
     res = modes.select_order_mode(ok_client, 'tab', 'pickup', allow_closed_preorder=True)
     assert res['selected_mode'] == 'pickup'
     assert res['mode_evidence'] == 'closed_no_preorder_verified_request'
+    assert res['pickup_closed_at_observation']
 
     # Mismatched DELIVERY request or allow_closed_preorder=False must fail closed
     wrong_mode = ClosedNoPreorderClient('DELIVERY')
@@ -397,6 +399,12 @@ def test_closed_empty_menu_precedes_generic_timeout_only_for_confirmed_store(clo
                   'dialog':dict(dialog_visible=True), 'loading':dict(document_state='loading')}[change])
     client = Client(clock)
     client.evaluate = lambda *args: state
+    if change == 'wrong_store':
+        with pytest.raises(modes.ControlFailure, match='restaurant identity mismatch') as error:
+            modes.select_order_mode(client, 'tab', 'pickup', expected_restaurant_id='101')
+        assert error.value.reason == "grubhub_branch_mismatch"
+        assert not client.clicks
+        return
     with pytest.raises(modes.OrderControlsTimeout if change else modes.MenuUnavailable):
         modes.select_order_mode(client, 'tab', 'pickup', expected_restaurant_id='101')
 
@@ -408,3 +416,68 @@ def test_unavailable_menu_after_preorder_controls_disappear(clock):
     client.evaluate = lambda *args: dict(state, offered=['PICKUP'] if clock[0] == 0 else [])
     with pytest.raises(modes.MenuUnavailable):
         modes.select_order_mode(client, 'tab', 'pickup', expected_restaurant_id='101')
+
+
+def _terminal_state(**changes):
+    return dict(dict(document_state="complete", restaurant_id="101", request_matches_restaurant=True,
+                     restaurant_requests=1, last_request_mode="DELIVERY", offered=[], actionable=[],
+                     menu_cards=0, category_tabs=0, order_settings_closed=True, blocked=False,
+                     dialog_visible=False, url="secret", text="private data"), **changes)
+
+
+@pytest.mark.parametrize("change,reason", [
+    (dict(region_unavailable=True, restaurant_requests=0), "grubhub_region_unavailable"),
+    (dict(listing_unavailable=True), "grubhub_listing_unavailable"),
+    (dict(listing_unavailable=True, last_request_mode="PICKUP"), "grubhub_listing_unavailable"),
+    (dict(menu_unavailable_banner=True, delivery_paused=True), "delivery_menu_unavailable"),
+    (dict(menu_unavailable_banner=True, last_request_mode="PICKUP"), "menu_unavailable"),
+    (dict(menu_cards=28, category_tabs=13, restaurant_requests=0, last_request_mode=None), "menu_without_order_controls"),
+    (dict(restaurant_requests=0, last_request_mode=None), "no_menu_or_restaurant_request"),
+    (dict(last_request_mode="PICKUP"), "empty_pickup_page"),
+    (dict(delivery_paused=True), "empty_delivery_page"),
+    (dict(listing_unavailable=True, request_matches_restaurant=False), "empty_delivery_page"),
+    (dict(listing_unavailable=True, document_state="interactive"), "empty_delivery_page"),
+    (dict(listing_unavailable=True, menu_cards=1), "menu_without_order_controls"),
+    (dict(selected="DELIVERY", offered=["DELIVERY", "PICKUP"], pickup_disabled=True,
+          order_mode_closed=["PICKUP"], menu_cards=13), "pickup_closed_now"),
+    (dict(selected="DELIVERY", offered=["DELIVERY", "PICKUP"], pickup_disabled=True,
+          order_mode_closed=["DELIVERY"]), "pickup_control_disabled"),
+])
+def test_terminal_control_reason_does_not_guess_pickup(clock, change, reason):
+    client = Client(clock)
+    client.evaluate = lambda *_: _terminal_state(**change)
+    with pytest.raises(modes.ControlFailure) as error:
+        modes.select_order_mode(client, "tab", "pickup", allow_closed_preorder=True, expected_restaurant_id="101")
+    assert error.value.reason == reason
+    assert not ({"text", "url"} & error.value.diagnostics.keys())
+    assert not client.clicks
+    if change.get("region_unavailable"):
+        assert clock[0] == 0
+
+
+def test_closed_pickup_with_preorder_does_not_suppress_visible_cards(clock):
+    class Preorder(Client):
+        scheduled = False
+
+        def evaluate(self, tab, js):
+            if js == "performance.now()":
+                return 1000 * clock[0]
+            schedule = self.selected == "PICKUP" and not self.scheduled
+            return _terminal_state(menu_cards=23, category_tabs=9, offered=["DELIVERY", "PICKUP"],
+                                   selected=self.selected, actionable=["DELIVERY", "PICKUP"],
+                                   last_request_mode=self.selected, order_mode_closed=["PICKUP"],
+                                   schedule_apply_visible=schedule, schedule_apply_text="pickup",
+                                   blocked=schedule, dialog_visible=schedule)
+
+        def click(self, tab, selector, **kwargs):
+            self.clicks.append(selector)
+            if selector == modes.SCHEDULE_APPLY_SELECTOR:
+                self.scheduled = True
+            else:
+                self.selected = "PICKUP"
+
+    client = Preorder(clock)
+    result = modes.select_order_mode(client, "tab", "pickup", allow_closed_preorder=True,
+                                     expected_restaurant_id="101")
+    assert client.scheduled and len(client.clicks) == 2
+    assert result["ui_verified"] and result["closed_store_preorder"] and result["pickup_closed_at_observation"]

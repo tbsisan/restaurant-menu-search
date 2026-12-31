@@ -37,6 +37,8 @@ def availability_note(item):
 
 def dish_note(menu, item):
     parts = [availability_note(item)]
+    if menu.get("pickup_closed_at_observation"):
+        parts.insert(0, "pickup closed at observation")
     if menu["scope"] == "catalog_only":
         parts.insert(0, "pickup unverified" if menu.get("ordering_status") == "pickup_unverified"
                      else "online ordering unavailable on this provider")
@@ -176,7 +178,8 @@ def report_row(root, target):
     status = last.get("status", "pending")
     reason = last.get("failure_kind")
     notice = last.get("metrics", {}).get("ordering_availability") or {}
-    if reason in ("ordering_unavailable", "pickup_unavailable", "delivery_only", "menu_unavailable", "inactive_listing"):
+    if reason in ("ordering_unavailable", "pickup_unavailable", "delivery_only", "menu_unavailable", "inactive_listing",
+                  "pickup_closed_now", "grubhub_listing_unavailable"):
         status = "ordering_unavailable"
     elif reason in ("inventory_incomplete", "incomplete_inventory", "toast_partial_catalog"):
         status = "incomplete"
@@ -206,7 +209,8 @@ def report_row(root, target):
         "ordering_status": (partial["ordering_status"] if partial else
                             menu["ordering_status"] if status == "catalog_only" else
                             "pickup_verified" if status == "complete" else
-                            reason if reason in ("delivery_only", "menu_unavailable", "inactive_listing") else
+                            reason if reason in ("delivery_only", "menu_unavailable", "inactive_listing",
+                                                 "pickup_closed_now", "grubhub_listing_unavailable") else
                             "pickup_disabled" if status == "ordering_unavailable" and notice.get("availability") == "pickup_disabled" else
                             "ordering_unavailable" if status == "ordering_unavailable" else ""),
         "ordering_notice": (notice.get("banner", "")

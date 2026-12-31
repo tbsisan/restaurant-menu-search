@@ -2,11 +2,14 @@
 import time
 from pathlib import Path
 import requests
+from grubhub_control_evidence import delivery_only, diagnostics, selection_kind, terminal_reason, timeout_kind
 from menu_browser_interactions import poll_until, close_dialog, click_with_timeout
 
 ITEM_DIALOG_OPEN_JS = '!!document.querySelector(\'[data-testid="emi-container"]\')'
 CONTROL_READY_TIMEOUT_S = 90
 PICKUP_ONLY_SWITCH = '[data-testid="modal-backdrop"][role="dialog"] button:has-text("Switch to pickup")'
+DELIVERY_ONLY_SWITCH = (':is([data-testid="modal-backdrop"], [role="dialog"]):visible'
+                        ':has-text("This location is delivery") button:visible:has-text("Switch to delivery")')
 SCHEDULE_APPLY_SELECTOR = '[data-testid="apply-when-for"]'
 SCHEDULE_BUTTON_SELECTOR = '[data-testid="schedule-order-button"]'
 SETTINGS_WHENFOR_SELECTOR = '[data-testid="whenfor-launcher"]'
@@ -18,30 +21,30 @@ SETTINGS_TOGGLE_SELECTORS = {
 }
 
 
-class PickupUnavailable(RuntimeError):
+class ControlFailure(RuntimeError):
+    """A specific terminal observation, separately from its human-readable log."""
+    def __init__(self, message, reason, state):
+        self.reason = reason
+        self.diagnostics = diagnostics(state)
+        super().__init__(message)
+
+
+class PickupUnavailable(ControlFailure):
     """The restaurant explicitly offers delivery only."""
 
 
-class MenuUnavailable(RuntimeError):
+class MenuUnavailable(ControlFailure):
     """An empty, branch-matched menu with an explicit storefront refusal."""
 
 
-class OrderControlsTimeout(RuntimeError):
+class OrderControlsTimeout(ControlFailure):
     """No actionable mode control appeared. Keep bounded page evidence for diagnosis."""
     def __init__(self, controls):
         state = controls.value
-        self.diagnostics = {
-            'polls': controls.attempts,
-            'elapsed_s': round(controls.elapsed_s, 2),
-            'document_state': state.get('document_state'),
-            'restaurant_id': state.get('restaurant_id'),
-            'restaurant_requests': state.get('restaurant_requests'),
-            'last_request_mode': state.get('last_request_mode'),
-            'menu_cards': state.get('menu_cards'),
-            'category_tabs': state.get('category_tabs'),
-            'dialog_visible': state.get('dialog_visible'),
-        }
-        super().__init__(f'Grubhub order controls did not load before the readiness timeout {self.diagnostics}')
+        super().__init__('Grubhub order controls did not load before the readiness timeout',
+                         timeout_kind(state), state)
+        self.diagnostics.update(polls=controls.attempts, elapsed_s=round(controls.elapsed_s, 2))
+        self.args = (f'{self.args[0]} {self.diagnostics}',)
 
 
 ORDER_MODE_STATE_JS = r'''(() => {
@@ -55,7 +58,11 @@ ORDER_MODE_STATE_JS = r'''(() => {
  const rangeButton=document.querySelector('[data-testid="out-of-delivery-switch-pickup"]');
  const dialogs=[...document.querySelectorAll('[data-testid="modal-backdrop"],[role="dialog"]')]
    .filter(n=>n.getClientRects().length);
- const deliveryOnly=dialogs.some(n=>/^This location is delivery[- ]only\b/i.test(n.innerText.trim()));
+ const deliveryPrompt=dialogs.find(n=>getComputedStyle(n).visibility==='visible' &&
+   /(?:^|\n)\s*This location is delivery[-\u2010\u2011 ]only\b/i.test(n.innerText.trim()));
+ const deliverySwitches=deliveryPrompt ? [...deliveryPrompt.querySelectorAll('button')].filter(e=>
+   e.innerText.trim()==='Switch to delivery' && !e.disabled && e.getAttribute('aria-disabled')!=='true' &&
+   e.getClientRects().length && getComputedStyle(e).visibility==='visible') : [];
  const pickupPrompt=dialogs.find(n=>/^This location is pickup[- ]only\b/i.test(n.innerText.trim()));
  const switches=pickupPrompt?.matches('[data-testid="modal-backdrop"][role="dialog"]')
    ? [...pickupPrompt.querySelectorAll('button')].filter(e=>e.innerText.trim()==='Switch to pickup' &&
@@ -98,16 +105,30 @@ ORDER_MODE_STATE_JS = r'''(() => {
    el.getAttribute('aria-pressed')==='true'||el.getAttribute('aria-checked')==='true'||
    el.classList.contains('active')||!!el.querySelector('input:checked')
  ))?.[0]||null;
+ const visible=el=>!!el?.getClientRects().length && getComputedStyle(el).visibility==='visible';
  const orderModeClosed=inputs.filter(input=>{
    const lbl=document.querySelector('[data-testid="order-method-radio-option-'+CSS.escape(input.value)+'"]');
-   return !!lbl && /\bclosed\b/i.test((lbl.innerText||'').trim());
+   return visible(lbl) && /\bclosed\b/i.test((lbl.innerText||'').trim());
  }).map(input=>input.value);
+ const pickupDisabled=inputs.some(input=>{
+   const lbl=document.querySelector('[data-testid="order-method-radio-option-PICKUP"]');
+   return input.value==='PICKUP' && visible(lbl) &&
+     (input.disabled || input.getAttribute('aria-disabled')==='true' || lbl.getAttribute('aria-disabled')==='true');
+ });
+ const country=/^Grubhub food delivery is not available in your country[.!]?$/i;
+ const regionUnavailable=country.test(document.title.trim()) || [...document.querySelectorAll('h1,h2,h3,p')]
+   .some(el=>visible(el) && country.test(el.innerText.trim()));
+ const listingUnavailable=[...document.querySelectorAll('[data-testid="unorderable-menu-prompt"] :is(h1,h2,h3,h4,p)')]
+   .some(el=>visible(el) && !el.closest('article,[role="dialog"]') &&
+     /^Not available on Grubhub right now[.!]?$/i.test(el.innerText.trim()));
  const orderSettings=document.querySelector('[data-testid="restaurant-order-settings"]');
  const orderSettingsClosed=!!orderSettings&&!!orderSettings.getClientRects().length&&/^closed\b/i.test((orderSettings.innerText||'').trim());
  const menuUnavailableBanner=[...document.querySelectorAll('h1,h2,h3,h4,h5,h6,p,span,div')]
    .some(el=>!el.closest('article,[role="dialog"],[data-testid="modal-backdrop"]') && el.children.length===0 &&
      el.getClientRects().length && getComputedStyle(el).visibility==='visible' &&
      /^this menu isn['’]t available right now[.!]?$/i.test((el.textContent||'').trim()));
+ const deliveryPaused=[...document.querySelectorAll('[data-testid="restaurant-order-settings"],[data-testid="order-method-subtext"]')]
+   .some(el=>visible(el) && /delivery is paused due to high demand/i.test(el.innerText));
  // A timeout can mean a loading shell, an unexpected destination, or a rendered
  // menu without the expected controls. Never log raw page text or request URLs.
  const diagnostics = {
@@ -121,7 +142,7 @@ ORDER_MODE_STATE_JS = r'''(() => {
  // Grubhub mounts the radios behind the scheduling dialog before its
  // close control becomes actionable. Test the actual label we would click.
  const actionable=inputs.filter(input=>{
-   if(input.disabled)return false;
+   if(input.disabled||input.getAttribute('aria-disabled')==='true')return false;
    const labels=document.querySelectorAll('[data-testid="order-method-radio-option-'+CSS.escape(input.value)+'"]');
    if(labels.length!==1)return false;
    const label=labels[0], r=label.getBoundingClientRect();
@@ -135,8 +156,10 @@ ORDER_MODE_STATE_JS = r'''(() => {
    next_pickup_header:nextPickupHeader, document_origin_ms:performance.timeOrigin,
    delivery_header:deliveryHeader,
    request_matches_restaurant:sameRestaurant,
-   out_of_range:outOfRange, delivery_only:deliveryOnly,
+   out_of_range:outOfRange, delivery_only:!!deliveryPrompt, delivery_switch:deliverySwitches.length===1,
    order_mode_closed:orderModeClosed, menu_unavailable_banner:menuUnavailableBanner,
+   listing_unavailable:listingUnavailable, region_unavailable:regionUnavailable,
+   pickup_disabled:pickupDisabled, delivery_paused:deliveryPaused,
    order_settings_closed:orderSettingsClosed,
    schedule_apply_visible:scheduleApplyVisible, schedule_apply_text:scheduleApplyText,
    schedule_apply_rect:applyRect?[Math.round(applyRect.x),Math.round(applyRect.y),Math.round(applyRect.width),Math.round(applyRect.height)]:null,
@@ -173,16 +196,22 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
     settings_whenfor_clicked=False
     settings_update_clicked=False
     wrong_mode_schedule_closed=False
+    pickup_closed_seen=False
 
     def check_empty_menu(state):
-        # Give a closed restaurant its usual opportunity to load a preorder
-        # menu first. Missing radios or a Closed label alone are inconclusive.
-        if (expected_restaurant_id and state.get('restaurant_id') == expected_restaurant_id
-                and state.get('document_state') == 'complete' and state.get('menu_cards') == 0
-                and state.get('menu_unavailable_banner') and not state.get('dialog_visible')
-                and not state.get('out_of_range') and state.get('request_matches_restaurant')
-                and state.get('last_request_mode') == wanted):
-            raise MenuUnavailable("Grubhub menu unavailable: this menu isn't available right now")
+        # Only interpret terminal notices after the normal opportunity to
+        # switch mode or schedule. A Closed label alone is inconclusive.
+        if not expected_restaurant_id or state.get('restaurant_id') != str(expected_restaurant_id):
+            return
+        reason = terminal_reason(state, wanted, preorder_applied=preorder_applied)
+        if reason == 'pickup_closed_now':
+            raise ControlFailure('Grubhub pickup is closed at observation', reason, state)
+        if reason == 'grubhub_listing_unavailable':
+            raise MenuUnavailable('Not available on Grubhub right now', reason, state)
+        if reason == 'menu_unavailable':
+            raise MenuUnavailable("Grubhub menu unavailable: this menu isn't available right now", reason, state)
+        if reason == 'delivery_menu_unavailable':
+            raise ControlFailure('Grubhub delivery menu unavailable, pickup unknown', reason, state)
 
     def verified_pickup_only(state):
         # AlTayeb renders the pickup-only header even before the delivery
@@ -198,17 +227,6 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
                 and not state.get('dialog_visible') and not state.get('blocked')
                 and not state.get('delivery_header') and not state.get('out_of_range')
                 and next_pickup_ack is not None)
-
-    def verified_delivery_only(state):
-        # Grubhub also renders single-order-method-available-header="Delivery only"
-        # without an interactive modal (e.g. Oyaki Sushi). Require restaurant-matched
-        # DELIVERY acknowledgement when inferring from the header alone.
-        return bool(state.get('delivery_only')) or (
-            bool(state.get('delivery_header')) and not state.get('offered')
-            and not state.get('pickup_prompt') and not state.get('pickup_header')
-            and bool(state.get('request_matches_restaurant'))
-            and state.get('last_request_mode')=='DELIVERY'
-        )
 
     def verified_closed_no_preorder(state):
         # Closed stores not taking preorders hide the order-method radios and
@@ -233,6 +251,7 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
         return bool(
             wanted in (state.get('order_mode_closed') or [])
             or state.get('menu_unavailable_banner')
+            or (state.get('order_settings_closed') and not state.get('menu_cards'))
             or (state.get('schedule_apply_visible') and not state.get('menu_cards') and not state.get('category_tabs'))
         )
 
@@ -249,12 +268,47 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
                     or (mode=='pickup' and bool(state.get('pickup_header'))))
         return False
 
+    def safe_modal_click(selector):
+        """An animating modal can move or be covered during a native click."""
+        try:
+            click_with_timeout(client, tab, selector, timeout_ms=6000)
+            return True
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code in (409, 504):
+                return False
+            raise
+
     def read_state():
-        nonlocal next_pickup_ack
+        nonlocal next_pickup_ack, pickup_closed_seen
         state=client.evaluate(tab,ORDER_MODE_STATE_JS)
         if not isinstance(state,dict):raise RuntimeError('Cannot inspect Grubhub order mode')
-        if mode=='pickup' and verified_delivery_only(state):
-            raise PickupUnavailable('Grubhub pickup unavailable: this location is delivery-only')
+        if mode == 'pickup' and state.get('region_unavailable') and not state.get('menu_cards'):
+            raise ControlFailure('Grubhub food delivery is not available in this country',
+                                 'grubhub_region_unavailable', state)
+        if (expected_restaurant_id and state.get('restaurant_id')
+                and state['restaurant_id'] != str(expected_restaurant_id)
+                and state.get('document_state') == 'complete'):
+            raise ControlFailure('Grubhub restaurant identity mismatch', 'grubhub_branch_mismatch', state)
+        if mode=='pickup' and delivery_only(state):
+            if expected_restaurant_id and state.get('restaurant_id') != str(expected_restaurant_id):
+                raise ControlFailure('Cannot confirm Grubhub branch', 'pickup_selection_unverified', state)
+            # Acknowledge the explicit modal once. Retain the original notice
+            # and end the pickup visit before any delivery catalog is read.
+            if expected_restaurant_id and state.get('delivery_only') and state.get('delivery_switch'):
+                state = dict(state, delivery_switch_clicked=safe_modal_click(DELIVERY_ONLY_SWITCH))
+                if state['delivery_switch_clicked']:
+                    after = poll_until(lambda: client.evaluate(tab, ORDER_MODE_STATE_JS),
+                                       ready=lambda s: not s.get('delivery_only'),
+                                       timeout_s=2, poll_s=.25)
+                    if after.value.get('restaurant_id') != str(expected_restaurant_id):
+                        raise ControlFailure('Grubhub restaurant identity mismatch',
+                                             'grubhub_branch_mismatch', after.value)
+                    state['delivery_prompt_dismissed'] = after.ready
+            raise PickupUnavailable('Grubhub pickup unavailable: this location is delivery-only',
+                                    'delivery_only', state)
+        if (mode == 'pickup' and 'PICKUP' in (state.get('order_mode_closed') or [])
+                and (not expected_restaurant_id or state.get('restaurant_id') == str(expected_restaurant_id))):
+            pickup_closed_seen=True
         # Grubhub can clear resource timing entries while its two scheduler
         # screens close. Retain a witnessed pickup request only for this
         # continuous next-pickup header, restaurant and document.
@@ -277,24 +331,15 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
     # The splash page can be fully loaded long before the restaurant request.
     # Keep that read-only wait separate from the shorter transition budget.
     controls=poll_until(read_state, ready=lambda state: bool(
-        state.get('offered') or state.get('out_of_range') or state.get('blocked') or verified_delivery_only(state)
+        state.get('offered') or state.get('out_of_range') or state.get('blocked') or delivery_only(state)
         or state.get('pickup_switch') or verified_pickup_only(state) or verified_next_pickup(state)
         or verified_closed_no_preorder(state)
-        or (allow_closed_preorder and (state.get('schedule_apply_visible') or state.get('schedule_button_visible')))),
+        or (allow_closed_preorder and (state.get('schedule_apply_visible') or state.get('schedule_button_visible')
+                                      or state.get('settings_whenfor_visible') or state.get('settings_toggles')))),
         timeout_s=CONTROL_READY_TIMEOUT_S, poll_s=1)
     if not controls.ready:
         check_empty_menu(controls.value)
         raise OrderControlsTimeout(controls)
-
-    def safe_modal_click(selector):
-        """Native clicks on animating scheduler modals can return HTTP 409/504 if the target moves or is covered."""
-        try:
-            click_with_timeout(client, tab, selector, timeout_ms=6000)
-            return True
-        except requests.HTTPError as exc:
-            if exc.response is not None and exc.response.status_code in (409, 504):
-                return False
-            raise
 
     def inspect():
         nonlocal clicked, range_clicked, selected_at, settled_at, switched_after
@@ -382,7 +427,7 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
         verified_single = (
             verified_pickup_only(state)
             or verified_next_pickup(state)
-            or (mode=='delivery' and verified_delivery_only(state) and not state.get('dialog_visible'))
+            or (mode=='delivery' and delivery_only(state) and not state.get('dialog_visible'))
             or verified_closed_no_preorder(state)
         )
         preorder_request_refreshed = (
@@ -433,7 +478,7 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
             mode_evidence='closed_no_preorder_verified_request'
         elif verified_pickup_only(state):
             mode_evidence='pickup_only_header_and_request'
-        elif mode=='delivery' and verified_delivery_only(state):
+        elif mode=='delivery' and delivery_only(state):
             mode_evidence='delivery_only_header_and_request'
         else:
             mode_evidence='native_radio'
@@ -442,11 +487,15 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
                  'mode_evidence':mode_evidence}
         if preorder_applied:
             summary['closed_store_preorder']=True
+        if pickup_closed_seen or (mode == 'pickup' and (
+                verified_next_pickup(state) or verified_closed_no_preorder(state))):
+            summary['pickup_closed_at_observation']=True
         return summary
     check_empty_menu(state)
     if state.get('out_of_range'):
         raise RuntimeError('Grubhub out-of-range popup did not close after switching to pickup')
-    raise RuntimeError(f"Grubhub order mode did not settle to {mode} "
+    details=dict(state, clicked=clicked, pickup_switched=switched_after is not None, preorder_applied=preorder_applied)
+    raise ControlFailure(f"Grubhub order mode did not settle to {mode} "
                        f"(selected={state.get('selected')}, offered={state.get('offered')}, "
                        f"actionable={state.get('actionable')}, pickup_header={state.get('pickup_header')}, "
                        f"delivery_header={state.get('delivery_header')}, "
@@ -455,7 +504,8 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
                        f"preorder_applied={preorder_applied}, pickup_switched={switched_after is not None}, "
                        f"next_pickup_header={state.get('next_pickup_header')}, "
                        f"request_matches_restaurant={state.get('request_matches_restaurant')}, "
-                       f"menu_cards={state.get('menu_cards')}, dialog_visible={state.get('dialog_visible')})")
+                       f"menu_cards={state.get('menu_cards')}, dialog_visible={state.get('dialog_visible')})",
+                       selection_kind(details), details)
 
 
 def close_owned_item(client,tab):

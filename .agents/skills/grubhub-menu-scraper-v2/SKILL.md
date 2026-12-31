@@ -138,6 +138,23 @@ Check the selected method with each group of mounted items and each scroll
 position, even when there are no cards. Stop on a conflicting selection
 before saving any further prices. Radios can disappear during scrolling.
 
+For failed shallow pickup visits, check the attempt's
+`pickup/menus/raw/grubhub-order-failure.json` and optional sibling PNG.
+Use the JSON only for the same store and run. A country restriction,
+missing controls, or an empty page gives no proof of pickup closure.
+“This menu isn't available right now” in delivery mode leaves pickup
+unknown. “Not available on Grubhub right now” in the storefront prompt
+applies to the listing. Neither establishes permanent closure.
+
+Give closed pickup its usual chance to schedule. Keep verified prices
+with a pickup-closed observation when a future pickup menu loads. If the
+pickup control stays disabled and explicitly says Closed, report current
+pickup closure separately from a delivery-only location.
+
+When the matching restaurant's “This location is delivery-only” dialog
+offers “Switch to delivery”, acknowledge it once. End the pickup visit
+with the delivery-only notice. Never extract delivery prices as pickup.
+
 Compare category tabs with card categories after collapsing whitespace.
 Keep the original labels in the captured menu and observation history.
 

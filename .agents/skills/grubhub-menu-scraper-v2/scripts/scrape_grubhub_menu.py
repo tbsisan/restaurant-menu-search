@@ -33,7 +33,8 @@ from camoufox_rest_client import CamoufoxRestClient as BaseCamoufoxRestClient, r
 from grubhub_options import capture_options, capture_key, read_checkpoint, write_checkpoint, complete_capture
 from grubhub_options_api import fetch_full_catalog
 from grubhub_category_recovery import revisit
-from grubhub_order_mode import output_directory, select_order_mode, PickupUnavailable, OrderControlsTimeout
+from grubhub_order_mode import output_directory, select_order_mode, PickupUnavailable, OrderControlsTimeout, ControlFailure
+from grubhub_control_evidence import save_failure
 from grubhub_harvest_batch import read_batch, select_batch, progress as batch_progress, record_discovery
 from grubhub_observation_history import prepare_history, history_path, missing_category_tabs
 from menu_capture_storage import atomic_json, capture_lock, CheckpointError, CaptureLockedError
@@ -337,23 +338,28 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
     observation = None
     watch = {"observe_grubhub_pickup": restaurant_identity(url)} if lookahead else {}
     tab_id = client.open_tab(url, lat, lon, args.timezone, **watch)
+    verified_route = getattr(client, 'route_verified', False) is True
+    rest_id_for_catalog = restaurant_identity(url)
+
+    def keep_failure(reason, state):
+        if not collect_options and expected_mode == "pickup" and verified_route:
+            try:
+                save_failure(raw_dir, client, tab_id, run_id, rest_id_for_catalog, reason, state)
+            except OSError:
+                print("Unable to persist Grubhub control diagnostics", file=sys.stderr)
+
     try:
-        verified_route = getattr(client, 'route_verified', False) is True
         client.wait(tab_id, timeout_ms=15000)
         pacing.pause('render')
 
         allow_closed_preorder = bool(getattr(args, 'allow_closed_preorder', False))
         if expected_mode:
             if allow_closed_preorder:
-                try:
-                    mode_context=select_order_mode(client,tab_id,expected_mode,allow_closed_preorder=True,
-                                                   expected_restaurant_id=restaurant_identity(url))
-                except TypeError:
-                    mode_context=select_order_mode(client,tab_id,expected_mode)
+                mode_context = select_order_mode(client, tab_id, expected_mode, allow_closed_preorder=True,
+                                                 expected_restaurant_id=rest_id_for_catalog)
             else:
-                mode_context=select_order_mode(client,tab_id,expected_mode)
+                mode_context = select_order_mode(client, tab_id, expected_mode)
         client.dismiss_modal(tab_id)
-        rest_id_for_catalog = restaurant_identity(url)
         catalog_diagnostics = []
 
         def read_catalog(phase):
@@ -398,6 +404,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             # Keep the final inventory check too, including for missing IDs.
             if (not collect_options and expected_mode == 'pickup' and rest_id_for_catalog
                     and observed and observed != rest_id_for_catalog):
+                keep_failure("grubhub_branch_mismatch", {"restaurant_id": observed})
                 raise ValueError(f"Grubhub restaurant identity mismatch "
                                  f"(requested={rest_id_for_catalog}, observed={observed})")
 
@@ -447,6 +454,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             # Radios may unmount on scroll or be absent at pickup-only stores.
             # A visible change of method invalidates the whole price inventory.
             if expected_mode and selected and str(selected).lower() != expected_mode:
+                keep_failure("pickup_mode_mismatch", {"restaurant_id": header_id, "selected": selected})
                 raise ValueError(f"Grubhub {expected_mode} mode mismatch during {phase} "
                                  f"(selected={selected!r})")
 
@@ -743,18 +751,25 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             batch_state['complete']=discovery_complete and summary['options_complete']
             atomic_json(batch_path,batch_state)
 
-    except OrderControlsTimeout as exc:
+    except ControlFailure as exc:
+        keep_failure(exc.reason, exc.diagnostics)
         if batch_mode:
-            batch_state['last_run'].update(status='order_controls_timeout', diagnostics=exc.diagnostics)
-            atomic_json(batch_path, batch_state)
+            status = 'order_controls_timeout' if isinstance(exc, OrderControlsTimeout) else exc.reason
+            if isinstance(exc, PickupUnavailable) and (
+                    expected_mode != 'pickup' or not restaurant_identity(url)
+                    or restaurant_identity(client.evaluate(tab_id, 'location.href')) != restaurant_identity(url)):
+                status = 'grubhub_branch_mismatch'
+            batch_state['last_run'].update(status=status, diagnostics=exc.diagnostics)
+            atomic_json(batch_path,batch_state)
         raise
-    except PickupUnavailable:
-        # Only mark a listing unavailable if the current page still belongs
-        # to this job. A redirect or lost browser must not block another store.
-        if (batch_mode and expected_mode == 'pickup' and restaurant_identity(url)
-                and restaurant_identity(client.evaluate(tab_id, 'location.href')) == restaurant_identity(url)):
-            batch_state['last_run']['status'] = 'delivery_only'
-            atomic_json(batch_path, batch_state)
+    except requests.HTTPError as exc:
+        if (exc.response is not None and exc.response.status_code == 502
+                and (exc.response.url or '').endswith('/scroll')):
+            keep_failure("browser_scroll_bad_gateway", {})
+        raise
+    except RuntimeError as exc:
+        if str(exc).startswith('Scheduling popup did not close'):
+            keep_failure("grubhub_schedule_blocked", {})
         raise
     finally:
         client.close_tab(tab_id)

@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from grubhub_capture_control import restaurant_identity
+from grubhub_control_evidence import read_failure
 from grubhub_observation_history import missing_category_tabs
 from harvest_location import location_flags
 from orchestrate_grubhub_harvests import SCRAPER
@@ -341,6 +342,7 @@ def _read_inventory(workdir: Path, url: str, store_id: str, run_id: str) -> dict
         issue = "incomplete_inventory"
     return {
         "inventory_complete": issue is None, "inventory_issue": issue,
+        **({"pickup_closed_at_observation": True} if context.get("pickup_closed_at_observation") is True else {}),
         "conflicting_prices": conflicts, "unverified_catalog_items": unverified,
         "items": items, "restaurant": restaurant,
         "hours": restaurant.get("listed_hours"), "daypart_coverage": menu.get("daypart_coverage"),
@@ -415,5 +417,11 @@ def capture(target: dict, workdir: Path, profile_id: str, *, lookahead=False) ->
         *(["--lookahead"] if lookahead else []),
         *location_flags(env, "grubhub", SimpleNamespace(**target)),
     ]
-    subprocess.run(command, env=env, check=True)
+    try:
+        subprocess.run(command, env=env, check=True)
+    except subprocess.CalledProcessError as error:
+        failure = read_failure(workdir, run_id, store_id)
+        if failure and error.returncode in (1, 2):
+            raise failure from error
+        raise
     return _read_inventory(workdir, url, store_id, run_id)

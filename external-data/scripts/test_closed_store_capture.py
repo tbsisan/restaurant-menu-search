@@ -413,16 +413,17 @@ def test_grubhub_closed_store_zero_dom_cards_recovers_via_full_catalog_and_passe
     monkeypatch.setattr(gh, "CamoufoxRestClient", ClosedZeroCardClient)
     monkeypatch.setattr(gh, "ROOT", tmp_path)
     monkeypatch.setattr(gh.time, "sleep", lambda _: None)
-    monkeypatch.setattr(
-        gh,
-        "select_order_mode",
-        lambda client, tab, mode, allow_closed_preorder=False: {
+    def select_for_branch(client, tab, mode, allow_closed_preorder=False, expected_restaurant_id=None):
+        assert allow_closed_preorder
+        assert expected_restaurant_id == gh.restaurant_identity(GH_URL)
+        return {
             "selected_mode": mode,
             "ui_verified": True,
             "last_restaurant_request_mode": mode.upper(),
             "mode_evidence": "native_radio",
-        },
-    )
+        }
+
+    monkeypatch.setattr(gh, "select_order_mode", select_for_branch)
     monkeypatch.setattr(
         gh,
         "fetch_full_catalog",

@@ -387,7 +387,9 @@ def test_delivery_only_blocks_only_verified_pickup_work(tmp_path, monkeypatch, s
         def close_session(self): pass
         def evaluate(self, tab, expression):
             if expression == modes.ORDER_MODE_STATE_JS:
-                return {'delivery_only': True, 'offered': [], 'last_request_mode': 'PICKUP'}
+                # The page matches at selection. The redirect case changes
+                # branch between that observation and final URL verification.
+                return {'restaurant_id': '1', 'delivery_only': True, 'offered': [], 'last_request_mode': 'PICKUP'}
             assert expression == 'location.href'
             return target.ordering_url if same_store else 'https://www.grubhub.com/restaurant/other/2'
 

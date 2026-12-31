@@ -45,6 +45,38 @@ def install(client, tab, html, behavior=''):
     })()'''.replace('FIXTURE', json.dumps(html)).replace('BEHAVIOR', behavior))
 
 
+def test_delivery_only_switch_is_limited_to_the_visible_prompt(page, monkeypatch):
+    client, tab = page
+    install(client, tab, """
+        <body>
+          <button>Switch to delivery</button>
+          <div role="dialog" data-testid="modal-backdrop">
+            <button>Close</button>
+            <h2>This location is delivery-only</h2>
+            <button id="switch"><span>Switch to delivery</span></button>
+          </div>
+        </body>
+    """, """
+        document.querySelector('#switch').onclick=e=>{
+          if (e.isTrusted) document.querySelector('[role="dialog"]').remove();
+        };
+    """)
+    evaluate = client.evaluate
+    def fixture_branch(tab, script):
+        state = evaluate(tab, script)
+        if script == modes.ORDER_MODE_STATE_JS:
+            # Only the branch identity is synthetic on about:blank.
+            state["restaurant_id"] = "12"
+        return state
+    monkeypatch.setattr(client, "evaluate", fixture_branch)
+    with pytest.raises(modes.PickupUnavailable) as error:
+        modes.select_order_mode(client, tab, "pickup", expected_restaurant_id="12")
+    assert error.value.diagnostics["delivery_prompt_dismissed"]
+    assert client.evaluate(tab, 'window.fixtureEvents.filter(e=>e.type==="click")') == [
+        {"type": "click", "trusted": True}
+    ]
+
+
 def test_late_schedule_then_settings_before_native_pickup(page):
     client, tab = page
     install(client, tab, """

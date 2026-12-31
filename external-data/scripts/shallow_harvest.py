@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from camoufox_rest_client import BrowserProfileError, PROFILE_FAILURE_EXIT_CODE
+import grubhub_control_evidence as gh_evidence
 import menu_challenge_watch as access
 from harvest_location import valid_point
 from menu_capture_storage import atomic_json, capture_lock
@@ -346,6 +347,14 @@ def run_worker(args):
     except (Exception, SystemExit) as exc:
         traceback.print_exc()
         failure = failure_kind(attempt, type(exc).__name__)
+        if (target["provider"] == "grubhub" and isinstance(exc, gh_evidence.VisitFailure)
+                and failure != "challenge_timeout"):
+            failure = exc.reason
+            file = gh_evidence.RAW / gh_evidence.ARTIFACT
+            metrics["grubhub_controls"] = dict(state=exc.state, raw_path=str(file),
+                                               raw_sha256=evidence(attempt, file))
+            if failure in gh_evidence.NOTICES:
+                notice = dict(availability=failure, banner=gh_evidence.NOTICES[failure])
         if (target["provider"] == "ubereats" and isinstance(exc, subprocess.CalledProcessError)
                 and exc.returncode == 2 and failure != "challenge_timeout"):
             from shallow_ubereats import failed_ordering_notice, scheduled_pickup_failure
@@ -380,7 +389,8 @@ def run_worker(args):
                 metrics["cleanup_failed"] = True
         metrics.update(failure_kind=failure, inventory_complete=not code,
                        duration_seconds=round(time.monotonic()-started, 2))
-        if (failure in ("ordering_unavailable", "delivery_only", "menu_unavailable", "inactive_listing")
+        if (failure in ("ordering_unavailable", "delivery_only", "menu_unavailable", "inactive_listing",
+                        "pickup_closed_now", "grubhub_listing_unavailable")
                 and code != PROFILE_FAILURE_EXIT_CODE):
             status = "ordering_unavailable"
             if failure == "menu_unavailable":
