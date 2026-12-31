@@ -151,8 +151,8 @@ def test_detail_request_survives_full_resource_history(page, monkeypatch):
         window.fetch=async()=>({ok:true,status:200,text:async()=>'{}'});
     """)
     build = api.fetch_expression
-    def fixture_request(*args):
-        return (build(*args).replace('location.hostname', '"www.grubhub.com"')
+    def fixture_request(*args, **kwargs):
+        return (build(*args, **kwargs).replace('location.hostname', '"www.grubhub.com"')
                 .replace('location.pathname', '"/restaurant/fixture/2"'))
 
     monkeypatch.setattr(api, 'fetch_expression', fixture_request)
