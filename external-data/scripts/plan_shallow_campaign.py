@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import plan_downriver_harvest_queue as resolver
 from menu_capture_storage import atomic_json, atomic_write
 from plan_shallow_pilot import read_rows
+import prepared_food_reviews as food
 from shallow_catalog import SEARCHABLE, blind_set, connect, csv_safe, listing_key
 from shallow_harvest import load_targets, validate_target
 import toast_app
@@ -116,15 +117,20 @@ def resolve(rows, indexes, sealed):
         cid = row["canonical_id"]
         if cid in sealed[0]:
             continue
+        hold = food.on_hold(row)
         for pr in SMALL + BIG:
             info = (row.get("ordering_channels") or {}).get(pr)
             if not info:
+                continue
+            base = dict(canonical_id=cid, name=row["canonical_name"], city=row["city"], provider=pr)
+            if hold:
+                review.append(dict(base, url=info.get("store_url"), reason=food.REASON,
+                                   flags=[], rejected_target=True))
                 continue
             item = resolver._pick_best_url_for_channel(pr, venue=row, channel_info=info,
                                                        allow_derived=True, **indexes)
             if not item["url"]:
                 item = reviewed_entry(row, pr) or item
-            base = dict(canonical_id=cid, name=row["canonical_name"], city=row["city"], provider=pr)
             if not item["url"]:
                 pending = [c for c in row.get("provider_review_candidates") or []
                            if c["channel"] == pr and c.get("url")]
@@ -155,10 +161,15 @@ def select_listings(candidates, history):
         if v["status"] in SEARCHABLE:
             covered.add(v["canonical_id"])
     groups = defaultdict(list)
+    skipped = {}
+    # A storefront may have been identified only after URL enrichment.
+    held = food.held_branches(candidates)
     for t in candidates:
+        if t["canonical_id"] in held:
+            skipped[t["canonical_id"], t["provider"]] = (food.REASON, None)
+            continue
         groups[t["listing_key"]].append(t)
     options = defaultdict(dict)
-    skipped = {}
     for key, group in groups.items():
         prior = seen.get(key, set())
         owner = min(group, key=lambda t: (t["canonical_id"] not in prior,
@@ -248,7 +259,7 @@ def location_report(candidates, review, ordered, history):
     locations = {}
     reasons = defaultdict(set)
     for row in review:
-        if row.get("rejected_target") or row["reason"] == "shared_listing":
+        if row.get("rejected_target") or row["reason"] in ("shared_listing", food.REASON):
             locations[row["canonical_id"]] = row
             reasons[row["canonical_id"]].add(row["reason"])
     for t in candidates:
@@ -270,6 +281,8 @@ def location_report(candidates, review, ordered, history):
             state = "reused"
         elif first:
             state = "alternative" if tried[cid] else first["phase"]
+        elif food.REASON in reasons[cid]:
+            state = "prepared_food_hold"
         elif "blind_test_listing" in reasons[cid]:
             state = "blind_test_listing"
         elif tried[cid]:
@@ -305,7 +318,7 @@ def write_plan(dest, candidates, review, history):
         summary[wave] = dict(jobs=len(jobs), providers=dict(Counter(t["provider"] for t in jobs)),
                              sha256=hashlib.sha256(text.encode()).hexdigest())
     by_key = {t["listing_key"]: t["canonical_id"] for t in candidates
-              if skipped.get((t["canonical_id"], t["provider"]), ("",))[0] != "shared_listing"}
+              if skipped.get((t["canonical_id"], t["provider"]), ("",))[0] not in ("shared_listing", food.REASON)}
     for t in candidates:
         cid, pr = t["canonical_id"], t["provider"]
         if (cid, pr) in skipped:

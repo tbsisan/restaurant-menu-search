@@ -16,6 +16,7 @@ from plan_downriver_harvest_queue import (
     DEFAULT_REGISTRY, _review_flags, _review_key, _store_id_from_link, extract_toast_slug,
     normalize_provider_url, norm_text,
 )
+from prepared_food_reviews import on_hold
 
 # Allocate scarce providers first. This is a test sample, not a provider market-share estimate.
 QUOTAS = {"beyondmenu": 5, "clover": 5, "toast": 7, "grubhub": 9, "ubereats": 10, "doordash": 14}
@@ -25,7 +26,7 @@ HOLDOUT = Path(__file__).resolve().parents[1] / "raw-untracked/holdout15-2026122
 def target_for(row, provider):
     """No legacy enrichment or fallback to guessed URLs from other branches."""
     info = row["ordering_channels"].get(provider)
-    if not info or not info.get("store_url"):
+    if not info or not info.get("store_url") or on_hold(row):
         return None
     raw = info["store_url"]
     if provider == "toast" and urlsplit(raw).hostname == "toast.app":

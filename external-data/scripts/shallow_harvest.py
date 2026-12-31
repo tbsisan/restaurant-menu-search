@@ -26,6 +26,7 @@ from menu_harvest_orchestrator_core import (
     iso, profile_tabs, run_dispatch,
 )
 from plan_shallow_pilot import QUOTAS, read_rows
+from prepared_food_reviews import on_hold
 from restaurant_address_matching import compare_streets
 from resolve_proxy_env import load_export_file, resolve_profile
 from scrape_network_policy import require_resolved_route
@@ -292,6 +293,8 @@ def run_worker(args):
     metrics = {}
     try:
         validate_target(target)
+        if on_hold(target):
+            raise ValueError("Prepared menu on hold")
         if (root.name, root.parent.name) != (target["canonical_id"], target["provider"]):
             raise ValueError("Wrong target directory")
         with capture_lock(root / "capture.lock"):
@@ -446,7 +449,10 @@ def dispatch(args):
         raise ValueError("Shallow inventories require pickup and cannot select option work")
     args.output_dir = args.output_dir.resolve() / "shallow"
     args.state = args.output_dir / "state.json"
-    targets = load_targets(args.shallow_manifest)
+    targets = [t for t in load_targets(args.shallow_manifest) if not on_hold(t.row)]
+    if not targets:
+        print("All listings in this manifest are on hold for prepared menu review.")
+        return 0
     providers = []
     for provider in dict.fromkeys(args.providers):
         group = [t for t in targets if t.row["provider"] == provider]

@@ -169,7 +169,7 @@ def snapshot(plan, db, root, now=None):
     provisional = {k: v for k, v in provisional.items() if k not in imported}
     seen = {v["listing_key"] for v in visits} | provisional.keys()
     requeue.difference_update(provisional)
-    pending = (plan.listings.keys() - seen) | requeue
+    pending = ((plan.listings.keys() - seen) | requeue) - plan.excluded_keys
     covered = {m["canonical_id"] for m in menus}
     reused = {v["canonical_id"] for v in previous if v["status"] in catalog.SEARCHABLE}
     if len(reused) < plan.expected_reuse:
@@ -192,6 +192,8 @@ def snapshot(plan, db, root, now=None):
     available = defaultdict(list)
     counts = {p: Counter() for p in PROVIDERS}
     for k, t in plan.listings.items():
+        if k in plan.excluded_keys:
+            continue
         counts[t["provider"]]["planned"] += 1
         if k in pending:
             counts[t["provider"]]["pending"] += 1
@@ -210,7 +212,9 @@ def snapshot(plan, db, root, now=None):
             if v["status"] in catalog.SEARCHABLE:
                 continue
             counts[p]["pilot" if source == "pilot" else "failed"] += 1
-            if cid in covered:
+            if cid in plan.food_holds:
+                follow = "Prepared menu on hold"
+            elif cid in covered:
                 follow = "Menu saved"
             elif cid in waiting:
                 follow = "Awaiting import"
@@ -236,7 +240,7 @@ def snapshot(plan, db, root, now=None):
                 scope_covered=len((reused | targets) & covered), dishes=dishes,
                 menus=dict(Counter(m["status"] for m in menus)), issues=issues[::-1],
                 failed=sum(p["failed"] for p in providers), pilot=sum(p["pilot"] for p in providers),
-                planned=len(plan.listings))
+                planned=len(plan.order), prepared_food_holds=len(plan.food_holds))
 
 
 def report(data):
@@ -246,6 +250,8 @@ def report(data):
         print("Check the audit and supervisor log before restarting.")
     if b["stale"]:
         print("No recent health report. Job status may be outdated.")
+    if data["prepared_food_holds"]:
+        print(f'{data["prepared_food_holds"]} held for prepared menu review')
     if b["active"]:
         print(f'Batch {b["number"]} · {b["phase"]} · {b["done"]}/{b["total"]} finished · '
               f'{len(b["jobs"])} in flight · {data["provisional"]} awaiting import')

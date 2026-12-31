@@ -1,0 +1,9 @@
+[Unit]
+Description=Review stores without online prepared menus each quarter
+
+[Timer]
+OnCalendar=*-03,06,09,12~01 11:00:00 America/Detroit
+Persistent=true
+
+[Install]
+WantedBy=timers.target

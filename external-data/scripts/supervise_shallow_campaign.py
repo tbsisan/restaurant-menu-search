@@ -225,7 +225,7 @@ def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, loo
                 if extra:
                     raise ValueError("Catalog advanced without batch result")
                 print(core.iso(), batch.name, active["phase"], len(roster), "jobs", flush=True)
-                code = pilot.supervise(batch, campaign=root, lookahead=lookahead)
+                code = pilot.supervise(batch, campaign=root, lookahead=lookahead, excluded=plan.food_holds)
                 if not (batch / "result.json").is_file():
                     return code or 2  # Unreaped workers or restart limit. Keep this batch active.
             reason = finish_batch(root, cp, conn, sealed, roster)
@@ -234,7 +234,7 @@ def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, loo
         print(core.iso(), batch.name, latest["outcomes"], "saved to catalog", flush=True)
         if reason or (root / "STOP").exists():
             return 2
-        if not latest["visits"] and latest["deferred"] != "Manual provider holds":
+        if not latest["visits"] and latest["deferred"] not in ("Manual provider holds", "Prepared food review"):
             pilot.notify(root, "Empty batch. Stopped for review.")
             return 2
         if max_batches is not None and completed >= max_batches:

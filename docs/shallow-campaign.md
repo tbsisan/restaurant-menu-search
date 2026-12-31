@@ -255,6 +255,52 @@ The initial weights come from elapsed job medians in the Dec 29 pilot,
 34 seconds for DoorDash, 56 for Uber Eats and 67 for Grubhub. These values
 are initial scheduling estimates.
 
+### Stores without an online prepared menu
+
+Keep the business and its ordering links in discovery. Record the reviewed
+branch, storefront URLs, date, evidence and decision in
+[`prepared-food-reviews.json`](../external-data/derived/prepared-food-reviews.json).
+
+- `hold` excludes the branch from routine menu collection across providers.
+  Ecorse Mini Mart sells sandwiches in store. Sip Sip Liquor Shop serves hot
+  food. Their reviewed listings showed no prepared dishes online.
+- `listed` records positive evidence. One prepared item is enough. Mike’s Party
+  Store has pizza under Hot Food, and Art’s Liquor Shoppe has hot pizzas.
+  Keep all categories on standard restaurant menus for now.
+- `layout_note` records a coverage concern without suppressing the business.
+  The Southgate 7-Eleven on Grubhub has category previews linking to separate
+  pages. Capturing the previews alone cannot establish full coverage.
+
+The planners match a branch ID, a provider and store ID, or a normalized
+business name, street address (including unit) and city together. A matching
+name or shared address alone is insufficient. A new shallow plan records
+`prepared_food_hold` in `locations.csv` and `no_online_prepared_menu` in
+`excluded.csv`. On restart the supervisor applies current holds to pending
+work, alternatives, retries and depth without changing frozen files or
+deleting earlier receipts. Restart the dashboard after editing the decisions.
+
+Run `.venv/bin/python external-data/scripts/prepared_food_reviews.py` to refresh
+`external-data/derived-untracked/prepared-food-reviews.csv`. It includes
+reviewed links even outside the current registry, additional registered links,
+and the latest saved discovery dates and featured items for reviewed listings.
+All comparisons use local files. A person checks the links for prepared food.
+After confirmation, set the decision to `listed`, update the evidence and date,
+and remove `next_review`. Otherwise keep the hold and advance the review date.
+Neither rediscovery nor a due date releases a hold. Generate a new plan for
+locations absent from the original roster.
+
+The local timer checks at 11 a.m. Detroit time on the last day of each
+quarter and sends a desktop reminder when reviews are due. To install on a
+new machine from the project root, run
+
+```bash
+systemctl --user link "$PWD"/external-data/systemd/restaurant-prepared-food-review.{service,timer}
+systemctl --user enable --now restaurant-prepared-food-review.timer
+```
+
+Use `systemctl --user disable --now restaurant-prepared-food-review.timer`
+to stop reminders. The timer never launches a browser or a menu scrape.
+
 ## Supervise a campaign
 
 Run this projection from the repository root. It reads the plan and catalog

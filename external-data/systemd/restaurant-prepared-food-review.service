@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the local prepared menu review list
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Projects/restaurant-menu-search
+ExecStart=%h/Projects/restaurant-menu-search/.venv/bin/python external-data/scripts/prepared_food_reviews.py --notify
+UMask=0077
+Restart=no

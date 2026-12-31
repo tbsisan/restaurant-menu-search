@@ -1324,6 +1324,8 @@ def plan_harvest_queue(
     limit: int | None = None,
 ) -> dict[str, Any]:
     """Build ranked harvest queue entries and summary stats from the Downriver Master Registry."""
+    from prepared_food_reviews import on_hold
+
     rows = [json.loads(line) for line in registry_path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
     cohort_idx, cohort_dd_idx = load_cohort_enrichment(cohort_path)
@@ -1340,6 +1342,8 @@ def plan_harvest_queue(
 
     planned: list[dict[str, Any]] = []
     for venue in rows:
+        if on_hold(venue):
+            continue
         tier = str(venue.get("evidence_tier") or "")
         if tier.startswith("tier4"):
             continue
@@ -1405,6 +1409,9 @@ def plan_harvest_queue(
             big3_resolved.append(entry)
         big3_resolved.sort(key=_big3_sort_key)
 
+        if any(on_hold(dict(provider=e["channel"], url=e.get("url"), store_id=e.get("store_id")))
+               for e in big3_resolved):
+            continue
         ready_direct = [d for d in direct_resolved if d["supported_orchestrator"] and d.get("url")]
         supported_direct_any = [d for d in direct_resolved if d["supported_orchestrator"]]
         ready_big3 = [b for b in big3_resolved if b.get("url")]

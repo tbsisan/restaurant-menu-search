@@ -9,6 +9,7 @@ from pathlib import Path
 
 from grubhub_control_evidence import TRANSIENT_CONTROLS, transient_controls
 from plan_shallow_campaign import BIG, SECONDS, SMALL
+from prepared_food_reviews import held_branches
 from shallow_catalog import SEARCHABLE, listing_key
 from shallow_harvest import load_targets
 
@@ -67,6 +68,13 @@ class Campaign:
                 self.by_branch[cid].append(key)
         if len(self.listings) != summary["scheduled_listings"]:
             raise ValueError("Campaign listing count differs from summary")
+        # Retain the signed-off roster for checking old receipts. Apply newer
+        # branch decisions only to scheduling, including depth and retries.
+        self.food_holds = held_branches(self.listings.values())
+        self.excluded_keys = {key for key, t in self.listings.items() if t["canonical_id"] in self.food_holds}
+        for phase, branches in self.primary.items():
+            self.primary[phase] = [cid for cid in branches if cid not in self.food_holds]
+        self.order = [k for k in self.order if k not in self.excluded_keys]
 
     def select(self, seen, covered, held, through, size, seconds=None, *, requeue=frozenset()):
         """Use all available providers to find one menu, then consume unused depth."""
@@ -150,7 +158,8 @@ def control_retries(conn, plan):
             (SELECT 1 FROM visits other WHERE other.listing_key=visits.listing_key AND other.id!=visits.id)"""):
         key, reason = row["listing_key"], row["failure_kind"]
         target = plan.listings.get(key)
-        if (not target or target["canonical_id"] != row["canonical_id"] or reason not in TRANSIENT_CONTROLS):
+        if (not target or key in plan.excluded_keys or target["canonical_id"] != row["canonical_id"]
+                or reason not in TRANSIENT_CONTROLS):
             continue
         meta = json.loads(row["metadata_json"])
         last = meta.get("last_attempt", {})
@@ -185,4 +194,5 @@ def preview(campaign, seen, covered, through, size, *, requeue=frozenset()):
             requeue.discard(t["listing_key"])
             covered.add(t["canonical_id"])
     return dict(plan_sha256=campaign.digest, through=through, visits=sum(counts.values()),
+                prepared_food_holds=len(campaign.food_holds),
                 phase_visits=dict(counts), batches=batches)

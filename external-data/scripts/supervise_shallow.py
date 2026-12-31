@@ -21,6 +21,7 @@ import shallow_observer as observer
 from menu_capture_storage import atomic_json, atomic_write
 from menu_challenge_audit import reconcile
 from shallow_harvest import load_targets
+from prepared_food_reviews import held_branches
 
 # Keep alerts and recovery finite, even after a service restart.
 STALL = 600
@@ -126,8 +127,9 @@ def dispatch_one(root, remaining, cap, *, lookahead=False):
     return code
 
 
-def launch_once(root, roster, control, stop, *, campaign=None):
+def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozenset()):
     path = root/'shallow/state.json'
+    food_holds = {key for key, row in roster.items() if row["canonical_id"] in excluded}
     checked, monitors, warned = {}, {}, set()
     metrics = threading.Thread(target=observer.observe_resources, args=(root,stop),daemon=True)
     metrics.start()
@@ -147,7 +149,9 @@ def launch_once(root, roster, control, stop, *, campaign=None):
         elapsed = time.time() - control['started']
         cap = target_cap(elapsed, observer.memory_mb(), shutil.disk_usage(root).free//2**20)
         attempted = {j['target_key'] for j in [*history, *active.values()]}
-        remaining = [row for key,row in roster.items() if key not in attempted]
+        remaining = [row for key,row in roster.items() if key not in attempted and key not in food_holds]
+        if not remaining and food_holds - attempted:
+            deferred = "Prepared food review"
         current = (len(history),len(active))
         if current != previous:
             last_change = time.monotonic()
@@ -232,7 +236,7 @@ def launch_once(root, roster, control, stop, *, campaign=None):
     return 2 if errors or stopping or code else 0
 
 
-def supervise(root, *, campaign=None, lookahead=None):
+def supervise(root, *, campaign=None, lookahead=None, excluded=None):
     path = root/'control.json'
     manifest = root/'pickup.jsonl'
     digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
@@ -259,7 +263,9 @@ def supervise(root, *, campaign=None, lookahead=None):
         notify(root, f"Supervisor restarted ({control['starts']-1}/{RESTART_LIMIT}). Checking receipts.")
     stop = threading.Event()
     try:
-        return launch_once(root, roster, control, stop, campaign=campaign)
+        if excluded is None:
+            excluded = held_branches(roster.values())
+        return launch_once(root, roster, control, stop, campaign=campaign, excluded=excluded)
     finally:
         stop.set()
 

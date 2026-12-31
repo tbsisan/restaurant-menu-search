@@ -1,0 +1,63 @@
+[
+  {
+    "name": "Ecorse Mini Mart",
+    "street": "4230 West Jefferson Avenue",
+    "city": "Ecorse",
+    "canonical_id": "dr-50b7c1adc688",
+    "reviewed": "2026-12-31",
+    "decision": "hold",
+    "next_review": "2027-03-31",
+    "evidence": "Operator confirmed prepared sandwiches in store. No prepared food on the Grubhub listing and no other online prepared menu found.",
+    "listings": {
+      "grubhub": "https://www.grubhub.com/restaurant/ecorse-mini-mart-4230-west-jefferson-avenue-ecorse/14651752"
+    }
+  },
+  {
+    "name": "Sip Sip Liquor Shop",
+    "street": "8910 Puritan Ave",
+    "city": "Detroit",
+    "reviewed": "2026-12-31",
+    "decision": "hold",
+    "next_review": "2027-03-31",
+    "evidence": "Operator confirmed hot food in store. Grubhub showed groceries and drinks. The DoorDash check also found no online prepared menu.",
+    "listings": {
+      "grubhub": "https://www.grubhub.com/restaurant/sip-sip-liquor-shop-8910-puritan-ave-detroit/6607304",
+      "doordash": "https://www.doordash.com/convenience/store/33164581/"
+    }
+  },
+  {
+    "name": "Mike's Party Store",
+    "street": "24623 Michigan Ave",
+    "city": "Dearborn",
+    "canonical_id": "dr-ca39dec649e7",
+    "reviewed": "2026-12-31",
+    "decision": "listed",
+    "evidence": "Operator found pizza under Hot Food in a standard Grubhub restaurant menu with sidebar categories.",
+    "listings": {
+      "grubhub": "https://www.grubhub.com/restaurant/mikes-party-store-no-3-24623-michigan-ave-dearborn/5525288"
+    }
+  },
+  {
+    "name": "Art's Liquor Shoppe",
+    "street": "20320 W 8 Mile Rd",
+    "city": "Southfield",
+    "reviewed": "2026-12-31",
+    "decision": "listed",
+    "evidence": "Operator found hot pizzas and drinks on a standard Grubhub restaurant menu.",
+    "listings": {
+      "grubhub": "https://www.grubhub.com/restaurant/arts-liquor-shoppe-20320-w-8-mile-rd-southfield/1279993"
+    }
+  },
+  {
+    "name": "7-Eleven",
+    "street": "14426 Pennsylvania Rd",
+    "city": "Southgate",
+    "canonical_id": "dr-61ed74e50100",
+    "reviewed": "2026-12-31",
+    "decision": "layout_note",
+    "evidence": "Operator observed horizontal category previews. View All and the top navigation lead to separate category pages. Review Fresh Food coverage separately.",
+    "listings": {
+      "grubhub": "https://www.grubhub.com/restaurant/7-eleven-14426-pennsylvania-rd-southgate/2233929"
+    }
+  }
+]

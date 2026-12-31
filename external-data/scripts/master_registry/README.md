@@ -10,6 +10,11 @@ This reads local evidence. Without `--adjudicate-panel` the builder makes no mod
 
 ## How to read the results
 
+Some stores serve prepared food in person while their online listings show
+only retail goods. Keep their records and ordering channels here. The
+[prepared menu review list](../../../docs/shallow-campaign.md#stores-without-an-online-prepared-menu)
+controls menu collection separately and survives registry rebuilds.
+
 - `ordering_channels` contains the accepted providers. A channel can lack a URL, and a URL can still require a live check. The registry does not claim a store is currently accepting pickup.
 - `provider_discovery` retains observations by source key, date and receipt, including failed searches. Each finding identifies the method and, when available, the originating query, provider identity evidence and storefront URL. A `review` reason keeps that finding out of the active channel selection. A different observation can still establish the provider. A picker can also identify a provider while its destination stays in `review_url` because the link failed a storefront check.
 - `provider_review_candidates` in the JSONL and `provider-review-candidates.csv` group flagged links by branch, provider and public URL across all tiers. Each candidate lists its reasons, discovery methods, last observation date and source receipts. Repeated observations of a link share a row. Unresolved provider mentions without a usable public URL have a blank URL. The history retains older name-only mentions of established providers.
