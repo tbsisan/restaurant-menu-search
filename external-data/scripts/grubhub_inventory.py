@@ -62,6 +62,30 @@ def category_budget(catalog, observed, remaining, adaptive):
     return max(remaining, min(40, math.ceil(largest / 3) + 3))
 
 
+def delivery_price_index(catalog, store_id):
+    """Only compare an unambiguous placement from this visit's branch."""
+    if not store_id or not catalog.get('available') or catalog.get('restaurant_id') != store_id:
+        return {}
+    amounts = defaultdict(list)
+    for item in catalog.get('items') or []:
+        key = label(item.get('category_name')), item.get('id'), label(item.get('name'))
+        if all(key):
+            amounts[key].append(item.get('distinct_delivery_cents'))
+    return {key: values[0] for key, values in amounts.items() if len(values) == 1 and values[0] is not None}
+
+
+def matches_delivery_price(card, delivery_prices):
+    """A missing radio alone is normal when the header scrolls away."""
+    if card.get('selected_mode') or not delivery_prices:
+        return False
+    key = label(card.get('category_name')), card.get('id'), label(card.get('name'))
+    cents = delivery_prices.get(key)
+    if cents is None:
+        return False
+    price = re.fullmatch(r'\$(\d+)(?:\.(\d{2}))?\+?', (card.get('price') or '').strip())
+    return bool(price and 100 * int(price[1]) + int(price[2] or 0) == cents)
+
+
 def price_disputes(rows):
     """Compare only like-for-like placements, retaining every displayed variant."""
     prices = defaultdict(set)

@@ -35,8 +35,9 @@ from grubhub_options_api import fetch_full_catalog
 from grubhub_category_recovery import revisit
 from grubhub_order_mode import output_directory, select_order_mode, PickupUnavailable, OrderControlsTimeout, ControlFailure
 from grubhub_control_evidence import diagnostics, empty_menu_reason, save_failure, transient_controls
-from grubhub_inventory import ScrollBudget, category_budget, label, retail_counts
-from grubhub_order_mode import ORDER_MODE_STATE_JS
+from grubhub_inventory import (ScrollBudget, category_budget, delivery_price_index, label,
+                               matches_delivery_price, retail_counts)
+from grubhub_order_mode import DELIVERY_ADDRESS_PROMPT_JS, ORDER_MODE_STATE_JS, check_pickup_prompt
 from grubhub_harvest_batch import read_batch, select_batch, progress as batch_progress, record_discovery
 from grubhub_observation_history import prepare_history, history_path, missing_category_tabs
 from menu_capture_storage import atomic_json, capture_lock, CheckpointError, CaptureLockedError
@@ -51,6 +52,7 @@ from menu_virtualized_discovery import discover, Observation, OverlapPolicy, Vie
 EXTRACT_JS = r"""
 (() => {
 const mode = document.querySelector('input[name="orderMethod"]:checked')?.value;
+const deliveryAddressPrompt = DELIVERY_ADDRESS_PROMPT;
 return JSON.stringify(Array.from(document.querySelectorAll('article.restaurant-menu-item')).map(article => {
   const btn = article.querySelector('button.restaurant-menu-item__button') || article;
   const wrapper = article.closest('[data-testid^="Item"]');
@@ -67,6 +69,7 @@ return JSON.stringify(Array.from(document.querySelectorAll('article.restaurant-m
   const r=article.getBoundingClientRect();
   return {
     selected_mode:mode,
+    delivery_address_prompt:deliveryAddressPrompt,
     in_viewport:r.width>0&&r.height>0&&r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth&&getComputedStyle(article).visibility!=='hidden',
     id: btn.getAttribute('impressionid') || wrapperItemId || '',
     category_id: categorySegment || '',
@@ -81,11 +84,12 @@ return JSON.stringify(Array.from(document.querySelectorAll('article.restaurant-m
   };
 }));
 })()
-""".strip()
+""".strip().replace('DELIVERY_ADDRESS_PROMPT', DELIVERY_ADDRESS_PROMPT_JS)
 
 SCROLL_STATE_JS = (
     "(() => ({"
     "page_url:location.origin+location.pathname,"
+    f"delivery_address_prompt:{DELIVERY_ADDRESS_PROMPT_JS},"
     "selected_mode:document.querySelector('input[name=\"orderMethod\"]:checked')?.value,"
     "y:window.scrollY,"
     "height:window.innerHeight,"
@@ -391,9 +395,26 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                     raise
         client.dismiss_modal(tab_id)
         catalog_diagnostics = []
+        delivery_prices = {}
+        pending_prices = {}
+
+        def check_card_price(card):
+            if matches_delivery_price(card, delivery_prices):
+                raise ControlFailure('Grubhub pickup mode mismatch, saw a delivery price without a selected method',
+                                     'pickup_mode_mismatch', dict(restaurant_id=rest_id_for_catalog,
+                                                                  delivery_price_match=True,
+                                                                  price_item_id=card.get('id')))
 
         def read_catalog(phase):
+            nonlocal delivery_prices
             result = fetch_full_catalog(client, tab_id, rest_id_for_catalog, expected_mode)
+            if not collect_options and expected_mode == 'pickup':
+                delivery_prices = (delivery_price_index(result, rest_id_for_catalog)
+                                   if result.get('available') and result.get('items') else None)
+                # The catalog may first become available after scrolling.
+                for card in pending_prices.values():
+                    check_card_price(card)
+                pending_prices.clear()
             # Save reason codes only. Never log request templates or response bodies.
             reason = str(result.get('reason') or 'empty_catalog').partition(':')[0]
             if result.get('available') and result.get('items'):
@@ -480,9 +501,12 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 raise RuntimeError('Option capture left an item dialog open; checkpoint saved')
             return outcome
 
-        def check_mode(selected, phase):
+        def check_mode(state, phase):
             # Radios may unmount on scroll or be absent at pickup-only stores.
             # A visible change of method invalidates the whole price inventory.
+            if expected_mode == 'pickup':
+                check_pickup_prompt(state, header_id, phase)
+            selected = state.get('selected_mode') or state.get('selected')
             if expected_mode and selected and str(selected).lower() != expected_mode:
                 keep_failure("pickup_mode_mismatch", {"restaurant_id": header_id, "selected": selected})
                 raise ValueError(f"Grubhub {expected_mode} mode mismatch during {phase} "
@@ -501,13 +525,18 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             # can enter a checkpoint or trigger a detail capture.
             read_number += 1
             for item in result.value:
-                check_mode(item.get('selected_mode'), 'item extraction')
+                check_mode(item, 'item extraction')
                 if not collect_options and expected_mode == 'pickup' and item.get('price') and item.get('category_name'):
                     key = label(item['category_name']), item['id']
+                    if delivery_prices is None and not item.get('selected_mode'):
+                        pending_prices[key, item.get('name'), item['price']] = item
+                    else:
+                        check_card_price(item)
                     price_reads.setdefault(key, {}).setdefault(item['price'], dict(
                         read=read_number, selected=item.get('selected_mode'), visible=item.get('in_viewport')))
             visible={str(item['id']) for item in result.value if item.get('in_viewport',True)}
-            items=[{k:v for k,v in item.items() if k not in ('in_viewport','selected_mode')} for item in result.value]
+            items=[{k:v for k,v in item.items() if k not in (
+                'in_viewport','selected_mode','delivery_address_prompt')} for item in result.value]
             return Observation(items,{'mounted_items':len(items),'scroll_input':scroll.last_input},visible)
 
         last_scroll_state: dict[str, Any] = {}
@@ -527,7 +556,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             value=result.value
             branch_id = restaurant_identity(value.get('page_url') or '')
             check_branch(branch_id)
-            check_mode(value.get('selected_mode'), 'scroll check')
+            check_mode(value, 'scroll check')
             vp=viewport_from_scroll_state(value)
             at_bottom=vp.y + vp.height >= vp.total - 8
             scroll.observe(vp.y, allow_page_down=not at_bottom
@@ -601,6 +630,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 if identity != header_id or not tabs or tabs != category_tabs:
                     raise StopDiscovery('menu_changed_after_reload')
                 category_tabs, store_rating = tabs, rating
+                pending_prices.clear()
                 prefetched_full_catalog = prefetch_catalog('after_reload')
                 price_reads.clear()
                 scroll.reset()
@@ -711,6 +741,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                     if pair in existing_pairs or (item_id and (cat_norm, item_id) in existing_cat_item_pairs):
                         continue
                     item_copy = dict(fc_item)
+                    item_copy.pop('distinct_delivery_cents', None)
                     if cat_norm in existing_cat_id_by_name:
                         item_copy['category_id'] = existing_cat_id_by_name[cat_norm]
                     if (closed_empty_dom
@@ -762,7 +793,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 and mode_context.get('selected_mode') == 'pickup'):
             state = diagnostics(client.evaluate(tab_id, ORDER_MODE_STATE_JS))
             check_branch(state.get('restaurant_id'))
-            check_mode(state.get('selected'), 'empty menu check')
+            check_mode(state, 'empty menu check')
             state['empty_after_scroll'] = True
             reason = empty_menu_reason(state)
             if reason:

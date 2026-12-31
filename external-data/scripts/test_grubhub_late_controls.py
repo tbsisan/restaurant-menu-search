@@ -7,6 +7,7 @@ import uuid
 import pytest
 
 import grubhub_order_mode as modes
+import grubhub_category_recovery as recovery
 from test_grubhub_menu import gh
 
 
@@ -45,8 +46,67 @@ def install(client, tab, html, behavior=''):
     })()'''.replace('FIXTURE', json.dumps(html)).replace('BEHAVIOR', behavior))
 
 
-def test_delivery_only_switch_is_limited_to_the_visible_prompt(page, monkeypatch):
+@pytest.fixture
+def branch_page(page, monkeypatch):
     client, tab = page
+    evaluate = client.evaluate
+    def fixture_branch(tab, script):
+        state = evaluate(tab, script)
+        if script == modes.ORDER_MODE_STATE_JS:
+            # Only the branch identity is synthetic on about:blank.
+            state["restaurant_id"] = "12"
+        return state
+    monkeypatch.setattr(client, "evaluate", fixture_branch)
+    return client, tab
+
+
+def test_delivery_address_prompt_switches_to_a_verified_pickup_radio(branch_page):
+    client, tab = branch_page
+    install(client, tab, """
+        <body>
+          <p>See if this restaurant delivers to you.</p>
+          <button>Switch to pickup</button>
+          <button data-testid="switch-to-pickup-btn"><span>Switch to pickup</span></button>
+        </body>
+    """, """
+        document.querySelector('[data-testid="switch-to-pickup-btn"]').onclick = e => {
+          if(e.isTrusted) document.body.innerHTML =
+            '<input type="radio" checked name="orderMethod" value="PICKUP">';
+        };
+    """)
+    result = modes.select_order_mode(client, tab, "pickup", expected_restaurant_id="12")
+    assert result["ui_verified"] and result["address_switch_attempted"]
+    assert result["mode_evidence"] == "native_radio"
+    assert client.evaluate(tab, 'window.fixtureEvents.filter(e=>e.type==="click")') == [
+        {"type": "click", "trusted": True}
+    ]
+
+
+def test_address_prompt_is_detected_offscreen_even_with_stale_pickup_radio(page):
+    client, tab = page
+    button = '<button data-testid="switch-to-pickup-btn">Switch to pickup</button>'
+    for markup, present in [
+        ('<div hidden>' + button + '</div>', False),
+        ('<div role="dialog">' + button + '</div>', False),
+        ('<article>' + button + '</article>', False),
+        ('<button>Switch to pickup</button>', False),
+        (button.replace('pickup</', 'delivery</'), False),
+        (button + button, True),
+        (button.replace('<button ', '<button disabled '), True),
+        ('<div style="position:absolute;top:5000px">' + button + '</div>', True),
+    ]:
+        install(client, tab, '<body><input name="orderMethod" type="radio" value="PICKUP" checked>'
+                '<article class="restaurant-menu-item"><h3>Drink</h3>$6.65+</article>' + markup + '</body>')
+        state = client.evaluate(tab, modes.ORDER_MODE_STATE_JS)
+        assert state["selected"] == "PICKUP" and not state["address_pickup_actionable"]
+        assert state["delivery_address_prompt"] is present
+        assert client.evaluate(tab, gh.EXTRACT_JS)[0]["delivery_address_prompt"] is present
+        for js in (gh.SCROLL_STATE_JS, recovery.TABS):
+            assert client.evaluate(tab, js)["delivery_address_prompt"] is present
+
+
+def test_delivery_only_switch_is_limited_to_the_visible_prompt(branch_page):
+    client, tab = branch_page
     install(client, tab, """
         <body>
           <button>Switch to delivery</button>
@@ -61,14 +121,6 @@ def test_delivery_only_switch_is_limited_to_the_visible_prompt(page, monkeypatch
           if (e.isTrusted) document.querySelector('[role="dialog"]').remove();
         };
     """)
-    evaluate = client.evaluate
-    def fixture_branch(tab, script):
-        state = evaluate(tab, script)
-        if script == modes.ORDER_MODE_STATE_JS:
-            # Only the branch identity is synthetic on about:blank.
-            state["restaurant_id"] = "12"
-        return state
-    monkeypatch.setattr(client, "evaluate", fixture_branch)
     with pytest.raises(modes.PickupUnavailable) as error:
         modes.select_order_mode(client, tab, "pickup", expected_restaurant_id="12")
     assert error.value.diagnostics["delivery_prompt_dismissed"]

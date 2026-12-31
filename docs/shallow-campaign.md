@@ -97,6 +97,20 @@ The shallow worker verifies the branch and pickup mode and stops on an
 explicit mismatch. It preserves the raw scroll warning when it can verify
 the inventory separately. Look at `overlap_resolution.reason` in the menu.
 
+Grubhub keeps the restaurant URL when switching between pickup and delivery.
+The “Switch to pickup” button beside the delivery address prompt can replace
+both method buttons. Before collection the worker tries that switch once
+and waits for Pickup to settle. A failed switch is `pickup_switch_unconfirmed`.
+If the prompt appears during scrolling or a category revisit, the worker
+stops the visit with `pickup_mode_mismatch` and withholds the menu.
+
+When neither control is visible, the worker also checks the branch catalog
+already requested for this visit. It stops if the card exactly matches a
+distinct delivery amount for a unique section, item ID and name with both
+prices supplied. Missing controls alone are inconclusive. Check
+`metrics.grubhub_controls.state` for `delivery_address_prompt` or
+`delivery_price_match` and `price_item_id`. No older visits are rewritten.
+
 - `empty_footer_live_menu` covers the visible menu only. The final gap
   was below the last items, the return scroll found no new cards, and
   the observed sections, item IDs and prices match the saved menu. Other

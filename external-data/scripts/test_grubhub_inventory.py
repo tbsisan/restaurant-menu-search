@@ -6,7 +6,8 @@ import pytest
 
 import grubhub_category_recovery as recovery
 import grubhub_control_evidence as proof
-from grubhub_inventory import ScrollBudget, category_budget, retail_counts
+from grubhub_inventory import (ScrollBudget, category_budget, delivery_price_index,
+                               matches_delivery_price, retail_counts)
 from grubhub_options_api import normalize_full_catalog_payload
 from menu_virtualized_discovery import Observation, OverlapPolicy, Viewport
 import shallow_grubhub as adapter
@@ -139,6 +140,49 @@ def test_empty_pickup_after_scheduling_and_catalog_checks(tmp_path, visit, monke
     else:
         assert adapter.capture(TARGET, tmp_path, "fixture")["inventory_issue"] == "empty_inventory"
     assert catalog.call_count == 2
+
+
+def price_catalog(**overrides):
+    item = dict(id="11", name="Taco", pickup_price={"amount": 595}, delivery_price={"amount": 665})
+    item.update(overrides)
+    payload = {"menu_category_list": [dict(name="Tacos", id="1", menu_item_list=[item])]}
+    return dict(normalize_full_catalog_payload(payload, "12", "pickup"), available=True)
+
+
+@pytest.mark.parametrize("timing", ["initial", "after_scroll"])
+def test_delivery_price_without_radio_stops_even_on_first_sighting(tmp_path, visit, monkeypatch, timing):
+    client = gh.CamoufoxRestClient()
+    original = client.evaluate.side_effect
+    card = dict(original("tab", gh.EXTRACT_JS)[0], price="$6.65+")
+    client.evaluate.side_effect = lambda t, js: [card] if js == gh.EXTRACT_JS else original(t, js)
+    attempts = [price_catalog()]
+    if timing == "after_scroll":
+        attempts.insert(0, dict(available=False, reason="timeout"))
+    monkeypatch.setattr(gh, "fetch_full_catalog", Mock(side_effect=attempts))
+    with pytest.raises(gh.ControlFailure, match="delivery price") as exc:
+        adapter.capture(TARGET, tmp_path, "fixture")
+    assert exc.value.reason == "pickup_mode_mismatch"
+    assert exc.value.diagnostics["delivery_price_match"] is True
+    assert exc.value.diagnostics["price_item_id"] == "11"
+    assert not list(tmp_path.rglob("grubhub-menu-*.json"))
+
+
+def test_unmounted_picker_price_check_requires_explicit_distinct_prices_and_same_placement():
+    card = dict(category_name="Tacos", name="Taco", id="11", price="$6.65+")
+    catalog = price_catalog()
+    prices = delivery_price_index(catalog, "12")
+    assert matches_delivery_price(card, prices)
+    for override in (dict(price="$5.95+"), dict(price="$7"), dict(price="$6.65 / lb"),
+                     dict(selected_mode="PICKUP"), dict(id="22"), dict(name="Burrito"),
+                     dict(category_name="Best Sellers")):
+        assert not matches_delivery_price({**card, **override}, prices)
+    assert not delivery_price_index(catalog, "99")
+    with pytest.raises(ValueError, match="requested restaurant"):
+        normalize_full_catalog_payload(dict(id="99", menu_category_list=[]), "12", "pickup")
+    assert not delivery_price_index(dict(catalog, items=catalog["items"] * 2), "12")
+    for override in (dict(pickup_price=None, price={"amount": 595}), dict(delivery_price=None),
+                     dict(pickup_price={"amount": 665}), dict(delivery_price={"amount": 665, "currency": "CAD"})):
+        assert not delivery_price_index(price_catalog(**override), "12")
 
 
 def test_price_shift_retains_both_observations_and_excludes_both_prices(tmp_path, visit, monkeypatch):

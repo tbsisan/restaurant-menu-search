@@ -226,11 +226,24 @@ def fetch_full_catalog_expression(restaurant_id, expected_mode=None):
     })()'''.replace('REST_ID', json.dumps(str(restaurant_id))).replace('EXPECTED_MODE', json.dumps(expected_mode))
 
 
+def _distinct_delivery_price(item):
+    # Only the two explicit amounts establish a difference between methods.
+    # A generic price can itself depend on the selected method.
+    pickup, delivery = item.get('pickup_price'), item.get('delivery_price')
+    if all(isinstance(p, dict) and p.get('currency', 'USD') == 'USD'
+           and type(p.get('amount')) is int and p['amount'] >= 0 for p in (pickup, delivery)):
+        if pickup['amount'] != delivery['amount']:
+            return delivery['amount']
+
+
 def normalize_full_catalog_payload(payload, restaurant_id, expected_mode=None):
     """Project Grubhub's /restaurants/<id>?hideUnavailableMenuItems=false response into card items + categories."""
     if not isinstance(payload, dict):
         raise ValueError('Full-catalog payload is not a JSON object')
     rest = payload.get('restaurant') if isinstance(payload.get('restaurant'), dict) else payload
+    branch = rest.get('restaurant_id') or rest.get('id')
+    if branch is not None and str(branch) != str(restaurant_id):
+        raise ValueError('Full-catalog payload does not match the requested restaurant')
     raw_cats = rest.get('menu_category_list')
     if not isinstance(raw_cats, list):
         raise ValueError('Full-catalog payload missing menu_category_list')
@@ -265,6 +278,7 @@ def normalize_full_catalog_payload(payload, restaurant_id, expected_mode=None):
                     price_text = str(styled['text']).strip()
                 elif isinstance(price_obj.get('amount'), int):
                     price_text = f"${price_obj['amount'] / 100:.2f}"
+            delivery_cents = _distinct_delivery_price(raw_item) if expected_mode == 'pickup' else None
             items.append({
                 'id': str(raw_item['id']),
                 'name': str(raw_item.get('name') or '').strip(),
@@ -272,6 +286,7 @@ def normalize_full_catalog_payload(payload, restaurant_id, expected_mode=None):
                 'price': price_text,
                 **({'explicit_pickup_price': True} if expected_mode == 'pickup'
                    and raw_item.get('pickup_price') and price_text else {}),
+                **({'distinct_delivery_cents': delivery_cents} if delivery_cents is not None else {}),
                 'category_id': cat_id or cat_name,
                 'category_name': cat_name or cat_id,
                 'button_text': '',

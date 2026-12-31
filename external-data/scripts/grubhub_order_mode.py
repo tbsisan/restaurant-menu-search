@@ -7,6 +7,14 @@ from menu_browser_interactions import poll_until, close_dialog, click_with_timeo
 
 ITEM_DIALOG_OPEN_JS = '!!document.querySelector(\'[data-testid="emi-container"]\')'
 CONTROL_READY_TIMEOUT_S = 90
+# The address prompt replaces the radios in delivery mode. It can be thousands
+# of pixels above the current card, so only the click needs a pointer hit test.
+ADDRESS_PICKUP_SELECTOR = 'button[data-testid="switch-to-pickup-btn"]'
+ADDRESS_PICKUP_BUTTONS_JS = r"""[...document.querySelectorAll('SELECTOR')].filter(el =>
+  !el.closest('article,dialog,[role="dialog"],[data-testid="modal-backdrop"],[hidden],[aria-hidden="true"]')
+  && el.getClientRects().length && getComputedStyle(el).visibility==='visible'
+  && /^switch to pickup$/i.test(el.innerText.trim().replace(/\s+/g,' ')))""".replace('SELECTOR', ADDRESS_PICKUP_SELECTOR)
+DELIVERY_ADDRESS_PROMPT_JS = '(' + ADDRESS_PICKUP_BUTTONS_JS + '.length > 0)'
 PICKUP_ONLY_SWITCH = '[data-testid="modal-backdrop"][role="dialog"] button:has-text("Switch to pickup")'
 DELIVERY_ONLY_SWITCH = (':is([data-testid="modal-backdrop"], [role="dialog"]):visible'
                         ':has-text("This location is delivery") button:visible:has-text("Switch to delivery")')
@@ -29,6 +37,16 @@ class ControlFailure(RuntimeError):
         super().__init__(message)
 
 
+def check_pickup_prompt(state, store_id, phase):
+    """After pickup verification, never mix in a delivery frame or its prices."""
+    if state.get('delivery_address_prompt'):
+        raise ControlFailure(f'Grubhub pickup mode mismatch, saw Switch to pickup during {phase}',
+                             'pickup_mode_mismatch', dict(
+                                 restaurant_id=store_id, delivery_address_prompt=True,
+                                 selected=state.get('selected_mode') or state.get('mode') or state.get('selected'),
+                                 last_request_mode=state.get('last_request_mode')))
+
+
 class PickupUnavailable(ControlFailure):
     """The restaurant explicitly offers delivery only."""
 
@@ -49,6 +67,7 @@ class OrderControlsTimeout(ControlFailure):
 
 ORDER_MODE_STATE_JS = r'''(() => {
  const inputs=[...document.querySelectorAll('input[name="orderMethod"]')];
+ const addressButtons=ADDRESS_PICKUP_BUTTONS;
  const requests=performance.getEntriesByType('resource').filter(e=>{try{const u=new URL(e.name);return u.hostname==='api-gtm.grubhub.com'&&/^\/restaurants\/\d+$/.test(u.pathname)&&u.searchParams.has('locationMode');}catch{return false;}});
  const last=requests.at(-1);
  const acknowledged=last?(new URL(last.name).searchParams.get('locationMode')||'').toUpperCase():null;
@@ -157,6 +176,9 @@ ORDER_MODE_STATE_JS = r'''(() => {
  }).map(input=>input.value);
  return {...diagnostics,selected:inputs.find(e=>e.checked)?.value||null,last_request_mode:acknowledged,
    offered:inputs.map(e=>e.value),actionable,
+   delivery_address_prompt:addressButtons.length>0,
+   address_pickup_actionable:!dialogs.length && addressButtons.length===1 && hitTestable(addressButtons[0])
+     && document.querySelectorAll('ADDRESS_PICKUP_SELECTOR').length===1,
    pickup_prompt:!!pickupPrompt,pickup_switch:switches.length===1,pickup_header:pickupHeader,
    next_pickup_header:nextPickupHeader, document_origin_ms:performance.timeOrigin,
    delivery_header:deliveryHeader,
@@ -176,7 +198,7 @@ ORDER_MODE_STATE_JS = r'''(() => {
      const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
      return !!hit&&(hit===e||e.contains(hit));
    })()};
-})()'''
+})()'''.replace('ADDRESS_PICKUP_BUTTONS', ADDRESS_PICKUP_BUTTONS_JS).replace('ADDRESS_PICKUP_SELECTOR', ADDRESS_PICKUP_SELECTOR)
 
 
 def output_directory(base,mode):
@@ -191,6 +213,7 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
     wanted=mode.upper();opposite='DELIVERY' if wanted=='PICKUP' else 'PICKUP'
     clicked=False;range_clicked=False;selected_at=None;settled_at=None
     switched_after=None
+    address_switch_attempted=False
     next_pickup_ack=None
     radio_ready_at=None
     preorder_applied=False
@@ -323,7 +346,7 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
             if (not state.get('next_pickup_header') or not store or not document[1]
                     or (expected_restaurant_id and store != str(expected_restaurant_id))
                     or (state.get('pickup_prompt') and switched_after is None)
-                    or state.get('offered') or state.get('delivery_header')):
+                    or state.get('offered') or state.get('delivery_header') or state.get('delivery_address_prompt')):
                 next_pickup_ack = None
             elif state.get('restaurant_requests') or state.get('last_request_mode'):
                 fresh = switched_after is None or state.get('restaurant_requests', 0) > switched_after
@@ -337,6 +360,7 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
     # Keep that read-only wait separate from the shorter transition budget.
     controls=poll_until(read_state, ready=lambda state: bool(
         state.get('offered') or state.get('out_of_range') or state.get('blocked') or delivery_only(state)
+        or (mode == 'pickup' and state.get('delivery_address_prompt'))
         or state.get('pickup_switch') or verified_pickup_only(state) or verified_next_pickup(state)
         or verified_closed_no_preorder(state)
         or (allow_closed_preorder and (state.get('schedule_apply_visible') or state.get('schedule_button_visible')
@@ -351,11 +375,13 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
         nonlocal radio_ready_at, preorder_applied, preorder_opened, preorder_requests_before
         nonlocal apply_rect_prev, settings_toggle_clicked, settings_whenfor_clicked
         nonlocal settings_update_clicked, wrong_mode_schedule_closed
+        nonlocal address_switch_attempted
         # When closed-store preorder is allowed, inspect before blindly closing
         # "Schedule my order" so we can apply the next open slot in the requested mode.
         if allow_closed_preorder:
             pre_state=read_state()
             if (not pre_state.get('pickup_prompt') and not pre_state.get('out_of_range')
+                    and not pre_state.get('delivery_address_prompt')
                     and is_closed_for_wanted(pre_state)):
                 if pre_state.get('schedule_apply_visible') and not preorder_applied:
                     if apply_matches_wanted(pre_state):
@@ -407,6 +433,16 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
         if client.dismiss_modal(tab):
             settled_at=radio_ready_at=None
         state=read_state()
+        if mode == 'pickup' and state.get('delivery_address_prompt') and not state.get('pickup_prompt'):
+            # The URL and even the last restaurant request can still say the
+            # same thing as before. A successful click is not verification.
+            selected_at=settled_at=radio_ready_at=None
+            if (not address_switch_attempted and state.get('address_pickup_actionable')
+                    and not state.get('blocked') and state.get('restaurant_id')
+                    and (not expected_restaurant_id or state['restaurant_id'] == str(expected_restaurant_id))):
+                address_switch_attempted=True
+                safe_modal_click(ADDRESS_PICKUP_SELECTOR)
+            return state, False
         radio_ready = (not clicked and not state.get('blocked') and not state.get('pickup_prompt')
                        and state.get('selected') != wanted and wanted in state.get('offered', [])
                        and wanted in state.get('actionable', []))
@@ -445,7 +481,10 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
             not preorder_applied
             or (state.get('last_request_mode') in (wanted, None) and preorder_request_refreshed)
         )
-        if (state.get('selected')==wanted or verified_single) and preorder_ack_ok:
+        address_switch_ok = not address_switch_attempted or (
+            state.get('selected') == 'PICKUP' and state.get('last_request_mode') != 'DELIVERY'
+            and (not expected_restaurant_id or state.get('restaurant_id') == str(expected_restaurant_id)))
+        if (state.get('selected')==wanted or verified_single) and preorder_ack_ok and address_switch_ok:
             if selected_at is None:selected_at=now
             if state.get('blocked'):
                 settled_at=None
@@ -490,6 +529,8 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
         acknowledged = 'PICKUP' if verified_next_pickup(state) else state.get('last_request_mode')
         summary={'selected_mode':mode,'ui_verified':True,'last_restaurant_request_mode':acknowledged,
                  'mode_evidence':mode_evidence}
+        if address_switch_attempted:
+            summary['address_switch_attempted']=True
         if preorder_applied:
             summary['closed_store_preorder']=True
         if pickup_closed_seen or (mode == 'pickup' and (
@@ -499,7 +540,8 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
     check_empty_menu(state)
     if state.get('out_of_range'):
         raise RuntimeError('Grubhub out-of-range popup did not close after switching to pickup')
-    details=dict(state, clicked=clicked, pickup_switched=switched_after is not None, preorder_applied=preorder_applied)
+    details=dict(state, clicked=clicked, pickup_switched=switched_after is not None,
+                 address_switch_attempted=address_switch_attempted, preorder_applied=preorder_applied)
     raise ControlFailure(f"Grubhub order mode did not settle to {mode} "
                        f"(selected={state.get('selected')}, offered={state.get('offered')}, "
                        f"actionable={state.get('actionable')}, pickup_header={state.get('pickup_header')}, "

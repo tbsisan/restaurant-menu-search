@@ -138,6 +138,15 @@ Check the selected method with each group of mounted items and each scroll
 position, even when there are no cards. Stop on a conflicting selection
 before saving any further prices. Radios can disappear during scrolling.
 
+The standalone delivery address button `switch-to-pickup-btn` is distinct
+from the pickup-only dialog. Switching does not change the restaurant URL.
+Before reading prices, use that button once if actionable and wait for a
+settled pickup radio. During collection, stop if the prompt returns, even
+above the viewport or with a previous pickup request still in the timing
+buffer. In shallow mode with no radio selected, also stop if a card matches
+the same branch’s distinct delivery price for that section, ID and name.
+Only compare explicit pickup and delivery amounts.
+
 For failed shallow pickup visits, check the attempt's
 `pickup/menus/raw/grubhub-order-failure.json` and optional sibling PNG.
 Use the JSON only for the same store and run. A country restriction,
@@ -180,6 +189,10 @@ Run this via Camoufox REST `/evaluate` after each scroll stop. It returns only m
 ```js
 (() => {
 const mode = document.querySelector('input[name="orderMethod"]:checked')?.value;
+const deliveryAddressPrompt = [...document.querySelectorAll('button[data-testid="switch-to-pickup-btn"]')]
+  .some(el => !el.closest('article,dialog,[role="dialog"],[data-testid="modal-backdrop"],[hidden],[aria-hidden="true"]')
+    && el.getClientRects().length && getComputedStyle(el).visibility==='visible'
+    && /^switch to pickup$/i.test(el.innerText.trim().replace(/\s+/g,' ')));
 return Array.from(document.querySelectorAll('article.restaurant-menu-item')).map(article => {
   const btn = article.querySelector('button.restaurant-menu-item__button') || article;
   const wrapper = article.closest('[data-testid^="Item"]');
@@ -200,6 +213,7 @@ return Array.from(document.querySelectorAll('article.restaurant-menu-item')).map
     : (wrapper ? (wrapper.getAttribute('impressionid') || '') : '');
   return {
     selected_mode: mode,
+    delivery_address_prompt: deliveryAddressPrompt,
     // The button's own impressionid is the item id directly — prefer it over
     // parsing the wrapper's data-testid, and fall back only if it's missing.
     id: btn.getAttribute('impressionid') || wrapperItemId || '',

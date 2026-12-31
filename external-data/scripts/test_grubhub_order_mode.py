@@ -40,6 +40,26 @@ def test_select_pickup_waits_for_delayed_scheduler_and_invalidates_context(clock
     assert client._grubhub_api_templates=={}
 
 
+@pytest.mark.parametrize("case", ["stuck", "disabled", "missing_branch", "stale_radio", "stale_header"])
+def test_address_switch_must_settle_in_pickup(clock, case):
+    client=Client(clock)
+    def evaluate(tab, js):
+        assert js == modes.ORDER_MODE_STATE_JS
+        prompt = not client.clicks or case in ("stuck", "disabled", "missing_branch")
+        return dict(restaurant_id=None if case == "missing_branch" else "12",
+                    delivery_address_prompt=prompt, address_pickup_actionable=case != "disabled",
+                    offered=[], selected="PICKUP" if case != "stale_header" else None,
+                    last_request_mode="DELIVERY" if case == "stale_radio" else "PICKUP",
+                    request_matches_restaurant=True, order_settings_closed=True,
+                    menu_cards=10, restaurant_requests=1)
+    client.evaluate=evaluate
+    with pytest.raises(modes.ControlFailure) as exc:
+        modes.select_order_mode(client, "tab", "pickup", allow_closed_preorder=True, expected_restaurant_id="12")
+    assert exc.value.reason == "pickup_switch_unconfirmed"
+    assert client.clicks == ([] if case in ("disabled", "missing_branch") else [modes.ADDRESS_PICKUP_SELECTOR])
+    assert exc.value.diagnostics["address_switch_attempted"] == bool(client.clicks)
+
+
 def test_return_to_delivery_clicks_once(clock):
     client=Client(clock,selected='PICKUP',acknowledged='PICKUP')
     modes.select_order_mode(client,'tab','delivery')

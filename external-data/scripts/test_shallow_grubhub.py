@@ -195,6 +195,36 @@ def test_delivery_mid_scroll_stops_before_another_frame(tmp_path, visit, phase):
     assert not progress["complete"] and not list(tmp_path.rglob("grubhub-menu-*.json"))
 
 
+@pytest.mark.parametrize("phase", ["item extraction", "scroll check"])
+def test_switch_to_pickup_overrides_stale_pickup_during_scroll(tmp_path, visit, phase):
+    client = gh.CamoufoxRestClient()
+    evaluate = client.evaluate.side_effect
+    reads = 0
+
+    def change_method(tab, js):
+        nonlocal reads
+        result = evaluate(tab, js)
+        if js == gh.EXTRACT_JS:
+            reads += 1
+            if reads == 2:
+                if phase == "item extraction":
+                    return [dict(result[0], price="$6.65+", delivery_address_prompt=True)]
+                return []
+        if js == gh.SCROLL_STATE_JS and reads == 2 and phase == "scroll check":
+            return dict(result, delivery_address_prompt=True)
+        return result
+
+    client.evaluate.side_effect = change_method
+    with pytest.raises(gh.ControlFailure, match="Switch to pickup during " + phase):
+        adapter.capture(TARGET, tmp_path, "fixture")
+    saved = json.loads(next(tmp_path.rglob("grubhub-order-failure.json")).read_text())
+    failure = adapter.read_failure(tmp_path, saved["run_id"], "12")
+    assert failure.reason == "pickup_mode_mismatch" and failure.state["delivery_address_prompt"]
+    progress = json.loads(next(tmp_path.rglob("grubhub-discovery-progress.json")).read_text())
+    assert [item["price"] for item in progress["items"]] == ["$4.50+"]
+    assert not progress["complete"] and not list(tmp_path.rglob("grubhub-menu-*.json"))
+
+
 def test_bad_target_or_missing_route_never_launches(tmp_path, monkeypatch):
     monkeypatch.setattr(adapter.subprocess, "run", lambda *a, **kw: pytest.fail("must not run"))
     with pytest.raises(ValueError, match="registered"):
@@ -490,7 +520,8 @@ def test_revisit_only_missing_pickup_cards(case):
     assert reports[0]["remaining"] == int(case != "recovered")
 
 
-@pytest.mark.parametrize("failure", [None, "wrong_mode", "other_restaurant", "delivery_banner", "other_footer"])
+@pytest.mark.parametrize("failure", [None, "wrong_mode", "other_restaurant", "delivery_banner", "other_footer",
+                                     "tab_prompt", "request_prompt"])
 def test_revisit_on_layout_with_unmounted_radios(failure):
     item = dict(id="11", name="Chips", price="$2", category_name="Snacks",
                 available=True, category_available=True)
@@ -499,6 +530,8 @@ def test_revisit_on_layout_with_unmounted_radios(failure):
     state = {"restaurant_id":"12", "request_matches_restaurant":failure != "other_restaurant",
              "last_request_mode":"DELIVERY" if failure == "wrong_mode" else "PICKUP",
              "offered":[], "delivery_header":failure == "delivery_banner"}
+    frame["delivery_address_prompt"] = failure == "tab_prompt"
+    state["delivery_address_prompt"] = failure == "request_prompt"
     client = Mock()
     client.evaluate.side_effect = lambda tab, js: frame if js == recovery.TABS else state
     cards = [dict(item, id="10")]
@@ -507,6 +540,11 @@ def test_revisit_on_layout_with_unmounted_radios(failure):
         return recovery.revisit(client, "tab", "12", {"items":[item]}, cards, read_items=read,
                                 read_position=lambda:Viewport(100,400,500), settle=Mock(),
                                 budget=2, checkpoint=Mock())
+    if failure in ("tab_prompt", "request_prompt"):
+        with pytest.raises(gh.ControlFailure, match="Switch to pickup"):
+            run()
+        client.click.assert_not_called()
+        return
     if failure and failure != "other_footer":
         with pytest.raises(ValueError, match="mode mismatch"):
             run()
@@ -520,7 +558,7 @@ def test_revisit_on_layout_with_unmounted_radios(failure):
 
 @pytest.mark.parametrize("change", [
     None, "wrong_section", "wrong_title", "other_store", "new_document", "changed_on_return",
-    "delivery", "delivery_query", "dialog", "not_in_section", "budget", "inline",
+    "delivery", "delivery_query", "dialog", "not_in_section", "budget", "inline", "delivery_prompt",
 ])
 def test_expanded_category_requires_same_document_and_verified_return(change):
     first = dict(id="10", category_name="Snacks", category_id="123", name="Milk", price="$2")
@@ -546,6 +584,8 @@ def test_expanded_category_requires_same_document_and_verified_return(change):
     elif change == "dialog":
         page["dialog"] = True
     second = dict(page, heading=None, section_items=[] if change == "not_in_section" else ["11", "13"])
+    if change == "delivery_prompt":
+        second["delivery_address_prompt"] = True
     restored = dict(restaurant, mode="DELIVERY" if change == "changed_on_return" else "PICKUP")
     states = [restaurant, restaurant, page, second, restored]
     if change == "budget":
@@ -563,6 +603,11 @@ def test_expanded_category_requires_same_document_and_verified_return(change):
                                 read_items=read, read_position=lambda:Viewport(0, 400, 1500),
                                 settle=Mock(), budget=0 if change == "budget" else 1, checkpoint=Mock())
 
+    if change == "delivery_prompt":
+        with pytest.raises(gh.ControlFailure, match="Switch to pickup"):
+            run()
+        assert observed == [first]
+        return
     if change not in (None, "not_in_section", "budget", "inline"):
         with pytest.raises(ValueError):
             run()

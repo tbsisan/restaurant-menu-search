@@ -4,7 +4,7 @@ import re
 from urllib.parse import parse_qs, urlsplit
 
 from grubhub_capture_control import restaurant_identity
-from grubhub_order_mode import ORDER_MODE_STATE_JS
+from grubhub_order_mode import DELIVERY_ADDRESS_PROMPT_JS, ORDER_MODE_STATE_JS, check_pickup_prompt
 
 
 def _label(text):
@@ -27,13 +27,14 @@ TABS = r"""(() => {
     section_items:[...document.querySelectorAll('.categoryPage-menuItemRow article.restaurant-menu-item')]
       .map(n=>n.querySelector('button.restaurant-menu-item__button')?.getAttribute('impressionid')),
     mode:document.querySelector('input[name="orderMethod"]:checked')?.value,
+    delivery_address_prompt:DELIVERY_ADDRESS_PROMPT,
     more, dialog, can_page:!dialog && !document.activeElement?.closest(
       'input,textarea,select,[contenteditable],[role="textbox"]'),
     tabs:[...document.querySelectorAll('li[role="tab"][id^="menuNavCategory"]')]
       .filter(e=>e.getClientRects().length && e.getAttribute('aria-disabled')!=='true')
       .map(e=>({id:e.id, name:e.innerText.trim()}))
   };
-})()"""
+})()""".replace('DELIVERY_ADDRESS_PROMPT', DELIVERY_ADDRESS_PROMPT_JS)
 
 
 def _expanded_section(client, tab, before, state, category_id, label, wanted, *,
@@ -57,6 +58,7 @@ def _expanded_section(client, tab, before, state, category_id, label, wanted, *,
                 or state.get('mode') not in (None, 'PICKUP')
                 or ((not scrolls or state.get('heading')) and _label(state.get('heading')) != _label(label))):
             raise ValueError("Grubhub expanded category context mismatch")
+        check_pickup_prompt(state, restaurant_identity(before['url']), 'expanded category recovery')
         vp = read_position()
         mounted = set(state['section_items'])
         for card in read_items().items:
@@ -108,10 +110,12 @@ def revisit(client, tab, store_id, catalog, observed, *, read_items, read_positi
         state = client.evaluate(tab, TABS)
         if restaurant_identity(state['url']) != store_id:
             raise ValueError("Grubhub restaurant identity mismatch during category recovery")
+        check_pickup_prompt(state, store_id, 'category recovery')
         if not state.get("mode"):
             # Narrow layouts unmount the method radios when scrolling. Only
             # continue an initially verified pickup session on the same store.
             mode = client.evaluate(tab, ORDER_MODE_STATE_JS)
+            check_pickup_prompt(mode, store_id, 'category recovery')
             if (mode.get('restaurant_id') != store_id or not mode.get('request_matches_restaurant')
                     or mode.get('last_request_mode') != 'PICKUP' or mode.get('offered')
                     or mode.get('dialog_visible') or mode.get('delivery_header') or mode.get('delivery_only')):
@@ -167,6 +171,7 @@ def revisit(client, tab, store_id, catalog, observed, *, read_items, read_positi
                 previous = None
                 settle()
                 page = client.evaluate(tab, TABS)
+                check_pickup_prompt(page, store_id, 'category recovery')
                 if page.get('back') or 'category' in parse_qs(urlsplit(page['url']).query):
                     cards, used = _expanded_section(
                         client, tab, state, page, category_id, candidates[0]['name'], wanted,

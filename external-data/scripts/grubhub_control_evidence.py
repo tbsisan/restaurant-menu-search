@@ -42,6 +42,7 @@ def diagnostics(state):
     for key in ("blocked", "dialog_visible", "request_matches_restaurant",
                 "menu_unavailable_banner", "listing_unavailable", "region_unavailable",
                 "order_settings_closed", "pickup_prompt", "pickup_switch", "pickup_header",
+                "delivery_address_prompt", "address_pickup_actionable", "address_switch_attempted", "delivery_price_match",
                 "delivery_only", "delivery_header", "next_pickup_header", "out_of_range",
                 "schedule_apply_visible", "schedule_button_visible", "preorder_applied",
                 "settings_whenfor_visible", "settings_update_visible",
@@ -53,6 +54,8 @@ def diagnostics(state):
         values["document_state"] = state["document_state"]
     if re.fullmatch(r"[0-9]{1,24}", str(state.get("restaurant_id"))):
         values["restaurant_id"] = str(state["restaurant_id"])
+    if state.get("delivery_price_match") is True and re.fullmatch(r"[0-9]{1,24}", str(state.get("price_item_id"))):
+        values["price_item_id"] = str(state["price_item_id"])
     if re.fullmatch(r"(?:1[0-2]|[1-9]):[0-5]\d[ap]m", str(state.get("preorder_time"))):
         values["preorder_time"] = state["preorder_time"]
     for key in ("last_request_mode", "selected", "settings_selected"):
@@ -91,7 +94,7 @@ def transient_controls(reason, state, store):
         return False
     return not any(state.get(k) for k in (
         "menu_unavailable_banner", "listing_unavailable", "region_unavailable", "preorder_time",
-        "delivery_only", "delivery_header", "delivery_paused", "order_settings_closed",
+        "delivery_only", "delivery_header", "delivery_paused", "delivery_address_prompt", "order_settings_closed",
         "order_mode_closed", "pickup_disabled", "pickup_header", "next_pickup_header",
         "offered", "selected", "pickup_prompt", "out_of_range", "schedule_apply_visible",
         "schedule_button_visible", "settings_toggles", "settings_whenfor_visible", "settings_update_visible",
@@ -99,7 +102,8 @@ def transient_controls(reason, state, store):
 
 
 def selection_kind(state):
-    if state.get("pickup_switched") or state.get("pickup_prompt"):
+    if (state.get("pickup_switched") or state.get("pickup_prompt")
+            or state.get("delivery_address_prompt") or state.get("address_switch_attempted")):
         return "pickup_switch_unconfirmed"
     if state.get("dialog_visible") or state.get("blocked"):
         return "pickup_control_blocked"
@@ -162,7 +166,7 @@ def read_failure(workdir, run_id, store):
 
 def delivery_only(state):
     return bool(state.get("delivery_only")) or (
-        state.get("delivery_header") and not state.get("offered")
+        state.get("delivery_header") and not state.get("offered") and not state.get("delivery_address_prompt")
         and not state.get("pickup_prompt") and not state.get("pickup_header")
         and state.get("request_matches_restaurant") and state.get("last_request_mode") == "DELIVERY"
     )
@@ -176,7 +180,7 @@ def empty_menu_reason(state):
             or state.get("selected") != "PICKUP" or state.get("last_request_mode") == "DELIVERY"
             or (state.get("restaurant_requests") and not state.get("request_matches_restaurant"))
             or any(state.get(k) for k in ("blocked", "out_of_range", "region_unavailable", "delivery_only",
-                                          "delivery_header", "pickup_prompt", "schedule_apply_visible",
+                                          "delivery_header", "delivery_address_prompt", "pickup_prompt", "schedule_apply_visible",
                                           "schedule_button_visible", "settings_toggles", "settings_whenfor_visible",
                                           "settings_update_visible"))):
         return None
@@ -194,7 +198,7 @@ def terminal_reason(state, wanted="PICKUP", *, preorder_applied=False):
     """Only call after normal selection and scheduling opportunities have elapsed."""
     if (not state.get("request_matches_restaurant") or state.get("document_state") != "complete"
             or any(state.get(k) for k in ("blocked", "dialog_visible", "pickup_prompt", "out_of_range",
-                                          "schedule_apply_visible", "schedule_button_visible",
+                                          "delivery_address_prompt", "schedule_apply_visible", "schedule_button_visible",
                                           "settings_toggles", "settings_whenfor_visible", "settings_update_visible"))):
         return None
     if (wanted == "PICKUP" and not preorder_applied and state.get("pickup_disabled")

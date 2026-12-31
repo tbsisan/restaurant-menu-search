@@ -22,6 +22,8 @@ from test_shallow_grubhub import TARGET
     (dict(listing_unavailable=True), "grubhub_listing_unavailable", "ordering_unavailable"),
     (dict(menu_unavailable_banner=True), "delivery_menu_unavailable", "failed"),
     (dict(menu_unavailable_banner=True, last_request_mode="PICKUP"), "menu_unavailable", "ordering_unavailable"),
+    (dict(delivery_address_prompt=True, menu_unavailable_banner=True, last_request_mode="PICKUP"),
+     "pickup_switch_unconfirmed", "failed"),
     (dict(region_unavailable=True), "grubhub_region_unavailable", "failed"),
     (dict(selected="DELIVERY", pickup_disabled=True, order_mode_closed=["PICKUP"], offered=["PICKUP", "DELIVERY"]),
      "pickup_closed_now", "ordering_unavailable"),
