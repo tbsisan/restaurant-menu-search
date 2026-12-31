@@ -169,3 +169,31 @@ def test_web_server_has_no_write_or_file_endpoints(workers):
             http.shutdown()
             thread.join()
     assert not w.calls and not (w.root / "STOP").exists()
+
+
+def test_challenges_count_observed_visits_and_ignore_incomplete_lines(tmp_path):
+    records = [("a", "page_seen"), ("a", "detected"), ("a", "changed"), ("a", "cleared"),
+               ("b", "egress_verified"), ("c", "unresolved"), ("d", "page_seen"),
+               ("e", "reviewed_challenge"), ("f", "access_denied")]
+    path = tmp_path / "challenges.jsonl"
+    path.write_text("".join(json.dumps(dict(visit=v, event=e, provider="toast")) + "\n"
+                            for v, e in records) + '{"partial"')
+    totals = view.challenge_totals(path)
+    assert totals["all"] == totals["toast"] == dict(observed=5, challenged=3, cleared=1, timed_out=1)
+
+
+def test_live_jobs_include_both_visits_on_the_same_provider(workers):
+    w = workers
+    write_plan(w.plan, [listing(1, "grubhub"), listing(2, "grubhub")])
+    plan = view.Campaign(w.plan, EMPTY)
+    cp = dict(active=dict(number=1, phase="breadth", keys=list(plan.listings)))
+    folder = runner.directory(w.root, 1)
+    (folder / "shallow").mkdir(parents=True)
+    state = runner.core.default_state()
+    state["jobs"] = {n: dict(target_key=f"grubhub:dr-{n}", started_at=runner.core.iso()) for n in (1, 2)}
+    state["shallow_pacing"] = dict(job_cycle=[7])
+    runner.core.write_state(runner.state_path(folder), state)
+    runner.atomic_json(folder / "health.json", dict(at=runner.core.iso(), min_available_mb=4600,
+        disk_free_mb=6600, cpu_mean_pct=42, cpu_peak_pct=61))
+    batch, _ = view.read_batch(w.root, cp, plan, datetime.now(timezone.utc).timestamp())
+    assert len(batch["jobs"]) == 2 and batch["health"]["cap"] == 7

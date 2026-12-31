@@ -140,15 +140,19 @@ def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
     assert prior.read_text() == "unrelated"
     menu = root/"menu.json"
     if outcome == "complete":
+        assert "failure_stage" not in result["metrics"]
         assert code == 0 and sh.completed(menu,t)
         assert not sh.completed(menu,{**t, "store_id": "456"})
         (attempt/"source.json").write_text("{}")
         assert not sh.completed(menu,t)
     else:
         assert code and not menu.exists()
+        if outcome == "busy":
+            assert result["metrics"]["failure_stage"] == "browser"
         if outcome == "route_failure":
             assert result["metrics"]["failure_effect"] == "profile"
         if outcome == "unavailable":
+            assert result["metrics"]["failure_stage"] == "capture"
             assert result["metrics"]["ordering_availability"]["status"] == "ordering_unavailable"
             assert result["status"] == result["failure_kind"] == "ordering_unavailable"
             assert not result["unproductive"] and not result.get("target_failure")

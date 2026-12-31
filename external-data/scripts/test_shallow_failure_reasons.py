@@ -1,0 +1,107 @@
+"""Saved and in-flight diagnoses, without opening provider pages or reading worker logs."""
+import json
+from pathlib import Path
+
+import pytest
+
+import grubhub_control_evidence as controls
+import shallow_dashboard as view
+from shallow_failure_reasons import describe, hold_reason
+from test_shallow_campaign import listing, workers, write_plan
+from test_shallow_dashboard import snapshot
+
+
+def test_all_control_failures_are_named_and_availability_is_distinct():
+    for code in controls.REASONS:
+        assert describe(code, "failed")["code"] == code
+    assert len({describe(code, "failed")["reason"] for code in (
+        "pickup_closed_now", "delivery_only", "pickup_selection_unverified", "pickup_control_disabled",
+        "empty_pickup_page", "menu_unavailable", "pickup_request_without_controls",
+    )}) == 7
+    assert hold_reason("unresolved") == describe("challenge_timeout", "failed")["reason"]
+    assert hold_reason("access_denied") != hold_reason("rate_limited")
+
+
+def test_grubhub_address_prompt_explains_mode_failure():
+    controls = {"state": {"delivery_address_prompt": True}}
+    result = describe("pickup_mode_mismatch", "failed", controls=controls)
+    assert "Switch to pickup" in result["detail"]
+    assert "Switch to pickup" in describe("pickup_switch_unconfirmed", "failed", controls=controls)["detail"]
+    prices = describe("pickup_mode_mismatch", "failed", controls={"state": {"delivery_price_match": True}})
+    assert "matched delivery" in prices["detail"]
+    assert not describe("pickup_mode_mismatch", "failed")["detail"]
+
+
+@pytest.mark.parametrize("original", ["ValueError", "CalledProcessError"])
+def test_reviewed_branch_evidence_wins_over_original_failure(original):
+    # The original Subway visit also had an HTTP 502. The branch check is primary.
+    info = describe("grubhub_branch_mismatch", "failed", dict(failure_kind=original), 1,
+                    dict(secondary="browser_scroll_bad_gateway", state={"restaurant_id": "999"}))
+    assert "branch" in info["reason"]
+    assert "502" in info["detail"] and "scrolling" in info["detail"]
+    assert "999" not in str(info) and original not in str(info)
+    assert describe(original, "failed", dict(failure_kind="grubhub_branch_mismatch"))["code"] == info["code"]
+    assert describe(original, "failed")["code"] == original
+
+
+def test_provisional_and_reviewed_controls_use_the_same_bounded_fields():
+    proof = dict(state=dict(elapsed_s=90.02, menu_cards=28, control_reload="empty_delivery_page",
+                            restaurant_id="12345"), raw_path="/private/worker.log")
+    live = describe("menu_without_order_controls", "failed", dict(grubhub_controls=proof))
+    saved = describe("menu_without_order_controls", "failed", dict(failure_kind="order_controls_timeout"),
+                     controls=proof)
+    assert live == saved
+    assert "90s" in live["detail"] and "28 visible items" in live["detail"] and "refresh" in live["detail"]
+    assert "12345" not in str(live) and "private" not in str(live)
+
+
+def test_inventory_evidence_and_unknown_counts():
+    assert describe("inventory_incomplete", "failed") == describe("incomplete_inventory", "incomplete")
+    assert describe("incomplete_inventory", "incomplete", dict(placements=0))["code"] == "empty_inventory"
+    assert "1,072" in describe("incomplete_inventory", "incomplete", dict(placements=1072))["detail"]
+    assert "2 price conflicts" in describe("conflicting_pickup_prices", "incomplete",
+                                          dict(conflicting_prices=2))["detail"]
+    review = dict(reported_total=100, ordinary_rows=94)
+    assert "94 regular rows of 100" in describe("toast_partial_catalog", "incomplete",
+                                               dict(count_review=review))["detail"]
+    retail = dict(retail_placements=400, placements=710, aisles=["private"])
+    assert "400 of 710" in describe("oversized_retail_inventory", "incomplete",
+                                   dict(retail_inventory=retail))["detail"]
+
+
+def test_untrusted_diagnostics_never_become_dashboard_content():
+    for value in ("private_token_123", "ValueError: https://secret@private", {"key": "private"}, None):
+        metrics = dict(failure_stage=value, failure_kind=value, placements=value, duration_seconds=value,
+                       grubhub_controls=dict(state=dict(elapsed_s=value, menu_cards=value, control_reload=value)))
+        unknown = describe(value, "failed", metrics, 17)
+        known = describe("order_controls_timeout", "failed", metrics, 1)
+        assert unknown["detail"] == "Worker exit 17" and not known["detail"]
+        text = json.dumps([unknown, known, hold_reason(value)])
+        assert "private" not in text and "Check log" not in text
+
+
+def test_exception_has_same_description_before_and_after_import(workers, capsys):
+    w = workers
+    write_plan(w.plan, [listing(1), listing(2)])
+    w.outcomes["doordash", "dr-1"] = "CalledProcessError"
+    live = []
+
+    def inspect(root, state):
+        if len(w.calls) == 1:
+            path = Path(next(iter(state["jobs"].values()))["done_file"])
+            receipt = json.loads(path.read_text())
+            receipt["metrics"].update(failure_stage="capture", duration_seconds=12, raw_path="/private/worker.log")
+            path.write_text(json.dumps(receipt))
+        else:
+            live.append(snapshot(w)["issues"][0])
+
+    w.after = inspect
+    assert w.run() == 0
+    data = snapshot(w)
+    saved, = data["issues"]
+    assert live == [dict(saved, source="batch")]
+    assert saved["source"] == "campaign" and saved["reason"] == "Menu capture failed"
+    assert "Provider scraper exited" in saved["detail"] and "12s" in saved["detail"]
+    view.report(data)
+    assert saved["reason"] in capsys.readouterr().out
+    assert "/private" not in json.dumps(data) and "/private" not in view.page(data)

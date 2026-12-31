@@ -218,17 +218,24 @@ function render(d) {
   $('saved').textContent=join([fmt(d.reused)+' reused',fmt(d.dishes)+' saved dish rows',
     fmt(d.menus.complete||0)+' complete menus',fmt(d.menus.catalog_only||0)+' catalog only',fmt(d.menus.partial||0)+' partial']);
   $('scope').textContent=join([d.scope,fmt(d.remaining)+(d.through==='depth'?' visits':' locations')+' left']);
+  const totals=b.challenges?.all;
   $('run').textContent=join([b.active && 'Batch '+b.number+' ('+b.phase+')',b.active && b.done+'/'+b.total+' finished',
     b.active && Object.keys(b.jobs).length+' in flight',b.pending && b.pending+' awaiting audit',
     d.provisional && d.provisional+' awaiting import',d.exhausted && d.exhausted+' locations out of alternatives',
     d.prepared_food_held_listings && 'Listings held for prepared menu review · '+d.prepared_food_held_listings,
-    d.rate && d.rate+' visits/hour',b.restarts && b.restarts+' restarts']);
+    d.rate && d.rate+' visits/hour',b.restarts && b.restarts+' restarts',
+    totals && 'Batch '+b.number+' challenges '+totals.challenged+'/'+totals.observed+' observed visits',
+    totals && totals.cleared+' cleared',totals && totals.timed_out+' timed out']);
   $('health').textContent=h ? join(['CPU '+h.cpu_mean_pct+'% (peak '+h.cpu_peak_pct+'%)',
     fmt(h.min_available_mb)+' MiB available',fmt(h.disk_free_mb)+' MiB free on disk',h.time]) : '';
   for (const p of d.providers) {
     const c=rows.get(p.key).cells;
     text(c[1],p.state,p.hold?'red':p.job?'green':'');
-    if (p.job) c[1].append(node('small',join([p.job.name,p.job.city,p.job.seconds+'s'])));
+    for (const job of [p.job,p.second]) {
+      if (job) c[1].append(node('small',join([job.name,job.city,job.seconds+'s'])));
+    }
+    const visits=b.challenges?.[p.key];
+    if (visits) c[1].append(node('small','Challenges '+visits.challenged+'/'+visits.observed));
     text(c[2],fmt(p.done),'num');
     text(c[3],fmt(p.failed),'num'+(p.failed?' red':''));
     [p.menus,p.planned,p.pilot].forEach((v,i)=>text(c[4+i],fmt(v),'num extra'));
@@ -245,7 +252,7 @@ function showIssues() {
     row.querySelector('button').setAttribute('aria-pressed',String(key===k));
   }
   const matches=current.issues.filter(i=>(i.source==='pilot')===pilot && (!key || key===i.provider)
-    && join([i.restaurant,i.city,i.reason,i.follow]).toLowerCase().includes(q));
+    && join([i.restaurant,i.city,i.reason,i.detail,i.code,i.follow]).toLowerCase().includes(q));
   const body=$('issues').tBodies[0];
   body.replaceChildren();
   for (const i of matches.slice(0,limit)) {
@@ -253,6 +260,7 @@ function showIssues() {
     text(row.insertCell(),i.restaurant).append(node('small',i.city));
     text(row.insertCell(),prefix(i.provider));
     const problem=text(row.insertCell(),i.reason);
+    if (i.detail) problem.append(node('small',i.detail));
     if (i.source==='batch') problem.append(node('small','Awaiting import'));
     text(row.insertCell(),i.follow,i.follow==='Menu saved'?'green':'');
   }

@@ -506,11 +506,24 @@ campaigns. Keep the plan unchanged while the dashboard is running.
   Select a provider to inspect issues and available alternatives. Earlier
   pilot failures stay separate. A later success leaves prior issues visible
   with a “Menu saved” note.
+- **Issue** describes what the visit established. An empty page or a missing
+  pickup control leaves availability unknown. “Pickup marked closed” means
+  the provider explicitly showed that status during the visit. Search by
+  description, code or supporting details such as `502` or `90s`. The terminal
+  groups visits by the same descriptions. Imported findings take precedence
+  over the original worker error. If a worker exception lacks a specific
+  diagnosis, the report uses the recorded step and available exit information.
+  The dashboard reads saved results and never displays raw exception messages,
+  browser identifiers or logs.
 - The supervisor saves its requested scope in `campaign.json`. Before launch
   the report assumes all branches. Through breadth and branches, remaining
   work counts one visit per uncovered location with a provider left to try.
   Further failures can add visits. Through depth, it counts every unused
   listing. Locations out of alternatives stay visible in the totals.
+- Challenge counts refer to the current or latest batch. A visit counts
+  once even when the challenge changes or clears. The denominator includes
+  observed pages in flight and excludes visits without page evidence.
+  A timeout and a direct refusal are reported separately in the access log.
 - The finish estimate uses observed visits per hour across batches, excluding
   gaps between batches. It needs at least ten visits and a minute of batch
   time. Estimates are approximate as the provider mix changes. They pause

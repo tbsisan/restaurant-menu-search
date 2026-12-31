@@ -23,6 +23,8 @@ NORMAL = "http://localhost:9377"
 HEADED = "http://127.0.0.1:9389"
 PROVIDER_COOLDOWN_MINUTES = 3
 TERMINAL = {"unresolved", "access_denied", "rate_limited", "inspection_inconclusive"}
+CHALLENGED = {"detected", "unresolved", "cleared", "reviewed_challenge"}
+OBSERVED = CHALLENGED | TERMINAL | {"page_seen", "headed_page_clear"}
 EXIT_BLOCKED = 78
 
 
@@ -353,10 +355,8 @@ def report(state_path):
             events.setdefault(record["event"], record["at"])
     print("provider route profile mode | observed challenged cleared unresolved denied limited inconclusive unobserved audit_only")
     for (provider, route, profile, headed), visits in sorted(groups.items()):
-        signals = {"detected", "page_seen", "headed_page_clear", "cleared", "reviewed_challenge"} | TERMINAL
-        seen = sum(not signals.isdisjoint(events) for events in visits.values())
-        challenged = sum(not {"detected", "unresolved", "cleared", "reviewed_challenge"}.isdisjoint(events)
-                         for events in visits.values())
+        seen = sum(not OBSERVED.isdisjoint(events) for events in visits.values())
+        challenged = sum(not CHALLENGED.isdisjoint(events) for events in visits.values())
         audit_only = sum("reviewed_challenge" in events and "detected" not in events for events in visits.values())
         counts = [challenged] + [sum(kind in events for events in visits.values())
                                 for kind in ("cleared", "unresolved", "access_denied", "rate_limited", "inspection_inconclusive")]
@@ -366,7 +366,7 @@ def report(state_path):
         # store. Only compare later visits to this exact combination.
         last_timeout = None
         for events in visits.values():
-            first = next((at for event, at in events.items() if event in signals), None)
+            first = next((at for event, at in events.items() if event in OBSERVED), None)
             if last_timeout and first:
                 elapsed = dt.datetime.fromisoformat(first) - last_timeout
                 if elapsed.total_seconds() >= 0:

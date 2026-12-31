@@ -293,17 +293,20 @@ def run_worker(args):
     target = json.loads((attempt / "target.json").read_text())
     owned = False
     metrics = {}
+    stage = "target"
     try:
         validate_target(target)
         if on_hold(target):
             raise ValueError("Prepared menu on hold")
         if (root.name, root.parent.name) != (target["canonical_id"], target["provider"]):
             raise ValueError("Wrong target directory")
+        stage = "browser"
         with capture_lock(root / "capture.lock"):
             os.environ.update(route_environment(args))
             if profile_tabs(args.profile_id):
                 raise RuntimeError("Profile busy")
             owned = True
+            stage = "capture"
             adapter = importlib.import_module("shallow_" + target["provider"])
             enabled = getattr(args, "lookahead", False)
             provider = target["provider"]
@@ -314,6 +317,7 @@ def run_worker(args):
                 raise access.AccessStop()
             if (enabled and provider in ("toast", "ubereats", "grubhub") and doc.get("inventory_complete")
                     and doc.get("scope") != "catalog_only"):
+                stage = "calendar"
                 import shallow_lookahead as calendars
                 doc["pickup_calendar"] = calendars.collect(
                     provider, calendars.from_menu, target, doc, attempt / doc["raw_path"])
@@ -323,6 +327,7 @@ def run_worker(args):
                 metrics["pickup_calendar"] = dict(days=len(days), reason=calendar.get("reason"),
                     offered=sum(day["signal"] == "offered" for day in days.values()),
                     clock_conflicts=sum(bool(day.get("clock_conflict")) for day in days.values()))
+            stage = "publication"
             metrics["placements"] = len(doc["items"])
             if provider == "grubhub" and doc.get("control_reload"):
                 metrics["control_reload"] = doc["control_reload"]
@@ -353,6 +358,7 @@ def run_worker(args):
                     metrics["count_review"] = doc["count_review"]
     except (Exception, SystemExit) as exc:
         traceback.print_exc()
+        metrics["failure_stage"] = stage
         failure = failure_kind(attempt, type(exc).__name__)
         if (target["provider"] == "grubhub" and isinstance(exc, gh_evidence.VisitFailure)
                 and failure != "challenge_timeout"):

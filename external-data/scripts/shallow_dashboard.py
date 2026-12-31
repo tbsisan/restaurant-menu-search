@@ -10,13 +10,13 @@ from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-import re
 import sqlite3
 import sys
 from zoneinfo import ZoneInfo
 
 import shallow_catalog as catalog
 from shallow_batches import Campaign, control_retries
+from shallow_failure_reasons import describe, hold_reason
 from supervise_shallow_campaign import check_catalog, directory, pilot, read, state_path
 
 PROJECT = catalog.resolver.ROOT
@@ -43,9 +43,23 @@ def local(seconds):
     return datetime.fromtimestamp(seconds, DETROIT).strftime("%b %-d, %-I:%M:%S %p %Z")
 
 
-def label(value):
-    # Only publish short classification codes. Never print free-text diagnostics.
-    return value.replace("_", " ").capitalize() if re.fullmatch("[a-z0-9_]{1,70}", value or "") else "Check log"
+def challenge_totals(path):
+    """Aggregate the batch journal without exposing browser or route IDs."""
+    visits = defaultdict(set)
+    if path.exists():
+        with path.open() as stream:
+            for line in stream:
+                if not line.endswith("\n"):
+                    break  # A concurrent append can finish on the next refresh.
+                row = json.loads(line)
+                visits[(row["provider"], row["visit"])].add(row["event"])
+    totals = defaultdict(Counter)
+    for (provider, _), events in visits.items():
+        if events & pilot.access.OBSERVED:
+            for key in (provider, "all"):
+                totals[key].update(observed=1, challenged=int(bool(events & pilot.access.CHALLENGED)),
+                                   cleared=int("cleared" in events), timed_out=int("unresolved" in events))
+    return dict(totals)
 
 
 def read_batch(root, cp, plan, now):
@@ -61,7 +75,7 @@ def read_batch(root, cp, plan, now):
         if phase == "cooldown":
             wait = int(epoch(hold["until"]) - now)
             status = f"Cooldown · {1 + (wait-1)//60} min" if wait > 0 else "Check due"
-        holds[name] = dict(phase=phase, status=status, reason=label(hold.get("reason")))
+        holds[name] = dict(phase=phase, status=status, reason=hold_reason(hold.get("reason")))
 
     elapsed = 0
     for entry in history:
@@ -71,7 +85,9 @@ def read_batch(root, cp, plan, now):
     result = dict(number=number, batches=len(history), elapsed=elapsed, holds=holds, health=None,
                   phase=history[-1]["phase"] if history else "breadth", total=0, done=0, pending=0,
                   stopped=(root / "STOP").exists(), errors=False, stale=False, active=bool(active),
-                  jobs={}, restarts=0, limited=False, stalled=False)
+                  jobs={}, restarts=0, limited=False, stalled=False,
+                  challenges=challenge_totals(pilot.access.directory(state_path(batch)) / "challenges.jsonl")
+                  if number else {})
     if not active:
         if history and history[-1].get("stopped"):
             result["stopped"] = True
@@ -92,13 +108,16 @@ def read_batch(root, cp, plan, now):
     if health:
         sample = {k: health[k] for k in ("min_available_mb", "disk_free_mb", "cpu_mean_pct", "cpu_peak_pct")}
         sample["time"] = local(last)
-        sample["cap"] = pilot.target_cap(last-started, sample["min_available_mb"], sample["disk_free_mb"])
+        sample["cap"] = pilot.target_cap(last-started, sample["min_available_mb"], sample["disk_free_mb"],
+                                         state.get("shallow_pacing", {}).get("job_cycle", (4, 5)))
         result.update(health=sample, limited=not sample["cap"])
     roster = {(t["provider"] + ":" + t["canonical_id"]): t for t in (plan.listings[k] for k in active["keys"])}
     for job in state["jobs"].values():
         t = roster[job["target_key"]]
         age = max(0, int(now-epoch(job["started_at"])))
-        result["jobs"][t["provider"]] = dict(name=t["name"], city=t.get("city"), seconds=age)
+        pr = t["provider"]
+        key = pr if pr not in result["jobs"] else pr + "-2"
+        result["jobs"][key] = dict(name=t["name"], city=t.get("city"), seconds=age)
         result["stalled"] |= age >= pilot.STALL
     provisional = {}
     for job in state["history"]:
@@ -107,7 +126,7 @@ def read_batch(root, cp, plan, now):
             t = roster[job["target_key"]]
             provisional[t["listing_key"]] = dict(restaurant=t["name"], city=t.get("city"),
                 canonical_id=t["canonical_id"], provider=t["provider"], status=receipt["result"],
-                failure_kind=receipt.get("failure"))
+                failure_kind=receipt.get("failure"), metrics=job.get("worker_metrics"), exit_code=job.get("exit_code"))
     return result, provisional
 
 
@@ -148,8 +167,9 @@ def snapshot(plan, db, root, now=None):
         if cp:
             check_catalog(conn, cp)
         requeue = control_retries(conn, plan)
-        visits = list(conn.execute("""SELECT listing_key,canonical_id,restaurant,city,provider,status,failure_kind
-                                    FROM visits ORDER BY id"""))
+        visits = list(conn.execute("""SELECT listing_key,canonical_id,restaurant,city,provider,status,failure_kind,
+                                        CASE WHEN status NOT IN (?,?,?) THEN metadata_json END AS diagnostic
+                                    FROM visits ORDER BY id""", catalog.SEARCHABLE))
         menus = list(conn.execute("SELECT canonical_id,provider,status FROM current_menus"))
         dishes = conn.execute("SELECT count(*) FROM items WHERE visit_id IN (SELECT id FROM current_menus)").fetchone()[0]
     # The catalog can be one commit ahead of campaign.json after an interruption.
@@ -225,8 +245,15 @@ def snapshot(plan, db, root, now=None):
                 follow = "Remaining · " + ", ".join(available[cid])
             else:
                 follow = "No queued alternative"
+            if source == "batch":
+                finding = describe(v["failure_kind"], v["status"], v["metrics"], v["exit_code"])
+            else:
+                metadata = json.loads(v["diagnostic"])
+                last = metadata.get("last_attempt", {})
+                finding = describe(v["failure_kind"], v["status"], last.get("metrics"), last.get("exit_code"),
+                                   metadata.get("grubhub_controls"))
             issues.append(dict(provider=p, restaurant=v["restaurant"], city=v["city"] or "",
-                               reason=label(v["failure_kind"] or v["status"]), source=source, follow=follow))
+                               source=source, follow=follow, **finding))
     providers = []
     for p, name in PROVIDERS.items():
         hold = batch["holds"].get(p)
@@ -234,7 +261,7 @@ def snapshot(plan, db, root, now=None):
         state = hold["status"] if hold else "Working" if job else "Ready"
         if not job and not hold and not counts[p]["pending"]:
             state = "Finished" if counts[p]["done"] else "No visits"
-        providers.append(dict(key=p, name=name, state=state, job=job, hold=hold,
+        providers.append(dict(key=p, name=name, state=state, job=job, second=batch["jobs"].get(p+"-2"), hold=hold,
                               **{k: counts[p][k] for k in ("planned", "done", "failed", "menus", "pilot")}))
     return dict(time=local(now), status=status, alert=alert, through=through, scope=SCOPE[through],
                 batch=batch, providers=providers, completed=completed, remaining=remaining,
@@ -259,6 +286,9 @@ def report(data):
     if b["active"]:
         print(f'Batch {b["number"]} · {b["phase"]} · {b["done"]}/{b["total"]} finished · '
               f'{len(b["jobs"])} in flight · {data["provisional"]} awaiting import')
+    if totals := b["challenges"].get("all"):
+        print(f'Batch {b["number"]} challenges · {totals["challenged"]}/{totals["observed"]} observed visits · '
+              f'{totals["cleared"]} cleared · {totals["timed_out"]} timed out')
     for p in data["providers"]:
         if p["hold"]:
             print(f'{p["name"]} · {p["state"]} · {p["hold"]["reason"]}')
