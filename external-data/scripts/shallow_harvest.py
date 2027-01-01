@@ -370,10 +370,13 @@ def run_worker(args):
                 notice = dict(availability=failure, banner=gh_evidence.NOTICES[failure])
         if (target["provider"] == "ubereats" and isinstance(exc, subprocess.CalledProcessError)
                 and exc.returncode == 2 and failure != "challenge_timeout"):
-            from shallow_ubereats import failed_ordering_notice, scheduled_pickup_failure
+            from shallow_ubereats import failed_ordering_notice, menu_http_failure, scheduled_pickup_failure
             notice = failed_ordering_notice(attempt, target)
             if notice:
                 failure = "ordering_unavailable"
+            elif http_status := menu_http_failure(attempt, target):
+                metrics["menu_http_status"] = http_status
+                failure = "http_error"
             else:
                 failure = scheduled_pickup_failure(attempt, target) or failure
         if isinstance(exc, BrowserProfileError) or getattr(exc, "returncode", None) == PROFILE_FAILURE_EXIT_CODE:

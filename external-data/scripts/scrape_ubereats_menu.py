@@ -894,6 +894,10 @@ def _scrape_locked(args, client):
             notes.update(status='failed', complete=False)
         notes['error_type'] = type(exc).__name__
         notes['error'] = str(exc)
+        if isinstance(exc, capture.CaptureReadError):
+            notes['read_error_kind'] = exc.kind
+            if type(exc.http_status) is int and 100 <= exc.http_status <= 599:
+                notes['http_status'] = exc.http_status
         if isinstance(exc, capture.ScheduledPickupTimeMismatch):
             notes['scheduled_pickup_time_mismatch'] = exc.detail
         status = 'ordering_unavailable' if notes['status'] == 'ordering_unavailable' else 'failed'

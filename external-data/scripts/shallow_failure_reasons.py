@@ -154,6 +154,9 @@ def describe(kind, status, metrics=None, exit_code=None, controls=None):
         return dict(reason=reason, detail=" · ".join(details), code=exception)
 
     rows = metrics.get("placements")
+    http_status = metrics.get("menu_http_status")
+    if code == "http_error" and type(http_status) is int and 400 <= http_status <= 599:
+        details.append(f"HTTP {http_status}")
     review = _mapping(metrics.get("count_review"))
     retail = _mapping(metrics.get("retail_inventory"))
     if code == "incomplete_inventory" and _count(rows) and rows == 0:

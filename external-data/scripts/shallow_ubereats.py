@@ -35,6 +35,17 @@ def _pickup_evidence(workdir, target, status):
     return None
 
 
+def menu_http_failure(workdir, target):
+    """A failed menu read and a visible browser challenge are separate observations."""
+    evidence = _pickup_evidence(workdir, target, "failed")
+    if (evidence and evidence.get("error_type") == "CaptureReadError"
+            and evidence.get("read_error_kind") == "http_error"):
+        status = evidence.get("http_status")
+        if type(status) is int and 400 <= status <= 599:
+            return status
+    return None
+
+
 def scheduled_pickup_failure(workdir, target):
     """A failed scheduled fallback is more specific than the initial missing controls."""
     evidence = _pickup_evidence(workdir, target, "failed")

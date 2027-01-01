@@ -72,6 +72,24 @@ def test_native_inventory_publication(captured, tmp_path):
     assert not (tmp_path / "pickup/menu.json").exists()
 
 
+@pytest.mark.parametrize("status", [403, 502])
+def test_failed_read_saves_status_without_guessing_from_visible_page(captured, tmp_path, monkeypatch, status):
+    failed = tmp_path / "failed"
+    monkeypatch.setattr(ue, "verified_context", Mock(side_effect=ue.CaptureReadError(
+        "getStoreV1 HTTP failure", kind="http_error", http_status=status)))
+    with pytest.raises(SystemExit) as exc:
+        adapter.capture(TARGET, failed, "fixture")
+    assert exc.value.code == 2
+    assert adapter.menu_http_failure(failed, TARGET) == status
+    assert adapter.menu_http_failure(failed, dict(TARGET, store_id="wrong")) is None
+    path = failed / "evidence/pickup/notes.json"
+    notes = json.loads(path.read_text())
+    assert notes["error"] == "getStoreV1 HTTP failure"
+    notes.pop("http_status")
+    path.write_text(json.dumps(notes))
+    assert adapter.menu_http_failure(failed, TARGET) is None
+
+
 def test_optional_calendar_from_real_worker_inventory_without_picker(captured, tmp_path):
     import shallow_lookahead as calendars
 
@@ -117,7 +135,7 @@ def test_rejects_mixed_capture_evidence(captured, tmp_path):
 
 
 @pytest.mark.parametrize("change", ["valid", "wrong_url", "unverified", "delivery", "generic_failure", "access",
-                                    "schedule", "legacy_schedule", "schedule_wrong_branch"])
+                                    "schedule", "legacy_schedule", "schedule_wrong_branch", "http", "http_challenge"])
 def test_worker_carries_explicit_unavailability_to_report(tmp_path, monkeypatch, change):
     from types import SimpleNamespace
     import subprocess
@@ -146,8 +164,10 @@ def test_worker_carries_explicit_unavailability_to_report(tmp_path, monkeypatch,
             if change == "schedule_wrong_branch":
                 notes["page"]["url"] = URL.rsplit("/", 1)[0] + "/11111111-1111-1111-1111-111111111111"
             (attempt / "worker.log").write_text("Uber Eats order mode did not settle to pickup (offered=none)")
+        if change.startswith("http"):
+            notes.update(status="failed", error_type="CaptureReadError", read_error_kind="http_error", http_status=403)
         sh.atomic_json(attempt / "evidence/pickup/notes.json", notes)
-        if change == "access":
+        if change in ("access", "http_challenge"):
             (attempt / "worker.log").write_text("challenge timed out")
         raise subprocess.CalledProcessError(2, ["fixture"])
 
@@ -162,6 +182,13 @@ def test_worker_carries_explicit_unavailability_to_report(tmp_path, monkeypatch,
         assert row["status"] == "ordering_unavailable" and row["ordering_notice"] == banner
     else:
         assert row["status"] == "failed" and not row["ordering_notice"]
+        if change == "http":
+            from shallow_failure_reasons import describe
+            receipt = json.loads((directory / "result.json").read_text())
+            assert row["failure_kind"] == "http_error"
+            assert describe(row["failure_kind"], row["status"], receipt["metrics"])["detail"] == "HTTP 403"
+        if change == "http_challenge":
+            assert row["failure_kind"] == "challenge_timeout"
         if "schedule" in change:
             assert row["failure_kind"] == ("pickup_control_missing" if change == "schedule_wrong_branch"
                                            else "scheduled_pickup_time_mismatch")
