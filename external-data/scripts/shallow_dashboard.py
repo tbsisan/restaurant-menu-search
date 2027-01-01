@@ -233,16 +233,23 @@ def snapshot(plan, db, root, now=None, *, images=None):
             check_catalog(conn, cp)
         challenges = challenge_retries(conn, plan)
         requeue = control_retries(conn, plan) | challenges.keys()
-        visits = list(conn.execute("""SELECT listing_key,canonical_id,restaurant,city,provider,status,failure_kind,
+        visits = list(conn.execute("""SELECT id,listing_key,canonical_id,restaurant,city,provider,status,failure_kind,
                                         menu_url,source AS folder,
                                         CASE WHEN status NOT IN (?,?,?) THEN metadata_json END AS diagnostic
                                     FROM visits ORDER BY id""", catalog.SEARCHABLE))
         menus = list(conn.execute("SELECT canonical_id,provider,status FROM current_menus"))
         dishes = conn.execute("SELECT count(*) FROM items WHERE visit_id IN (SELECT id FROM current_menus)").fetchone()[0]
     # The catalog can be one commit ahead of campaign.json after an interruption.
-    cutoff = cp["catalog"]["rows"] - sum(b["visits"] for b in cp["batches"]) if cp else len(visits)
-    previous = visits[:cutoff]
-    current = visits[cutoff:]
+    # Supplemental rechecks add searchable menus. They were never dispatched
+    # inside a batch and must not shift the batch or pilot boundaries.
+    rechecks = {r["id"]: r["listing_key"] for r in cp.get("rechecks", [])}
+    if rechecks != {v["id"]: v["listing_key"] for v in visits
+                    if v["id"] in rechecks and v["status"] == "complete"}:
+        raise ValueError("Recheck history differs from campaign")
+    scheduled = [v for v in visits if v["id"] not in rechecks]
+    cutoff = cp["catalog"]["rows"] - len(rechecks) - sum(b["visits"] for b in cp["batches"]) if cp else len(visits)
+    previous = scheduled[:cutoff]
+    current = scheduled[cutoff:]
     counts_by_key = Counter(v["listing_key"] for v in current)
     ledgers = [*cp.get("batches", []), cp.get("active") or {}]
     authorized = Counter(k for b in ledgers for k in b.get("challenge_retries", []))

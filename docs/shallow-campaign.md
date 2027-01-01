@@ -153,6 +153,23 @@ empty menus and unverified catalog items have separate failure reasons.
 An incomplete visit retains its candidate even when a subset enters search.
 Replaying saved evidence separately does not rewrite the live batch audit.
 
+### Import verified rechecks between batches
+
+Use `external-data/scripts/import_shallow_rechecks.py` for complete pickup
+menus from independent rechecks of failed campaign listings. Pass the
+campaign's `--root`, `--db`, `--plan` and the individual published
+`menu.json` paths. Stop at a checkpoint and back up both the database
+and `campaign.json` first. The default validates and rolls back. Add
+`--apply` to commit the group. If interrupted, rerun the same command to
+finish the pending checkpoint update.
+
+The importer verifies each original target and menu through the catalog
+importer. It rejects excluded targets, unvisited listings and branches
+already covered by a different menu. A new visit links back to the failed
+one in the checkpoint's `rechecks` list. Batch size, throughput and original
+failure evidence remain intact. The dashboard counts the saved menus and
+marks their previous failures “Menu saved”.
+
 ### Offline corrections for an imported batch
 
 With the campaign stopped between batches, preview the selected worker
