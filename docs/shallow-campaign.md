@@ -466,7 +466,39 @@ different profiles pause that provider for review. See the
 The dashboard and terminal report show the launch cutoff and distinguish
 paused profiles from a paused provider.
 
+### Security check timeouts
+
+A failed visit marked `challenge_timeout` can return in a later batch up
+to twice, for three visits total per provider listing. The queue checks
+the latest imported result, its original receipt and the frozen target.
+Only another security timeout keeps this retry available. Explicit denials,
+rate limits and inconclusive checks do not qualify. Earlier pilots outside
+the campaign remain excluded.
+
+Unused providers and fresh locations take priority within each phase.
+When another provider already supplied a menu, the retry waits for depth.
+Existing holds, launch limits and the one-visit-per-branch rule still
+apply. The checkpoint records completed retries in `challenge_retries`.
+A planned visit that never launched consumes no attempt. The dashboard's
+**Follow-up** column shows the next retry number for eligible listings.
+
 ### Grubhub control retries
+
+If the initial pickup page redirects to another numeric store ID, try
+**Switch location** once, before reading the menu. Choose only the button
+for the requested ID. A conflicting street, duplicate row or disabled
+button stops the visit. If Grubhub offers no row for the store, a
+signed-out session can enter the public restaurant address associated
+with the job's location, select a unique matching suggestion and reopen
+the original URL in the same verified tab.
+
+Switching branches can reset the page to delivery. Verify pickup again
+and require a fresh pickup request for the requested store. If the store
+changes again or verification fails, leave the menu unsaved. Later
+redirects during collection still stop the visit. Successful shallow
+visits record `redirected_from` and `branch_recovery` (`switch_location`
+or `public_address`) in their capture and metrics. Earlier failed visits
+keep their original diagnosis.
 
 Grubhub can start in delivery mode. Only capture prices after verifying
 pickup. Give the initial page 90 seconds for ordering controls. An empty

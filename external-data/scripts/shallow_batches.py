@@ -18,6 +18,7 @@ STAGES = ("breadth", "branches", "depth")
 DEFAULT_SIZE = 300
 # One independent launch ledger per batch must fit the scheduler's retained history.
 MAX_SIZE = 500
+MAX_CHALLENGE_RETRIES = 2
 
 
 @dataclass
@@ -97,8 +98,9 @@ class Campaign:
                 options = [t for t in remaining if t["provider"] not in held]
                 if not options:
                     again = [self.listings[k] for k in keys if k in requeue and k not in self.excluded_keys]
-                    if again and "grubhub" not in held:
-                        revisits.append((cid, again))
+                    eligible = [t for t in again if t["provider"] not in held]
+                    if eligible:
+                        revisits.append((cid, eligible))
                     else:
                         waiting += bool(remaining or again)
                     continue
@@ -154,6 +156,27 @@ def coverage(conn):
         if row["status"] in SEARCHABLE:
             covered.add(row["canonical_id"])
     return seen, covered
+
+
+def challenge_retries(conn, plan):
+    """Map a timed-out listing to its next retry number, counting committed visits only."""
+    eligible = {}
+    for row in conn.execute("""
+            SELECT v.listing_key, v.canonical_id, v.provider, v.metadata_json,
+                   (SELECT count(*) FROM visits WHERE listing_key=v.listing_key) AS attempts
+            FROM visits v WHERE v.status='failed' AND v.failure_kind='challenge_timeout'
+              AND NOT EXISTS (SELECT 1 FROM visits newer
+                              WHERE newer.listing_key=v.listing_key AND newer.id>v.id)"""):
+        key = row["listing_key"]
+        target = plan.listings.get(key)
+        if (row["attempts"] > MAX_CHALLENGE_RETRIES or not target or key in plan.excluded_keys
+                or row["canonical_id"] != target["canonical_id"] or row["provider"] != target["provider"]):
+            continue
+        last = json.loads(row["metadata_json"]).get("last_attempt", {})
+        if (last.get("status") == "failed" and last.get("failure_kind") == "challenge_timeout"
+                and last.get("target") == target):
+            eligible[key] = row["attempts"]
+    return eligible
 
 
 def control_retries(conn, plan):

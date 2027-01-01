@@ -17,7 +17,7 @@ from urllib.parse import parse_qsl, urlencode
 from zoneinfo import ZoneInfo
 
 import shallow_catalog as catalog
-from shallow_batches import Campaign, control_retries
+from shallow_batches import Campaign, MAX_CHALLENGE_RETRIES, challenge_retries, control_retries
 from shallow_failure_reasons import describe, hold_reason
 from shallow_harvest import validated_provider_url
 from supervise_shallow_campaign import check_catalog, directory, pilot, read, state_path
@@ -231,7 +231,8 @@ def snapshot(plan, db, root, now=None, *, images=None):
         conn.execute("BEGIN")
         if cp:
             check_catalog(conn, cp)
-        requeue = control_retries(conn, plan)
+        challenges = challenge_retries(conn, plan)
+        requeue = control_retries(conn, plan) | challenges.keys()
         visits = list(conn.execute("""SELECT listing_key,canonical_id,restaurant,city,provider,status,failure_kind,
                                         menu_url,source AS folder,
                                         CASE WHEN status NOT IN (?,?,?) THEN metadata_json END AS diagnostic
@@ -243,11 +244,12 @@ def snapshot(plan, db, root, now=None, *, images=None):
     previous = visits[:cutoff]
     current = visits[cutoff:]
     counts_by_key = Counter(v["listing_key"] for v in current)
-    authorized = {k for b in [*cp.get("batches", []), cp.get("active") or {}]
-                  for k in b.get("control_retries", [])}
+    ledgers = [*cp.get("batches", []), cp.get("active") or {}]
+    authorized = Counter(k for b in ledgers for k in b.get("challenge_retries", []))
+    authorized.update({k for b in ledgers for k in b.get("control_retries", [])
+                       if plan.listings.get(k, {}).get("provider") == "grubhub"})
     if (cutoff < 0 or counts_by_key.keys() - plan.listings.keys()
-            or any(n > 1 and (n != 2 or k not in authorized or plan.listings[k]["provider"] != "grubhub")
-                   for k, n in counts_by_key.items())
+            or any(n - 1 > min(authorized[k], MAX_CHALLENGE_RETRIES) for k, n in counts_by_key.items())
             or any(row["listing_key"] in plan.listings for row in previous)):
         raise ValueError("Visits do not match this campaign")
     # A prior failure of the same listing isn't this batch's import.
@@ -288,8 +290,14 @@ def snapshot(plan, db, root, now=None, *, images=None):
             counts[t["provider"]]["pending"] += 1
             if k not in requeue:
                 available[t["canonical_id"]].append(PROVIDERS[t["provider"]])
-    for key in requeue:
-        available[plan.listings[key]["canonical_id"]].append("Grubhub retry")
+    retries = {}
+    for key in sorted(requeue):
+        target = plan.listings[key]
+        label = PROVIDERS[target["provider"]] + " retry"
+        if key in challenges:
+            label += f" {challenges[key]}/{MAX_CHALLENGE_RETRIES}"
+        retries[key] = label
+        available[target["canonical_id"]].append(label)
     for m in menus:
         counts[m["provider"]]["menus"] += 1
     # Imports append visits in batch order. A retry can have the same listing
@@ -326,6 +334,8 @@ def snapshot(plan, db, root, now=None, *, images=None):
                 follow = "Prepared menu on hold"
             elif cid in covered:
                 follow = "Menu saved"
+                if v["listing_key"] in retries:
+                    follow += " · " + retries[v["listing_key"]] + " in depth phase"
             elif cid in waiting:
                 follow = "Awaiting import"
             elif available[cid]:
