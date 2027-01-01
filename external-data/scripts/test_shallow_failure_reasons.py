@@ -20,8 +20,13 @@ from test_shallow_dashboard import snapshot
 def test_skipped_scroll_refresh_describes_only_observed_blockers(reason, label):
     reload = {"outcome": "skipped", "skip_reason": reason}
     metrics = {"scroll_reload": reload}
-    detail = describe("menu_scroll_stalled", "incomplete", metrics)["detail"]
-    assert detail == "Refresh skipped · " + label
+    result = describe("menu_scroll_stalled", "incomplete", metrics)
+    detail = result["detail"]
+    review = reason in ("dialog_visible", "dialog_and_challenge_frame")
+    assert result["reason"] == ("Dialog needs review" if review else "Menu stopped moving while scrolling")
+    original = "Menu stopped moving while scrolling · " if review else ""
+    assert detail == original + "Refresh skipped · " + label
+    assert result["code"] == "menu_scroll_stalled"
     reload["screenshot"] = "failed"
     assert describe("menu_scroll_stalled", "incomplete", metrics)["detail"] == detail + " · Screenshot failed"
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from grubhub_control_evidence import TRANSIENT_CONTROLS
+from shallow_dialogs import LABELS
 
 
 ACCESS = {
@@ -132,6 +133,32 @@ def hold_reason(value):
 
 
 def describe(kind, status, metrics=None, exit_code=None, controls=None):
+    """Flag a dialog separately while preserving the original diagnostic and retry code."""
+    finding = _describe(kind, status, metrics, exit_code, controls)
+    values = _mapping(metrics)
+    dialog = _mapping(values.get("dialog_review"))
+    reload = _mapping(values.get("scroll_reload"))
+    state = _mapping((_mapping(controls) or _mapping(values.get("grubhub_controls"))).get("state"))
+    seen = (dialog or state.get("dialog_visible") is True
+            or reload.get("skip_reason") in ("dialog_visible", "dialog_and_challenge_frame"))
+    if not seen or status not in ("failed", "incomplete") or finding["code"] in ACCESS:
+        return finding
+    details = [finding["reason"]]
+    if finding["detail"]:
+        details.append(finding["detail"])
+    if _count(count := dialog.get("buttons")):
+        details.append(f"{count} button" if count == 1 else f"{count} buttons")
+    labels = dialog.get("labels")
+    if isinstance(labels, list):
+        names = [LABELS[k] for k in LABELS if k in labels]
+        if names:
+            details.append(", ".join(names))
+    if dialog.get("screenshot") == "failed" and reload.get("screenshot") != "failed":
+        details.append("Screenshot failed")
+    return dict(finding, reason="Dialog needs review", detail=" · ".join(details))
+
+
+def _describe(kind, status, metrics=None, exit_code=None, controls=None):
     """Prefer a reviewed finding to the original receipt. Only copy known labels and counts."""
     metrics = _mapping(metrics)
     controls = _mapping(controls) or _mapping(metrics.get("grubhub_controls"))

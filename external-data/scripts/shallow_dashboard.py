@@ -91,6 +91,7 @@ def screenshot_links(images, attempt):
         return []
     raw = attempt / "pickup/menus/raw"
     candidates = [("Page", attempt / "evidence/pickup/page.png"),
+                  ("Dialog", attempt / "evidence/pickup/dialog.png"),
                   ("Order controls", raw / "grubhub-order-failure.png")]
     candidates.extend(("Menu", p) for p in sorted(raw.glob("grubhub-*-evidence.png")))
     links = []

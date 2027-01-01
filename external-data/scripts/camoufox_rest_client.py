@@ -148,10 +148,15 @@ class CamoufoxRestClient:
         else:
             self.watch.check(read, force=force)
 
-    def _end_observation(self):
+    def end_observation(self):
+        tab = self._watched_tab
         if self.watch:
             self.watch.shutdown()
         self._watched_tab = None
+        if tab and self.watch and not self.watch.stopped and os.environ.get("SHALLOW_DIALOG_ATTEMPT"):
+            # The normal observer has finished. This local read must not start another access check.
+            import shallow_dialogs
+            shallow_dialogs.capture(self, tab)
 
     def _create_tab(self, settings: dict) -> tuple[str, int]:
         """Retry only a timed-out browser IP check. Never replay a store visit."""
@@ -191,7 +196,7 @@ class CamoufoxRestClient:
     def open_tab(self, url: str, lat: float, lon: float, timezone_id: str, *,
                  observe_grubhub_pickup: str | None = None) -> str:
         self.pickup_observer_tab = None
-        self._end_observation()
+        self.end_observation()
         if self.watch and self.watch.stopped:
             raise access.AccessStop()
         self.route_verified = False
@@ -339,7 +344,7 @@ class CamoufoxRestClient:
 
     def close_tab(self, tab: str, *, strict: bool = False) -> None:
         if self._watched_tab == tab:
-            self._end_observation()
+            self.end_observation()
         if self.watch and access.retained(self.watch.context):
             return
         try:
@@ -354,7 +359,7 @@ class CamoufoxRestClient:
 
     def close_session(self, *, strict: bool = False) -> None:
         """Explicitly release all contexts for this profile, preserving disk state."""
-        self._end_observation()
+        self.end_observation()
         if self.watch and access.retained(self.watch.context):
             return
         try:

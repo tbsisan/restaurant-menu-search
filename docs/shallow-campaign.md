@@ -565,6 +565,17 @@ it started with its full share of retries. If another provider supplied a menu, 
 visits to the branch wait for depth. Older batches retain their original
 audit rules and standalone pilots keep one visit per branch.
 
+### Dialog review
+
+Search the dashboard failures for **Dialog needs review**. A failed or
+incomplete shallow visit can leave a visible dialog on the storefront.
+The worker checks the verified tab before closing it, saves a local
+screenshot when possible, and reports the number of buttons and known
+labels. A visible dialog is a lead for review. It may be unrelated to the
+failure, so the original diagnosis, provider holds and retry rules still
+apply. Security checks and explicit ordering restrictions keep their own
+labels. The check does not click unknown buttons or refresh the page.
+
 ### Empty DoorDash menus
 
 If scrolling stalls, the worker tries one refresh in the verified tab.

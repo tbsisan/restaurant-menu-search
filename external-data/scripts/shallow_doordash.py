@@ -39,7 +39,7 @@ def capture(target: dict, workdir: Path, profile_id: str, *, lookahead=False) ->
         # The outer shallow worker owns cleanup. Finish the independent
         # observer before that worker reads the last signal and closes tabs.
         if getattr(client, "watch", None):
-            client.watch.shutdown()
+            client.end_observation()
 
 
 def _inventory(client, target, workdir, requested, store_id, *, lookahead=False):

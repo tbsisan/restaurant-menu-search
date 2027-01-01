@@ -21,6 +21,7 @@ import uuid
 from camoufox_rest_client import BrowserProfileError, PROFILE_FAILURE_EXIT_CODE
 import grubhub_control_evidence as gh_evidence
 import menu_challenge_watch as access
+import shallow_dialogs
 from harvest_location import valid_point
 from menu_capture_storage import atomic_json, capture_lock
 from menu_harvest_orchestrator_core import (
@@ -336,7 +337,8 @@ def run_worker(args):
             enabled = getattr(args, "lookahead", False)
             provider = target["provider"]
             options = {"lookahead": True} if enabled and provider in ("doordash", "grubhub") else {}
-            doc = adapter.capture(target, attempt, args.profile_id, **options)
+            with shallow_dialogs.reviewing(attempt):
+                doc = adapter.capture(target, attempt, args.profile_id, **options)
             if access.latest(access.current(args.profile_id)).get("event") in access.TERMINAL:
                 # A background check may finish while the provider is parsing.
                 raise access.AccessStop()
@@ -447,6 +449,11 @@ def run_worker(args):
             elif failure == "delivery_only":
                 notice = {"availability": failure, "banner": "Delivery only"}
             metrics["ordering_availability"] = {"observed_at": iso(), **(notice or {}), "status": status}
+        if context and owned:
+            review = (status in ("failed", "incomplete") and code != PROFILE_FAILURE_EXIT_CODE
+                      and observation.get("event") not in access.TERMINAL)
+            if dialog := shallow_dialogs.read(attempt, context, discard=not review):
+                metrics["dialog_review"] = dialog
         receipt = browser_worker_receipt(code, metrics, bool(code) and status != "ordering_unavailable")
         receipt.update(status=status, target=target, failure_kind=receipt["metrics"]["failure_kind"],
                        duration_seconds=metrics["duration_seconds"])
