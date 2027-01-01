@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from http.client import HTTPConnection
 import json
+from pathlib import Path
 import threading
 
 import pytest
@@ -14,6 +15,24 @@ from test_shallow_campaign import EMPTY, listing, workers, write_plan
 
 def snapshot(w, **kwargs):
     return view.snapshot(view.Campaign(w.plan, EMPTY), w.db, w.root, **kwargs)
+
+
+@pytest.mark.parametrize("provider,url,expected", [
+    ("doordash", "https://www.doordash.com/store/a-1/?rwg_token=private&pickup=true&utm_campaign=ad#private",
+     "https://www.doordash.com/store/a-1/?pickup=true"),
+    ("clover", "https://www.clover.com/online-ordering/a?slug=false&utm_source=ad",
+     "https://www.clover.com/online-ordering/a?slug=false"),
+    ("toast", "https://order.toasttab.com/online/a?diningOption=takeout",
+     "https://order.toasttab.com/online/a?diningOption=takeout"),
+    ("grubhub", "https://www.grubhub.com/restaurant/cafe/1?private=secret",
+     "https://www.grubhub.com/restaurant/cafe/1"),
+    ("doordash", "https://www.grubhub.com/restaurant/cafe/1", None),
+    ("ubereats", "https://private@www.ubereats.com/store/a", None),
+    ("toast", "javascript:alert(1)", None),
+    ("clover", "https://bad.example\\.cloveronline.com/menu", None),
+])
+def test_only_public_storefront_links(provider, url, expected):
+    assert view.listing_url(provider, url) == expected
 
 
 def test_never_creates_run_or_writes_catalog(workers, capsys):
@@ -50,11 +69,14 @@ def test_pilot_failures_and_new_alternatives(workers):
     assert first["pilot"] == first["reused"] == 1 and not first["failed"]
     assert first["goal"] == 2 and first["menus"] == {"catalog_only": 1}
     assert first["issues"][0]["follow"] == "Remaining · Toast, Grubhub"
+    assert first["issues"][0]["batch_number"] is None
+    assert first["issues"][0]["menu_url"] == listing(1)["url"]
     w.outcomes["toast", "dr-1"] = "inventory_incomplete"
     assert w.run("--max-batches", "1") == 0
     second = snapshot(w)
     assert second["completed"] == second["failed"] == second["remaining"] == 1
     assert second["issues"][0]["follow"] == "Remaining · Grubhub"
+    assert [i["batch_number"] for i in second["issues"]] == [1, None]
     assert w.run("--through", "depth") == 0
     final = snapshot(w)
     assert final["through"] == "depth" and final["remaining"] == 0
@@ -83,6 +105,7 @@ def test_post_commit_interruption_does_not_double_count(workers, monkeypatch):
     assert data["completed"] == 2 and data["provisional"] == 0
     assert data["covered"] == data["failed"] == data["exhausted"] == 1
     assert data["batch"]["active"] and not data["pilot"]
+    assert data["issues"][0]["batch_number"] == 1
     assert data["status"] == "Checking batch"
     monkeypatch.setattr(runner, "atomic_json", save)
     assert w.run() == 0
@@ -115,8 +138,10 @@ def test_manual_hold_no_raw_state_or_script_in_export(workers, capsys):
     assert data["alert"] and data["status"] == "Provider review" and data["remaining"] == 1
     assert data["batch"]["holds"]["doordash"]["phase"] == "manual"
     assert data["issues"][0]["restaurant"] == name
+    assert data["issues"][0]["menu_url"] == listing(1)["url"]
     payload = json.dumps(data)
-    for secret in (str(w.root), "route", "profile", "done_file", "https://"):
+    assert payload.count("https://") == 1
+    for secret in (str(w.root), "route", "profile", "done_file"):
         assert secret not in payload
     assert name not in view.page(data)
     view.report(data)
@@ -142,6 +167,7 @@ def test_active_audit_pace_stale_resources_and_stop(workers):
         assert active["status"] == "Running" and active["eta"] and active["rate"] == 300
         assert active["completed"] == active["provisional"] == 10
         assert active["remaining"] == 2 and active["covered"] == 0 and active["failed"] == 1
+        assert active["issues"][0]["batch_number"] == 1
         assert active["batch"]["jobs"]["doordash"]["name"] == "Cafe"
         assert "private" not in json.dumps(active)
         late = snapshot(w, now=now+40)
@@ -158,7 +184,56 @@ def test_active_audit_pace_stale_resources_and_stop(workers):
     assert final["covered"] == 10 and final["exhausted"] == 1
 
 
-def test_web_server_has_no_write_or_file_endpoints(workers):
+def test_screenshots_follow_the_audited_attempt_and_only_serve_its_png_files(workers):
+    w = workers
+    write_plan(w.plan, [listing(1, "grubhub"), listing(2)])
+    w.outcomes["grubhub", "dr-1"] = "pickup_mode_mismatch"
+    png = b"\x89PNG\r\n\x1a\n"
+    images, live = {}, []
+
+    def inspect(root, state):
+        if len(w.calls) == 1:
+            job, = state["jobs"].values()
+            raw = Path(job["done_file"]).parent / "pickup/menus/raw"
+            raw.mkdir(parents=True)
+            (raw / "grubhub-order-failure.png").write_bytes(png + b"order")
+            (raw / "grubhub-1-evidence.png").write_bytes(png + b"menu")
+            (raw / "private.png").write_bytes(png + b"private")
+            (raw / "grubhub-2-evidence.png").symlink_to(raw / "private.png")
+        else:
+            live.append(snapshot(w, images=images)["issues"][0])
+
+    w.after = inspect
+    assert w.run() == 0
+    data = snapshot(w, images=images)
+    issue, = data["issues"]
+    assert issue["menu_url"] == live[0]["menu_url"] == listing(1, "grubhub")["url"]
+    shots = issue["screenshots"]
+    assert shots == live[0]["screenshots"]
+    assert [s["label"] for s in shots] == ["Order controls", "Menu"]
+    assert len(images) == 2 and str(w.root) not in json.dumps(data)
+    assert snapshot(w)["issues"][0]["screenshots"] == []  # Standalone export has no local server.
+    with view.server(0, lambda: data, images=images) as http:
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with closing(HTTPConnection(*http.server_address, timeout=3)) as conn:
+                for shot, content in zip(shots, [b"order", b"menu"]):
+                    conn.request("GET", shot["href"])
+                    response = conn.getresponse()
+                    assert response.status == 200 and response.getheader("Content-Type") == "image/png"
+                    assert response.read() == png + content
+                href = shots[0]["href"]
+                images[href].write_bytes(b"unexpected text")
+                for path in (href, "/screenshots/../private.png", "/screenshots/private.png"):
+                    conn.request("GET", path)
+                    assert conn.getresponse().status == 404
+        finally:
+            http.shutdown()
+            thread.join()
+
+
+def test_web_server_has_no_write_or_arbitrary_file_endpoints(workers):
     w = workers
     write_plan(w.plan, [listing(1)])
     with view.server(0, lambda: snapshot(w)) as http:

@@ -550,6 +550,18 @@ campaigns. Keep the plan unchanged while the dashboard is running.
   Select a provider to inspect issues and available alternatives. Earlier
   pilot failures stay separate. A later success leaves prior issues visible
   with a “Menu saved” note.
+- **Unsuccessful visits** shows the batch for each visit. Use the first
+  dropdown to see the whole campaign, one batch or earlier pilots. The
+  batch filter works alongside provider and search filters. It only changes
+  the list below the controls. A link like [Batch 2](http://127.0.0.1:8791/#batch-2)
+  opens that batch directly. Each attempt keeps its original batch number
+  when the same listing is retried.
+- Select a restaurant name to open the provider listing requested for that
+  visit in a new tab. The link keeps pickup and storefront options and drops
+  referral tokens. For a mismatched listing, the link points to the original
+  request. The live dashboard also links any saved page, order controls or
+  menu screenshots under **Issue**. These images come from the matching
+  attempt. They stay on this computer and are omitted from standalone exports.
 - **Issue** describes what the visit established. An empty page or a missing
   pickup control leaves availability unknown. “Pickup marked closed” means
   the provider explicitly showed that status during the visit. Search by

@@ -38,20 +38,26 @@ from scrape_network_policy import require_resolved_route
 LOOKAHEAD_PROVIDERS = ("doordash", "ubereats", "toast", "grubhub")
 
 
-def validate_target(t):
-    if t["provider"] not in QUOTAS or not re.fullmatch(r"[A-Za-z0-9_-]+", t["canonical_id"]):
-        raise ValueError("Invalid shallow target")
-    url = urlsplit(t["url"])
-    if (url.scheme != "https" or not url.hostname or url.username or url.password or url.port
-            or not t["name"] or not valid_point(t["latitude"], t["longitude"])):
+def validated_provider_url(provider, value):
+    url = urlsplit(value)
+    if url.scheme != "https" or not url.hostname or url.username or url.password or url.port:
         raise ValueError("Invalid branch or location")
     domains = {"doordash": "doordash.com", "ubereats": "ubereats.com", "grubhub": "grubhub.com",
                "toast": "toasttab.com", "clover": "clover.com", "beyondmenu": "beyondmenu.com"}
     host = url.hostname
-    if host not in {domains[t["provider"]], "www." + domains[t["provider"]]}:
-        if not ((t["provider"] == "toast" and host in ("order.toasttab.com", "toast.app"))
-                or (t["provider"] == "clover" and host.endswith(".cloveronline.com"))):
+    if host not in {domains[provider], "www." + domains[provider]}:
+        if not ((provider == "toast" and host in ("order.toasttab.com", "toast.app"))
+                or (provider == "clover" and host.endswith(".cloveronline.com"))):
             raise ValueError("Unexpected provider host")
+    return url
+
+
+def validate_target(t):
+    if t["provider"] not in QUOTAS or not re.fullmatch(r"[A-Za-z0-9_-]+", t["canonical_id"]):
+        raise ValueError("Invalid shallow target")
+    validated_provider_url(t["provider"], t["url"])
+    if not t["name"] or not valid_point(t["latitude"], t["longitude"]):
+        raise ValueError("Invalid branch or location")
 
 
 def load_targets(path):

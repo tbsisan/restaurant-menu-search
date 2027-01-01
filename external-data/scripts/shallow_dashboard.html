@@ -68,8 +68,14 @@ button:hover,select:hover {background:var(--wash)}
 .tools {justify-content:flex-start;margin:.75rem 0;font-size:.95rem;gap:.6rem}
 .tools input {flex:1;min-width:min(14rem,100%)}
 #issues {table-layout:fixed}
-#issues th:first-child {width:30%}
-#issues th:nth-child(2) {width:16%}
+#issues th:first-child {width:26%}
+#issues th:nth-child(2) {width:14%}
+#issues th:nth-child(3) {width:5.5rem}
+#issues td:nth-child(3) {color:var(--muted)}
+#issues a {color:inherit;text-decoration-color:var(--muted);text-underline-offset:.18em}
+#issues a:hover {color:var(--red);text-decoration-color:currentColor}
+#issues .shots {margin-top:.28rem;color:var(--green);font-weight:600}
+#issues .shots a {text-decoration-color:currentColor}
 #empty {padding:1.5rem 0;border-block:1px solid var(--rule);text-align:center;color:var(--muted)}
 #more {margin:1rem auto;display:block}
 #legend {margin-top:.65rem}
@@ -97,7 +103,9 @@ button:hover,select:hover {background:var(--wash)}
   #issues thead {display:none}
   #issues tr {display:grid;grid-template-columns:1fr auto;border-top:1px solid var(--rule);padding:.65rem 0}
   #issues td {padding:.1rem;border:none}
-  #issues td:nth-child(n+3) {grid-column:1/-1}
+  #issues td:first-child {grid-row:span 2}
+  #issues td:nth-child(3) {font-size:.91rem}
+  #issues td:nth-child(n+4) {grid-column:1/-1}
   #issues td:last-child {color:var(--muted);font-size:.91rem}
 }
 @media(max-width:375px) {
@@ -134,13 +142,13 @@ button:hover,select:hover {background:var(--wash)}
   <section id="detail" aria-labelledby="issueTitle">
     <div class="line"><h2 id="issueTitle">Unsuccessful visits</h2><div class="note" id="matches" role="status"></div></div>
     <div class="tools">
-      <select id="source" aria-label="Visit period"><option value="campaign">This campaign</option><option value="pilot">Earlier pilots</option></select>
+      <select id="source" aria-label="Visit period or batch"><option value="campaign">This campaign</option><option value="pilot">Earlier pilots</option></select>
       <select id="provider" aria-label="Filter provider"><option value="">All providers</option></select>
       <input type="search" id="query" placeholder="Search restaurant, town or issue" aria-label="Search restaurant, town or issue">
       <button id="reset" class="link">Reset</button>
     </div>
     <table id="issues" aria-label="Unsuccessful visits">
-      <thead><tr><th>Restaurant</th><th>Provider</th><th>Issue</th><th>Other providers</th></tr></thead><tbody></tbody>
+      <thead><tr><th>Restaurant</th><th>Provider</th><th>Batch</th><th>Issue</th><th>Follow-up</th></tr></thead><tbody></tbody>
     </table>
     <p id="empty" hidden></p>
     <button id="more" hidden>Show more</button>
@@ -160,9 +168,31 @@ const text = (el, value, cls='') => {
   return el;
 };
 const node = (tag, value, cls) => text(document.createElement(tag),value,cls);
+function link(label,href,description) {
+  const a=node('a',label);
+  a.href=href;
+  a.target='_blank';
+  a.rel='noopener noreferrer';
+  a.title=description+' (opens in a new tab)';
+  a.setAttribute('aria-label',a.title);
+  return a;
+}
 const names = new Map();
 const rows = new Map();
 const prefix = provider => provider ? names.get(provider) : 'All providers';
+function updatePeriods(d) {
+  const select = $('source'), counts = new Map();
+  for (const i of d.issues) {
+    if (i.batch_number) counts.set(i.batch_number,(counts.get(i.batch_number)||0)+1);
+  }
+  // Keep the selected option in place during live updates.
+  for (let n=select.length-1;n<=d.batch.number;n++) select.add(new Option('','batch-'+n),1);
+  select.options[0].text='This campaign ('+d.failed+')';
+  for (let n=d.batch.number;n>0;n--) {
+    select.options[d.batch.number-n+1].text='Batch '+n+' ('+(counts.get(n)||0)+')';
+  }
+  select.options[select.length-1].text='Earlier pilots ('+d.pilot+')';
+}
 function reset() {
   automaticPeriod = true;
   $('provider').value = '';
@@ -236,49 +266,80 @@ function render(d) {
       if (job) c[1].append(node('small',join([job.name,job.city,job.seconds+'s'])));
     }
     const visits=b.challenges?.[p.key];
-    if (visits) c[1].append(node('small','Challenges '+visits.challenged+'/'+visits.observed));
+    if (visits) c[1].append(node('small','Batch '+b.number+' · Challenges '+visits.challenged+'/'+visits.observed));
     text(c[2],fmt(p.done),'num');
     text(c[3],fmt(p.failed),'num'+(p.failed?' red':''));
     [p.menus,p.planned,p.pilot].forEach((v,i)=>text(c[4+i],fmt(v),'num extra'));
   }
   $('legend').textContent='Visits and failures cover this campaign. Saved menus include earlier pilots. The full queue includes '+fmt(d.planned)+' listings across all phases.';
-  $('source').options[0].text='This campaign ('+d.failed+')';
-  $('source').options[1].text='Earlier pilots ('+d.pilot+')';
+  updatePeriods(d);
   showIssues();
 }
 function showIssues() {
-  const key=$('provider').value, pilot=$('source').value==='pilot', q=$('query').value.trim().toLowerCase();
+  const key=$('provider').value, period=$('source').value, q=$('query').value.trim().toLowerCase();
   for (const [k,row] of rows) {
     row.classList.toggle('selected',key===k);
     row.querySelector('button').setAttribute('aria-pressed',String(key===k));
   }
-  const matches=current.issues.filter(i=>(i.source==='pilot')===pilot && (!key || key===i.provider)
+  const inPeriod = i => period==='campaign' ? i.source!=='pilot' :
+    period==='pilot' ? i.source==='pilot' : period==='batch-'+i.batch_number;
+  const matches=current.issues.filter(i=>inPeriod(i) && (!key || key===i.provider)
     && join([i.restaurant,i.city,i.reason,i.detail,i.code,i.follow]).toLowerCase().includes(q));
   const body=$('issues').tBodies[0];
   body.replaceChildren();
   for (const i of matches.slice(0,limit)) {
     const row=body.insertRow();
-    text(row.insertCell(),i.restaurant).append(node('small',i.city));
+    const listing=i.restaurant+' on '+prefix(i.provider);
+    const name=i.menu_url ? link(i.restaurant,i.menu_url,listing) : i.restaurant;
+    row.insertCell().append(name,node('small',i.city));
     text(row.insertCell(),prefix(i.provider));
+    text(row.insertCell(),i.batch_number ? 'Batch '+i.batch_number : 'Pilot');
     const problem=text(row.insertCell(),i.reason);
     if (i.detail) problem.append(node('small',i.detail));
     if (i.source==='batch') problem.append(node('small','Awaiting import'));
-    text(row.insertCell(),i.follow,i.follow==='Menu saved'?'green':'');
+    if (i.screenshots?.length) {
+      const shots=node('small','','shots');
+      const multiple=i.screenshots.length>1;
+      if (multiple) shots.append('Screenshots · ');
+      i.screenshots.forEach(({label,href},index)=>{
+        if (index) shots.append(' · ');
+        shots.append(link(multiple?label:'Screenshot',href,label+' screenshot of '+listing));
+      });
+      problem.append(shots);
+    }
+    text(row.insertCell(),i.follow,i.follow.startsWith('Menu saved')?'green':'');
   }
   $('matches').textContent=prefix(key)+' · '+Math.min(limit,matches.length)+' of '+matches.length;
   $('more').hidden=matches.length<=limit;
   $('issues').hidden=!matches.length;
   $('empty').hidden=!!matches.length;
   $('empty').textContent=q?'No matches. Try another search.':key?'No unsuccessful visits for '+prefix(key)+' in this period.':
-    pilot?'No pilot issues recorded.':'No unsuccessful visits in this campaign.';
+    period==='pilot'?'No pilot issues recorded.':period==='campaign'?'No unsuccessful visits in this campaign.':
+    'No unsuccessful visits in this batch.';
 }
 function filter() {limit=50;showIssues()}
-$('reset').onclick=reset;
+function openBatch() {
+  const period=location.hash.slice(1);
+  if (!period.startsWith('batch-') || !Array.from($('source').options).some(o=>o.value===period)) return;
+  automaticPeriod=false;
+  $('source').value=period;
+  filter();
+  $('detail').scrollIntoView();
+}
+function rememberBatch() {
+  const period=$('source').value;
+  if (period.startsWith('batch-') || location.hash.startsWith('#batch-')) {
+    history.replaceState(null,'',period.startsWith('batch-')?'#'+period:'#detail');
+  }
+}
+$('reset').onclick=()=>{reset();rememberBatch()};
 $('more').onclick=()=>{limit+=50;showIssues()};
-$('source').onchange=()=>{automaticPeriod=false;filter()};
+$('source').onchange=()=>{automaticPeriod=false;filter();rememberBatch()};
 $('provider').onchange=$('query').oninput=filter;
 reset();
 render(data);
+openBatch();
+window.addEventListener('hashchange',openBatch);
 async function update() {
   try {
     const response=await fetch('/status.json',{signal:AbortSignal.timeout(8000)});

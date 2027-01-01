@@ -6,17 +6,20 @@ import base64
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
+import hashlib
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sqlite3
 import sys
+from urllib.parse import parse_qsl, urlencode
 from zoneinfo import ZoneInfo
 
 import shallow_catalog as catalog
 from shallow_batches import Campaign, control_retries
 from shallow_failure_reasons import describe, hold_reason
+from shallow_harvest import validated_provider_url
 from supervise_shallow_campaign import check_catalog, directory, pilot, read, state_path
 
 PROJECT = catalog.resolver.ROOT
@@ -41,6 +44,60 @@ def epoch(value):
 
 def local(seconds):
     return datetime.fromtimestamp(seconds, DETROIT).strftime("%b %-d, %-I:%M:%S %p %Z")
+
+
+def listing_url(provider, value):
+    """Link to the requested storefront without forwarding referral tokens."""
+    try:
+        parsed = validated_provider_url(provider, value)
+    except ValueError:
+        return None
+    if parsed.netloc.lower() != parsed.hostname or "\\" in value:
+        return None
+    options = {"doordash": ("pickup", "true"), "toast": ("diningOption", "takeout"),
+               "clover": ("slug", "false")}
+    option = options.get(provider)
+    query = urlencode([option]) if option in parse_qsl(parsed.query) else ""
+    return parsed._replace(query=query, fragment="").geturl()
+
+
+def screenshot_links(images, archive, visit, last):
+    """Register only known PNG artifacts from the matching attempt, never whole directories."""
+    folder = (PROJECT / visit["folder"]).resolve()
+    if not folder.is_relative_to(archive) or folder.parts[-2:] != (visit["provider"], visit["canonical_id"]):
+        return []
+    matches = []
+    for receipt in folder.glob("attempts/*/result.json"):
+        if receipt.resolve() != receipt:
+            continue
+        if last is None:  # Audited worker, before catalog import.
+            if receipt.parent.name != visit["attempt"]:
+                continue
+        else:
+            try:
+                actual = read(receipt)
+            except (ValueError, OSError):
+                continue
+            # A later review can change the failure label in the catalog.
+            if actual.get("finished_at") != last.get("finished_at") or actual.get("target") != last.get("target"):
+                continue
+        matches.append(receipt.parent)
+    if len(matches) != 1:
+        return []
+    attempt = matches[0]
+    raw = attempt / "pickup/menus/raw"
+    candidates = [("Page", attempt / "evidence/pickup/page.png"),
+                  ("Order controls", raw / "grubhub-order-failure.png")]
+    candidates.extend(("Menu", p) for p in sorted(raw.glob("grubhub-*-evidence.png")))
+    links = []
+    for label, path in candidates:
+        if path.resolve() != path or not path.is_file():
+            continue
+        key = hashlib.sha256(str(path).encode()).hexdigest()
+        href = f"/screenshots/{key}.png"
+        images[href] = path
+        links.append(dict(label=label, href=href))
+    return links
 
 
 def challenge_totals(path):
@@ -160,7 +217,7 @@ def run_status(batch, remaining, started):
     return ("At checkpoint" if started else "Not started"), False
 
 
-def snapshot(plan, db, root, now=None):
+def snapshot(plan, db, root, now=None, *, images=None):
     """Use a single SQLite read transaction. Never refresh, reap or signal jobs."""
     now = datetime.now(timezone.utc).timestamp() if now is None else now
     cp = optional(root / "campaign.json")
@@ -176,6 +233,7 @@ def snapshot(plan, db, root, now=None):
             check_catalog(conn, cp)
         requeue = control_retries(conn, plan)
         visits = list(conn.execute("""SELECT listing_key,canonical_id,restaurant,city,provider,status,failure_kind,
+                                        menu_url,source AS folder,
                                         CASE WHEN status NOT IN (?,?,?) THEN metadata_json END AS diagnostic
                                     FROM visits ORDER BY id""", catalog.SEARCHABLE))
         menus = list(conn.execute("SELECT canonical_id,provider,status FROM current_menus"))
@@ -234,8 +292,21 @@ def snapshot(plan, db, root, now=None):
         available[plan.listings[key]["canonical_id"]].append("Grubhub retry")
     for m in menus:
         counts[m["provider"]]["menus"] += 1
+    # Imports append visits in batch order. A retry can have the same listing
+    # key as an earlier visit, so use the checkpoint's actual visit counts.
+    groups = [("pilot", None, previous)]
+    start = 0
+    for entry in cp.get("batches", []):
+        end = start + entry["visits"]
+        groups.append(("campaign", entry["number"], current[start:end]))
+        start = end
+    if batch["active"]:
+        # A committed import can be visible before its checkpoint is written.
+        groups.append(("campaign", batch["number"], current[start:]))
+        groups.append(("batch", batch["number"], provisional.values()))
     issues = []
-    for source, rows in [("pilot", previous), ("campaign", current), ("batch", provisional.values())]:
+    for source, batch_number, rows in groups:
+        archive = (directory(root, batch_number) if batch_number else ROOT.parent).resolve()
         for v in rows:
             p, cid = v["provider"], v["canonical_id"]
             if source != "pilot":
@@ -262,14 +333,17 @@ def snapshot(plan, db, root, now=None):
             else:
                 follow = "No queued alternative"
             if source == "batch":
+                last = None
                 finding = describe(v["failure_kind"], v["status"], v["metrics"], v["exit_code"])
             else:
                 metadata = json.loads(v["diagnostic"])
                 last = metadata.get("last_attempt", {})
                 finding = describe(v["failure_kind"], v["status"], last.get("metrics"), last.get("exit_code"),
                                    metadata.get("grubhub_controls"))
+            shots = screenshot_links(images, archive, v, last) if images is not None else []
             issues.append(dict(provider=p, restaurant=v["restaurant"], city=v["city"] or "",
-                               source=source, follow=follow, **finding))
+                               menu_url=listing_url(p, v["menu_url"]), screenshots=shots,
+                               source=source, batch_number=batch_number, follow=follow, **finding))
     providers = []
     for p, name in PROVIDERS.items():
         hold = batch["holds"].get(p)
@@ -349,12 +423,22 @@ def page(data, live=False):
     return template.replace("@CONFIG@", config.replace("<", r"\u003c"))
 
 
-def server(port, load):
+def server(port, load, *, images=None):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             allowed = {f"{host}:{self.server.server_port}" for host in ("localhost", "127.0.0.1")}
             if self.headers.get("Host") not in allowed:
                 return self.send_error(403)
+            if images is not None and (path := images.get(self.path)):
+                try:
+                    if path.resolve() != path or not path.is_file():
+                        return self.send_error(404)
+                    body = path.read_bytes()
+                except OSError:
+                    return self.send_error(404)
+                if not body.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return self.send_error(404)
+                return self.respond(body, "image/png")
             if self.path not in ("/", "/status.json"):
                 return self.send_error(404)
             html = self.path == "/"
@@ -363,8 +447,11 @@ def server(port, load):
                 body = (page(data, True) if html else json.dumps(data, allow_nan=False)).encode()
             except (KeyError, ValueError, OSError, sqlite3.Error):
                 return self.send_error(503, "Check local catalog and campaign checkpoint")
+            self.respond(body, ("text/html" if html else "application/json") + "; charset=utf-8")
+
+        def respond(self, body, content_type):
             self.send_response(200)
-            self.send_header("Content-Type", ("text/html" if html else "application/json") + "; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
                              "style-src 'unsafe-inline'; font-src data:; img-src data:; connect-src 'self'; "
                              "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
@@ -392,13 +479,14 @@ def main(argv=None):
     mode.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     plan = Campaign(args.plan, catalog.blind_set())
+    images = {} if args.serve is not None else None
 
     def load():
-        return snapshot(plan, args.db, args.root)
+        return snapshot(plan, args.db, args.root, images=images)
 
     data = load()
     if args.serve is not None:
-        with server(args.serve, load) as http:
+        with server(args.serve, load, images=images) as http:
             print(f"Dashboard at http://127.0.0.1:{http.server_port}/", flush=True)
             try:
                 http.serve_forever()

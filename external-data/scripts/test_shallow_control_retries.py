@@ -52,6 +52,7 @@ def test_retry_is_last_in_phase_stops_after_two_and_survives_restart(workers):
     assert len(w.visits()) == 3
     report = snapshot(w)
     assert report["completed"] == 3 and report["failed"] == 2
+    assert [i["batch_number"] for i in report["issues"]] == [3, 1]
     assert report["exhausted"] == 1 and report["remaining"] == 0
     assert runner.read(w.root / "campaign.json")["batches"][-1]["control_retries"] == list(again)
 
