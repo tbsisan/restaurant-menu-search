@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, quote_plus, urlencode, urlparse
 
 from .adapter import MarketplaceAdapter
-from .models import DiscoveredStore, PageInterruption, SurfaceTarget, utc_now_iso
+from .models import DiscoveredStore, PageInterruption, SurfaceTarget, grubhub_flower_shop, utc_now_iso
 
 if TYPE_CHECKING:
     from .engine import MarketplaceBrowseEngine
@@ -235,6 +235,7 @@ def classify_grubhub_store(
     *,
     merchant_types: list[str],
     cuisines: list[str],
+    name: str = "",
 ) -> tuple[bool, str]:
     """Classify a Grubhub entity as restaurant vs convenience/alcohol/grocery/retail."""
     upper_types = [str(t).strip().upper() for t in (merchant_types or []) if str(t).strip()]
@@ -251,7 +252,9 @@ def classify_grubhub_store(
         if bad_cuis and not (low_cuisines & RESTAURANT_CUISINE_CUES):
             return False, f"non_restaurant_cuisine:{','.join(bad_cuis)}"
 
-    return True, "merchant_types_empty"
+    if grubhub_flower_shop(name, upper_types):
+        return True, "review_flower_merchant"
+    return True, "merchant_types_present" if upper_types else "merchant_types_empty"
 
 
 def _normalize_grubhub_entity(ent: dict[str, Any], *, surface_label: str) -> DiscoveredStore | None:
@@ -282,7 +285,7 @@ def _normalize_grubhub_entity(ent: dict[str, Any], *, surface_label: str) -> Dis
 
     cuisines = [str(c).strip() for c in (ent.get("cuisines") or []) if str(c).strip()]
     merchant_types = [str(t).strip().upper() for t in (ent.get("merchant_types") or []) if str(t).strip()]
-    is_restaurant, reason = classify_grubhub_store(merchant_types=merchant_types, cuisines=cuisines)
+    is_restaurant, reason = classify_grubhub_store(merchant_types=merchant_types, cuisines=cuisines, name=name)
 
     fee_amt, fee_str = _cents_to_dollars(ent.get("delivery_fee"))
     min_amt, _ = _cents_to_dollars(ent.get("delivery_minimum"))

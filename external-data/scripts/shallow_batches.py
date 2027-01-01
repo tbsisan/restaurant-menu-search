@@ -10,6 +10,7 @@ from pathlib import Path
 from grubhub_control_evidence import TRANSIENT_CONTROLS, transient_controls
 from plan_shallow_campaign import BIG, SECONDS, SMALL
 from prepared_food_reviews import held_branches, on_hold
+from restaurant_status_reviews import retired_target
 from shallow_catalog import SEARCHABLE, listing_key
 from shallow_harvest import load_targets
 
@@ -71,11 +72,14 @@ class Campaign:
         # Retain the signed-off roster for checking old receipts. Apply newer
         # branch decisions only to scheduling, including depth and retries.
         branches_on_hold = held_branches(self.listings.values())
-        self.excluded_keys = {key for key, t in self.listings.items()
-                              if t["canonical_id"] in branches_on_hold or on_hold(t)}
-        self.food_holds = {cid for cid, keys in self.by_branch.items() if self.excluded_keys.issuperset(keys)}
+        self.food_keys = {key for key, t in self.listings.items()
+                          if t["canonical_id"] in branches_on_hold or on_hold(t)}
+        self.retired = {key: review for key, t in self.listings.items() if (review := retired_target(t))}
+        self.excluded_keys = self.food_keys | self.retired.keys()
+        self.food_holds = {cid for cid, keys in self.by_branch.items() if self.food_keys.issuperset(keys)}
+        excluded_branches = {cid for cid, keys in self.by_branch.items() if self.excluded_keys.issuperset(keys)}
         for phase, branches in self.primary.items():
-            self.primary[phase] = [cid for cid in branches if cid not in self.food_holds]
+            self.primary[phase] = [cid for cid in branches if cid not in excluded_branches]
         self.order = [k for k in self.order if k not in self.excluded_keys]
 
     def select(self, seen, covered, held, through, size, seconds=None, *, requeue=frozenset()):
@@ -196,5 +200,6 @@ def preview(campaign, seen, covered, through, size, *, requeue=frozenset()):
             requeue.discard(t["listing_key"])
             covered.add(t["canonical_id"])
     return dict(plan_sha256=campaign.digest, through=through, visits=sum(counts.values()),
-                prepared_food_holds=len(campaign.food_holds), prepared_food_held_listings=len(campaign.excluded_keys),
+                prepared_food_holds=len(campaign.food_holds), prepared_food_held_listings=len(campaign.food_keys),
+                retired_listings=len(campaign.retired),
                 phase_visits=dict(counts), batches=batches)

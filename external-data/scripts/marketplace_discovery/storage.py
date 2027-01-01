@@ -20,10 +20,12 @@ from menu_capture_storage import (  # noqa: E402
     capture_lock,
     load_checkpoint,
 )
+from restaurant_status_reviews import review_for  # noqa: E402
 
 from .models import (
     DiscoveredStore,
     SurfaceTarget,
+    grubhub_flower_shop,
     is_hybrid_food_counter_candidate,
     merge_store_records,
     utc_now_iso,
@@ -169,6 +171,18 @@ class DiscoveryStorage:
             "surface": surface_label,
         }
 
+    def _reviewed(self, row):
+        """Apply operator classifications without mutating the provider observation."""
+        key = f'{self.platform}:{row.get("store_id")}'
+        review = review_for(None, row.get("name") or "", [key],
+                            street=row.get("street_address"), city=row.get("city"))
+        if review and review["status"] == "non_restaurant":
+            return dict(row, is_restaurant=False, classification_reason="reviewed_non_restaurant")
+        if (self.platform == "grubhub" and row.get("is_restaurant")
+                and grubhub_flower_shop(row.get("name") or "", row.get("primary_vertical_ids") or [])):
+            return dict(row, classification_reason="review_flower_merchant")
+        return row
+
     def upsert_stores(self, stores: list[DiscoveredStore]) -> tuple[int, int]:
         """Merge stores into checkpoint state. Returns (new_total_stores, new_restaurants)."""
         store_map: dict[str, dict[str, Any]] = self.state["stores"]
@@ -180,13 +194,13 @@ class DiscoveryStorage:
             if sid not in store_map:
                 store_map[sid] = rec
                 new_total += 1
-                if rec.get("is_restaurant"):
+                if self._reviewed(rec).get("is_restaurant"):
                     new_restaurants += 1
             else:
-                was_rest = bool(store_map[sid].get("is_restaurant"))
+                was_rest = bool(self._reviewed(store_map[sid]).get("is_restaurant"))
                 merged = merge_store_records(store_map[sid], rec)
                 store_map[sid] = merged
-                if not was_rest and merged.get("is_restaurant"):
+                if not was_rest and self._reviewed(merged).get("is_restaurant"):
                     new_restaurants += 1
         return new_total, new_restaurants
 
@@ -218,7 +232,7 @@ class DiscoveryStorage:
         surfaces.append(target.to_dict())
 
     def counts(self) -> dict[str, int]:
-        stores = self.state["stores"].values()
+        stores = [self._reviewed(s) for s in self.state["stores"].values()]
         total = len(self.state["stores"])
         restaurants = sum(1 for s in stores if s.get("is_restaurant"))
         with_coords = sum(
@@ -247,7 +261,7 @@ class DiscoveryStorage:
         all_stores = sorted(
             (
                 {**s, "hybrid_food_counter_candidate": is_hybrid_food_counter_candidate(s)}
-                for s in self.state["stores"].values()
+                for s in map(self._reviewed, self.state["stores"].values())
             ),
             key=lambda s: (not bool(s.get("is_restaurant")), str(s.get("name") or "").lower(), str(s.get("store_id"))),
         )

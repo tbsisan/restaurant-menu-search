@@ -1,5 +1,18 @@
 [
   {
+    "name": "Ecorse Market",
+    "street": "585 Visger Rd",
+    "city": "Ecorse",
+    "canonical_id": "dr-3a48fb4f1b51",
+    "reviewed": "2026-12-31",
+    "decision": "hold",
+    "next_review": "2027-03-31",
+    "evidence": "Operator found evidence of a deli counter but no online prepared menu. DoorDash serves a convenience storefront at this location.",
+    "listings": {
+      "doordash": "https://www.doordash.com/convenience/store/48725021/"
+    }
+  },
+  {
     "name": "Ecorse Mini Mart",
     "street": "4230 West Jefferson Avenue",
     "city": "Ecorse",

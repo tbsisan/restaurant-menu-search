@@ -580,6 +580,12 @@ def test_grubhub_topics_and_search_listing_parsing():
 
 
 def test_grubhub_classification_facets_and_interruption():
+    assert classify_grubhub_store(name="A Budding Florist", merchant_types=["FLOWERS"], cuisines=[]) == (
+        True, "review_flower_merchant")
+    assert classify_grubhub_store(name="Edible Arrangements", merchant_types=["FLOWERS"], cuisines=["Dessert"]) == (
+        True, "merchant_types_present")
+    assert classify_grubhub_store(name="Flowers and Gifts", merchant_types=["FLOWERS", "GROCERY_ITEMS"],
+                                  cuisines=["Grocery"])[0] is False
     assert classify_grubhub_store(merchant_types=[], cuisines=["Pizza", "Italian"])[0] is True
     assert classify_grubhub_store(merchant_types=["ALCOHOL_STORE"], cuisines=["Alcohol", "American"])[0] is False
     assert classify_grubhub_store(merchant_types=[], cuisines=["Convenience", "Candy", "Pizza"])[0] is False

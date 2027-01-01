@@ -22,6 +22,7 @@ from menu_capture_storage import atomic_json, atomic_write
 from menu_challenge_audit import reconcile
 from shallow_harvest import load_targets
 from prepared_food_reviews import held_branches, on_hold
+from restaurant_status_reviews import retired_target
 
 # Keep alerts and recovery finite, even after a service restart.
 STALL = 600
@@ -154,6 +155,7 @@ def dispatch_one(root, remaining, cap, *, lookahead=False):
 def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozenset()):
     path = root/'shallow/state.json'
     food_holds = {key for key, row in roster.items() if row["canonical_id"] in excluded or on_hold(row)}
+    retired = {key for key, row in roster.items() if retired_target(row)}
     checked, monitors, warned = {}, {}, set()
     metrics = threading.Thread(target=observer.observe_resources, args=(root,stop),daemon=True)
     metrics.start()
@@ -174,9 +176,10 @@ def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozense
         cycle = state.get('shallow_pacing', {}).get('job_cycle', (4, 5))
         cap = target_cap(elapsed, observer.memory_mb(), shutil.disk_usage(root).free//2**20, cycle)
         attempted = {j['target_key'] for j in [*history, *active.values()]}
-        remaining = [row for key,row in roster.items() if key not in attempted and key not in food_holds]
-        if not remaining and food_holds - attempted:
-            deferred = "Prepared food review"
+        remaining = [row for key,row in roster.items()
+                     if key not in attempted and key not in food_holds and key not in retired]
+        if not remaining and (retired | food_holds) - attempted:
+            deferred = "Retired listing" if retired - attempted else "Prepared food review"
         current = (len(history),len(active))
         if current != previous:
             last_change = time.monotonic()

@@ -131,7 +131,9 @@ def read_batch(root, cp, plan, now):
         if receipt:
             t = roster[job["target_key"]]
             provisional[t["listing_key"]] = dict(restaurant=t["name"], city=t.get("city"),
-                canonical_id=t["canonical_id"], provider=t["provider"], status=receipt["result"],
+                canonical_id=t["canonical_id"], listing_key=t["listing_key"], provider=t["provider"], status=receipt["result"],
+                menu_url=t["url"], folder=batch.resolve() / "shallow" / t["provider"] / t["canonical_id"],
+                attempt=job["job_id"],
                 failure_kind=receipt.get("failure"), metrics=job.get("worker_metrics"), exit_code=job.get("exit_code"))
     return result, provisional
 
@@ -241,7 +243,15 @@ def snapshot(plan, db, root, now=None):
             if v["status"] in catalog.SEARCHABLE:
                 continue
             counts[p]["pilot" if source == "pilot" else "failed"] += 1
-            if cid in plan.food_holds:
+            if review := plan.retired.get(v["listing_key"]):
+                follow = "Permanently closed" if review["status"] == "permanently_closed" else "Inactive listing"
+                if review["status"] == "non_restaurant":
+                    follow = "Non-restaurant · Excluded"
+                elif live := review.get("duplicate_of"):
+                    follow = "Redundant listing · Use " + live["name"]
+                elif successor := review.get("possible_successor"):
+                    follow += " · Possibly replaced by " + successor["name"]
+            elif cid in plan.food_holds:
                 follow = "Prepared menu on hold"
             elif cid in covered:
                 follow = "Menu saved"
@@ -279,7 +289,7 @@ def snapshot(plan, db, root, now=None):
                 menus=dict(Counter(m["status"] for m in menus)), issues=issues[::-1],
                 failed=sum(p["failed"] for p in providers), pilot=sum(p["pilot"] for p in providers),
                 planned=len(plan.listings) - len(skipped), prepared_food_holds=len(plan.food_holds),
-                prepared_food_held_listings=len(plan.excluded_keys))
+                prepared_food_held_listings=len(plan.food_keys), retired_listings=len(plan.retired))
 
 
 def report(data):

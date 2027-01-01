@@ -26,7 +26,9 @@ from typing import Any
 
 from branch_probability_data import metres
 from branch_probability_model import bin_values, measures, probability
+from marketplace_discovery.models import grubhub_flower_shop
 from restaurant_address_matching import compare_streets
+from restaurant_status_reviews import BRANCH_EXCLUSIONS, review_for
 
 from .decision_panel import canonical_pair_key
 from .discovery import merge_discovery, review_candidates
@@ -1168,6 +1170,25 @@ def _finalize_cluster(cl: _VenueCluster, catalog_stores=None) -> dict[str, Any]:
     checks = merge_discovery(members, ordering_channels, inactive_ordering_channels,
                              catalog_stores, retail_only=retail_only)
 
+    # Apply reviewed status after discovery so a stale marketplace card cannot
+    # promote a closed branch. Keep its source records and original links.
+    review = review_for(cid, canonical_name, [m.key for m in members], street=street, city=city)
+    non_restaurant = bool(review and review["status"] == "non_restaurant")
+    if review:
+        for channel, info in list(ordering_channels.items()):
+            key = f'{channel}:{info["store_id"]}'
+            if review["status"] in BRANCH_EXCLUSIONS or key in review["source_keys"]:
+                inactive_ordering_channels[channel] = {
+                    **ordering_channels.pop(channel),
+                    "inactive_signals": ["review:" + review.get("reason", review["status"])],
+                }
+    # Older Grubhub exports used merchant_types_empty even for FLOWERS.
+    if gh := ordering_channels.get("grubhub"):
+        for m in members:
+            if m.source == "grubhub" and m.source_id == gh["store_id"] and grubhub_flower_shop(
+                    m.name, (m.extra.get("business_vertical_id") or "").split(",")):
+                gh["review_flags"] = ["review_flower_merchant"]
+
     # Rank harvest channels (direct POS first, Big-3 fallback)
     prio_rank = {ch: i for i, ch in enumerate(HARVEST_CHANNEL_PRIORITY)}
     harvest_priority = sorted(ordering_channels.keys(), key=lambda ch: (prio_rank.get(ch, 500), ch))
@@ -1193,7 +1214,11 @@ def _finalize_cluster(cl: _VenueCluster, catalog_stores=None) -> dict[str, Any]:
     open_sources = [m.source for m in members if m.closure_status == "open"]
 
     closure_disagreements: list[str] = []
-    if has_live_marketplace or (google_status == "open") or bool(ordering_channels):
+    if review and review["status"] == "permanently_closed":
+        operating_status = "permanently_closed"
+    elif review and review["status"] == "inactive_on_platform" and not ordering_channels and not google_members:
+        operating_status = "inactive_on_platform"
+    elif has_live_marketplace or (google_status == "open") or bool(ordering_channels):
         if closed_sources:
             operating_status = "active_with_closure_conflict"
             closure_disagreements = [
@@ -1238,7 +1263,9 @@ def _finalize_cluster(cl: _VenueCluster, catalog_stores=None) -> dict[str, Any]:
         non_closed_spatial.add(m.source)
 
     # Assign crystal-clear evidence tier
-    if operating_status in ("permanently_closed", "temporarily_closed", "disused_or_historical", "resolution_failed", "inactive_on_platform"):
+    if non_restaurant:
+        evidence_tier = "tier4_non_restaurant_retail"
+    elif operating_status in ("permanently_closed", "temporarily_closed", "disused_or_historical", "resolution_failed", "inactive_on_platform"):
         evidence_tier = "tier4_closed_or_inactive"
     elif ordering_channels:
         evidence_tier = "tier1_online_ordering"
@@ -1288,6 +1315,7 @@ def _finalize_cluster(cl: _VenueCluster, catalog_stores=None) -> dict[str, Any]:
         "chain_canonical": cl.chain_canonical or None,
         "evidence_tier": evidence_tier,
         "operating_status": operating_status,
+        **({"status_review": review} if review else {}),
         "closure_disagreements": closure_disagreements,
         "per_source_closure": per_source_closure,
         "co_located_group_id": None,

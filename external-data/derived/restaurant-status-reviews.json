@@ -1,0 +1,92 @@
+[
+  {
+    "canonical_id": "dr-49499168b9b3",
+    "name": "Fahem Steakhouse•Charcoal Grill",
+    "aliases": ["Fahem Steakhouse"],
+    "address": "22444 Ford Rd, Dearborn Heights, MI",
+    "source_keys": ["doordash:32327459", "foursquare:681fc58fdb175a59d6980584"],
+    "reviewed": "2026-12-31",
+    "status": "permanently_closed",
+    "evidence": "Operator confirmed permanent closure on the Google business panel and Yelp. The Brunch Room by Detroit Perk is a separate restaurant at this address. The exact closure date is unknown.",
+    "references": [
+      "https://www.restaurantji.com/mi/dearborn-heights/fahem-steakhouse-charcoal-grill-/",
+      "https://kitchenchecked.com/mi/dearborn-heights/restaurants/the-brunch-room-22444-ford-rd/"
+    ]
+  },
+  {
+    "canonical_id": "dr-0fafdd710d30",
+    "name": "Smoothie Island",
+    "address": "13615 Eureka Rd, Southgate, MI",
+    "source_keys": ["doordash:2305192"],
+    "reviewed": "2026-12-31",
+    "status": "inactive_on_platform",
+    "possible_successor": {"canonical_id": "dr-974169dce2c0", "name": "Planet Juice"},
+    "evidence": "DoorDash marked Smoothie Island inactive at this address. Planet Juice has a separate listing at the same address. The operator suggested a possible change of name, which is unconfirmed.",
+    "references": [
+      "external-data/raw-untracked/shallow-production/batch-0002/shallow/doordash/dr-0fafdd710d30/attempts/a0c2538a92aa/doordash.discovery.json",
+      "https://www.doordash.com/store/30234389/"
+    ]
+  },
+  {
+    "canonical_id": "dr-38bac9d883cb",
+    "name": "Sheeba restaurants",
+    "address": "22048 Michigan Ave, Dearborn, MI",
+    "source_keys": ["ubereats:9acda491-f371-4682-a9ac-63034255ef33"],
+    "reviewed": "2026-12-31",
+    "status": "inactive_on_platform",
+    "reason": "redundant_listing",
+    "duplicate_of": {
+      "canonical_id": "dr-9a6e1d4b2cf0",
+      "name": "Sheeba Restaurant - West Dearborn",
+      "source_key": "ubereats:97590227-d0b1-5a6a-82aa-6b8517e39a58",
+      "url": "https://www.ubereats.com/store/sheeba-restaurant-west-dearborn/l1kCJ9CxWmqCqmuFF-OaWA"
+    },
+    "evidence": "The operator confirmed that the West Dearborn listing is live and the plural-name listing is redundant. The ten-minute Friday menu window belongs to the redundant listing.",
+    "references": [
+      "https://www.ubereats.com/store/sheeba-restaurants/ms2kkfNxRoKprGMDQlXvMw",
+      "external-data/raw-untracked/shallow-production/batch-0002/shallow/ubereats/dr-38bac9d883cb/attempts/5057968245ff/evidence/pickup/page.txt",
+      "external-data/raw-untracked/christmas-overnight-20261224/records/dr-9a6e1d4b2cf0.ubereats.json.gz"
+    ]
+  },
+  {
+    "canonical_id": "dr-1e9e3597b64a",
+    "name": "MOD Fresh",
+    "address": "23071 Allen Rd, Woodhaven, MI",
+    "source_keys": ["doordash:27702738"],
+    "reviewed": "2026-12-31",
+    "status": "permanently_closed",
+    "evidence": "The operator confirmed Google marks MOD Fresh permanently closed. The saved DoorDash listing also said MOD Fresh is not active.",
+    "references": [
+      "https://www.doordash.com/store/mod-fresh-woodhaven-27702738/?pickup=true",
+      "external-data/raw-untracked/shallow-production/batch-0002/shallow/doordash/dr-1e9e3597b64a/attempts/a02e9de81081/doordash.discovery.json"
+    ]
+  },
+  {
+    "canonical_id": "dr-3c0d7ac5b2ae",
+    "name": "A Budding Florist",
+    "address": "271 Inkster Rd, Garden City, MI",
+    "street": "271 Inkster Rd",
+    "city": "Garden City",
+    "source_keys": ["grubhub:11999952"],
+    "reviewed": "2026-12-31",
+    "status": "non_restaurant",
+    "evidence": "The operator confirmed this is a florist. Grubhub reported FLOWERS in five discovery areas. The original classifier mislabeled that type as empty. The scheduling picker does not establish food service.",
+    "references": [
+      "https://www.grubhub.com/restaurant/a-budding-florist-271-inkster-rd-garden-city/11999952",
+      "external-data/raw-untracked/shallow-production/batch-0002/shallow/grubhub/dr-3c0d7ac5b2ae/attempts/54a09811a8af/pickup/menus/raw/grubhub-11999952-evidence.png"
+    ]
+  },
+  {
+    "canonical_id": "dr-4deb28e88c09",
+    "name": "MrBeast Burger",
+    "address": "13530 Michigan Ave, Suite 120, Dearborn, MI",
+    "source_keys": ["ubereats:a31d726a-d83a-59f0-a275-99190b7d9a32"],
+    "reviewed": "2026-12-31",
+    "status": "permanently_closed",
+    "evidence": "The operator confirmed permanent closure of the Dearborn location. The saved Uber Eats visit showed disabled pickup and unavailable delivery. The review applies only to this branch.",
+    "references": [
+      "https://www.ubereats.com/store/mrbeast-burger-13530-michigan-avenue-suite-120/ox1yatg6WfCidZkZC32aMg",
+      "external-data/raw-untracked/shallow-production/batch-0002/shallow/ubereats/dr-4deb28e88c09/attempts/e93b1eb541f8/evidence/pickup/notes.json"
+    ]
+  }
+]

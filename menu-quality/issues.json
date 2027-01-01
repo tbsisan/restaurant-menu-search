@@ -3632,6 +3632,175 @@
         "resolved_at": "2026-12-31T20:08:46.599974+00:00",
         "notes": "Corrected the catalog using the same branch’s verified pickup prices. No change to the restaurant listing was needed."
       }
+    },
+    {
+      "id": "sheeba-west-dearborn-ubereats-short-menu-window",
+      "restaurant_id": "dr-38bac9d883cb",
+      "restaurant_name": "Sheeba restaurants",
+      "source": "ubereats",
+      "source_url": "https://www.ubereats.com/store/sheeba-restaurants/ms2kkfNxRoKprGMDQlXvMw",
+      "type": "possible_store_hours_error",
+      "summary": "One Sheeba listing at 22048 Michigan Ave shows a ten-minute Friday menu window and disabled pickup. Another Uber Eats listing at the same address offered longer pickup hours in December.",
+      "verification_status": "confirmed_in_saved_capture",
+      "issue_status": "resolved",
+      "severity": "unknown",
+      "recorded_at": "2027-01-01T00:31:11.495774+00:00",
+      "evidence": {
+        "capture_path": "external-data/raw-untracked/shallow-production/batch-0002/shallow/ubereats/dr-38bac9d883cb/attempts/5057968245ff/evidence/pickup/page.txt",
+        "capture_sha256": "6fb53a50a661db296c1c17807964b4d74f5e219be8037c585af7ca4497402700",
+        "captured_at": "2026-12-31T21:46:02.216819+00:00",
+        "store_id": "9acda491-f371-4682-a9ac-63034255ef33",
+        "affected_item_ids": [],
+        "scope": "Store menu availability",
+        "menu_hours": "Fri 2:00 PM – 2:10 PM",
+        "screenshot": {
+          "capture_path": "external-data/raw-untracked/shallow-production/batch-0002/shallow/ubereats/dr-38bac9d883cb/attempts/5057968245ff/evidence/pickup/page.png",
+          "capture_sha256": "c74ecfd2319ced4021cfca1cc2638313ce671b6293556c68687100fa3557ffeb"
+        },
+        "comparison_url": "https://www.ubereats.com/store/sheeba-restaurant-west-dearborn/l1kCJ9CxWmqCqmuFF-OaWA",
+        "comparison_id": "dr-9a6e1d4b2cf0"
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2027-01-01T00:31:11.495774+00:00",
+          "method": "archived_discovery",
+          "capture_path": "external-data/raw-untracked/marketplace-discovery/ubereats/dearborn-mi/responses/10846119c287d538.json",
+          "capture_sha256": "10846119c287d538aa505135ee58066a3653b60f77905817842c5fbb944402d1",
+          "finding": "36 saved responses from four discovery areas on Dec 7–9 UTC showed this store opening at 2 PM. The time of closing was not captured there."
+        },
+        {
+          "recorded_at": "2027-01-01T00:31:11.495774+00:00",
+          "method": "archived_pickup_picker",
+          "capture_path": "external-data/raw-untracked/christmas-overnight-20261224/records/dr-9a6e1d4b2cf0.ubereats.json.gz",
+          "capture_sha256": "47c1eb20c7d8463cbaac397eb0a4a902be5cf59d44869801c27edb0089aad89a",
+          "finding": "The separate West Dearborn listing offered start times from 10:30 AM to 9:15 PM on Dec 24, 25 and 28."
+        },
+        {
+          "recorded_at": "2027-01-01T00:31:11.495774+00:00",
+          "method": "saved_page_and_operator_report",
+          "capture_path": "external-data/raw-untracked/shallow-production/batch-0002/shallow/ubereats/dr-38bac9d883cb/attempts/5057968245ff/evidence/pickup/notes.json",
+          "capture_sha256": "dc581447f9d8235cce2f0e904bcd8d06b4988c42dd5051f227f549bf53a8aec2",
+          "finding": "The saved Uber Eats page shows the ten-minute Friday window. The operator also reported this range on DoorDash. Its exact listing was not verified."
+        },
+        {
+          "recorded_at": "2027-01-01T00:48:44.187423+00:00",
+          "method": "operator_confirmed_redundant_listing",
+          "source_url": "https://www.ubereats.com/store/sheeba-restaurant-west-dearborn/l1kCJ9CxWmqCqmuFF-OaWA",
+          "finding": "The operator confirmed that Sheeba Restaurant - West Dearborn is the live listing and Sheeba restaurants is redundant."
+        }
+      ],
+      "unknowns": [
+        "The reason for the ten-minute window on the redundant listing is unknown. There is no evidence that the live listing has the same problem."
+      ],
+      "suggested_followup": "No outreach. Keep the redundant Uber Eats ID out of the scrape queue.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": "2027-01-01T00:48:44.187423+00:00",
+        "notes": "Retired the duplicate from the catalog. Retained Sheeba Restaurant - West Dearborn (dr-9a6e1d4b2cf0, Uber Eats 97590227-d0b1-5a6a-82aa-6b8517e39a58). No restaurant error confirmed."
+      }
+    },
+    {
+      "id": "chicken-wing-co-wick-road-ubereats-one-hour-week",
+      "restaurant_id": "dr-4dac9f773cc9",
+      "restaurant_name": "Chicken Wing Co. (22765 Wick Rd)",
+      "source": "ubereats",
+      "source_url": "https://www.ubereats.com/store/chicken-wing-co-22765-wick-rd/qds2DmiHVNejKVGa1j-6BA",
+      "type": "possible_store_hours_error",
+      "summary": "Chicken Wing Co. lists only Sunday 3–4 AM. Three other Uber Eats brands at 22765 Wick Rd in Taylor also listed just one overnight hour per week in the Dec 24 captures.",
+      "verification_status": "confirmed_live_by_user",
+      "issue_status": "needs_review",
+      "severity": "unknown",
+      "recorded_at": "2027-01-01T01:00:09.881259+00:00",
+      "evidence": {
+        "capture_path": "external-data/raw-untracked/shallow-production/batch-0002/shallow/ubereats/dr-4dac9f773cc9/attempts/9b5eb581a260/evidence/pickup/page.txt",
+        "capture_sha256": "f8d1e90bc4f0fd36cfc73938f28ec03e38ea39a0210b4b013da1180d36b1db8a",
+        "captured_at": "2026-12-31T21:36:18.679117+00:00",
+        "store_id": "a9db360e-6887-54d7-a329-519ad63fba04",
+        "affected_item_ids": [],
+        "scope": "Weekly menu availability",
+        "menu_hours": "Sunday 3:00 AM – 4:00 AM",
+        "screenshot": {
+          "capture_path": "external-data/raw-untracked/shallow-production/batch-0002/shallow/ubereats/dr-4dac9f773cc9/attempts/9b5eb581a260/evidence/pickup/page.png",
+          "capture_sha256": "f69cfa3830b0bdc364f23827d1c9ee05237173c3fbff65e5a50de523abbd7d3d"
+        }
+      },
+      "verification_history": [
+        {
+          "recorded_at": "2027-01-01T01:00:09.881259+00:00",
+          "method": "archived_store_hours",
+          "observed_at": "2026-12-24T03:32:37-05:00",
+          "restaurant_id": "dr-4dac9f773cc9",
+          "restaurant_name": "Chicken Wing Co. (22765 Wick Rd)",
+          "source_url": "https://www.ubereats.com/store/chicken-wing-co-22765-wick-rd/qds2DmiHVNejKVGa1j-6BA",
+          "store_id": "a9db360e-6887-54d7-a329-519ad63fba04",
+          "capture_path": "external-data/raw-untracked/christmas-overnight-20261224/records/dr-4dac9f773cc9.ubereats.json.gz",
+          "capture_sha256": "c5421c85259641e5c705f157aafc20f3fa6db3da8f215c4378cb57280a350b08",
+          "finding": "The only menu hours in the weekly schedule were Sunday 03:00–04:00 local time."
+        },
+        {
+          "recorded_at": "2027-01-01T01:00:09.881259+00:00",
+          "method": "archived_store_hours",
+          "observed_at": "2026-12-24T03:33:36-05:00",
+          "restaurant_id": "dr-582883dbe271",
+          "restaurant_name": "Chickenology (22765 Wick Rd)",
+          "source_url": "https://www.ubereats.com/store/chickenology-22765-wick-rd/Ag18-rXFVTu0z5Untfu0Ag",
+          "store_id": "020d7cfa-b5c5-553b-b4cf-9527b5fbb402",
+          "capture_path": "external-data/raw-untracked/christmas-overnight-20261224/records/dr-582883dbe271.ubereats.json.gz",
+          "capture_sha256": "8bafbc2b86100a1ccd76340a11e3efb148aa3d6ad215997b45757fc5c31fb33f",
+          "finding": "The only menu hours in the weekly schedule were Monday 03:00–04:00 local time."
+        },
+        {
+          "recorded_at": "2027-01-01T01:00:09.881259+00:00",
+          "method": "archived_store_hours",
+          "observed_at": "2026-12-24T02:14:46-05:00",
+          "restaurant_id": "dr-82c14960bfc9",
+          "restaurant_name": "Shawarma Supreme (22765 Wick Rd)",
+          "source_url": "https://www.ubereats.com/store/shawarma-supreme-22765-wick-rd/-gCtUjeKV0StYsyIMSgwGg",
+          "store_id": "fa00ad52-378a-5744-ad62-cc883128301a",
+          "capture_path": "external-data/raw-untracked/christmas-overnight-20261224/records/dr-82c14960bfc9.ubereats.json.gz",
+          "capture_sha256": "b5b4ec2c581c9de39480a4cb579398806a4a6ec467467dcbb65e2260e1b30ee4",
+          "finding": "The only menu hours in the weekly schedule were Monday 01:00–02:00 local time."
+        },
+        {
+          "recorded_at": "2027-01-01T01:00:09.881259+00:00",
+          "method": "archived_store_hours",
+          "observed_at": "2026-12-24T03:32:42-05:00",
+          "restaurant_id": "dr-eb486d52ece6",
+          "restaurant_name": "The Wing Bar (22765 Wick Rd)",
+          "source_url": "https://www.ubereats.com/store/the-wing-bar-22765-wick-rd/cNeoxUuhVWaKgy8bRKybOg",
+          "store_id": "70d7a8c5-4ba1-5566-8a83-2f1b44ac9b3a",
+          "capture_path": "external-data/raw-untracked/christmas-overnight-20261224/records/dr-eb486d52ece6.ubereats.json.gz",
+          "capture_sha256": "3f501fa733b8490ee71197142237526ffc887a97ca64cd3c3950ef94c3347cda",
+          "finding": "The only menu hours in the weekly schedule were Sunday 00:00–01:00 local time."
+        },
+        {
+          "recorded_at": "2027-01-01T01:00:09.881259+00:00",
+          "method": "saved_pickup_page_and_operator_report",
+          "observed_at": "2026-12-31T21:36:18.679117+00:00",
+          "capture_path": "external-data/raw-untracked/shallow-production/batch-0002/shallow/ubereats/dr-4dac9f773cc9/attempts/9b5eb581a260/evidence/pickup/notes.json",
+          "capture_sha256": "89cb9e876f208184817588658c97c65d7a77e023a89d10ea4b0d72239c273bd6",
+          "finding": "The operator saw Sunday 3–4 AM. The saved page showed the same one-hour menu window and “Not accepting orders” with Jan 3 selected. The page supplied no independent regular hours."
+        }
+      ],
+      "unknowns": [
+        "The sparse schedules could be intentional. Shared management, actual fulfillment, the reason for the schedules and permanent closure are unconfirmed."
+      ],
+      "suggested_followup": "Verify current menu hours and the operating business before any outreach. Keep these listings separate.",
+      "outreach": {
+        "status": "not_contacted",
+        "contact": null,
+        "last_contacted_at": null,
+        "notes": []
+      },
+      "resolution": {
+        "resolved_at": null,
+        "notes": null
+      }
     }
   ]
 }

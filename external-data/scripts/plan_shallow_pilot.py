@@ -17,6 +17,7 @@ from plan_downriver_harvest_queue import (
     normalize_provider_url, norm_text,
 )
 from prepared_food_reviews import on_hold
+from restaurant_status_reviews import retired_target
 
 # Allocate scarce providers first. This is a test sample, not a provider market-share estimate.
 QUOTAS = {"beyondmenu": 5, "clover": 5, "toast": 7, "grubhub": 9, "ubereats": 10, "doordash": 14}
@@ -27,6 +28,10 @@ def target_for(row, provider):
     """No legacy enrichment or fallback to guessed URLs from other branches."""
     info = row["ordering_channels"].get(provider)
     if not info or not info.get("store_url") or on_hold(row) or on_hold(dict(info, provider=provider)):
+        return None
+    if retired_target(dict(canonical_id=row["canonical_id"], name=row["canonical_name"],
+                           street=row.get("street_address"), city=row.get("city"),
+                           provider=provider, store_id=info.get("store_id"))):
         return None
     raw = info["store_url"]
     if provider == "toast" and urlsplit(raw).hostname == "toast.app":

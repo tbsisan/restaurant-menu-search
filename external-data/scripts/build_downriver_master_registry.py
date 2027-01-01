@@ -160,7 +160,7 @@ def _render_report(result: dict[str, Any]) -> str:
         "tier2_multi_catalog_probable": "No Google/marketplace match yet, corroborated by ≥2 independent non-closed spatial catalogs",
         "tier3_single_catalog_unverified": "Single spatial catalog only (mostly historical Foursquare, Overture-only, or OSM-only)",
         "tier4_closed_or_inactive": "Permanently/temporarily closed, disused OSM, strictly inactive marketplace (`NOT_ACCEPTING_ORDERS`), or failed resolution",
-        "tier4_non_restaurant_retail": "Open in Google Maps sweep without online ordering, but pure retail/non-restaurant venue (e.g. Dollar Tree, Five Below, Walmart, Barnes & Noble)",
+        "tier4_non_restaurant_retail": "Non-restaurant identified by Google Maps categories or manual review (e.g. retail stores and florists)",
     }
     for tier, desc in tier_desc.items():
         lines.append(f"| `{tier}` | {s['evidence_tier_counts'].get(tier, 0):,} | {desc} |")

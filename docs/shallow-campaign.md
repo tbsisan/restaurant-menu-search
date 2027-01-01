@@ -306,6 +306,21 @@ The initial weights come from elapsed job medians in the Dec 29 pilot,
 34 seconds for DoorDash, 56 for Uber Eats and 67 for Grubhub. These values
 are initial scheduling estimates.
 
+### Reviewed closures, duplicates and non-restaurants
+
+Record permanent decisions in
+[`restaurant-status-reviews.json`](../external-data/derived/restaurant-status-reviews.json).
+Both new plans and frozen campaign queues check these reviews. A branch
+marked `permanently_closed` or `non_restaurant` leaves routine menu collection
+and has no quarterly recheck. An `inactive_on_platform` review retires only
+the matching storefront. A redundant listing points to its live counterpart.
+
+Discovery can still observe these stores. The all-stores export retains
+reviewed non-restaurants, while the restaurant export excludes them.
+Grubhub's `FLOWERS` category also includes Edible Arrangements, so the
+classifier flags named flower shops as `review_flower_merchant` pending
+individual review. A flag alone leaves the listing eligible.
+
 ### Stores without an online prepared menu
 
 Keep the business and its ordering links in discovery. Record the reviewed

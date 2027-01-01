@@ -15,6 +15,26 @@ only retail goods. Keep their records and ordering channels here. The
 [prepared menu review list](../../../docs/shallow-campaign.md#stores-without-an-online-prepared-menu)
 controls menu collection separately and survives registry rebuilds.
 
+Keep confirmed closures and retired provider listings in
+[`restaurant-status-reviews.json`](../../derived/restaurant-status-reviews.json).
+The review date records when we checked the evidence. A permanent closure
+retires that branch's ordering links without scheduling a follow-up.
+An inactive listing retires only the named provider identity. Both require
+a matching name and registry or source ID. The address alone never retires
+a new tenant. A possible successor keeps its own providers and history.
+For a confirmed duplicate, `reason: redundant_listing` identifies the
+retired storefront. `duplicate_of` points to the live venue and exact
+provider listing. Its ordering channels and hours remain independent.
+Use `non_restaurant` for a reviewed retail business. Discovery preserves
+the raw observation and marks the entry in the all-stores export. It stays
+out of restaurant exports and menu queues. Existing restaurant exports
+are also checked when building the master registry. A new provider ID
+matches this exclusion only with the same normalized name, full street
+(including any unit) and city. A different tenant keeps its own eligibility.
+Discovery sweeps still collect source evidence. If a business returns,
+update the review and rebuild before scheduling it again. Older frozen
+campaigns apply the same exclusions when resumed.
+
 - `ordering_channels` contains the accepted providers. A channel can lack a URL, and a URL can still require a live check. The registry does not claim a store is currently accepting pickup.
 - `provider_discovery` retains observations by source key, date and receipt, including failed searches. Each finding identifies the method and, when available, the originating query, provider identity evidence and storefront URL. A `review` reason keeps that finding out of the active channel selection. A different observation can still establish the provider. A picker can also identify a provider while its destination stays in `review_url` because the link failed a storefront check.
 - `provider_review_candidates` in the JSONL and `provider-review-candidates.csv` group flagged links by branch, provider and public URL across all tiers. Each candidate lists its reasons, discovery methods, last observation date and source receipts. Repeated observations of a link share a row. Unresolved provider mentions without a usable public URL have a blank URL. The history retains older name-only mentions of established providers.

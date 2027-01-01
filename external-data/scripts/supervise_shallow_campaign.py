@@ -287,7 +287,8 @@ def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, loo
         print(core.iso(), batch.name, latest["outcomes"], "saved to catalog", flush=True)
         if reason or (root / "STOP").exists():
             return 2
-        if not latest["visits"] and latest["deferred"] not in ("Manual provider holds", "Prepared food review"):
+        if not latest["visits"] and latest["deferred"] not in (
+                "Manual provider holds", "Prepared food review", "Retired listing"):
             pilot.notify(root, "Empty batch. Stopped for review.")
             return 2
         if ((max_batches is not None and completed >= max_batches)

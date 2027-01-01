@@ -15,6 +15,7 @@ import plan_downriver_harvest_queue as resolver
 from menu_capture_storage import atomic_json, atomic_write
 from plan_shallow_pilot import read_rows
 import prepared_food_reviews as food
+from restaurant_status_reviews import RETIRED_STATUSES, retired_target
 from shallow_catalog import SEARCHABLE, blind_set, connect, csv_safe, listing_key
 from shallow_harvest import load_targets, validate_target
 import toast_app
@@ -64,6 +65,7 @@ def make_target(row, pr, entry):
     raw = entry.get("raw_url") or url
     via = entry["url_provenance"]
     flags = list(entry.get("review_reasons") or [])
+    flags.extend((row.get("ordering_channels") or {}).get(pr, {}).get("review_flags") or [])
     if pr == "toast":
         registered = row["ordering_channels"][pr].get("store_url") or ""
         # A GUID-backed Toast branch can have a different slug than a
@@ -123,6 +125,10 @@ def resolve(rows, indexes, sealed):
             if not info:
                 continue
             base = dict(canonical_id=cid, name=row["canonical_name"], city=row["city"], provider=pr)
+            if status := retired_target(dict(base, store_id=info.get("store_id"), street=row.get("street_address"))):
+                review.append(dict(base, url=info.get("store_url"), reason=status["status"],
+                                   flags=[], rejected_target=True))
+                continue
             if hold or food.on_hold(dict(info, provider=pr)):
                 review.append(dict(base, url=info.get("store_url"), reason=food.REASON,
                                    flags=[], rejected_target=True))
@@ -165,6 +171,9 @@ def select_listings(candidates, history):
     # A storefront may have been identified only after URL enrichment.
     held = food.held_branches(candidates)
     for t in candidates:
+        if status := retired_target(t):
+            skipped[t["canonical_id"], t["provider"]] = (status["status"], None)
+            continue
         if t["canonical_id"] in held or food.on_hold(t):
             skipped[t["canonical_id"], t["provider"]] = (food.REASON, None)
             continue
@@ -283,6 +292,8 @@ def location_report(candidates, review, ordered, history):
             state = "alternative" if tried[cid] else first["phase"]
         elif food.REASON in reasons[cid]:
             state = "prepared_food_hold"
+        elif reasons[cid] & RETIRED_STATUSES:
+            state = "retired"
         elif "blind_test_listing" in reasons[cid]:
             state = "blind_test_listing"
         elif tried[cid]:
@@ -318,7 +329,8 @@ def write_plan(dest, candidates, review, history):
         summary[wave] = dict(jobs=len(jobs), providers=dict(Counter(t["provider"] for t in jobs)),
                              sha256=hashlib.sha256(text.encode()).hexdigest())
     by_key = {t["listing_key"]: t["canonical_id"] for t in candidates
-              if skipped.get((t["canonical_id"], t["provider"]), ("",))[0] not in ("shared_listing", food.REASON)}
+              if skipped.get((t["canonical_id"], t["provider"]), ("",))[0] not in
+              ("shared_listing", food.REASON, *RETIRED_STATUSES)}
     for t in candidates:
         cid, pr = t["canonical_id"], t["provider"]
         if (cid, pr) in skipped:

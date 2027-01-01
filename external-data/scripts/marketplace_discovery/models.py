@@ -11,6 +11,11 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def grubhub_flower_shop(name: str, merchant_types: list[str]) -> bool:
+    """FLOWERS covers both florists and food sellers such as Edible Arrangements."""
+    return "FLOWERS" in merchant_types and bool(re.search(r"\b(?:flowers?|florists?|floral)\b", name, re.I))
+
+
 def is_walgreens_storefront(name: str) -> bool:
     """Match the pharmacy itself, preserving separately named food counters."""
     return re.fullmatch(
@@ -168,6 +173,8 @@ def _pick_classification(
         return False, ex_reason
     if not in_is_rest:
         return False, in_reason
+    if "review_flower_merchant" in (ex_reason, in_reason):
+        return True, "review_flower_merchant"
     # Both say restaurant; prefer stronger verified vertical evidence over weaker defaults.
     if "vertical_restaurants" in in_reason and "vertical_restaurants" not in ex_reason:
         return True, in_reason
