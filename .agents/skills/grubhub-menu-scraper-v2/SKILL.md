@@ -164,6 +164,14 @@ When the matching restaurant's “This location is delivery-only” dialog
 offers “Switch to delivery”, acknowledge it once. End the pickup visit
 with the delivery-only notice. Never extract delivery prices as pickup.
 
+On an initial pickup redirect, use the requested numeric store ID in
+“Switch location”. If the store is absent, a signed-out session can set
+the nearby public restaurant pin and reopen the original URL once.
+After either action, reselect pickup and require a new matching pickup
+request before reading prices. Never switch stores mid-inventory.
+Check `inventory_context.branch_recovery` and `redirected_from` for the
+method and original redirect on a recovered shallow visit.
+
 For shallow pickup visits, give the controls their usual 90 seconds.
 If the store page is still empty or has cards without ordering controls,
 the scraper can refresh the same verified tab once. It repeats branch and

@@ -66,6 +66,8 @@ def diagnostics(state):
             values[key] = [m for m in ("PICKUP", "DELIVERY") if m in state[key]]
     if state.get("control_reload") in TRANSIENT_CONTROLS:
         values["control_reload"] = state["control_reload"]
+    if state.get("branch_recovery") in ("switch_location", "public_address"):
+        values["branch_recovery"] = state["branch_recovery"]
     return values
 
 

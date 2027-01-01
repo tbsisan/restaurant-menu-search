@@ -44,6 +44,15 @@ def test_reviewed_branch_evidence_wins_over_original_failure(original):
     assert describe(original, "failed")["code"] == original
 
 
+def test_grubhub_branch_recovery_names_attempted_method_only():
+    def reason(method):
+        return describe("grubhub_branch_mismatch", "failed", controls={"state": {"branch_recovery": method}})
+    assert "different branch" in reason(None)["reason"]
+    assert "Switch location" in reason("switch_location")["detail"]
+    assert "nearby public address" in reason("public_address")["detail"]
+    assert reason("private text")["detail"] == ""
+
+
 def test_provisional_and_reviewed_controls_use_the_same_bounded_fields():
     proof = dict(state=dict(elapsed_s=90.02, menu_cards=28, control_reload="empty_delivery_page",
                             restaurant_id="12345"), raw_path="/private/worker.log")

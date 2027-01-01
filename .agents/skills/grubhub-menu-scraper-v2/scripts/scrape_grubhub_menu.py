@@ -33,6 +33,7 @@ from camoufox_rest_client import CamoufoxRestClient as BaseCamoufoxRestClient, r
 from grubhub_options import capture_options, capture_key, read_checkpoint, write_checkpoint, complete_capture
 from grubhub_options_api import fetch_full_catalog
 from grubhub_category_recovery import revisit
+from grubhub_branch_recovery import recover_pickup_branch
 from grubhub_order_mode import output_directory, select_order_mode, PickupUnavailable, OrderControlsTimeout, ControlFailure
 from grubhub_control_evidence import diagnostics, empty_menu_reason, save_failure, transient_controls
 from grubhub_inventory import (ScrollBudget, category_budget, delivery_price_index, label,
@@ -164,6 +165,23 @@ SCHEDULE_MODAL_VISIBLE_JS = r"""
 
 class CamoufoxRestClient(BaseCamoufoxRestClient):
     """Shared browser transport plus Grubhub's scheduling-modal handling."""
+
+    def type_address(self, tab, selector, text):
+        self._post(f'/tabs/{tab}/type', {'selector': selector, 'text': text})
+
+    def reopen_branch(self, tab, url):
+        """Keep the verified session and rearm the optional pickup observer."""
+        store = restaurant_identity(url)
+        if not self.route_verified or not self.proxy or not store:
+            raise ValueError("Cannot reopen an unverified Grubhub branch")
+        data = {"url": url}
+        observed = getattr(self, "pickup_observer_tab", None) == tab
+        if observed:
+            data["observeGrubhubPickup"] = store
+        response = self._post(f'/tabs/{tab}/navigate', data)
+        if observed and response.get("observingPickup") is not True:
+            raise RuntimeError("Grubhub pickup observation unavailable after branch recovery")
+        self.wait(tab, timeout_ms=15000)
 
     def dismiss_modal(self, tab_id: str) -> bool:
         """Dismiss closed-store scheduling/settings overlays and verify closure.
@@ -362,8 +380,8 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
 
         allow_closed_preorder = bool(getattr(args, 'allow_closed_preorder', False))
         def select_mode():
-            if allow_closed_preorder:
-                return select_order_mode(client, tab_id, expected_mode, allow_closed_preorder=True,
+            if allow_closed_preorder or (verified_route and expected_mode == "pickup"):
+                return select_order_mode(client, tab_id, expected_mode, allow_closed_preorder=allow_closed_preorder,
                                          expected_restaurant_id=rest_id_for_catalog)
             return select_order_mode(client, tab_id, expected_mode)
 
@@ -393,6 +411,12 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                                            matches_url=lambda u: restaurant_identity(u) == rest_id_for_catalog,
                                            reason='Grubhub order controls did not load'):
                     raise
+            except ControlFailure as exc:
+                if (exc.reason != "grubhub_branch_mismatch" or expected_mode != "pickup"
+                        or not verified_route or not rest_id_for_catalog):
+                    raise
+                mode_context = recover_pickup_branch(
+                    client, tab_id, url, getattr(args, "address", ""), (lat, lon), select_mode, exc)
         client.dismiss_modal(tab_id)
         catalog_diagnostics = []
         delivery_prices = {}

@@ -33,7 +33,7 @@ REASONS = {
     "http_error": "Menu request returned an HTTP error",
     "response_not_json": "Menu response wasn’t JSON",
     "unsuccessful_payload": "Provider reported an unsuccessful menu request",
-    "grubhub_branch_mismatch": "Restaurant ID didn’t match the requested branch",
+    "grubhub_branch_mismatch": "Grubhub showed a different branch",
     "store_feed_mismatch": "Menu data didn’t match the requested store",
     "store_path_or_id_mismatch": "Store URL or ID didn’t match the requested page",
     "inactive_listing": "Provider marked this listing inactive",
@@ -187,4 +187,8 @@ def describe(kind, status, metrics=None, exit_code=None, controls=None):
         details.append(f"{cards:,} visible items" if cards != 1 else "1 visible item")
     if isinstance(state.get("control_reload"), str) and state["control_reload"] in TRANSIENT_CONTROLS:
         details.append("Retried after a page refresh")
+    if state.get("branch_recovery") == "switch_location":
+        details.append("Tried “Switch location”")
+    elif state.get("branch_recovery") == "public_address":
+        details.append("Tried a nearby public address")
     return dict(reason=REASONS[code], detail=" · ".join(details), code=code)

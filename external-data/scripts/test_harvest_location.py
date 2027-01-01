@@ -51,6 +51,12 @@ def test_ambiguous_or_unmatched_location_is_not_guessed(cohort, capsys):
     assert 'no unique restaurant coordinates' in capsys.readouterr().err
 
 
+def test_public_address_stays_within_registry_pin_policy(cohort):
+    assert location.public_address((42.3, -83.21)) == ("5 Test Rd", "Dearborn")
+    assert location.public_address((42.3, -83.2)) == ("5 Test Rd", "Dearborn")
+    assert location.public_address((42.32, -83.2)) is None
+
+
 def test_no_distant_pin_or_random_choice():
     origin = (42.3, -83.2)
     distant = (42.32, -83.2)

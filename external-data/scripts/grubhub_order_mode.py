@@ -183,6 +183,7 @@ ORDER_MODE_STATE_JS = r'''(() => {
    next_pickup_header:nextPickupHeader, document_origin_ms:performance.timeOrigin,
    delivery_header:deliveryHeader,
    request_matches_restaurant:sameRestaurant,
+   request_started_ms:last ? performance.timeOrigin + last.startTime : null,
    out_of_range:outOfRange, delivery_only:!!deliveryPrompt, delivery_switch:deliverySwitches.length===1,
    order_mode_closed:orderModeClosed, menu_unavailable_banner:menuUnavailableBanner, preorder_time:preorderTime,
    listing_unavailable:listingUnavailable, region_unavailable:regionUnavailable,

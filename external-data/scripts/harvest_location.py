@@ -22,10 +22,10 @@ def distance_m(a, b):
 
 
 @lru_cache(maxsize=2)
-def _public_places(path):
+def _public_addresses(path):
     if not path.exists():
-        return ()
-    places = []
+        return {}
+    places = {}
     with path.open(encoding='utf-8') as rows:
         for line in rows:
             row = json.loads(line)
@@ -36,8 +36,20 @@ def _public_places(path):
                 continue
             point = row.get('lat'), row.get('lon')
             if valid_point(*point):
-                places.append(point)
-    return tuple(places)
+                street = f"{tags['addr:housenumber']} {tags['addr:street']}"
+                places.setdefault(point, (street, tags['addr:city']))
+    return places
+
+
+@lru_cache(maxsize=2)
+def _public_places(path):
+    return tuple(_public_addresses(path))
+
+
+def public_address(point):
+    """Resolve only a known public restaurant pin, never a saved shopper address."""
+    addresses = _public_addresses(PLACES)
+    return addresses.get(point) or addresses.get(nearby_point(point, addresses))
 
 
 def nearby_point(origin, places):

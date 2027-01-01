@@ -331,6 +331,8 @@ def run_worker(args):
             metrics["placements"] = len(doc["items"])
             if provider == "grubhub" and doc.get("control_reload"):
                 metrics["control_reload"] = doc["control_reload"]
+            if provider == "grubhub" and doc.get("branch_recovery"):
+                metrics.update(branch_recovery=doc["branch_recovery"], redirected_from=doc["redirected_from"])
             if provider == "grubhub" and doc.get("overlap_resolution"):
                 metrics["inventory_resolution"] = doc["overlap_resolution"]["reason"]
             if target["provider"] == "doordash" and doc.get("ordering_status") == "inactive_listing":

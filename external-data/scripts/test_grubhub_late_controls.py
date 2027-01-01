@@ -247,3 +247,81 @@ def test_detail_request_survives_full_resource_history(page, monkeypatch):
     assert response['request_context']['locationMode'] == 'PICKUP'
     assert client.evaluate(tab, 'historyEntries.length') == 250
     assert not client.evaluate(tab, api.ITEM_DIALOG_OPEN_JS)
+
+
+def test_switch_location_uses_the_exact_visible_store_button(page, monkeypatch):
+    import grubhub_branch_recovery as branch
+
+    client, tab = page
+    install(client, tab, """
+        <button onclick="document.querySelector('section').hidden=false">
+          <span>Switch location</span>
+        </button>
+        <section role="dialog" data-testid="menu-redirect-select-store-modal" hidden>
+          <div data-testid="location-row-112">
+            <div>123 Main Street</div>
+            <button data-testid="select-location-112" onclick="document.body.dataset.picked='112'">Select</button>
+          </div>
+          <div data-testid="location-row-12">
+            <div>123 Main Street</div>
+            <button data-testid="select-location-12" onclick="document.body.dataset.picked='12'">Select</button>
+          </div>
+        </section>
+    """)
+    read = client.evaluate
+    def evaluate(tab, script):
+        if script in ("location.href", branch.STATE_JS, modes.ORDER_MODE_STATE_JS):
+            store = read(tab, "document.body.dataset.picked || '99'")
+            url = "https://www.grubhub.com/restaurant/test/" + store
+            if script == "location.href":
+                return url
+            if script == branch.STATE_JS:
+                return dict(read(tab, script), url=url)
+            return dict(restaurant_id=store, selected="PICKUP", last_request_mode="PICKUP",
+                        request_matches_restaurant=True, request_started_ms=read(tab, "Date.now()"))
+        return read(tab, script)
+
+    monkeypatch.setattr(client, "evaluate", evaluate)
+    # Local about:blank fixture. No target navigation or proxy is used.
+    monkeypatch.setattr(client, "route_verified", True)
+    monkeypatch.setattr(client, "proxy", {"host": "fixture"})
+    result = branch.recover_pickup_branch(
+        client, tab, "https://www.grubhub.com/restaurant/test/12", "123 Main St", (42.3, -83.2),
+        lambda: dict(ui_verified=True, selected_mode="pickup"),
+        modes.ControlFailure("Redirect", "grubhub_branch_mismatch", dict(restaurant_id="99")))
+    assert result["branch_recovery"] == "switch_location"
+    assert read(tab, "document.body.dataset.picked") == "12"
+    assert read(tab, "fixtureEvents.filter(e=>e.type==='click').map(e=>e.trusted)") == [True, True]
+
+
+def test_public_address_uses_exact_signed_out_suggestion(page, monkeypatch):
+    import grubhub_branch_recovery as branch
+
+    client, tab = page
+    install(client, tab, """
+        <nav>
+          <button data-testid="nav-sign-in">Sign in</button>
+          <div data-testid="dropdown-toggle">
+            <div role="button" onclick="document.querySelector('input').hidden=false">
+              <svg><use xlink:href="#position"></use></svg><span data-testid="tag">Location</span>
+            </div>
+          </div>
+          <div data-testid="ghs-address-single-line-typeahead">
+            <input placeholder="Enter an address" hidden>
+            <div id="suggestions" hidden>
+              <a role="option" onclick="document.body.dataset.picked='wrong'"><div>15 Main Street, Dearborn, MI</div></a>
+              <a role="option" onclick="document.body.dataset.picked='right';document.querySelector('input').hidden=true">
+                <div>5 Main Street, Dearborn, MI</div>
+              </a>
+            </div>
+          </div>
+        </nav>
+    """, """
+        document.querySelector('input').addEventListener('input',e=>{
+            if(e.target.value==='5 Main St, Dearborn, MI')document.querySelector('#suggestions').hidden=false;
+        });
+    """)
+    monkeypatch.setattr(branch, "public_address", lambda _: ("5 Main St", "Dearborn"))
+    assert branch._set_public_pin(client, tab, (42.3, -83.2), lambda: client.evaluate(tab, branch.STATE_JS))
+    assert client.evaluate(tab, "document.body.dataset.picked") == "right"
+    assert client.evaluate(tab, "fixtureEvents.filter(e=>e.type==='click').every(e=>e.trusted)")
