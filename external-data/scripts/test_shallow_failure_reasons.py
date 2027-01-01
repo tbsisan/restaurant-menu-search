@@ -22,6 +22,15 @@ def test_all_control_failures_are_named_and_availability_is_distinct():
     assert hold_reason("access_denied") != hold_reason("rate_limited")
 
 
+def test_closed_channels_use_known_description_only():
+    def detail(banner):
+        return describe("ordering_unavailable", "ordering_unavailable",
+                        {"ordering_availability": {"banner": banner}})["detail"]
+
+    assert detail("Pickup and delivery marked closed") == "Pickup and delivery marked closed"
+    assert not detail("Pickup and delivery marked closed for 123 Private St")
+
+
 def test_grubhub_address_prompt_explains_mode_failure():
     controls = {"state": {"delivery_address_prompt": True}}
     result = describe("pickup_mode_mismatch", "failed", controls=controls)

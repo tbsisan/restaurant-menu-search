@@ -154,6 +154,9 @@ def describe(kind, status, metrics=None, exit_code=None, controls=None):
         return dict(reason=reason, detail=" · ".join(details), code=exception)
 
     rows = metrics.get("placements")
+    availability = _mapping(metrics.get("ordering_availability"))
+    if code == "ordering_unavailable" and availability.get("banner") == "Pickup and delivery marked closed":
+        details.append("Pickup and delivery marked closed")
     http_status = metrics.get("menu_http_status")
     if code == "http_error" and type(http_status) is int and 400 <= http_status <= 599:
         details.append(f"HTTP {http_status}")

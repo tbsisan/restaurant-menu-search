@@ -98,7 +98,12 @@ def test_shallow_retry_releases_only_selected_work(tmp_path):
     assert state["unproductive_attempts"] == {unrelated: 1}
 
 
-@pytest.mark.parametrize("outcome", ["complete", "partial", "empty", "route_failure", "busy", "unavailable", "stalled", "inactive", "price_conflict"])
+DD_NOTICES = {"inactive_listing": "Cafe is not active", "menu_unavailable": "Menu unavailable",
+              "ordering_unavailable": "Pickup and delivery marked closed"}
+
+
+@pytest.mark.parametrize("outcome", ["complete", "partial", "empty", "route_failure", "busy", "unavailable",
+                                     "stalled", *DD_NOTICES, "price_conflict"])
 def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
     t = target()
     if outcome == "price_conflict":
@@ -122,9 +127,9 @@ def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
                 "status":"failed", "diagnostic":{"kind":"ordering_unavailable"}}))
             raise RuntimeError("provider reported ordering unavailable")
         (dest/"source.json").write_text('{"data":1}')
-        if outcome == "inactive":
+        if outcome in DD_NOTICES:
             return dict(items=[], inventory_complete=False, raw_path="source.json",
-                        ordering_status="inactive_listing", ordering_notice="Cafe is not active")
+                        ordering_status=outcome, ordering_notice=DD_NOTICES[outcome])
         if outcome == "price_conflict":
             return dict(items=[{"name": "Taco"}], inventory_complete=False, raw_path="source.json",
                         inventory_issue="conflicting_pickup_prices", conflicting_prices=2, restaurant={})
@@ -161,13 +166,14 @@ def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
         if outcome == "price_conflict":
             assert result["status"] == "incomplete" and result["failure_kind"] == "conflicting_pickup_prices"
             assert result["metrics"]["conflicting_prices"] == 2
-        if outcome == "inactive":
+        if outcome in DD_NOTICES:
             from report_shallow_pilot import report_row
             assert not result["unproductive"] and not result.get("target_failure")
             assert result["status"] == "ordering_unavailable"
             row = report_row(tmp_path, t)
-            assert row["ordering_status"] == row["failure_kind"] == "inactive_listing"
-            assert row["ordering_notice"] == "Cafe is not active"
+            assert row["ordering_status"] == row["failure_kind"] == outcome
+            assert row["ordering_notice"] == DD_NOTICES[outcome]
+            assert result["metrics"]["ordering_availability"]["raw_sha256"]
         if outcome in ("partial","empty","stalled"):
             assert (attempt/"partial.json").is_file()
 

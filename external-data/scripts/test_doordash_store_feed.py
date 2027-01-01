@@ -235,9 +235,11 @@ def test_unverified_new_grid_cannot_be_certified_by_partial_legacy_cards(change,
     assert discovery["status"] == "incomplete"
 
 
-def test_mismatched_item_action_rejected():
+@pytest.mark.parametrize("selection", ["78", "$undefined"])
+def test_mismatched_item_action_rejected(selection):
     props = mosaic()
     data = props["initialReactQueryState"]["queries"][1]["state"]["data"]
+    data["page_metadata"]["selected_menu_id"] = selection
     blocks = data["mosaic_page_response"]["components"]
     blocks[-1]["content"]["elements"][0]["data"]["rx-item-category-grid.children"][0]["data"]["props.item-id"] = "i_13"
     assert extract(props)["error"] == "card_identity_mismatch"

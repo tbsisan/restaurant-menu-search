@@ -338,16 +338,47 @@ DISCOVERY_PAGE_STATE_JS = r"""
   // A disabled store can still have cards behind its modal. Don't classify
   // the text of a dish, a hidden dialog, or an ordinary after-hours message.
   const inactive = __INACTIVE_PATTERN__;
+  const shown = el => el.getClientRects().length && window.getComputedStyle(el).visibility !== 'hidden';
   let notice = null;
+  let menuNotice = null;
   for (const el of document.querySelectorAll(
       '[role=dialog], [role=alertdialog], [aria-modal=true], [data-testid^="LAYER-MANAGER-"], ' +
       '[data-testid^="storeAvailability"], [role=alert], [role=status], h1, h2, h3, [role=heading]')) {
-    if (!el.getClientRects().length || window.getComputedStyle(el).visibility === 'hidden') continue;
-    notice = (el.innerText || '').split('\n').map(s => s.replace(/\s+/g, ' ').trim())
-      .find(line => line.length <= 180 && inactive.test(line));
+    if (!shown(el)) continue;
+    const lines = (el.innerText || '').split('\n').map(s => s.replace(/\s+/g, ' ').trim());
+    notice = lines.find(line => line.length <= 180 && inactive.test(line));
     if (notice) {
       problems.push('inactive_listing');
       break;
+    }
+    // DoorDash can show a store-wide dialog over a locked, empty page.
+    // Never take an unavailable dish or an ordinary closed-store dialog as this notice.
+    if (el.matches?.('[role=dialog], [role=alertdialog], [aria-modal=true], [data-testid^="LAYER-MANAGER-"]')) {
+      menuNotice ||= lines.find(line => /^menu unavailable[.!]?$/i.test(line) ||
+        /^this store['’]s menu (?:isn['’]t|is not) available right now\b/i.test(line)) || null;
+    }
+  }
+  if (menuNotice && !notice) problems.push('menu_unavailable');
+  // Restrict availability to the ordering widget. Closed buttons alone
+  // are also common after hours on stores with a valid pickup inventory.
+  let orderingNotice = null, bothClosed = false;
+  for (const box of document.querySelectorAll(
+      '[data-testid="scheduling-container"], [data-testid="store-page-scheduling"], [data-testid="store-status-header"]')) {
+    if (!shown(box)) continue;
+    const label = (box.innerText || '').trim().replace(/\s+/g, ' ');
+    if (/^unavailable[.!]?$/i.test(label)) orderingNotice = label;
+    const closed = mode => Array.from(box.querySelectorAll('[data-testid="' + mode + '-section"]'))
+      .some(el => shown(el) && new RegExp('^' + mode + ',?\\s*(closed|unavailable)$', 'i')
+        .test((el.getAttribute('aria-label') || el.innerText || '').trim()));
+    if (closed('pickup') && closed('delivery')) bothClosed = true;
+  }
+  if (orderingNotice) {
+    const controls = document.querySelectorAll(
+      '[data-testid="pickup-section"], [data-testid="delivery-section"], [data-testid^="MenuOrderMethodToggle"]');
+    if (Array.from(controls).some(el => shown(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true')) {
+      orderingNotice = null;
+    } else {
+      problems.push('ordering_unavailable');
     }
   }
   // The store header precedes menu cards. Never use Restaurant JSON-LD here:
@@ -384,6 +415,9 @@ DISCOVERY_PAGE_STATE_JS = r"""
     category_headings: Array.from(new Set(headings)).slice(0, 100),
     problem_signals: problems,
     inactive_notice: notice || null,
+    menu_unavailable_notice: menuNotice,
+    ordering_unavailable_notice: orderingNotice,
+    both_methods_closed: bothClosed,
     url: location.href,
     title: document.title
   });
@@ -824,7 +858,8 @@ def wait_for_initial_menu_render(
     latest = result.value
     outcome = ("challenge_timeout" if latest.get("challenge_signal") else
                "feed_verified_before_cards" if verified_feed else
-               "page_problem_signaled" if latest.get("inactive_notice") else
+               "page_problem_signaled" if any(latest.get(k) for k in (
+                   "inactive_notice", "menu_unavailable_notice", "ordering_unavailable_notice")) else
                "menu_cards_rendered" if latest.get("rendered_menu_card_count", 0) > 0 else
                "page_problem_signaled" if latest.get("problem_signals") else "timed_out_without_menu_cards")
     return latest, {
@@ -952,11 +987,9 @@ def discovery_budget_exhausted(frame: dict[str, Any]) -> bool:
     )
 
 
-def store_feed_items(feed: dict[str, Any], url: str) -> list[dict[str, Any]]:
-    """Bind a projected feed to the live store, then fold placements by item ID."""
+def _check_feed_identity(feed: dict[str, Any], url: str, menu: str | None) -> None:
     parsed = urlsplit(url)
     path = re.fullmatch(r"/store/[^/]+(?:/(\d+))?/?", parsed.path)
-    menu = feed.get("menu_id")
     store = store_id_from_url(url)
     if (parsed.scheme != "https" or parsed.hostname not in {"doordash.com", "www.doordash.com"}
             or not path or not store or feed.get("store_id") != store
@@ -964,6 +997,10 @@ def store_feed_items(feed: dict[str, Any], url: str) -> list[dict[str, Any]]:
             or feed.get("mode") != fulfillment_type_from_url(url)):
         raise ValueError("feed_identity_mismatch")
 
+
+def store_feed_items(feed: dict[str, Any], url: str) -> list[dict[str, Any]]:
+    """Bind a projected feed to the live store, then fold placements by item ID."""
+    _check_feed_identity(feed, url, feed.get("menu_id"))
     by_id = {}
     groups = feed["groups"]
     if not any(g["items"] and not g["shelf"] for g in groups):
@@ -1057,6 +1094,9 @@ def read_store_feed(client, tab_id, url, initial_page):
         if feed.get("url") != url or initial_page.get("url") != url:
             raise StopDiscovery("collection_state_url_mismatch")
         evidence["layout"] = feed.get("layout")
+        if feed.get("error") == "menu_selection_missing":
+            _check_feed_identity(feed, url, feed.get("card_menu_id"))
+            evidence["card_menu_id"] = feed["card_menu_id"]
         if feed.get("error"):
             return [], {**evidence, "error": feed["error"]}
         items = store_feed_items(feed, url)
@@ -1230,6 +1270,13 @@ def collect_items(
             candidate = []
             if initial_page.get("feed_candidate"):
                 candidate, structured = read_store_feed(client, tab_id, collection_url, initial_page)
+        if (structured or {}).get("error") == "menu_selection_missing":
+            # Scrolling can't establish which menu is active. Retain fresh
+            # fulfillment evidence without promoting the card menu to a selection.
+            final_page = discovery_page_state(client, tab_id)
+            if final_page.get("url") != collection_url:
+                raise StopDiscovery("collection_state_url_mismatch")
+            raise StopDiscovery("menu_selection_missing")
         if candidate:
             final_page = discovery_page_state(client, tab_id)
             if final_page.get("problem_signals"):

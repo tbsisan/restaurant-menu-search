@@ -344,8 +344,9 @@ def run_worker(args):
                 metrics.update(branch_recovery=doc["branch_recovery"], redirected_from=doc["redirected_from"])
             if provider == "grubhub" and doc.get("overlap_resolution"):
                 metrics["inventory_resolution"] = doc["overlap_resolution"]["reason"]
-            if target["provider"] == "doordash" and doc.get("ordering_status") == "inactive_listing":
-                failure = "inactive_listing"
+            if provider == "doordash" and doc.get("ordering_status") in (
+                    "inactive_listing", "menu_unavailable", "ordering_unavailable"):
+                failure = doc["ordering_status"]
                 notice = {"availability": failure, "banner": doc["ordering_notice"],
                           "raw_sha256": evidence(attempt, doc["raw_path"]), "raw_path": doc["raw_path"]}
             elif publish(attempt, target, doc, round(time.monotonic()-started, 2), iso()):
@@ -420,7 +421,7 @@ def run_worker(args):
                         "pickup_closed_now", "pickup_preorder_only", "grubhub_listing_unavailable")
                 and code != PROFILE_FAILURE_EXIT_CODE):
             status = "ordering_unavailable"
-            if failure == "menu_unavailable":
+            if failure == "menu_unavailable" and not notice:
                 notice = {"availability": failure, "banner": "This menu isn't available right now"}
             elif failure == "delivery_only":
                 notice = {"availability": failure, "banner": "Delivery only"}

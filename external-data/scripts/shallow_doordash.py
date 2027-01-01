@@ -7,6 +7,23 @@ from camoufox_rest_client import CamoufoxRestClient, ProxyVerificationError
 from scrape_network_policy import require_capture_proxy
 
 
+def _ordering_stop(discovery):
+    """Keep storefront restrictions distinct from an unverified or stale menu."""
+    page = discovery["final_page"]
+    if (not page.get("url") or page.get("challenge_signal")
+            or {"access denied", "verify you are human", "something went wrong"}.intersection(discovery["problem_signals"])):
+        return None
+    if discovery["stop_reason"] == "page_problem_signaled":
+        for field, status in (("inactive_notice", "inactive_listing"),
+                              ("menu_unavailable_notice", "menu_unavailable"),
+                              ("ordering_unavailable_notice", "ordering_unavailable")):
+            if page.get(field):
+                return status, page[field]
+    if discovery["stop_reason"] == "menu_selection_missing" and page.get("both_methods_closed"):
+        return "ordering_unavailable", "Pickup and delivery marked closed"
+    return None
+
+
 def capture(target: dict, workdir: Path, profile_id: str, *, lookahead=False) -> dict:
     requested = target["url"]
     store_id = str(target.get("store_id") or dd.store_id_from_url(requested) or "")
@@ -62,14 +79,14 @@ def _inventory(client, target, workdir, requested, store_id, *, lookahead=False)
         dd.harvest_source_url(store_id, live, requested, None, collection_url=final,
                               previous_collection_url=collected)
     page = discovery["final_page"]
-    if (final and page.get("inactive_notice") and not page.get("challenge_signal")
-            and discovery["stop_reason"] == "page_problem_signaled"
-            and not {"access denied", "verify you are human"}.intersection(discovery["problem_signals"])):
+    stop = _ordering_stop(discovery)
+    if stop:
+        status, notice = stop
         # Keep the notice as evidence. The page may have rendered a menu
         # behind it, but this cannot establish pickup or item absence.
         dd.write_discovery_checkpoint(output, store_url=live, store_id=store_id, items=[],
-                                      discovery=discovery, state="inactive_listing")
-        return {"ordering_status": "inactive_listing", "ordering_notice": page["inactive_notice"],
+                                      discovery=discovery, state=status)
+        return {"ordering_status": status, "ordering_notice": notice,
                 "inventory_complete": False, "items": [], "raw_path": output.name}
     history = dd.update_discovery_history(
         workdir / "doordash.discovery-history.json",
@@ -96,7 +113,7 @@ def _inventory(client, target, workdir, requested, store_id, *, lookahead=False)
         "stop_reason": discovery["stop_reason"],
         "warnings": snapshot["warnings"],
     }
-    if (not complete and collected and final and not discovery.get("problem_signals")
+    if (items and not complete and collected and final and not discovery.get("problem_signals")
             and not page.get("challenge_signal") and not page.get("inactive_notice")
             and discovery["stop_reason"] != "page_problem_signaled"
             and discovery["observed_item_count"] == len(items)):

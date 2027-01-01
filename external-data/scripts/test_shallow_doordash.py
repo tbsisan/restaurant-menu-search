@@ -148,6 +148,56 @@ def test_inactive_modal_cannot_override_changed_branch(browser, tmp_path):
         worker.capture(TARGET, tmp_path, "fixture")
 
 
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("signal,field,notice", [
+    ("menu_unavailable", "menu_unavailable_notice", "Menu unavailable"),
+    ("ordering_unavailable", "ordering_unavailable_notice", "Unavailable"),
+])
+def test_store_notice_blocks_even_a_visible_menu(browser, tmp_path, late, signal, field, notice):
+    page = browser.final if late else browser.state
+    page.update(problem_signals=[signal], **{field: notice})
+    result = worker.capture(TARGET, tmp_path, "fixture", lookahead=True)
+    assert result["ordering_status"] == signal and result["ordering_notice"] == notice
+    assert not result["items"] and not browser.scrolls and "pickup_calendar" not in result
+    assert not (tmp_path / "doordash.discovery-history.json").exists()
+
+
+def test_verified_menu_with_closed_buttons_is_still_collected(browser, tmp_path):
+    browser.state["both_methods_closed"] = True
+    result = worker.capture(TARGET, tmp_path, "fixture")
+    assert result["inventory_complete"] and result["items"]
+
+
+@pytest.mark.parametrize("bad", ["store_id", "card_menu_id", "mode"])
+def test_closed_methods_do_not_hide_a_real_mismatch(browser, tmp_path, bad):
+    browser.state.update(both_methods_closed=True, mosaic_card_count=1)
+    browser.feed = dict(url=URL, layout="mosaic", error="menu_selection_missing",
+                        store_id="42", card_menu_id="78", mode="Pickup")
+    browser.feed[bad] = "Delivery" if bad == "mode" else "999"
+    with pytest.raises(ValueError, match="feed identity mismatch"):
+        worker.capture(TARGET, tmp_path, "fixture")
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_missing_selected_menu_needs_both_closed_signals(browser, tmp_path, closed):
+    props = mosaic()
+    data = props["initialReactQueryState"]["queries"][1]["state"]["data"]
+    data["page_metadata"]["selected_menu_id"] = "$undefined"
+    browser.feed = extract(props)
+    browser.state.update(mosaic_card_count=1, both_methods_closed=closed)
+    result = worker.capture(TARGET, tmp_path, "fixture")
+    assert not result["inventory_complete"] and not result["items"] and not browser.scrolls
+    assert not result.get("partial_items_verified")
+    raw = json.loads((tmp_path / result["raw_path"]).read_text())
+    assert raw["discovery"]["structured"]["error"] == "menu_selection_missing"
+    if closed:
+        assert result["ordering_status"] == "ordering_unavailable"
+        assert result["ordering_notice"] == "Pickup and delivery marked closed"
+        assert not (tmp_path / "doordash.discovery-history.json").exists()
+    else:
+        assert raw["state"] == "incomplete" and "ordering_status" not in result
+
+
 def test_same_tab_calendar_keeps_literal_url_and_each_date(browser, tmp_path):
     import doordash_pickup_lookahead as reader
     from test_doordash_pickup_lookahead import CALENDAR, row, slot, view

@@ -91,6 +91,19 @@ and any section gaps in the visit metadata. Empty subsets stay out of search.
   Clover and BeyondMenu still require their existing adapter evidence
   before returning an inventory.
 
+### DoorDash ordering notices
+
+The shallow worker records a visible store-level “Menu unavailable” dialog
+as `menu_unavailable`. A named “is not active” notice is `inactive_listing`.
+An unavailable ordering widget with no enabled method or a missing selected
+menu with both pickup and delivery marked closed is `ordering_unavailable`.
+These observations apply to that visit. The worker stores the evidence
+without publishing menu rows or treating a restaurant as permanently closed.
+
+Closed hours alone still allow a verified menu to be captured. A missing
+selected menu ID cannot be filled in from the cards. Store, item action,
+menu and fulfillment conflicts still fail validation.
+
 ### Grubhub inventory checks
 
 The shallow worker verifies the branch and pickup mode and stops on an

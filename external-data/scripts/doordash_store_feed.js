@@ -70,7 +70,11 @@
 
   function mosaic(query) {
     const {page_metadata:meta, mosaic_page_response:page} = query.state.data;
-    const menu = String(meta.selected_menu_id), method = meta.selected_fulfillment_method;
+    const selected = meta.selected_menu_id, method = meta.selected_fulfillment_method;
+    const missingMenu = selected == null || selected === '$undefined' || selected === '';
+    // A closed storefront can still show cards from a menu that isn't selected.
+    // Compare their IDs and actions for consistency, never infer the active menu.
+    let menu = missingMenu ? null : String(selected);
     check(page.page_name === 'rx_store', 'unknown_page');
     const cards = new Map(), groups = [];
     let store;
@@ -80,6 +84,7 @@
       const path = d[tracking + '.on-tap']?.action?.parameters?.path;
       const action = new URLSearchParams(path?.split('?')[1]);
       store ??= d['props.store-id'];
+      menu ??= d['props.menu-id'];
       check(/^i_\d+$/.test(id) && d['props.menu-id'] === menu && d['props.store-id'] === store &&
             d['props.fulfillment-method'] === method && action.get('item_id') === id &&
             action.get('store_id') === store && action.get('menu_id') === menu, 'card_identity_mismatch');
@@ -109,6 +114,10 @@
     // Catch cards under unknown containers, even if the visible ones all match.
     const rawCards = JSON.stringify(page).match(/"props\.item-id":/g) || [];
     check(rawCards.length === cards.size, 'unmapped_feed_cards');
+    const mode = {FULFILLMENT_METHOD_PICKUP:'Pickup', FULFILLMENT_METHOD_DELIVERY:'Delivery'}[method];
+    if (missingMenu && cards.size) {
+      return {error:'menu_selection_missing', store_id:store, mode, card_menu_id:menu};
+    }
     const nav = all('[data-testid="category-nav-vertical-item"]').map(n => clean(n.innerText));
     check(nav.length === groups.length && groups.every((g,i) => g.section === nav[i]), 'category_mismatch');
     const grids = all('[data-testid="rx-item-category-grid"]');
@@ -133,7 +142,6 @@
       const price = dollars == null && cents == null ? null : '$' + dollars + '.' + cents;
       check(item && item.name === clean(title.textContent) && item.card_price === price, 'rendered_card_mismatch');
     }
-    const mode = {FULFILLMENT_METHOD_PICKUP:'Pickup', FULFILLMENT_METHOD_DELIVERY:'Delivery'}[method];
     const rawMenuList = Array.isArray(meta.menus) ? meta.menus : (Array.isArray(meta.menu_list) ? meta.menu_list : []);
     const menu_list = rawMenuList.filter(m => m && m.id != null).map(m => ({
       id: String(m.id),
@@ -171,7 +179,7 @@
     check(feeds.length === 1, feeds.length ? 'ambiguous_feed' : 'feed_missing');
     layout = feeds[0].layout;
     const menu = layout === 'apollo' ? apollo(feeds[0].query) : mosaic(feeds[0].query);
-    attachVisibleRanks(menu.groups);
+    if (!menu.error) attachVisibleRanks(menu.groups);
     return {url:location.href, layout, ...menu};
   } catch (error) {
     // Do not leak script snippets from JSON parser errors.
