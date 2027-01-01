@@ -119,7 +119,7 @@ def live_retries(state, checked):
 
 def mix_ready(state, eligible, pending):
     """Choose a class of work per ready provider before the random listing draw."""
-    carried = set(state.get("shallow_challenge_keys", ())) | set(state.get("shallow_stall_keys", ()))
+    carried = set(state.get("shallow_challenge_keys", ())) | set(state.get("shallow_menu_retry_keys", ()))
     retry_keys = carried | pending.keys()
     if not retry_keys:
         return eligible

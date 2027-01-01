@@ -568,9 +568,11 @@ second stall does not trigger another automatic visit. The retry counts
 toward the campaign limit of three visits per listing.
 
 A cutoff leaves the retry pending for the next eligible batch. The
-checkpoint records completed visits of this kind in `stall_retries`.
-A human can approve a legacy empty stall by recording the exact visit
-and listing in [shallow-stall-reviews.json](../external-data/derived/shallow-stall-reviews.json).
+checkpoint records completed visits of this kind in `menu_retries`.
+A human can approve a legacy empty stall or an unsuccessful partial Toast
+capture by recording the exact visit and listing in
+[shallow-menu-retry-reviews.json](../external-data/derived/shallow-menu-retry-reviews.json).
+Toast partial catalogs require individual review. Searchable subsets stay in the catalog.
 Any subsequent visit to that listing consumes the approval.
 
 ### Grubhub control retries

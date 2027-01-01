@@ -17,7 +17,7 @@ from urllib.parse import parse_qsl, urlencode
 from zoneinfo import ZoneInfo
 
 import shallow_catalog as catalog
-from shallow_batches import Campaign, MAX_CHALLENGE_RETRIES, challenge_retries, control_retries, stall_retries
+from shallow_batches import Campaign, MAX_CHALLENGE_RETRIES, challenge_retries, control_retries, menu_retries
 from shallow_failure_reasons import describe, hold_reason
 from shallow_harvest import validated_provider_url
 from supervise_shallow_campaign import check_catalog, directory, pilot, read, state_path
@@ -185,7 +185,7 @@ def read_batch(root, cp, plan, now):
         t = roster[job["target_key"]]
         number = counts[job["target_key"]] + offsets.get(job["target_key"], 0)
         if number and (counts[job["target_key"]] or t["listing_key"] in active.get("challenge_retries", [])
-                       or t["listing_key"] in active.get("stall_retries", [])):
+                       or t["listing_key"] in active.get("menu_retries", [])):
             result["_running"][t["listing_key"]] = number
         counts[job["target_key"]] += 1
         age = max(0, int(now-epoch(job["started_at"])))
@@ -245,8 +245,8 @@ def snapshot(plan, db, root, now=None, *, images=None):
         if cp:
             check_catalog(conn, cp)
         challenges = challenge_retries(conn, plan)
-        stalls = stall_retries(conn, plan)
-        requeue = control_retries(conn, plan) | challenges.keys() | stalls
+        menu_repeats = menu_retries(conn, plan)
+        requeue = control_retries(conn, plan) | challenges.keys() | menu_repeats
         visits = list(conn.execute("""SELECT id,listing_key,canonical_id,restaurant,city,provider,status,failure_kind,
                                         menu_url,source AS folder,
                                         CASE WHEN status NOT IN (?,?,?) THEN metadata_json END AS diagnostic
@@ -267,7 +267,7 @@ def snapshot(plan, db, root, now=None, *, images=None):
     counts_by_key = Counter(v["listing_key"] for v in current)
     ledgers = [*cp.get("batches", []), cp.get("active") or {}]
     authorized = Counter(k for b in ledgers for k in b.get("challenge_retries", []))
-    authorized.update(k for b in ledgers for k in b.get("stall_retries", []))
+    authorized.update(k for b in ledgers for k in b.get("menu_retries", []))
     authorized.update(batch.pop("_repeats", []))
     authorized.update({k for b in ledgers for k in b.get("control_retries", [])
                        if plan.listings.get(k, {}).get("provider") == "grubhub"})
@@ -283,9 +283,9 @@ def snapshot(plan, db, root, now=None, *, images=None):
     requeue.difference_update(observed)
     running = batch.pop("_running", {})
     queued = batch.pop("_queued", {})
-    stalls.update(v["listing_key"] for v in provisional.values() if v["failure_kind"] == "menu_scroll_stalled")
+    menu_repeats.update(v["listing_key"] for v in provisional.values() if v["failure_kind"] == "menu_scroll_stalled")
     for key, number in (queued | running).items():
-        if key not in stalls or number > 1:
+        if key not in menu_repeats or number > 1:
             challenges[key] = number
     requeue.update(queued.keys() | running.keys())
     pending = ((plan.listings.keys() - seen) | requeue) - plan.excluded_keys
@@ -329,9 +329,10 @@ def snapshot(plan, db, root, now=None, *, images=None):
         if key in challenges:
             action = "in progress" if key in running else "pending"
             label = f"{name} retry {challenges[key]} of {MAX_CHALLENGE_RETRIES} {action}"
-        elif key in stalls:
+        elif key in menu_repeats:
             action = "in progress" if key in running else "pending"
-            label = f"{name} empty menu retry {action}"
+            kind = "reviewed" if target["provider"] == "toast" else "empty menu"
+            label = f"{name} {kind} retry {action}"
         retries[key] = label
         available[target["canonical_id"]].append(label)
     for m in menus:
@@ -380,21 +381,21 @@ def snapshot(plan, db, root, now=None, *, images=None):
                     follow += " · " + retries[v["listing_key"]] + " in depth phase"
             elif cid in waiting:
                 follow = "Awaiting import"
-            elif v["listing_key"] in stalls and v["listing_key"] in retries:
+            elif v["listing_key"] in menu_repeats and v["listing_key"] in retries:
                 follow = retries[v["listing_key"]]
             elif available[cid]:
                 follow = "Remaining · " + ", ".join(available[cid])
             else:
                 follow = "No queued alternative"
-            if v["failure_kind"] in ("challenge_timeout", "menu_scroll_stalled") and source != "pilot":
+            if v["failure_kind"] in ("challenge_timeout", "menu_scroll_stalled", "toast_partial_catalog") and source != "pilot":
                 sequence = attempts[v["listing_key"]]
                 number = sequence.index(v) + 1
                 if number < len(sequence):
                     retry = sequence[number]
                     outcome = ("Menu saved" if retry["status"] in catalog.SEARCHABLE else
                                describe(retry["failure_kind"], retry["status"])["reason"])
-                    label = ("Empty menu retry" if v["failure_kind"] == "menu_scroll_stalled"
-                             else f"Retry {number} of {MAX_CHALLENGE_RETRIES}")
+                    label = {"menu_scroll_stalled": "Empty menu retry", "toast_partial_catalog": "Reviewed retry"}.get(
+                        v["failure_kind"], f"Retry {number} of {MAX_CHALLENGE_RETRIES}")
                     follow = f"{label} · {outcome}"
                 elif number > MAX_CHALLENGE_RETRIES and v["failure_kind"] == "challenge_timeout":
                     follow = "No retries left · " + follow

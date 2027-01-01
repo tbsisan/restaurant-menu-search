@@ -1,0 +1,20 @@
+[
+  {
+    "canonical_id": "dr-5415bbedafe7",
+    "name": "Mati's Deli",
+    "provider": "doordash",
+    "store_id": "32660395",
+    "visit_identity": "2746af987725e7c1d2bd02e96f5d5f4e0f4129dd269033d00cd10c82df3ee71d",
+    "reviewed": "2027-01-01",
+    "evidence": "The operator verified the listing looked normal and requested another visit. Batch 4 found the correct menu headings but no cards and skipped its refresh."
+  },
+  {
+    "canonical_id": "dr-8775e7214aee",
+    "name": "Latitudes Restaurant and Bar",
+    "provider": "toast",
+    "store_id": "5985f55f-933f-4791-b13b-15d6bdccfc34",
+    "visit_identity": "1e9cad1e2c46da85b058f3d65d61b293bb30f9027a4d6edd129adde401076c8d",
+    "reviewed": "2027-01-01",
+    "evidence": "The operator requested one more visit to 3455 Biddle Ave, Wyandotte. Batch 3 returned 70 of 78 items without verified pickup. Toast is the only provider on this branch's roster."
+  }
+]

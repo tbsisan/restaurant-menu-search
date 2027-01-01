@@ -1,4 +1,4 @@
-"""Offline shallow campaign replay for a DoorDash visit that never mounts a card."""
+"""Offline campaign replay for stalled menus and reviewed incomplete visits."""
 from contextlib import closing
 import json
 from pathlib import Path
@@ -10,6 +10,35 @@ import shallow_catalog as catalog
 import supervise_shallow_campaign as runner
 from test_shallow_campaign import EMPTY, listing, workers, write_plan
 from test_shallow_dashboard import snapshot
+
+
+def test_reviewed_toast_partial_retry_requires_exact_branch_and_is_consumed_once(workers, monkeypatch):
+    w = workers
+    requested, other = listing(1, "toast"), listing(2, "toast")
+    write_plan(w.plan, [requested, other, listing(3)])
+    w.outcomes = {("toast", target["canonical_id"]): "toast_partial_catalog" for target in (requested, other)}
+    # Give identical failure receipts distinct observation times across batches.
+    def finish(root, state):
+        job, = state["jobs"].values()
+        path = Path(job["done_file"])
+        runner.atomic_json(path, dict(runner.read(path), finished_at=f"2027-01-01T11:{len(w.calls):02}:00Z"))
+    w.after = finish
+    assert w.run("--batch-size", "2", "--last-batch", "1") == 0
+    with closing(catalog.connect(w.db)) as conn:
+        identity, = conn.execute("SELECT identity FROM visits WHERE canonical_id='dr-1'").fetchone()
+        plan = batches.Campaign(w.plan, EMPTY)
+        review = w.root / "reviews.json"
+        monkeypatch.setattr(batches, "MENU_RETRY_REVIEWS", review)
+        review.write_text(json.dumps([dict(other, visit_identity=identity)]))
+        assert not batches.menu_retries(conn, plan)
+        review.write_text(json.dumps([dict(requested, visit_identity=identity)]))
+        assert batches.menu_retries(conn, plan) == {requested["listing_key"]}
+    assert any(i["follow"] == "Toast reviewed retry pending" for i in snapshot(w)["issues"])
+    assert w.run("--batch-size", "1", "--last-batch", "2") == 0
+    assert w.calls[-1] == ("toast", "dr-1")
+    assert runner.read(w.root / "campaign.json")["batches"][-1]["menu_retries"] == [requested["listing_key"]]
+    assert w.run() == 0 and len(w.calls) == 4
+    assert snapshot(w)["remaining"] == 0
 
 
 def stall(w, *, repeat=False, inspect=None, reload="scroll_stalled", placements=0):
@@ -47,7 +76,7 @@ def test_empty_stall_reenters_once_in_active_batch_and_preserves_receipts(worker
     assert any("empty menu retry in progress" in i["follow"] for s in active for i in s["issues"])
     assert any("empty menu retry pending" in i["follow"] for s in active for i in s["issues"])
     batch, = runner.read(w.root / "campaign.json")["batches"]
-    assert batch["stall_retries"] == [first["listing_key"]] and not batch["challenge_retries"]
+    assert batch["menu_retries"] == [first["listing_key"]] and not batch["challenge_retries"]
     assert [s for cid, _, s in w.visits() if cid == "dr-1"] == [
         "incomplete", "incomplete" if repeat else "complete"]
     data = snapshot(w)
@@ -82,18 +111,18 @@ def test_carry_exact_stall_after_cutoff_or_individual_legacy_review(workers, mon
         if legacy:
             identity, = conn.execute("SELECT identity FROM visits").fetchone()
             review = w.root / "reviews.json"
-            monkeypatch.setattr(batches, "STALL_REVIEWS", review)
+            monkeypatch.setattr(batches, "MENU_RETRY_REVIEWS", review)
             review.write_text(json.dumps([dict(target, visit_identity="other")]))
-            assert not batches.stall_retries(conn, plan)
+            assert not batches.menu_retries(conn, plan)
             review.write_text(json.dumps([dict(target, visit_identity=identity)]))
-        keys = batches.stall_retries(conn, plan)
+        keys = batches.menu_retries(conn, plan)
         assert keys == {target["listing_key"]}
-        assert plan.select(keys, set(), {"doordash"}, "breadth", 1, stalls=keys).targets == [other]
+        assert plan.select(keys, set(), {"doordash"}, "breadth", 1, menu_repeats=keys).targets == [other]
         plan.excluded_keys.add(target["listing_key"])
-        assert not batches.stall_retries(conn, plan)
+        assert not batches.menu_retries(conn, plan)
     assert "empty menu retry pending" in snapshot(w)["issues"][0]["follow"]
     assert w.run("--batch-size", "1", "--last-batch", "2") == 0
     assert w.calls == [("doordash", "dr-1")] * 2
     assert snapshot(w)["issues"][0]["follow"] == "Empty menu retry · Menu saved"
-    assert runner.read(w.root / "campaign.json")["batches"][-1]["stall_retries"] == list(keys)
+    assert runner.read(w.root / "campaign.json")["batches"][-1]["menu_retries"] == list(keys)
     assert w.run() == 0 and w.calls[-1] == ("doordash", "dr-2") and len(w.calls) == 3
