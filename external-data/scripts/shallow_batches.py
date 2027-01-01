@@ -207,12 +207,12 @@ def control_retries(conn, plan):
     return eligible
 
 
-def preview(campaign, seen, covered, through, size, *, requeue=frozenset()):
-    """An all-success projection with no live timings, holds or fallbacks."""
+def preview(campaign, seen, covered, through, size, *, requeue=frozenset(), seconds=None):
+    """Project success using stable provider weights and ignoring temporary holds."""
     seen, covered, requeue = set(seen), set(covered), set(requeue)
     batches, counts = [], Counter()
     while True:
-        group = campaign.select(seen, covered, set(), through, size, requeue=requeue)
+        group = campaign.select(seen, covered, set(), through, size, seconds, requeue=requeue)
         if not group.targets:
             break
         batches.append(dict(phase=group.phase, jobs=len(group.targets),

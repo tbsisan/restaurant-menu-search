@@ -17,6 +17,7 @@ import menu_challenge_policy as policy
 from menu_capture_storage import atomic_json, atomic_write
 import menu_harvest_orchestrator_core as core
 import shallow_catalog as catalog
+from plan_shallow_pilot import QUOTAS
 from shallow_batches import (Campaign, DEFAULT_SIZE, MAX_SIZE, STAGES, challenge_retries,
                              control_retries, coverage, preview)
 from shallow_harvest import LOOKAHEAD_PROVIDERS, load_targets
@@ -33,14 +34,18 @@ def read(path):
 
 
 def checked_pacing(settings):
-    keys = {"spacing_seconds", "job_cycle", "overlap", "sample_routes"}
+    keys = {"spacing_seconds", "provider_spacing_seconds", "job_cycle", "overlap", "sample_routes"}
     if not isinstance(settings, dict) or settings.keys() - keys:
         raise ValueError("Unknown pacing settings")
     spacing = settings.get("spacing_seconds")
     cycle = settings.get("job_cycle")
-    if not (isinstance(spacing, list) and len(spacing) == 2
-            and all(type(n) is int for n in spacing) and 0 < spacing[0] <= spacing[1] < 900):
-        raise ValueError("Specify spacing_seconds as [minimum, maximum] below the idle limit")
+    overrides = settings.get("provider_spacing_seconds", {})
+    if not isinstance(overrides, dict) or overrides.keys() - QUOTAS.keys():
+        raise ValueError("Expected provider_spacing_seconds keyed by shallow provider")
+    for bounds in (spacing, *overrides.values()):
+        if not (isinstance(bounds, list) and len(bounds) == 2
+                and all(type(n) is int for n in bounds) and 0 < bounds[0] <= bounds[1] < 900):
+            raise ValueError("Specify spacing_seconds as [minimum, maximum] below the idle limit")
     if not isinstance(cycle, list) or not cycle or not all(type(n) is int and 1 <= n <= 7 for n in cycle):
         raise ValueError("Specify job_cycle as a list of job caps between 1 and 7")
     for key in ("overlap", "sample_routes"):
@@ -111,7 +116,7 @@ def previous_state(root, cp):
 
 
 def prepare(root, cp, group, state, *, controls=frozenset(), challenges=frozenset(),
-            unattended_minutes=None):
+            unattended_minutes=None, attended_minutes=None):
     number = len(cp["batches"]) + 1
     batch = directory(root, number)
     data = "".join(json.dumps(t, sort_keys=True, ensure_ascii=False) + "\n" for t in group.targets).encode()
@@ -124,10 +129,16 @@ def prepare(root, cp, group, state, *, controls=frozenset(), challenges=frozense
     atomic_write(batch / "pickup.jsonl", data)
     initial = core.default_state()
     initial.update({k: state[k] for k in CARRY if k in state})
+    if group.fallbacks:
+        initial["shallow_priority"] = [
+            t["provider"] + ":" + t["canonical_id"] for t in group.targets[:group.fallbacks]
+        ]
     if cp.get("pacing"):
         initial["shallow_pacing"] = cp["pacing"]
     if unattended_minutes:
         initial["unattended_until"] = time.time() + unattended_minutes * 60
+    elif attended_minutes:
+        initial["attended_until"] = time.time() + attended_minutes * 60
     atomic_json(state_path(batch), initial)
     keys = [t["listing_key"] for t in group.targets]
     cp["active"] = dict(number=number, phase=group.phase,
@@ -139,6 +150,8 @@ def prepare(root, cp, group, state, *, controls=frozenset(), challenges=frozense
     if unattended_minutes:
         cp["active"].update(unattended_minutes=unattended_minutes,
                             unattended_until=initial["unattended_until"])
+    elif attended_minutes:
+        cp["active"].update(attended_minutes=attended_minutes, attended_until=initial["attended_until"])
     atomic_json(root / "campaign.json", cp)
 
 
@@ -203,6 +216,8 @@ def finish_batch(root, cp, conn, sealed, roster):
     if "unattended_until" in active:
         cp["batches"][-1].update(unattended_until=active["unattended_until"],
                                  unattended_minutes=active["unattended_minutes"])
+    elif "attended_until" in active:
+        cp["batches"][-1].update(attended_until=active["attended_until"], attended_minutes=active["attended_minutes"])
     cp.update(active=None, catalog=saved)
     atomic_json(root / "campaign.json", cp)
     return result["stopped"]
@@ -217,16 +232,21 @@ def request_resume(root, provider):
 
 
 def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, lookahead=None,
-                pacing=None, last_batch=None, unattended_minutes=None):
+                pacing=None, last_batch=None, unattended_minutes=None, attended_minutes=None):
     if last_batch is not None and len(cp["batches"]) >= last_batch:
         return 0
+    if attended_minutes and unattended_minutes:
+        raise ValueError("Choose one attendance mode")
     if cp["active"]:
         saved = cp["active"].get("unattended_minutes")
-        if unattended_minutes is not None and unattended_minutes != saved:
+        attended = cp["active"].get("attended_minutes")
+        if ((unattended_minutes is not None and unattended_minutes != saved)
+                or (attended_minutes is not None and attended_minutes != attended)):
             raise ValueError("Cannot change unattended mode or extend an unfinished batch")
         unattended_minutes = saved
-    if unattended_minutes and last_batch != len(cp["batches"]) + 1:
-        raise ValueError("Set --last-batch to the unattended batch number to bound service restarts")
+        attended_minutes = attended
+    if (unattended_minutes or attended_minutes) and last_batch != len(cp["batches"]) + 1:
+        raise ValueError("Set --last-batch to the timed batch number to bound service restarts")
     if pacing is None:
         pacing = cp.get("pacing")
     if cp["active"] and cp.get("pacing") != pacing:
@@ -270,7 +290,7 @@ def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, loo
                              f"{missing} queued locations have exhausted their providers without a menu.")
                 return 0
             prepare(root, cp, group, state, controls=controls, challenges=challenges,
-                    unattended_minutes=unattended_minutes)
+                    unattended_minutes=unattended_minutes, attended_minutes=attended_minutes)
         active = cp["active"]
         if active["number"] != len(cp["batches"]) + 1:
             raise ValueError("Batch number differs from checkpoint history")
@@ -278,7 +298,7 @@ def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, loo
         with core.scheduler_lock(batch / "supervisor", True):
             roster = verify_batch(batch, active, plan)
             state = read(state_path(batch))
-            if state.get("unattended_until") != active.get("unattended_until"):
+            if any(state.get(k) != active.get(k) for k in ("unattended_until", "attended_until")):
                 raise ValueError("Batch deadline differs from checkpoint")
             if state.get("shallow_pacing") != pacing:
                 raise ValueError("Batch pacing differs from checkpoint")
@@ -313,7 +333,10 @@ def main(argv=None):
     parser.add_argument("--batch-size", type=int, default=DEFAULT_SIZE)
     parser.add_argument("--max-batches", type=int)
     parser.add_argument("--last-batch", type=int, help="Absolute inclusive batch limit, including on service restart")
-    parser.add_argument("--unattended-minutes", type=int, metavar="N",
+    window = parser.add_mutually_exclusive_group()
+    window.add_argument("--attended-minutes", type=int, metavar="N",
+                        help="Minutes for new starts with headed reviews. Set --last-batch to the batch number.")
+    window.add_argument("--unattended-minutes", type=int, metavar="N",
                         help="One headless batch with N minutes for new starts. Set --last-batch to its number.")
     parser.add_argument("--pacing-file", type=Path, help="JSON launch settings, inherited on resume")
     parser.add_argument("--lookahead", action=argparse.BooleanOptionalAction, default=None,
@@ -336,6 +359,8 @@ def main(argv=None):
         parser.error("Last batch must be positive")
     if args.unattended_minutes is not None and not 1 <= args.unattended_minutes <= pilot.MAX_AGE // 60:
         parser.error("Unattended launch window must be between 1 and 360 minutes")
+    if args.attended_minutes is not None and not 1 <= args.attended_minutes <= pilot.MAX_AGE // 60:
+        parser.error("Attended launch window must be between 1 and 360 minutes")
     pacing = checked_pacing(read(args.pacing_file)) if args.pacing_file else None
     sealed = catalog.blind_set()
     plan = Campaign(args.plan, sealed)
@@ -344,8 +369,14 @@ def main(argv=None):
         if len(covered) < plan.expected_reuse:
             raise ValueError("Catalog is missing previously searchable locations")
         if not args.run:
+            seconds = None
+            if args.root and (args.root / "campaign.json").is_file():
+                checkpoint = checkpoint_for(args.root, plan, args.db, conn)
+                check_catalog(conn, checkpoint)
+                seconds = checkpoint.get("seconds")
             projection = preview(plan, seen, covered, args.through, args.batch_size,
-                                 requeue=control_retries(conn, plan) | challenge_retries(conn, plan).keys())
+                                 requeue=control_retries(conn, plan) | challenge_retries(conn, plan).keys(),
+                                 seconds=seconds)
             if pacing:
                 projection["pacing"] = pacing
             if args.lookahead:
@@ -362,7 +393,8 @@ def main(argv=None):
                 cp = checkpoint_for(root, plan, args.db, conn)
                 return run_batches(root, cp, plan, conn, sealed, args.through, args.batch_size,
                                    args.max_batches, lookahead=args.lookahead,
-                                   pacing=pacing, last_batch=args.last_batch, unattended_minutes=args.unattended_minutes)
+                                   pacing=pacing, last_batch=args.last_batch, unattended_minutes=args.unattended_minutes,
+                                   attended_minutes=args.attended_minutes)
             except Exception as exc:
                 pilot.notify(root, f"Campaign stopped ({type(exc).__name__}). Check the supervisor log before resuming.")
                 raise

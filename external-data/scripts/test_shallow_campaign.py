@@ -484,3 +484,89 @@ def test_provider_spacing_and_pending_check_across_polls(tmp_path, monkeypatch):
     assert pilot.target_cap(120, 2800, 30000, caps) == 4
     assert pilot.target_cap(120, 2048, 30000, caps) == 3
     assert pilot.target_cap(120, 2048, 30000, [1]) == 1
+
+
+def test_provider_spacing_overrides_survive_restart_and_respect_concurrency(tmp_path, monkeypatch):
+    from datetime import timedelta
+    state = core.default_state()
+    state["shallow_pacing"] = runner.checked_pacing(dict(
+        spacing_seconds=[30, 36], provider_spacing_seconds={"ubereats": [60, 180]},
+        job_cycle=[5, 6, 7, 6], overlap=["grubhub"]))
+    draw = Mock(side_effect=[127, 35])
+    monkeypatch.setattr(harvest.random, "uniform", draw)
+    start = core.utcnow()
+    job = {"provider": "ubereats"}
+    harvest.record_spacing(state, job, "ubereats")
+    assert job["spacing_seconds"] == 127
+    harvest.record_spacing(state, {}, "doordash")
+    assert [c.args for c in draw.call_args_list] == [(60, 180), (30, 36)]
+    path = tmp_path / "state.json"
+    core.write_state(path, state)
+    state = core.read_state(path)
+    assert pilot.ready_providers(state, {"ubereats", "doordash"}, start + timedelta(seconds=60)) == {"doordash"}
+    assert pilot.ready_providers(state, {"ubereats"}, start + timedelta(seconds=130)) == {"ubereats"}
+    state["jobs"]["a"] = job
+    assert not pilot.ready_providers(state, {"ubereats"}, start + timedelta(seconds=200))
+
+
+@pytest.mark.parametrize("bad", [None, [], {"uba": [60, 180]}, {"ubereats": [180, 60]},
+                                 {"toast": [True, 45]}, {"grubhub": [0, 999]}])
+def test_validate_provider_specific_bounds(bad):
+    with pytest.raises(ValueError):
+        runner.checked_pacing(dict(spacing_seconds=[30, 36], provider_spacing_seconds=bad, job_cycle=[5]))
+
+
+def test_attended_time_limit_keeps_headed_checks_and_original_cutoff(workers, monkeypatch):
+    w = workers
+    write_plan(w.plan, [listing(1), listing(2)])
+    now = SimpleNamespace(value=1000)
+    timer = SimpleNamespace(time=lambda: now.value)
+    monkeypatch.setattr(runner, "time", timer)
+    monkeypatch.setattr(pilot.time, "time", timer.time)
+    args = ("--attended-minutes", "130", "--last-batch", "1")
+    w.after = Mock(side_effect=InterruptedError())
+    with pytest.raises(InterruptedError):
+        w.run(*args)
+    state = runner.read(runner.state_path(runner.directory(w.root, 1)))
+    assert state["attended_until"] == 8800 and "unattended_until" not in state
+    assert pilot.policy.needs_headed_check(state, {"phase": "cooldown"})
+    for flag, n in (("--attended-minutes", "131"), ("--unattended-minutes", "130")):
+        with pytest.raises(ValueError, match="extend"):
+            w.run("--last-batch", "1", flag, n)
+    now.value = 8800
+    w.after = Mock()
+    assert w.run(*args) == 0 and len(w.calls) == 1
+    saved = runner.read(w.root / "campaign.json")["batches"][0]
+    assert saved["deferred"] == "Attended time limit" and saved["attended_until"] == now.value
+    assert w.run(*args) == 0 and len(w.calls) == 1
+    assert w.run() == 0 and len(w.calls) == 2
+
+
+def test_prioritize_eligible_alternative_within_provider(workers):
+    from datetime import timedelta
+    write_plan(workers.plan, [listing(1, "grubhub"), listing(2)], [], [listing(1)])
+    workers.outcomes["grubhub", "dr-1"] = "broken"
+    assert workers.run("--last-batch", "1", "--batch-size", "1") == 0
+    assert workers.run("--last-batch", "2") == 0
+    saved = runner.read(runner.state_path(runner.directory(workers.root, 2)))
+    assert saved["shallow_priority"] == ["doordash:dr-1"]
+    state = dict(core.default_state(), shallow_priority=saved["shallow_priority"])
+    fresh, fallback = (SimpleNamespace(key="doordash:dr-" + n) for n in ("2", "1"))
+    rng = SimpleNamespace(choice=lambda items: items[0])
+    args = ([fresh, fallback], ("pickup",), state, timedelta(), rng)
+    assert core.choose_work(*args, balance_providers=True)[0] == fallback
+    assert core.choose_work(*args, balance_providers=True,
+                            eligible_profiles=lambda key: ["ok"] if key == fresh.key else [])[0] == fresh
+
+
+def test_offline_projection_uses_checkpoint_times_without_writing(workers, capsys):
+    w = workers
+    write_plan(w.plan, [listing(1), listing(2, "grubhub")], [], [listing(2)])
+    assert w.run("--batch-size", "1", "--last-batch", "1") == 0
+    path = w.root / "campaign.json"
+    before = path.read_bytes()
+    capsys.readouterr()
+    assert runner.main(["--plan", str(w.plan), "--db", str(w.db), "--root", str(w.root)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["batches"][0]["providers"] == {"doordash": 1}
+    assert path.read_bytes() == before and len(w.calls) == 1

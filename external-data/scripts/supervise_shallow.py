@@ -209,9 +209,9 @@ def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozense
             stopping = 'Resource monitor stopped'
         if (root/'STOP').exists() or (campaign is not None and (campaign/'STOP').exists()):
             stopping = stopping or 'Operator stop'
-        deadline = state.get('unattended_until')
+        deadline = state.get('unattended_until') or state.get('attended_until')
         if deadline and time.time() >= deadline and remaining:
-            deferred = 'Unattended time limit'
+            deferred = 'Unattended time limit' if state.get('unattended_until') else 'Attended time limit'
         elif elapsed > MAX_AGE:
             if campaign is None:
                 stopping = stopping or 'Time limit'

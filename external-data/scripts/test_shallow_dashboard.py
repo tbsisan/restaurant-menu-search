@@ -288,3 +288,13 @@ def test_live_jobs_include_both_visits_on_the_same_provider(workers):
         disk_free_mb=6600, cpu_mean_pct=42, cpu_peak_pct=61))
     batch, _ = view.read_batch(w.root, cp, plan, datetime.now(timezone.utc).timestamp())
     assert len(batch["jobs"]) == 2 and batch["health"]["cap"] == 7
+
+
+def test_attended_cutoff_label(workers, capsys):
+    write_plan(workers.plan, [listing(1)])
+    previews = []
+    workers.after = lambda *_: previews.append(snapshot(workers))
+    assert workers.run("--last-batch", "1", "--attended-minutes", "130") == 0
+    assert previews[0]["batch"]["attendance"] == "Attended"
+    view.report(previews[0])
+    assert "Attended · Launch cutoff" in capsys.readouterr().out

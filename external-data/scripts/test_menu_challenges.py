@@ -433,3 +433,11 @@ def test_unattended_worker_rechecks_mode_before_open(tmp_path, monkeypatch):
         assert client.health()
         response["headless"] = False
         assert not client.health()
+
+
+def test_attended_launch_stops_at_deadline_without_requesting_headless(setup, tmp_path, monkeypatch):
+    core.write_state(setup.state, dict(core.default_state(), attended_until=1))
+    monkeypatch.setattr(core, "official_health", lambda _: {"headless": False})
+    core.run_dispatch(setup, [provider(tmp_path, "toast")], namespaced=True)
+    assert not core.read_state(setup.state)["jobs"]
+    assert not (watch.directory(setup.state) / "launches.jsonl").exists()

@@ -434,7 +434,8 @@ def run_worker(args):
 
 def record_spacing(state, job, provider):
     """Persist one delay per launch, including unfinished visits and batch transitions."""
-    spacing = state.get("shallow_pacing", {}).get("spacing_seconds")
+    pacing = state.get("shallow_pacing", {})
+    spacing = pacing.get("provider_spacing_seconds", {}).get(provider, pacing.get("spacing_seconds"))
     if spacing:
         delay = round(random.uniform(*spacing), 3)
         due = datetime.now(timezone.utc) + timedelta(seconds=delay)

@@ -153,8 +153,9 @@ def read_batch(root, cp, plan, now):
         if history and history[-1].get("stopped"):
             result["stopped"] = True
         return result, {}
-    if deadline := active.get("unattended_until"):
+    if deadline := active.get("unattended_until") or active.get("attended_until"):
         result["launch_limit"] = local(deadline)
+        result["attendance"] = "Unattended" if active.get("unattended_until") else "Attended"
     ctrl = optional(batch / "control.json")
     health = optional(batch / "health.json")
     audit = optional(batch / "audit.json")
@@ -396,7 +397,7 @@ def report(data):
         print(f'Batch {b["number"]} · {b["phase"]} · {b["done"]}/{b["total"]} finished · '
               f'{len(b["jobs"])} in flight · {data["provisional"]} awaiting import')
         if b.get("launch_limit"):
-            print(f'Unattended · Launch cutoff {b["launch_limit"]}')
+            print(f'{b["attendance"]} · Launch cutoff {b["launch_limit"]}')
     if totals := b["challenges"].get("all"):
         print(f'Batch {b["number"]} challenges · {totals["challenged"]}/{totals["observed"]} observed visits · '
               f'{totals["cleared"]} cleared · {totals["timed_out"]} timed out')

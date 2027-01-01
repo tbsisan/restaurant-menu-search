@@ -468,7 +468,13 @@ def choose_work(
         min_active = min(prov_counts.get(p, 0) for p in by_provider)
         least_busy = [p for p in by_provider if prov_counts.get(p, 0) == min_active]
         chosen_provider = rng.choice(least_busy)
-        return rng.choice(by_provider[chosen_provider])
+        pool = by_provider[chosen_provider]
+        # Prioritize unserved branches within a ready provider. Neither a
+        # held provider nor an ineligible listing can block the other work.
+        if priority := state.get("shallow_priority"):
+            preferred = set(priority)
+            pool = [item for item in pool if item[0].key in preferred] or pool
+        return rng.choice(pool)
     return rng.choice(choices)
 
 
@@ -982,7 +988,7 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
                         if args.once:
                             return 0
                         continue
-                    deadline = state.get("unattended_until")
+                    deadline = state.get("unattended_until") or state.get("attended_until")
                     if deadline and time.time() >= deadline:
                         # REST profile checks can take us past the supervisor's last poll.
                         return 0
@@ -990,7 +996,7 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
                     if provider_name in access.PROVIDERS and profile_busy is None:
                         context = access.visit_context(args.state, target, mode, profile,
                                                        routes.get(profile), headed=headed)
-                        if deadline:
+                        if state.get("unattended_until"):
                             context["unattended"] = True
                         # Assign the comparison group only after ordinary route selection.
                         # Keep the same profile lock, route, failure budget and access holds.

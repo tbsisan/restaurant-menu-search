@@ -250,7 +250,7 @@ function render(d) {
   $('scope').textContent=join([d.scope,fmt(d.remaining)+(d.through==='depth'?' visits':' locations')+' left']);
   const totals=b.challenges?.all;
   $('run').textContent=join([b.active && 'Batch '+b.number+' ('+b.phase+')',b.active && b.done+'/'+b.total+' finished',
-    b.launch_limit && 'Unattended · Launch cutoff '+b.launch_limit,
+    b.launch_limit && b.attendance+' · Launch cutoff '+b.launch_limit,
     b.active && Object.keys(b.jobs).length+' in flight',b.pending && b.pending+' awaiting audit',
     d.provisional && d.provisional+' awaiting import',d.exhausted && d.exhausted+' locations out of alternatives',
     d.prepared_food_held_listings && 'Listings held for prepared menu review · '+d.prepared_food_held_listings,

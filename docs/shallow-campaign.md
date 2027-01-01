@@ -398,6 +398,8 @@ to stop reminders. The timer never launches a browser or a menu scrape.
 Run this projection from the repository root. It reads the plan and catalog
 without starting browsers or creating a run directory. It assumes success
 on every remaining visit. It ignores active jobs and temporary holds.
+Pass `--root "$root"` with an existing checkpoint to use its measured
+provider times. Without it, the projection follows the original plan.
 
 ```bash
 out=external-data/derived-untracked/shallow-production
@@ -443,9 +445,10 @@ systemd-run --user --quiet --collect --unit="$unit" --working-directory="$PWD" \
   six-hour limit drains current workers and returns unstarted jobs to the
   queue. A batch with no progress stops for review.
 - After a failed visit, a branch with no searchable menu gets priority
-  for an unused provider in the next batch. Catalog-only and verified
-  partial menus count toward breadth. The only automatic same-listing
-  retry is the Grubhub control timeout described below.
+  for an unused provider in the next batch. The scheduler prefers those
+  branches within each ready provider. Catalog-only and verified partial
+  menus count toward breadth. See the security and Grubhub control retry
+  rules below for repeat visits to the same listing.
 - A frozen batch never changes in flight. Subsequent batches prefer
   smaller providers, then balance the Big Three using the latest available
   per-provider median worker duration from successful imports. Single-choice
@@ -453,6 +456,22 @@ systemd-run --user --quiet --collect --unit="$unit" --working-directory="$PWD" \
   available for a later phase. Provider holds, profile pauses and cooldowns
   survive batch boundaries. Healthy work continues while a provider is
   waiting for manual review.
+
+### Attended batch with a cutoff
+
+Use `--attended-minutes 130 --last-batch 3` to limit new starts to
+130 minutes on Batch 3. The cutoff starts when the roster is prepared,
+survives restarts, and allows active workers to finish. Headed reviews
+stay enabled. The two attendance flags are mutually exclusive.
+
+The local Batch 3 options in `$out/batch-0003.args` also set
+`--through breadth --batch-size 325 --lookahead` and reference
+`$out/batch-0003-pacing.json`. The latter sets
+`"provider_spacing_seconds": {"ubereats": [60, 180]}` and
+`"overlap": ["grubhub"]`. Other providers inherit the 30–36 second
+default. Each interval runs from the last launch on that provider.
+The supervisor can wait longer for a worker, resources or a review.
+Pacing persists in later batches until explicitly changed.
 
 ### Unattended batch
 
