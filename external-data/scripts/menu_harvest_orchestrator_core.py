@@ -345,7 +345,10 @@ def reap_jobs(state: dict[str, Any], *, ema_alpha: float, max_unproductive_attem
         state["history"].append(job)
         del state["jobs"][job_id]
         messages.append(f"reaped {job_target_name(job)} ({job['mode']}): {job['status']}")
-    state["history"] = state["history"][-500:]
+    # A frozen shallow batch needs every launch through the final audit,
+    # including bounded retries. Other schedulers keep their rolling window.
+    if "shallow_retry_offsets" not in state:
+        state["history"] = state["history"][-500:]
     return messages
 
 
@@ -423,6 +426,7 @@ def choose_work(
     provider_cooldown: dt.timedelta | None = None,
     restaurant_cooldown_jitter=None,
     balance_providers: bool = False,
+    shallow_retry_keys: frozenset[str] = frozenset(),
     eligible_profiles: Callable[[str], list[str]] | None = None,
     now: dt.datetime | None = None,
 ) -> tuple[Any, str] | None:
@@ -444,7 +448,7 @@ def choose_work(
 
     choices = []
     for target in targets:
-        if target.key in busy or target.key in recent:
+        if target.key in busy or (target.key in recent and target.key not in shallow_retry_keys):
             continue
         pname = _target_provider_name(target)
         if max_per_provider is not None and pname and prov_counts.get(pname, 0) >= max_per_provider:
@@ -941,6 +945,7 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
                 provider_cooldown=provider_cooldown,
                 restaurant_cooldown_jitter=jitter,
                 balance_providers=balance_providers,
+                shallow_retry_keys=getattr(args, "shallow_retry_keys", frozenset()) if namespace == "shallow" else frozenset(),
                 eligible_profiles=profile_filter,
                 now=now,
             )

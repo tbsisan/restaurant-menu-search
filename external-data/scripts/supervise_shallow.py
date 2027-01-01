@@ -1,4 +1,4 @@
-"""One supervised pass over a frozen shallow roster, with restart-safe auditing."""
+"""Supervise a frozen shallow roster and audit each launch, including bounded retries."""
 import argparse
 from collections import Counter
 import contextlib
@@ -20,6 +20,7 @@ import report_shallow_pilot as report
 import shallow_observer as observer
 from menu_capture_storage import atomic_json, atomic_write
 from menu_challenge_audit import reconcile
+from shallow_batches import MAX_CHALLENGE_RETRIES, RETRY_STRIDE
 from shallow_harvest import load_targets
 from prepared_food_reviews import held_branches, on_hold
 from restaurant_status_reviews import retired_target
@@ -85,14 +86,99 @@ def refresh(path):
     return state
 
 
+def live_retries(state, checked):
+    """Replay audited outcomes in order. A launch consumes its pending retry.
+
+    Only new campaign batches have offsets. Standalone pilots and older
+    checkpoints keep their single-attempt contract.
+    """
+    offsets = state.get("shallow_retry_offsets")
+    seen, pending = {}, {}
+    for job in [*state["history"], *state["jobs"].values()]:
+        key = job["target_key"]
+        number = pending.pop(key, None)
+        if key in seen:
+            if number is None:
+                raise ValueError("Repeated target without an audited security timeout")
+            finished = core.parse_iso(seen[key].get("finished_at"))
+            started = core.parse_iso(job.get("started_at"))
+            if not finished or not started or started < finished:
+                raise ValueError("Overlapping security retry")
+        seen[key] = job
+        row = checked.get(job.get("job_id"))
+        if (offsets is None or not row or row["result"] != "failed"
+                or row["failure"] != "challenge_timeout" or row["observation"] != "unresolved"):
+            continue
+        used = offsets.get(key, 0) if number is None else number
+        if used < MAX_CHALLENGE_RETRIES:
+            pending[key] = used + 1
+    return pending
+
+
+def mix_ready(state, eligible, pending):
+    """Choose a class of work per ready provider before the random listing draw."""
+    carried = set(state.get("shallow_challenge_keys", ()))
+    retry_keys = carried | pending.keys()
+    if not retry_keys:
+        return eligible
+    regular, retries, new_retries = {}, {}, set()
+    for row in eligible:
+        provider = row["provider"]
+        key = provider + ":" + row["canonical_id"]
+        if key in pending:
+            new_retries.add(provider)
+        pool = retries if key in retry_keys else regular
+        pool.setdefault(provider, []).append(row)
+    if not retries:
+        return eligible
+
+    # Count launches, including active visits. Worker completion order can
+    # differ from launch order and should not change the mix on restart.
+    gaps = Counter()
+    last_retry = False
+    busy = set()
+    seen = carried.copy()
+    jobs = [*state["history"], *state["jobs"].values()]
+    for job in sorted(jobs, key=lambda j: j["started_at"]):
+        key, provider = job["target_key"], job["provider"]
+        last_retry = key in seen
+        seen.add(key)
+        if last_retry and job["job_id"] in state["jobs"]:
+            busy.add(provider)
+        if last_retry:
+            gaps[provider] = 0
+        else:
+            gaps[provider] += 1
+
+    selected = []
+    for provider in dict.fromkeys(row["provider"] for row in eligible):
+        ordinary = regular.get(provider, [])
+        again = retries.get(provider, [])
+        if not again or provider in busy or (last_retry and regular):
+            selected.extend(ordinary)
+        elif not ordinary:
+            # Let a retry-only tail drain without starting a burst in parallel.
+            if regular or not busy:
+                selected.extend(again)
+        else:
+            # Distribute the remaining regular starts between the retries.
+            # Leave room for further timeouts when new retries are arriving.
+            gap = (len(ordinary) + gaps[provider]) // (len(again) + 1)
+            if provider in new_retries:
+                gap -= 1
+            gap = max(1, min(RETRY_STRIDE - 1, gap))
+            selected.extend(again if gaps[provider] >= gap else ordinary)
+    return selected
+
+
 def audit(root, state, roster, checked):
     """Reconcile independent records before permitting another launch."""
     path = root/'shallow/state.json'
     expected, events, active, errors = reconcile(path)
     jobs = state['history'] + list(state['jobs'].values())
     keys = [j['target_key'] for j in jobs]
-    if len(keys) != len(set(keys)) or not set(keys) <= roster.keys():
-        errors.append('Repeated or unexpected target')
+    if not set(keys) <= roster.keys():
+        errors.append('Unexpected target')
     if len(expected) != len(jobs) or len(active) != len(state['jobs']):
         errors.append('Launch totals disagree')
     if jobs and not (access.directory(path)/'launches.jsonl').is_file():
@@ -124,6 +210,10 @@ def audit(root, state, roster, checked):
                             result=receipt['status'], failure=receipt.get('failure_kind'),
                             verified_opens=len(verified), observation=job.get('access_event',{}).get('event'),
                             independent=evidence)
+    try:
+        live_retries(state, checked)
+    except ValueError as exc:
+        errors.append(str(exc))
     return errors
 
 
@@ -137,13 +227,17 @@ def command(root, cap, *, lookahead=False, overlap=False):
         '--same-restaurant-cooldown-hours','24','--once','--run'])
 
 
-def dispatch_one(root, remaining, cap, *, lookahead=False):
+def dispatch_one(root, remaining, cap, *, lookahead=False, retry_keys=frozenset()):
     atomic_write(root/'remaining.jsonl', ''.join(json.dumps(r)+'\n' for r in remaining).encode())
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
         state = core.read_state(root/'shallow/state.json')
         overlap = bool(state.get('shallow_pacing', {}).get('overlap'))
-        code = cli.scheduler(command(root, cap, lookahead=lookahead, overlap=overlap))
+        args = command(root, cap, lookahead=lookahead, overlap=overlap)
+        # Only the supervisor's audited, requeued targets may return inside
+        # the ordinary 24h restaurant interval. All provider holds still apply.
+        args.shallow_retry_keys = retry_keys
+        code = cli.scheduler(args)
     # Do not flood the system journal with idle polling.
     for line in output.getvalue().splitlines():
         if not line.startswith(('active=','Waiting for eligible','next:','no restaurant is eligible',
@@ -176,10 +270,6 @@ def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozense
         cycle = state.get('shallow_pacing', {}).get('job_cycle', (4, 5))
         cap = target_cap(elapsed, observer.memory_mb(), shutil.disk_usage(root).free//2**20, cycle)
         attempted = {j['target_key'] for j in [*history, *active.values()]}
-        remaining = [row for key,row in roster.items()
-                     if key not in attempted and key not in food_holds and key not in retired]
-        if not remaining and (retired | food_holds) - attempted:
-            deferred = "Retired listing" if retired - attempted else "Prepared food review"
         current = (len(history),len(active))
         if current != previous:
             last_change = time.monotonic()
@@ -204,7 +294,13 @@ def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozense
             if current != previous:
                 previous = current
                 atomic_json(root/'audit.json', dict(jobs=checked,errors=errors))
-                print(core.iso(), f'finished={len(history)}/{len(roster)} active={len(active)} cap={cap}', flush=True)
+                print(core.iso(), f'visits={len(history)} listings={len(attempted)}/{len(roster)} active={len(active)} cap={cap}', flush=True)
+        pending = live_retries(state, checked) if not stopping else {}
+        remaining = [row for key, row in roster.items()
+                     if (key not in attempted or key in pending) and key not in food_holds and key not in retired]
+        unfinished = (roster.keys() - attempted) | pending.keys()
+        if not remaining and not active and unfinished:
+            deferred = "Retired listing" if retired & unfinished else "Prepared food review"
         if not metrics.is_alive():
             stopping = 'Resource monitor stopped'
         if (root/'STOP').exists() or (campaign is not None and (campaign/'STOP').exists()):
@@ -238,8 +334,9 @@ def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozense
         if not active and (stopping or deferred or not remaining):
             break
         if not stopping and not deferred and ready and len(active)<cap:
-            eligible = [r for r in remaining if r['provider'] in ready]
-            if dispatch_one(root, eligible, cap, lookahead=control.get('lookahead', False)) == 2:
+            eligible = mix_ready(state, [r for r in remaining if r['provider'] in ready], pending)
+            opts = {"retry_keys": frozenset(pending)} if pending else {}
+            if eligible and dispatch_one(root, eligible, cap, lookahead=control.get('lookahead', False), **opts) == 2:
                 stopping = 'No eligible work, check the scheduler'
             # Attach the sampler promptly, including after recovery from a supervisor exit.
             attach(core.read_state(path)['jobs'])
@@ -260,7 +357,7 @@ def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozense
                   errors=errors, stopped=stopping, deferred=deferred,
                   report_code=code, restarts=control['starts']-1)
     atomic_json(root/'result.json', result)
-    notify(root, f"{len(final)}/{len(roster)} visits finished, {counts['complete']+counts['catalog_only']} menus, "
+    notify(root, f"{len(final)} visits across {len(attempted)}/{len(roster)} listings, {counts['complete']+counts['catalog_only']} menus, "
                  f"{len(errors)} accounting errors. "+(stopping or deferred or "Reports ready."))
     return 2 if errors or stopping or code else 0
 

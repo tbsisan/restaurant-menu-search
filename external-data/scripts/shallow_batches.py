@@ -16,9 +16,29 @@ from shallow_harvest import load_targets
 
 STAGES = ("breadth", "branches", "depth")
 DEFAULT_SIZE = 300
-# One independent launch ledger per batch must fit the scheduler's retained history.
+# Bound the frozen roster. Extra attempts share it and keep separate receipts.
 MAX_SIZE = 500
 MAX_CHALLENGE_RETRIES = 2
+# Reserve roughly one slot in four for carried timeouts when both queues
+# have work. Unused slots go to the other queue, including in depth runs.
+RETRY_STRIDE = 4
+
+
+def _mix_roster(ordinary, timeouts, size):
+    """Spread carried retries across a stable, reproducible batch manifest."""
+    quota = (size + RETRY_STRIDE - 1) // RETRY_STRIDE
+    count = min(len(timeouts), max(quota, size - len(ordinary)))
+    regular = ordinary[:size - count]
+    if not count:
+        return regular
+    # Keep each input's order, with near-equal gaps between retry slots.
+    result = []
+    for i in range(count):
+        start = i * len(regular) // count
+        end = (i + 1) * len(regular) // count
+        result.extend(regular[start:end])
+        result.append(timeouts[i])
+    return result
 
 
 @dataclass
@@ -83,17 +103,25 @@ class Campaign:
             self.primary[phase] = [cid for cid in branches if cid not in excluded_branches]
         self.order = [k for k in self.order if k not in self.excluded_keys]
 
-    def select(self, seen, covered, held, through, size, seconds=None, *, requeue=frozenset()):
+    def select(self, seen, covered, held, through, size, seconds=None, *,
+               requeue=frozenset(), challenges=frozenset()):
         """Use all available providers to find one menu, then consume unused depth."""
         if not 1 <= size <= MAX_SIZE or through not in STAGES:
             raise ValueError("Invalid batch size or phase")
         waiting = 0
         for phase, branches in self.primary.items():
-            retries, fresh, revisits = [], [], []
+            resumed, retries, fresh, revisits = [], [], [], []
             for cid in branches:
                 if cid in covered:
                     continue
                 keys = self.by_branch[cid]
+                # Carry unfinished timeouts forward. A provider hold still
+                # permits a different, unused provider.
+                queued = [self.listings[k] for k in keys if k in challenges and k not in self.excluded_keys]
+                ready = [t for t in queued if t["provider"] not in held]
+                if ready:
+                    resumed.append((cid, ready))
+                    continue
                 remaining = [self.listings[k] for k in keys if k not in seen and k not in self.excluded_keys]
                 options = [t for t in remaining if t["provider"] not in held]
                 if not options:
@@ -102,20 +130,20 @@ class Campaign:
                     if eligible:
                         revisits.append((cid, eligible))
                     else:
-                        waiting += bool(remaining or again)
+                        waiting += bool(remaining or again or queued)
                     continue
                 # A failed reassignment also merits priority if the original
                 # primary is still unvisited. Consume the actual listing key.
                 (retries if len(remaining) < len(keys) else fresh).append((cid, options))
-            # A same-listing retry is last in its phase. Keep the normal
-            # priority for unused providers at a branch without a menu.
-            choices = (retries + fresh + revisits)[:size]
+            # Grubhub control retries keep their separate, lower priority.
+            choices = _mix_roster(retries + fresh + revisits, resumed, size)
             if choices:
                 selected = _balance(choices, seconds) if seconds else {c: ts[0] for c, ts in choices}
                 jobs = [selected[c] for c, _ in choices]
-                fallback = min(size, len(retries))
+                ordinary = [t for t in jobs if t["listing_key"] not in challenges]
+                fallback = min(len(ordinary), len(retries))
                 changed = sum(t["listing_key"] != self.by_branch[t["canonical_id"]][0]
-                              for t in jobs[fallback:fallback+len(fresh)])
+                              for t in ordinary[fallback:fallback+len(fresh)])
                 return Selection(phase, jobs, fallbacks=fallback, reassigned=changed, held=waiting)
             if phase == through:
                 return Selection(phase, [], held=waiting)
@@ -123,15 +151,16 @@ class Campaign:
         # A fallback may have consumed a depth listing and left the original
         # primary unused. Include either, exactly once, even after a restart.
         targets = {}
-        for key in [k for k in self.order if k not in seen] + [k for k in self.order if k in requeue]:
+        for key in ([k for k in self.order if k in challenges]
+                    + [k for k in self.order if k not in seen] + [k for k in self.order if k in requeue]):
             t = self.listings[key]
             if t["provider"] in held:
                 waiting += 1
                 continue
             targets.setdefault(t["canonical_id"], t)
-            if len(targets) == size:
-                break
-        return Selection("depth", list(targets.values()), held=waiting)
+        resumed = [t for t in targets.values() if t["listing_key"] in challenges]
+        ordinary = [t for t in targets.values() if t["listing_key"] not in challenges]
+        return Selection("depth", _mix_roster(ordinary, resumed, size), held=waiting)
 
 
 def _balance(choices, seconds):
@@ -207,12 +236,13 @@ def control_retries(conn, plan):
     return eligible
 
 
-def preview(campaign, seen, covered, through, size, *, requeue=frozenset(), seconds=None):
+def preview(campaign, seen, covered, through, size, *, requeue=frozenset(), challenges=frozenset(), seconds=None):
     """Project success using stable provider weights and ignoring temporary holds."""
     seen, covered, requeue = set(seen), set(covered), set(requeue)
+    challenges = set(challenges)
     batches, counts = [], Counter()
     while True:
-        group = campaign.select(seen, covered, set(), through, size, seconds, requeue=requeue)
+        group = campaign.select(seen, covered, set(), through, size, seconds, requeue=requeue, challenges=challenges)
         if not group.targets:
             break
         batches.append(dict(phase=group.phase, jobs=len(group.targets),
@@ -221,6 +251,7 @@ def preview(campaign, seen, covered, through, size, *, requeue=frozenset(), seco
         for t in group.targets:
             seen.add(t["listing_key"])
             requeue.discard(t["listing_key"])
+            challenges.discard(t["listing_key"])
             covered.add(t["canonical_id"])
     return dict(plan_sha256=campaign.digest, through=through, visits=sum(counts.values()),
                 prepared_food_holds=len(campaign.food_holds), prepared_food_held_listings=len(campaign.food_keys),

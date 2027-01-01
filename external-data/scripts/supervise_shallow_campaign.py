@@ -115,7 +115,7 @@ def previous_state(root, cp):
     return pilot.refresh(path)
 
 
-def prepare(root, cp, group, state, *, controls=frozenset(), challenges=frozenset(),
+def prepare(root, cp, group, state, *, controls=frozenset(), challenges=None,
             unattended_minutes=None, attended_minutes=None):
     number = len(cp["batches"]) + 1
     batch = directory(root, number)
@@ -129,10 +129,19 @@ def prepare(root, cp, group, state, *, controls=frozenset(), challenges=frozense
     atomic_write(batch / "pickup.jsonl", data)
     initial = core.default_state()
     initial.update({k: state[k] for k in CARRY if k in state})
+    challenges = challenges or {}
+    # Count prior visits once, even when this batch is resumed. A first
+    # timeout on a Grubhub control retry has already used one extra visit.
+    offsets = {t["provider"] + ":" + t["canonical_id"]: challenges.get(t["listing_key"], 1)
+               for t in group.targets if t["listing_key"] in challenges or t["listing_key"] in controls}
+    initial["shallow_retry_offsets"] = offsets
+    initial["shallow_challenge_keys"] = [
+        t["provider"] + ":" + t["canonical_id"] for t in group.targets if t["listing_key"] in challenges
+    ]
     if group.fallbacks:
         initial["shallow_priority"] = [
-            t["provider"] + ":" + t["canonical_id"] for t in group.targets[:group.fallbacks]
-        ]
+            t["provider"] + ":" + t["canonical_id"] for t in group.targets if t["listing_key"] not in challenges
+        ][:group.fallbacks]
     if cp.get("pacing"):
         initial["shallow_pacing"] = cp["pacing"]
     if unattended_minutes:
@@ -142,6 +151,7 @@ def prepare(root, cp, group, state, *, controls=frozenset(), challenges=frozense
     atomic_json(state_path(batch), initial)
     keys = [t["listing_key"] for t in group.targets]
     cp["active"] = dict(number=number, phase=group.phase,
+                        shallow_retry_offsets=offsets,
                         fallbacks=group.fallbacks, reassigned=group.reassigned,
                         control_retries=[k for k in keys if k in controls],
                         challenge_retries=[k for k in keys if k in challenges],
@@ -170,27 +180,35 @@ def finish_batch(root, cp, conn, sealed, roster):
     batch = directory(root, active["number"])
     result = read(batch / "result.json")
     state = core.read_state(state_path(batch))
+    last_job = {job["target_key"]: job["job_id"] for job in state["history"]}
     if (state["jobs"] or result["errors"] or result["report_code"]
             or result["planned"] != len(roster)
-            or (not result["stopped"] and not result["deferred"] and len(state["history"]) != len(roster))):
+            or state.get("shallow_retry_offsets") != active.get("shallow_retry_offsets")
+            or (not result["stopped"] and not result["deferred"] and last_job.keys() != roster.keys())):
         raise ValueError("Batch incomplete or failed audit")
     checked = {}
     errors = pilot.audit(batch, state, roster, checked)
     if errors or Counter(r["result"] for r in checked.values()) != result["counts"]:
         raise ValueError(f"Worker audit failed: {errors or 'outcome totals differ'}")
+    if not (result["stopped"] or result["deferred"]) and pilot.live_retries(state, checked):
+        raise ValueError("Batch finished with pending security retries")
     if any(h["phase"] == "checking" for h in state.get("provider_challenges", {}).values()):
         raise ValueError("Unfinished headed check")
     outcomes, durations, visited = Counter(), defaultdict(list), set()
+    retried = []
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         check_catalog(conn, cp)
         for job in state["history"]:
             t = roster[job["target_key"]]
+            if t["listing_key"] in visited or t["listing_key"] in active.get("challenge_retries", []):
+                retried.append(t["listing_key"])
             visited.add(t["listing_key"])
             expected = batch / "shallow" / t["provider"] / t["canonical_id"] / "attempts" / job["job_id"]
             if Path(job["done_file"]) != expected / "result.json":
                 raise ValueError("Receipt does not belong to this batch")
-            status = catalog.ingest(conn, batch / "shallow", t, sealed)
+            status = catalog.ingest(conn, batch / "shallow", t, sealed, attempt_id=job["job_id"],
+                                    superseded=job["job_id"] != last_job[job["target_key"]])
             receipt = core.job_done(job)
             if (status == "pending" or (status != receipt["status"] and
                     (status, receipt["status"]) != ("partial", "incomplete"))):
@@ -210,7 +228,7 @@ def finish_batch(root, cp, conn, sealed, roster):
                               sha256=active["sha256"], fallbacks=active["fallbacks"],
                               reassigned=active["reassigned"], visits=len(checked),
                               control_retries=[k for k in active.get("control_retries", []) if k in visited],
-                              challenge_retries=[k for k in active.get("challenge_retries", []) if k in visited],
+                              challenge_retries=retried,
                               outcomes=dict(outcomes), finished=result["finished"],
                               stopped=result["stopped"], deferred=result["deferred"]))
     if "unattended_until" in active:
@@ -278,7 +296,7 @@ def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, loo
             controls = control_retries(conn, plan)
             challenges = challenge_retries(conn, plan)
             group = plan.select(seen, covered, holds, through, size, cp["seconds"],
-                                requeue=controls | challenges.keys())
+                                requeue=controls, challenges=challenges)
             if not group.targets:
                 if group.held:
                     pilot.notify(root, "Remaining work requires provider review. Held providers " +
@@ -298,6 +316,8 @@ def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, loo
         with core.scheduler_lock(batch / "supervisor", True):
             roster = verify_batch(batch, active, plan)
             state = read(state_path(batch))
+            if state.get("shallow_retry_offsets") != active.get("shallow_retry_offsets"):
+                raise ValueError("Batch retry counts differ from checkpoint")
             if any(state.get(k) != active.get(k) for k in ("unattended_until", "attended_until")):
                 raise ValueError("Batch deadline differs from checkpoint")
             if state.get("shallow_pacing") != pacing:
@@ -375,7 +395,7 @@ def main(argv=None):
                 check_catalog(conn, checkpoint)
                 seconds = checkpoint.get("seconds")
             projection = preview(plan, seen, covered, args.through, args.batch_size,
-                                 requeue=control_retries(conn, plan) | challenge_retries(conn, plan).keys(),
+                                 requeue=control_retries(conn, plan), challenges=challenge_retries(conn, plan),
                                  seconds=seconds)
             if pacing:
                 projection["pacing"] = pacing

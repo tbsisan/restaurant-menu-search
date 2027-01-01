@@ -451,7 +451,8 @@ systemd-run --user --quiet --collect --unit="$unit" --working-directory="$PWD" \
   branches. Use `--through depth` to continue through other unused listings
   for locations that already have a menu. Use the same root across phases.
 - Batches default to 300 distinct branches. Use `--batch-size` from 1 to
-  500, the scheduler history limit. `--max-batches 1` stops the invocation
+  500. A security retry adds a visit to an existing branch in the batch.
+  `--max-batches 1` stops the invocation
   after finishing one batch, including a resumed batch. Use `--last-batch 1`
   to stop at batch 1 even if the service restarts after the first import.
   This is an absolute batch number in the campaign. The existing
@@ -517,19 +518,37 @@ paused profiles from a paused provider.
 
 ### Security check timeouts
 
-A failed visit marked `challenge_timeout` can return in a later batch up
-to twice, for three visits total per provider listing. The queue checks
-the latest imported result, its original receipt and the frozen target.
-Only another security timeout keeps this retry available. Explicit denials,
-rate limits and inconclusive checks do not qualify. Earlier pilots outside
-the campaign remain excluded.
+In new campaign batches, an audited `challenge_timeout` with an unresolved
+security check puts the same listing back into the active queue. Existing
+provider and profile holds, spacing and concurrency limits apply.
+The supervisor authorizes only that listing
+to return within the ordinary 24-hour restaurant interval. A branch can
+have only one active visit. Explicit denials, rate limits, inconclusive
+checks and other results end this retry sequence.
 
-Unused providers and fresh locations take priority within each phase.
-When another provider already supplied a menu, the retry waits for depth.
-Existing holds, launch limits and the one-visit-per-branch rule still
-apply. The checkpoint records completed retries in `challenge_retries`.
-A planned visit that never launched consumes no attempt. The dashboard's
-**Follow-up** column shows the next retry number for eligible listings.
+The limit is two retries per listing across the entire campaign, for
+three visits total. The supervisor reconstructs the queue from receipts
+after a restart. Each attempt keeps its own audit record and catalog row.
+The batch checkpoint records each completed retry in `challenge_retries`.
+The dashboard counts visits including retries. **Follow-up** distinguishes
+pending and running retries, shows their outcome and flags exhausted retries.
+
+The supervisor mixes pending retries with ordinary visits. It aims for one
+to three ordinary starts between retries on each provider, adjusting for
+the remaining work. After a retry starts, the next launch goes to ordinary
+work whenever any is ready. The scheduler still draws randomly within the
+eligible group. It counts starts in progress and reconstructs launch order
+after restarts. If only retries are ready, they can run consecutively, one
+at a time. The scheduler never adds visits just to separate retries.
+
+A cutoff, stop or manual hold can leave a retry pending without using it.
+On the next run, the planner checks the frozen target and latest receipt.
+It spaces carried retries across the roster, allocating up to a quarter
+of the slots rounded up when there is enough ordinary work. Either group
+can fill unused slots. New timeouts can still re-enter this batch even if
+it started with its full share of retries. If another provider supplied a menu, further
+visits to the branch wait for depth. Older batches retain their original
+audit rules and standalone pilots keep one visit per branch.
 
 ### Grubhub control retries
 
@@ -567,7 +586,7 @@ exception to the reload requirement.
 
 Try unused providers and fresh branches first. A branch that gets a menu
 elsewhere keeps its Grubhub retry for the depth phase. Provider holds still
-apply. Each batch has at most one visit per branch. Its checkpoint records
+apply. Each batch assigns one provider per branch. Its checkpoint records
 `control_retries` separately from alternative providers. Both visits count
 in the dashboard, and the full queue still counts distinct listings. The
 second visit consumes the retry even if it fails.

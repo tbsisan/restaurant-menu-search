@@ -22,6 +22,32 @@ def test_choose_work_accepts_a_non_restaurant_target_and_respects_cooldown() -> 
     assert core.choose_work([target], ("pickup",), state, timedelta(hours=1), __import__("random").Random(4)) is None
 
 
+def test_audited_retry_only_relaxes_its_own_restaurant_interval():
+    target = Target("doordash:dr-1")
+    other = Target("doordash:dr-2")
+    state = core.default_state()
+    state["history"] = [dict(target_key=t.key, started_at=core.iso()) for t in (target, other)]
+    def choose(**kwargs):
+        return core.choose_work([other, target], ("pickup",), state, timedelta(hours=24),
+                                __import__("random").Random(4), shallow_retry_keys=frozenset([target.key]), **kwargs)
+    assert choose() == (target, "pickup")
+    assert choose(eligible_profiles=lambda key: []) is None
+    state["jobs"]["job"] = {"target_key": target.key}
+    assert choose() is None
+    state["jobs"].clear()
+    state["blocked_work"][core.work_key(target.key, "pickup")] = {"reason": "blocked"}
+    assert choose() is None
+
+
+def test_shallow_retry_history_survives_the_normal_rolling_window():
+    state = dict(core.default_state(), shallow_retry_offsets={}, history=list(range(501)))
+    core.reap_jobs(state, ema_alpha=.25, max_unproductive_attempts=1)
+    assert len(state["history"]) == 501
+    del state["shallow_retry_offsets"]
+    core.reap_jobs(state, ema_alpha=.25, max_unproductive_attempts=1)
+    assert len(state["history"]) == 500
+
+
 def test_reap_jobs_accepts_provider_neutral_job_labels(tmp_path: Path) -> None:
     done = tmp_path / "done.json"
     done.write_text(json.dumps({

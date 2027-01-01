@@ -100,13 +100,15 @@ class Workers:
         with closing(catalog.connect(self.db)) as db:
             return [tuple(r) for r in db.execute("SELECT canonical_id,provider,status FROM visits ORDER BY id")]
 
-    def dispatch(self, root, remaining, cap, *, lookahead=False):
+    def dispatch(self, root, remaining, cap, *, lookahead=False, retry_keys=frozenset()):
         self.lookahead.append(lookahead)
         path = runner.state_path(root)
         state = core.read_state(path)
         hold = state.get("provider_challenges", {})
         t = next(r for r in remaining if r["provider"] not in hold)
         pr, cid = t["provider"], t["canonical_id"]
+        if any(j["target_key"] == pr + ":" + cid for j in state["history"]):
+            assert pr + ":" + cid in retry_keys
         self.calls.append((pr, cid))
         status = self.outcomes.get((pr, cid), "complete")
         job_id = f"id-{len(self.calls)}"

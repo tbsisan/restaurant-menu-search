@@ -84,7 +84,7 @@ def test_reviewed_pickup_prices_are_rebuildable_and_scoped_to_exact_capture(tmp_
     reviews.write_text(json.dumps({"original": review}))
     monkeypatch.setattr(catalog, "PRICE_REVIEWS", reviews)
     monkeypatch.setattr(catalog.resolver, "DEFAULT_RAW_UNTRACKED", tmp_path)
-    monkeypatch.setattr(catalog, "_report_inventory", lambda *_: (None, partial, [], []))
+    monkeypatch.setattr(catalog, "_report_inventory", lambda *_, **kwargs: (None, partial, [], []))
     for _ in range(2):
         assert catalog.ingest(db, tmp_path, target, EMPTY) == "partial"
     results = list(catalog.search(db, "latte"))

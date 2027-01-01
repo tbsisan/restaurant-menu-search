@@ -70,7 +70,7 @@ def screenshot_links(images, archive, visit, last):
     for receipt in folder.glob("attempts/*/result.json"):
         if receipt.resolve() != receipt:
             continue
-        if last is None:  # Audited worker, before catalog import.
+        if visit.get("attempt"):
             if receipt.parent.name != visit["attempt"]:
                 continue
         else:
@@ -176,19 +176,30 @@ def read_batch(root, cp, plan, now):
                                          state.get("shallow_pacing", {}).get("job_cycle", (4, 5)))
         result.update(health=sample, limited=not sample["cap"])
     roster = {(t["provider"] + ":" + t["canonical_id"]): t for t in (plan.listings[k] for k in active["keys"])}
+    counts = Counter(j["target_key"] for j in state["history"])
+    offsets = state.get("shallow_retry_offsets", {})
+    pending = pilot.live_retries(state, audit.get("jobs", {})) if not result["errors"] else {}
+    result["_queued"] = {roster[k]["listing_key"]: n for k, n in pending.items()}
+    result["_running"] = {}
     for job in state["jobs"].values():
         t = roster[job["target_key"]]
+        number = counts[job["target_key"]] + offsets.get(job["target_key"], 0)
+        if number and (counts[job["target_key"]] or t["listing_key"] in active.get("challenge_retries", [])):
+            result["_running"][t["listing_key"]] = number
+        counts[job["target_key"]] += 1
         age = max(0, int(now-epoch(job["started_at"])))
         pr = t["provider"]
         key = pr if pr not in result["jobs"] else pr + "-2"
         result["jobs"][key] = dict(name=t["name"], city=t.get("city"), seconds=age)
         result["stalled"] |= age >= pilot.STALL
+    result["_repeats"] = [roster[k]["listing_key"] for k, n in counts.items() for _ in range(n - 1)]
+    result["total"] += len(result["_repeats"]) + len(pending)
     provisional = {}
     for job in state["history"]:
         receipt = audit.get("jobs", {}).get(job["job_id"])
         if receipt:
             t = roster[job["target_key"]]
-            provisional[t["listing_key"]] = dict(restaurant=t["name"], city=t.get("city"),
+            provisional[job["job_id"]] = dict(restaurant=t["name"], city=t.get("city"),
                 canonical_id=t["canonical_id"], listing_key=t["listing_key"], provider=t["provider"], status=receipt["result"],
                 menu_url=t["url"], folder=batch.resolve() / "shallow" / t["provider"] / t["canonical_id"],
                 attempt=job["job_id"],
@@ -254,6 +265,7 @@ def snapshot(plan, db, root, now=None, *, images=None):
     counts_by_key = Counter(v["listing_key"] for v in current)
     ledgers = [*cp.get("batches", []), cp.get("active") or {}]
     authorized = Counter(k for b in ledgers for k in b.get("challenge_retries", []))
+    authorized.update(batch.pop("_repeats", []))
     authorized.update({k for b in ledgers for k in b.get("control_retries", [])
                        if plan.listings.get(k, {}).get("provider") == "grubhub"})
     if (cutoff < 0 or counts_by_key.keys() - plan.listings.keys()
@@ -262,9 +274,15 @@ def snapshot(plan, db, root, now=None, *, images=None):
         raise ValueError("Visits do not match this campaign")
     # A prior failure of the same listing isn't this batch's import.
     imported = {v["listing_key"] for v in visits[cp["catalog"]["rows"]:]} if cp else set()
-    provisional = {k: v for k, v in provisional.items() if k not in imported}
-    seen = {v["listing_key"] for v in visits} | provisional.keys()
-    requeue.difference_update(provisional)
+    provisional = {k: v for k, v in provisional.items() if v["listing_key"] not in imported}
+    observed = {v["listing_key"] for v in provisional.values()}
+    seen = {v["listing_key"] for v in visits} | observed
+    requeue.difference_update(observed)
+    running = batch.pop("_running", {})
+    queued = batch.pop("_queued", {})
+    challenges.update(queued)
+    challenges.update(running)
+    requeue.update(queued.keys() | running.keys())
     pending = ((plan.listings.keys() - seen) | requeue) - plan.excluded_keys
     # A later hold stops new work. Keep visits already made in both the
     # numerator and denominator of the campaign progress report.
@@ -301,9 +319,11 @@ def snapshot(plan, db, root, now=None, *, images=None):
     retries = {}
     for key in sorted(requeue):
         target = plan.listings[key]
-        label = PROVIDERS[target["provider"]] + " retry"
+        name = PROVIDERS[target["provider"]]
+        label = name + " retry"
         if key in challenges:
-            label += f" {challenges[key]}/{MAX_CHALLENGE_RETRIES}"
+            action = "in progress" if key in running else "pending"
+            label = f"{name} retry {challenges[key]} of {MAX_CHALLENGE_RETRIES} {action}"
         retries[key] = label
         available[target["canonical_id"]].append(label)
     for m in menus:
@@ -321,6 +341,10 @@ def snapshot(plan, db, root, now=None, *, images=None):
         groups.append(("campaign", batch["number"], current[start:]))
         groups.append(("batch", batch["number"], provisional.values()))
     issues = []
+    attempts = defaultdict(list)
+    for _, _, rows in groups:
+        for row in rows:
+            attempts[row["listing_key"]].append(row)
     for source, batch_number, rows in groups:
         archive = (directory(root, batch_number) if batch_number else ROOT.parent).resolve()
         for v in rows:
@@ -350,6 +374,16 @@ def snapshot(plan, db, root, now=None, *, images=None):
                 follow = "Remaining · " + ", ".join(available[cid])
             else:
                 follow = "No queued alternative"
+            if v["failure_kind"] == "challenge_timeout" and source != "pilot":
+                sequence = attempts[v["listing_key"]]
+                number = sequence.index(v) + 1
+                if number < len(sequence):
+                    retry = sequence[number]
+                    outcome = ("Menu saved" if retry["status"] in catalog.SEARCHABLE else
+                               describe(retry["failure_kind"], retry["status"])["reason"])
+                    follow = f"Retry {number} of {MAX_CHALLENGE_RETRIES} · {outcome}"
+                elif number > MAX_CHALLENGE_RETRIES:
+                    follow = "No retries left · " + follow
             if source == "batch":
                 last = None
                 finding = describe(v["failure_kind"], v["status"], v["metrics"], v["exit_code"])
@@ -358,7 +392,8 @@ def snapshot(plan, db, root, now=None, *, images=None):
                 last = metadata.get("last_attempt", {})
                 finding = describe(v["failure_kind"], v["status"], last.get("metrics"), last.get("exit_code"),
                                    metadata.get("grubhub_controls"))
-            shots = screenshot_links(images, archive, v, last) if images is not None else []
+            shot_visit = v if source == "batch" else {**v, "attempt": metadata.get("attempt_id")}
+            shots = screenshot_links(images, archive, shot_visit, last) if images is not None else []
             issues.append(dict(provider=p, restaurant=v["restaurant"], city=v["city"] or "",
                                menu_url=listing_url(p, v["menu_url"]), screenshots=shots,
                                source=source, batch_number=batch_number, follow=follow, **finding))

@@ -229,10 +229,8 @@ def test_profile_configuration_refuses_residential_and_requires_credentials(tmp_
         sh.route_environment(args)
 
 
-@pytest.mark.parametrize("lookahead", [False, True])
-def test_mixed_runner_schedules_once_then_stops_on_inventory(tmp_path, monkeypatch, lookahead):
-    manifest = tmp_path / "roster.jsonl"
-    manifest.write_text(json.dumps(target()))
+@pytest.fixture
+def offline_dispatch(tmp_path, monkeypatch):
     profile_map = tmp_path / "profiles.json"
     profile_map.write_text(json.dumps({"profiles": [{"profile_id": "pilot", "route_id": "dc"}]}))
     pool, secrets = tmp_path / "pool.json", tmp_path / "secrets"
@@ -242,16 +240,43 @@ def test_mixed_runner_schedules_once_then_stops_on_inventory(tmp_path, monkeypat
     secrets.write_text("FIXTURE_USER=fixture\nFIXTURE_PASS=fixture\n")
     monkeypatch.setattr(core, "is_official_backend", lambda _: True)
     monkeypatch.setattr(core, "profile_tabs", lambda _: [])
-    args = ["--shallow", "--shallow-manifest", str(manifest), "--output-dir", str(tmp_path),
-            "--profile-map", str(profile_map), "--pool", str(pool), "--secrets", str(secrets),
-            "--average-concurrency", "1", "--continuous", "--once", "--run"]
-    if lookahead:
-        args.append("--lookahead")
     jobs = []
     def fake_process(command, **kwargs):
         jobs.append(command)
         return SimpleNamespace(pid=999)
     monkeypatch.setattr(sh.subprocess, "Popen", fake_process)
+    return jobs, profile_map, pool, secrets
+
+
+def test_one_shot_dispatch_requeues_only_the_authorized_target(tmp_path, offline_dispatch, monkeypatch):
+    import supervise_shallow as pilot
+    jobs, profiles, pool, secrets = offline_dispatch
+    command = pilot.command
+    def configured(*args, **kwargs):
+        parsed = command(*args, **kwargs)
+        parsed.profile_map, parsed.pool, parsed.secrets = profiles, pool, secrets
+        return parsed
+    monkeypatch.setattr(pilot, "command", configured)
+    state = dict(core.default_state(), key_namespace="shallow", shallow_retry_offsets={})
+    key = "doordash:dr-123"
+    state["history"].append(dict(target_key=key, started_at=core.iso(), provider="doordash"))
+    core.write_state(tmp_path / "shallow/state.json", state)
+    assert pilot.dispatch_one(tmp_path, [target()], 1) == 0
+    assert not jobs
+    assert pilot.dispatch_one(tmp_path, [target()], 1, retry_keys=frozenset([key])) == 0
+    assert len(jobs) == 1
+
+
+@pytest.mark.parametrize("lookahead", [False, True])
+def test_mixed_runner_schedules_once_then_stops_on_inventory(tmp_path, offline_dispatch, lookahead):
+    manifest = tmp_path / "roster.jsonl"
+    manifest.write_text(json.dumps(target()))
+    jobs, profile_map, pool, secrets = offline_dispatch
+    args = ["--shallow", "--shallow-manifest", str(manifest), "--output-dir", str(tmp_path),
+            "--profile-map", str(profile_map), "--pool", str(pool), "--secrets", str(secrets),
+            "--average-concurrency", "1", "--continuous", "--once", "--run"]
+    if lookahead:
+        args.append("--lookahead")
     assert scheduler(parser().parse_args(args)) == 0
     command, = jobs
     assert ("--lookahead" in command) is lookahead

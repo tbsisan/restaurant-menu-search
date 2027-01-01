@@ -142,10 +142,12 @@ def _read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _report_inventory(folder, target):
+def _report_inventory(folder, target, *, attempt_id=None):
     flags = []
     attempts = []
     for path in sorted(folder.glob("attempts/*/result.json")):
+        if attempt_id is not None and path.parent.name != attempt_id:
+            continue
         attempt = _read(path)
         if attempt.get("target") == target:
             if attempt.get("failure_kind") in {
@@ -164,6 +166,8 @@ def _report_inventory(folder, target):
     menu_file = folder / "menu.json"
     # Use the same scope, target, item and raw artifact hash checks as resume.
     menu = _read(menu_file) if completed(menu_file, target) else {}
+    if menu and attempt_id is not None and Path(menu["raw_path"]).parts[:2] != ("attempts", attempt_id):
+        menu = {}
     partial = None
     if not menu_file.exists() and attempts:
         latest, directory = attempts[-1]

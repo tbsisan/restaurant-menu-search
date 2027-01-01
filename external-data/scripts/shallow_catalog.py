@@ -175,7 +175,7 @@ def _item_rows(visit, doc, closed):
                item.get("price_text"), note, json.dumps(item, ensure_ascii=False))
 
 
-def ingest(conn, root, target, sealed, *, expected=None):
+def ingest(conn, root, target, sealed, *, expected=None, attempt_id=None, superseded=False):
     """Replay the same evidence checks used by the pilot report, including Toast subsets."""
     validate_target(target)
     cid, pr = target["canonical_id"], target["provider"]
@@ -183,10 +183,15 @@ def ingest(conn, root, target, sealed, *, expected=None):
     if cid in sealed[0] or key in sealed[1]:
         raise ValueError(f"Refusing blind-test target {cid}")
     folder = root / pr / cid
-    full, partial, attempts, flags = _report_inventory(folder, target)
+    full, partial, attempts, flags = _report_inventory(folder, target, attempt_id=attempt_id)
     last = attempts[-1] if attempts else {}
     doc = full or partial
-    if not doc and ((folder / "menu.json").exists() or last.get("status") in SEARCHABLE):
+    if attempt_id is not None and not last:
+        raise ValueError("Attempt does not match the listing")
+    if superseded and (attempt_id is None or doc or last.get("status") != "failed"
+                       or last.get("failure_kind") != "challenge_timeout"):
+        raise ValueError("Only a security timeout can precede a same-batch retry")
+    if not doc and not superseded and ((folder / "menu.json").exists() or last.get("status") in SEARCHABLE):
         raise ValueError(f"Unvalidated published inventory for {cid} on {pr}")
     if not doc and not attempts:
         if expected:
@@ -221,7 +226,12 @@ def ingest(conn, root, target, sealed, *, expected=None):
     failure = last.get("failure_kind") if not full else None
     notice = (last.get("metrics") or {}).get("ordering_availability") or {}
     # The identity describes the archived receipt, independent of later price reviews.
-    identity = hashlib.sha256(json.dumps([cid, key, when, status, digest, failure, doc],
+    identity_fields = [cid, key, when, status, digest, failure, doc]
+    if superseded:
+        # Preserve the final visit's normal import identity, even for two
+        # failed worker receipts with equal timestamps.
+        identity_fields.append(attempt_id)
+    identity = hashlib.sha256(json.dumps(identity_fields,
                                          sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     if partial:
         doc = reviewed_pickup_prices(target, doc)
@@ -231,6 +241,8 @@ def ingest(conn, root, target, sealed, *, expected=None):
         metadata["closed_at_observation_source"] = closed
     if not doc:
         metadata = {"last_attempt": last}
+        if attempt_id is not None:
+            metadata["attempt_id"] = attempt_id
     if partial:
         # An offline correction keeps its original visit identity. Replaying
         # that receipt via import-run must not insert a second visit.
