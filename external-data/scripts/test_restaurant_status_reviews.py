@@ -50,6 +50,27 @@ def test_old_marketplace_cards_survive_as_history_without_closing_new_tenants():
         assert not rows[sid]["co_located_group_id"]
 
 
+def test_reviewed_temporary_closure_preserves_marketplace_evidence_and_branch_scope():
+    sid = "ad150646-1eff-513d-9fe9-e1c5f7190cbc"
+    live = SourceRecord(key="ubereats:" + sid, source="ubereats", source_id=sid,
+                        source_kind="marketplace", name="Vyyybe Bistro",
+                        street="722 Southfield Rd", city="Lincoln Park", lat=42.25, lon=-83.18,
+                        closure_status="open", store_url="https://www.ubereats.com/store/vyyybe-bistro/")
+    result = build_master_registry(dict(google=[], marketplaces=[live], overture=[], osm=[],
+                                        foursquare=[], hybrids=[]), model_path=DEFAULT_PATHS["branch_model"])
+    row, = result["canonical_venues"]
+    assert row["operating_status"] == row["status_review"]["status"] == "temporarily_closed"
+    assert row["per_source_closure"]["ubereats"]["status"] == "open"
+    assert row["inactive_ordering_channels"]["ubereats"]["store_id"] == sid
+    assert not row["ordering_channels"] and not row["harvest_priority_order"]
+    branch = dict(listing(42), name="Vyyyb Bistro & Lounge", canonical_id="dr-71af2489db8e")
+    assert retired_target(branch)["status"] == "temporarily_closed"
+    assert not retired_target(dict(branch, name="Different Business"))
+    romulus = dict(listing(43), name="Big Boy", canonical_id="dr-5b43cea9d50f")
+    assert retired_target(romulus)["status"] == "permanently_closed"
+    assert not retired_target(dict(romulus, canonical_id="dr-different-branch"))
+
+
 def test_review_scope_and_quarterly_list(tmp_path):
     former = dict(listing(2305192), name="Smoothie Island", canonical_id="dr-0fafdd710d30")
     assert retired_target(former)["possible_successor"]["name"] == "Planet Juice"

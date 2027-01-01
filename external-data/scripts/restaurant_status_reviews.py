@@ -8,7 +8,8 @@ import re
 from restaurant_address_matching import parse_street
 
 REVIEWS = Path(__file__).resolve().parents[1] / "derived/restaurant-status-reviews.json"
-BRANCH_EXCLUSIONS = frozenset({"permanently_closed", "non_restaurant"})
+CLOSED_STATUSES = frozenset({"permanently_closed", "temporarily_closed"})
+BRANCH_EXCLUSIONS = CLOSED_STATUSES | {"non_restaurant"}
 RETIRED_STATUSES = BRANCH_EXCLUSIONS | {"inactive_on_platform"}
 
 

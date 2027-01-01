@@ -338,12 +338,16 @@ are initial scheduling estimates.
 
 ### Reviewed closures, duplicates and non-restaurants
 
-Record permanent decisions in
+Record branch and storefront decisions in
 [`restaurant-status-reviews.json`](../external-data/derived/restaurant-status-reviews.json).
 Both new plans and frozen campaign queues check these reviews. A branch
 marked `permanently_closed` or `non_restaurant` leaves routine menu collection
 and has no quarterly recheck. An `inactive_on_platform` review retires only
 the matching storefront. A redundant listing points to its live counterpart.
+Use `temporarily_closed` to hold a branch across providers until a reopening
+is confirmed. Keep the original links and source statuses for discovery.
+Remove the temporary review and rebuild the registry when the branch reopens.
+An unavailable ordering page alone cannot establish a business closure.
 
 Discovery can still observe these stores. The all-stores export retains
 reviewed non-restaurants, while the restaurant export excludes them.

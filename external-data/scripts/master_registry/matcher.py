@@ -28,7 +28,7 @@ from branch_probability_data import metres
 from branch_probability_model import bin_values, measures, probability
 from marketplace_discovery.models import grubhub_flower_shop
 from restaurant_address_matching import compare_streets
-from restaurant_status_reviews import BRANCH_EXCLUSIONS, review_for
+from restaurant_status_reviews import BRANCH_EXCLUSIONS, CLOSED_STATUSES, review_for
 
 from .decision_panel import canonical_pair_key
 from .discovery import merge_discovery, review_candidates
@@ -1214,8 +1214,8 @@ def _finalize_cluster(cl: _VenueCluster, catalog_stores=None) -> dict[str, Any]:
     open_sources = [m.source for m in members if m.closure_status == "open"]
 
     closure_disagreements: list[str] = []
-    if review and review["status"] == "permanently_closed":
-        operating_status = "permanently_closed"
+    if review and review["status"] in CLOSED_STATUSES:
+        operating_status = review["status"]
     elif review and review["status"] == "inactive_on_platform" and not ordering_channels and not google_members:
         operating_status = "inactive_on_platform"
     elif has_live_marketplace or (google_status == "open") or bool(ordering_channels):

@@ -88,5 +88,78 @@
       "https://www.ubereats.com/store/mrbeast-burger-13530-michigan-avenue-suite-120/ox1yatg6WfCidZkZC32aMg",
       "external-data/raw-untracked/shallow-production/batch-0002/shallow/ubereats/dr-4deb28e88c09/attempts/e93b1eb541f8/evidence/pickup/notes.json"
     ]
+  },
+  {
+    "canonical_id": "dr-5b43cea9d50f",
+    "name": "Big Boy",
+    "aliases": [
+      "Big Boy (8210 Merriman Rd.)"
+    ],
+    "address": "8210 Merriman Rd, Romulus, MI 48174",
+    "source_keys": [
+      "ubereats:101df67e-9685-4a09-b452-5e327909d0c8",
+      "overture:5aeb513e-497f-4624-acbd-5e434cde73cb",
+      "osm:way/108474412",
+      "foursquare:4b7a2662f964a520a2242fe3"
+    ],
+    "reviewed": "2027-01-01",
+    "status": "permanently_closed",
+    "evidence": "The operator confirmed permanent closure of the Romulus branch only.",
+    "references": [
+      "https://www.ubereats.com/store/big-boy-8210-merriman-rd/EB32fpaFSgm0Ul4yeQnQyA",
+      "external-data/raw-untracked/shallow-production/batch-0003/shallow/ubereats/dr-5b43cea9d50f/attempts/05d6d5538174/evidence/pickup/page.txt"
+    ]
+  },
+  {
+    "canonical_id": "dr-6ad24f63bf8f",
+    "name": "$1 Hamburgers",
+    "address": "26645 Van Born Rd, Taylor, MI 48180",
+    "source_keys": [
+      "ubereats:15083195-9a31-5687-9065-d8da47a6997e"
+    ],
+    "reviewed": "2027-01-01",
+    "status": "permanently_closed",
+    "evidence": "The operator confirmed this business has closed permanently.",
+    "references": [
+      "https://www.ubereats.com/store/%241-hamburgers/FQgxlZoxVoeQZdjaR6aZfg",
+      "external-data/raw-untracked/shallow-production/batch-0003/shallow/ubereats/dr-6ad24f63bf8f/attempts/5a464b4d4de2/evidence/pickup/page.txt"
+    ]
+  },
+  {
+    "canonical_id": "dr-71af2489db8e",
+    "name": "Vyyyb Bistro & Lounge",
+    "aliases": [
+      "Vyyybe Bistro",
+      "Vyyybe Bistro & Lounge"
+    ],
+    "address": "722 Southfield Rd, Lincoln Park, MI 48146",
+    "source_keys": [
+      "google:0x883b36cad7975c95:0x9b889579eb759084",
+      "overture:fa8e41e6-5f6c-433b-8321-df2aedf1148c",
+      "foursquare:67318a49cf031c2a9befad05",
+      "ubereats:ad150646-1eff-513d-9fe9-e1c5f7190cbc"
+    ],
+    "reviewed": "2027-01-01",
+    "status": "temporarily_closed",
+    "evidence": "The operator confirmed a temporary closure on Google, consistent with the saved Google record. Keep the conflicting Uber Eats listing for reopening review.",
+    "references": [
+      "https://www.ubereats.com/store/vyyybe-bistro/rRUGRh7_UT2f6eHF9xkMvA",
+      "external-data/raw-untracked/shallow-production/batch-0004/shallow/ubereats/dr-71af2489db8e/attempts/161b90240780/evidence/pickup/page.txt"
+    ]
+  },
+  {
+    "canonical_id": "dr-56dfde4dc327",
+    "name": "New York Platter",
+    "address": "1781 South Fort St, Detroit, MI 48217",
+    "source_keys": [
+      "ubereats:cec9f571-baa9-5e72-aa67-d3a63d2a548d"
+    ],
+    "reviewed": "2027-01-01",
+    "status": "permanently_closed",
+    "evidence": "The operator confirmed closure on Google. The operator saw Currently unavailable on Uber Eats, while the saved visit showed Unavailable and Opens 7:00 AM. The closure decision comes from Google.",
+    "references": [
+      "https://www.ubereats.com/store/new-york-platter/zsn1cbqpXnKqZ9OmPSpUjQ",
+      "external-data/raw-untracked/shallow-production/batch-0004/shallow/ubereats/dr-56dfde4dc327/attempts/2c1937948cb1/evidence/pickup/page.txt"
+    ]
   }
 ]

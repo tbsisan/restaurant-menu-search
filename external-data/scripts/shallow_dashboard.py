@@ -358,6 +358,8 @@ def snapshot(plan, db, root, now=None, *, images=None):
                 follow = "Permanently closed" if review["status"] == "permanently_closed" else "Inactive listing"
                 if review["status"] == "non_restaurant":
                     follow = "Non-restaurant · Excluded"
+                elif review["status"] == "temporarily_closed":
+                    follow = "Temporarily closed · Check for reopening"
                 elif live := review.get("duplicate_of"):
                     follow = "Redundant listing · Use " + live["name"]
                 elif successor := review.get("possible_successor"):
