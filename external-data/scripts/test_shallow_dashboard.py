@@ -125,7 +125,7 @@ def test_unattended_dashboard_distinguishes_partial_from_full_holds(workers, cap
     assert data["status"] != "Provider review"
     view.report(data)
     text = capsys.readouterr().out
-    assert "Launch cutoff" in text and "1 profile paused" in text
+    assert "Launch cutoff" in text and "1 setup paused" in text
 
 
 def test_manual_hold_no_raw_state_or_script_in_export(workers, capsys):

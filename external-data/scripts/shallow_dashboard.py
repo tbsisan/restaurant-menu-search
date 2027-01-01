@@ -433,7 +433,7 @@ def snapshot(plan, db, root, now=None, *, images=None):
         if not job and not hold and not counts[p]["pending"]:
             state = "Finished" if counts[p]["done"] else "No visits"
         if n := batch["restricted"].get(p):
-            state += f" · {n} profile{'s' if n != 1 else ''} paused"
+            state += f" · {n} setup{'s' if n != 1 else ''} paused"
         providers.append(dict(key=p, name=name, state=state, job=job, second=batch["jobs"].get(p+"-2"), hold=hold,
                               **{k: counts[p][k] for k in ("planned", "done", "failed", "menus", "pilot")}))
     return dict(time=local(now), status=status, alert=alert, through=through, scope=SCOPE[through],

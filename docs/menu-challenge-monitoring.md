@@ -5,6 +5,12 @@ and BeyondMenu visits in both shallow and full runs. The policy belongs to
 the scheduler state file. Restart with the same state to retain incidents.
 Independent runs with different state files do not share holds.
 
+A **setup** is a browser profile and its assigned proxy route together.
+The **profile** holds browser identity and storage. The **route** is the
+proxy connection. A **session** is one running instance. With one profile
+assigned per numbered proxy, “setup 18” means the usual profile on route
+18. A fresh profile on that same route is a different setup.
+
 ## Inspect a run
 
 Point the command at the original scheduler state. These commands work
