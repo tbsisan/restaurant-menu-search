@@ -107,6 +107,41 @@ def test_missing_route_stops_before_navigation(browser, tmp_path):
         worker.capture(TARGET, tmp_path, "fixture")
 
 
+@pytest.mark.parametrize("outcome", ["restarted", "blocked", "late_notice"])
+def test_empty_scroll_refreshes_once_or_preserves_the_blocker(browser, tmp_path, monkeypatch, outcome):
+    import menu_browser_interactions as ui
+    browser.state.update(feed_candidate=False)
+    original = browser.evaluate
+    refreshed = []
+    browser.refresh = refreshed.append
+
+    def evaluate(tab, expression):
+        if expression == ui._RELOAD_STATE_JS:
+            return dict(url=URL, y=0, blocked=outcome != "restarted")
+        if expression == dd.COLLECT_STEP_JS:
+            return {"items": []}
+        if expression == dd.SCROLL_STATE_JS:
+            return dict(y=0, h=12000, viewport=900)
+        if expression == dd.DISCOVERY_PAGE_STATE_JS and browser.scrolls and outcome == "late_notice":
+            return dict(browser.state, problem_signals=["inactive_listing"], inactive_notice="Pizza is not active")
+        return original(tab, expression)
+
+    monkeypatch.setattr(browser, "evaluate", evaluate)
+    result = worker.capture(TARGET, tmp_path, "fixture")
+    assert not result["inventory_complete"] and result["items"] == []
+    assert len(refreshed) == (1 if outcome == "restarted" else 0)
+    if outcome == "late_notice":
+        assert result["ordering_status"] == "inactive_listing"
+    else:
+        assert result["stop_reason"] == "scroll_stalled"
+        reload = result["scroll_reload"]
+        assert reload["observed_item_count"] == 0 and reload["same_menu"]
+        if outcome == "restarted":
+            assert reload["outcome"] == "scroll_stalled"
+        else:
+            assert reload["skip_reason"] == "dialog_or_challenge_frame"
+
+
 def test_partial_capture_retains_evidence(browser, tmp_path):
     browser.final.update(problem_signals=["something went wrong"])
     result = worker.capture(TARGET, tmp_path, "fixture")

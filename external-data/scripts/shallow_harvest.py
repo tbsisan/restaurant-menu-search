@@ -290,6 +290,22 @@ def failure_kind(attempt, fallback):
     return fallback
 
 
+def empty_menu_stall(receipt):
+    """Only an empty DoorDash fallback on the same menu can earn a stall retry."""
+    metrics = receipt.get("metrics", {})
+    return (receipt.get("target", {}).get("provider") == "doordash"
+            and receipt.get("status") == "incomplete"
+            and receipt.get("failure_kind") == "menu_scroll_stalled"
+            and metrics.get("placements") == 0 and not metrics.get("cleanup_failed")
+            and not metrics.get("ordering_availability"))
+
+
+def retryable_stall(receipt):
+    reload = receipt.get("metrics", {}).get("scroll_reload", {})
+    return (empty_menu_stall(receipt) and reload.get("outcome") == "scroll_stalled"
+            and reload.get("same_menu") is True and reload.get("observed_item_count") == 0)
+
+
 def run_worker(args):
     attempt = args.attempt.resolve()
     root = attempt.parent.parent
@@ -338,6 +354,8 @@ def run_worker(args):
                     clock_conflicts=sum(bool(day.get("clock_conflict")) for day in days.values()))
             stage = "publication"
             metrics["placements"] = len(doc["items"])
+            if provider == "doordash" and doc.get("scroll_reload"):
+                metrics["scroll_reload"] = doc["scroll_reload"]
             if provider == "grubhub" and doc.get("control_reload"):
                 metrics["control_reload"] = doc["control_reload"]
             if provider == "grubhub" and doc.get("branch_recovery"):

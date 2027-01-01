@@ -308,8 +308,10 @@ def test_reload_on_verified_tab_only(clock, case):
             state['y'] = 0
     client.press.side_effect = home
 
+    diagnostics = {}
     def run():
-        return ui.reload_stalled_menu(client, 'tab', matches_url=lambda u: u == 'store', restore=restore)
+        return ui.reload_stalled_menu(client, 'tab', matches_url=lambda u: u == 'store', restore=restore,
+                                      diagnostics=diagnostics)
 
     if case in ('changed', 'locked'):
         with pytest.raises(ui.InteractionError):
@@ -318,6 +320,8 @@ def test_reload_on_verified_tab_only(clock, case):
         assert run()
     else:
         assert not run()
+        assert diagnostics["skip_reason"] == {"unchecked": "route_unverified", "challenge": "access_check",
+                                               "modal": "dialog_or_challenge_frame", "wrong_store": "url_changed"}[case]
         client.refresh.assert_not_called()
         return
     client.refresh.assert_called_once_with('tab')

@@ -12,7 +12,7 @@ from plan_shallow_campaign import BIG, SECONDS, SMALL
 from prepared_food_reviews import held_branches, on_hold
 from restaurant_status_reviews import retired_target
 from shallow_catalog import SEARCHABLE, listing_key
-from shallow_harvest import load_targets
+from shallow_harvest import empty_menu_stall, load_targets, retryable_stall
 
 STAGES = ("breadth", "branches", "depth")
 DEFAULT_SIZE = 300
@@ -22,6 +22,7 @@ MAX_CHALLENGE_RETRIES = 2
 # Reserve roughly one slot in four for carried timeouts when both queues
 # have work. Unused slots go to the other queue, including in depth runs.
 RETRY_STRIDE = 4
+STALL_REVIEWS = Path(__file__).resolve().parents[1] / "derived/shallow-stall-reviews.json"
 
 
 def _mix_roster(ordinary, timeouts, size):
@@ -104,17 +105,23 @@ class Campaign:
         self.order = [k for k in self.order if k not in self.excluded_keys]
 
     def select(self, seen, covered, held, through, size, seconds=None, *,
-               requeue=frozenset(), challenges=frozenset()):
+               requeue=frozenset(), challenges=frozenset(), stalls=frozenset()):
         """Use all available providers to find one menu, then consume unused depth."""
         if not 1 <= size <= MAX_SIZE or through not in STAGES:
             raise ValueError("Invalid batch size or phase")
         waiting = 0
         for phase, branches in self.primary.items():
-            resumed, retries, fresh, revisits = [], [], [], []
+            resumed, retries, fresh, revisits, stalled = [], [], [], [], []
             for cid in branches:
                 if cid in covered:
                     continue
                 keys = self.by_branch[cid]
+                # Retry the exact stalled listing before switching providers.
+                repeat = [self.listings[k] for k in keys if k in stalls and k not in self.excluded_keys]
+                ready = [t for t in repeat if t["provider"] not in held]
+                if ready:
+                    stalled.append((cid, ready))
+                    continue
                 # Carry unfinished timeouts forward. A provider hold still
                 # permits a different, unused provider.
                 queued = [self.listings[k] for k in keys if k in challenges and k not in self.excluded_keys]
@@ -130,18 +137,18 @@ class Campaign:
                     if eligible:
                         revisits.append((cid, eligible))
                     else:
-                        waiting += bool(remaining or again or queued)
+                        waiting += bool(remaining or again or queued or repeat)
                     continue
                 # A failed reassignment also merits priority if the original
                 # primary is still unvisited. Consume the actual listing key.
                 (retries if len(remaining) < len(keys) else fresh).append((cid, options))
             # Grubhub control retries keep their separate, lower priority.
-            choices = _mix_roster(retries + fresh + revisits, resumed, size)
+            choices = _mix_roster(stalled + retries + fresh + revisits, resumed, size)
             if choices:
                 selected = _balance(choices, seconds) if seconds else {c: ts[0] for c, ts in choices}
                 jobs = [selected[c] for c, _ in choices]
                 ordinary = [t for t in jobs if t["listing_key"] not in challenges]
-                fallback = min(len(ordinary), len(retries))
+                fallback = min(len(ordinary), len(stalled) + len(retries))
                 changed = sum(t["listing_key"] != self.by_branch[t["canonical_id"]][0]
                               for t in ordinary[fallback:fallback+len(fresh)])
                 return Selection(phase, jobs, fallbacks=fallback, reassigned=changed, held=waiting)
@@ -151,7 +158,7 @@ class Campaign:
         # A fallback may have consumed a depth listing and left the original
         # primary unused. Include either, exactly once, even after a restart.
         targets = {}
-        for key in ([k for k in self.order if k in challenges]
+        for key in ([k for k in self.order if k in stalls or k in challenges]
                     + [k for k in self.order if k not in seen] + [k for k in self.order if k in requeue]):
             t = self.listings[key]
             if t["provider"] in held:
@@ -208,6 +215,28 @@ def challenge_retries(conn, plan):
     return eligible
 
 
+def stall_retries(conn, plan):
+    """Carry a first empty stall past a cutoff. Legacy exceptions bind to one reviewed visit."""
+    reviewed = {r["visit_identity"]: r for r in json.loads(STALL_REVIEWS.read_text(encoding="utf-8"))}
+    eligible = set()
+    for row in conn.execute("""SELECT listing_key, canonical_id, identity, metadata_json FROM visits
+            WHERE provider='doordash' AND status='incomplete' AND failure_kind='menu_scroll_stalled'
+            AND NOT EXISTS (SELECT 1 FROM visits other
+                            WHERE other.listing_key=visits.listing_key AND other.id!=visits.id)"""):
+        key = row["listing_key"]
+        target = plan.listings.get(key)
+        if not target or key in plan.excluded_keys or target["canonical_id"] != row["canonical_id"]:
+            continue
+        last = json.loads(row["metadata_json"]).get("last_attempt", {})
+        if last.get("target") != target or not empty_menu_stall(last):
+            continue
+        review = reviewed.get(row["identity"])
+        if retryable_stall(last) or (review and all(review[k] == target[k]
+                                                    for k in ("canonical_id", "provider", "store_id"))):
+            eligible.add(key)
+    return eligible
+
+
 def control_retries(conn, plan):
     """The original failed visit authorizes at most one later campaign visit."""
     eligible = set()
@@ -236,13 +265,16 @@ def control_retries(conn, plan):
     return eligible
 
 
-def preview(campaign, seen, covered, through, size, *, requeue=frozenset(), challenges=frozenset(), seconds=None):
+def preview(campaign, seen, covered, through, size, *, requeue=frozenset(), challenges=frozenset(),
+            stalls=frozenset(), seconds=None):
     """Project success using stable provider weights and ignoring temporary holds."""
     seen, covered, requeue = set(seen), set(covered), set(requeue)
     challenges = set(challenges)
+    stalls = set(stalls)
     batches, counts = [], Counter()
     while True:
-        group = campaign.select(seen, covered, set(), through, size, seconds, requeue=requeue, challenges=challenges)
+        group = campaign.select(seen, covered, set(), through, size, seconds, requeue=requeue,
+                                challenges=challenges, stalls=stalls)
         if not group.targets:
             break
         batches.append(dict(phase=group.phase, jobs=len(group.targets),
@@ -252,6 +284,7 @@ def preview(campaign, seen, covered, through, size, *, requeue=frozenset(), chal
             seen.add(t["listing_key"])
             requeue.discard(t["listing_key"])
             challenges.discard(t["listing_key"])
+            stalls.discard(t["listing_key"])
             covered.add(t["canonical_id"])
     return dict(plan_sha256=campaign.digest, through=through, visits=sum(counts.values()),
                 prepared_food_holds=len(campaign.food_holds), prepared_food_held_listings=len(campaign.food_keys),

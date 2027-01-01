@@ -1,0 +1,99 @@
+"""Offline shallow campaign replay for a DoorDash visit that never mounts a card."""
+from contextlib import closing
+import json
+from pathlib import Path
+
+import pytest
+
+import shallow_batches as batches
+import shallow_catalog as catalog
+import supervise_shallow_campaign as runner
+from test_shallow_campaign import EMPTY, listing, workers, write_plan
+from test_shallow_dashboard import snapshot
+
+
+def stall(w, *, repeat=False, inspect=None, reload="scroll_stalled", placements=0):
+    w.outcomes["doordash", "dr-1"] = "menu_scroll_stalled"
+
+    def finish(root, state):
+        job, = state["jobs"].values()
+        path = Path(job["done_file"])
+        receipt = runner.read(path)
+        if receipt["failure_kind"] == "menu_scroll_stalled":
+            receipt.update(status="incomplete")
+            receipt["metrics"].update(placements=placements)
+            if reload:
+                receipt["metrics"]["scroll_reload"] = dict(outcome=reload, observed_item_count=0,
+                                                            same_menu=True)
+            if not repeat:
+                w.outcomes["doordash", "dr-1"] = "complete"
+        receipt["finished_at"] = f"2027-01-01T10:{len(w.calls):02}:00Z"
+        runner.atomic_json(path, receipt)
+        if inspect:
+            inspect()
+    w.after = finish
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_empty_stall_reenters_once_in_active_batch_and_preserves_receipts(workers, repeat):
+    w = workers
+    first = listing(1)
+    write_plan(w.plan, [first, listing(2), listing(3)])
+    active = []
+    stall(w, repeat=repeat, inspect=lambda: active.append(snapshot(w)))
+    assert w.run("--last-batch", "1") == 0
+    assert w.calls[0] == ("doordash", "dr-1") and w.calls[1] != w.calls[0]
+    assert len(w.calls) == len(w.visits()) == 4
+    assert any("empty menu retry in progress" in i["follow"] for s in active for i in s["issues"])
+    assert any("empty menu retry pending" in i["follow"] for s in active for i in s["issues"])
+    batch, = runner.read(w.root / "campaign.json")["batches"]
+    assert batch["stall_retries"] == [first["listing_key"]] and not batch["challenge_retries"]
+    assert [s for cid, _, s in w.visits() if cid == "dr-1"] == [
+        "incomplete", "incomplete" if repeat else "complete"]
+    data = snapshot(w)
+    assert data["remaining"] == 0 and data["covered"] == (2 if repeat else 3)
+    assert data["issues"][-1]["follow"] == "Empty menu retry · " + (
+        "Menu stopped moving while scrolling" if repeat else "Menu saved")
+    assert w.run("--through", "depth") == 0 and len(w.calls) == 4
+
+
+@pytest.mark.parametrize("reload,placements", [("skipped", 0), ("scroll_stalled", 1), (None, 0)])
+def test_no_automatic_repeat_for_skipped_refresh_nonempty_or_legacy(workers, reload, placements):
+    w = workers
+    write_plan(w.plan, [listing(1)])
+    stall(w, reload=reload, placements=placements)
+    assert w.run() == 0 and len(w.calls) == 1
+    assert not snapshot(w)["remaining"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_carry_exact_stall_after_cutoff_or_individual_legacy_review(workers, monkeypatch, legacy):
+    w = workers
+    target, other = listing(1), listing(1, "toast")
+    write_plan(w.plan, [target, listing(2)], [], [other])
+    age = runner.pilot.MAX_AGE
+    stall(w, reload=None if legacy else "scroll_stalled",
+          inspect=lambda: monkeypatch.setattr(runner.pilot, "MAX_AGE", -1))
+    assert w.run("--batch-size", "1", "--last-batch", "1") == 0
+    monkeypatch.setattr(runner.pilot, "MAX_AGE", age)
+    w.after = lambda *_: None
+    plan = batches.Campaign(w.plan, EMPTY)
+    with closing(catalog.connect(w.db)) as conn:
+        if legacy:
+            identity, = conn.execute("SELECT identity FROM visits").fetchone()
+            review = w.root / "reviews.json"
+            monkeypatch.setattr(batches, "STALL_REVIEWS", review)
+            review.write_text(json.dumps([dict(target, visit_identity="other")]))
+            assert not batches.stall_retries(conn, plan)
+            review.write_text(json.dumps([dict(target, visit_identity=identity)]))
+        keys = batches.stall_retries(conn, plan)
+        assert keys == {target["listing_key"]}
+        assert plan.select(keys, set(), {"doordash"}, "breadth", 1, stalls=keys).targets == [other]
+        plan.excluded_keys.add(target["listing_key"])
+        assert not batches.stall_retries(conn, plan)
+    assert "empty menu retry pending" in snapshot(w)["issues"][0]["follow"]
+    assert w.run("--batch-size", "1", "--last-batch", "2") == 0
+    assert w.calls == [("doordash", "dr-1")] * 2
+    assert snapshot(w)["issues"][0]["follow"] == "Empty menu retry · Menu saved"
+    assert runner.read(w.root / "campaign.json")["batches"][-1]["stall_retries"] == list(keys)
+    assert w.run() == 0 and w.calls[-1] == ("doordash", "dr-2") and len(w.calls) == 3

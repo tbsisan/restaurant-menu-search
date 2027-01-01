@@ -127,18 +127,27 @@ _RELOAD_STATE_JS = """(() => ({
 }))()"""
 
 
-def reload_stalled_menu(client, tab, *, matches_url, restore, reason="Menu scroll stalled"):
+def reload_stalled_menu(client, tab, *, matches_url, restore, reason="Menu scroll stalled", diagnostics=None):
     """Refresh the verified tab once. Adapters must revalidate the active menu."""
-    if getattr(client, 'route_verified', False) is not True:
+    def skip(why):
+        if diagnostics is not None:
+            diagnostics["skip_reason"] = why
         return False
+
+    if getattr(client, 'route_verified', False) is not True:
+        return skip("route_unverified")
 
     def inspect_page():
         page = client.evaluate(tab, _RELOAD_STATE_JS)
-        if (isinstance(page, dict) and page.get('blocked') is False
-                and isinstance(page.get('url'), str) and matches_url(page['url'])
-                and not page_challenge_signal(page['url'], page.get('title'))):
-            return page
-        return None
+        if not isinstance(page, dict) or not isinstance(page.get("url"), str):
+            return skip("page_state_missing")
+        if page_challenge_signal(page["url"], page.get("title")):
+            return skip("access_check")
+        if not matches_url(page["url"]):
+            return skip("url_changed")
+        if page.get("blocked") is not False:
+            return skip("dialog_or_challenge_frame")
+        return page
 
     if not inspect_page():
         return False

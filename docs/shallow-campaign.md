@@ -455,7 +455,7 @@ systemd-run --user --quiet --collect --unit="$unit" --working-directory="$PWD" \
   branches. Use `--through depth` to continue through other unused listings
   for locations that already have a menu. Use the same root across phases.
 - Batches default to 300 distinct branches. Use `--batch-size` from 1 to
-  500. A security retry adds a visit to an existing branch in the batch.
+  500. A security or empty-menu retry adds a visit to an existing branch in the batch.
   `--max-batches 1` stops the invocation
   after finishing one batch, including a resumed batch. Use `--last-batch 1`
   to stop at batch 1 even if the service restarts after the first import.
@@ -465,7 +465,7 @@ systemd-run --user --quiet --collect --unit="$unit" --working-directory="$PWD" \
 - After a failed visit, a branch with no searchable menu gets priority
   for an unused provider in the next batch. The scheduler prefers those
   branches within each ready provider. Catalog-only and verified partial
-  menus count toward breadth. See the security and Grubhub control retry
+  menus count toward breadth. See the security, empty-menu and Grubhub control retry
   rules below for repeat visits to the same listing.
 - A frozen batch never changes in flight. Subsequent batches prefer
   smaller providers, then balance the Big Three using the latest available
@@ -553,6 +553,25 @@ can fill unused slots. New timeouts can still re-enter this batch even if
 it started with its full share of retries. If another provider supplied a menu, further
 visits to the branch wait for depth. Older batches retain their original
 audit rules and standalone pilots keep one visit per branch.
+
+### Empty DoorDash menus
+
+If scrolling stalls, the worker tries one refresh in the verified tab.
+It checks the store, pickup mode and menu URL again. A dialog, security
+check or changed URL can prevent the refresh. The failure details show why
+the worker skipped it. An explicit store restriction takes precedence.
+
+If the first visit stalls with zero items both before and after that
+refresh, the supervisor queues the same listing once more in the active
+batch. It runs other ready work first. A partial menu, skipped refresh or
+second stall does not trigger another automatic visit. The retry counts
+toward the campaign limit of three visits per listing.
+
+A cutoff leaves the retry pending for the next eligible batch. The
+checkpoint records completed visits of this kind in `stall_retries`.
+A human can approve a legacy empty stall by recording the exact visit
+and listing in [shallow-stall-reviews.json](../external-data/derived/shallow-stall-reviews.json).
+Any subsequent visit to that listing consumes the approval.
 
 ### Grubhub control retries
 

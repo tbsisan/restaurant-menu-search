@@ -21,7 +21,7 @@ import shallow_observer as observer
 from menu_capture_storage import atomic_json, atomic_write
 from menu_challenge_audit import reconcile
 from shallow_batches import MAX_CHALLENGE_RETRIES, RETRY_STRIDE
-from shallow_harvest import load_targets
+from shallow_harvest import load_targets, retryable_stall
 from prepared_food_reviews import held_branches, on_hold
 from restaurant_status_reviews import retired_target
 
@@ -99,25 +99,27 @@ def live_retries(state, checked):
         number = pending.pop(key, None)
         if key in seen:
             if number is None:
-                raise ValueError("Repeated target without an audited security timeout")
+                raise ValueError("Repeated target without an audited retry")
             finished = core.parse_iso(seen[key].get("finished_at"))
             started = core.parse_iso(job.get("started_at"))
             if not finished or not started or started < finished:
-                raise ValueError("Overlapping security retry")
+                raise ValueError("Overlapping retry")
         seen[key] = job
         row = checked.get(job.get("job_id"))
-        if (offsets is None or not row or row["result"] != "failed"
-                or row["failure"] != "challenge_timeout" or row["observation"] != "unresolved"):
+        if offsets is None or not row:
             continue
         used = offsets.get(key, 0) if number is None else number
-        if used < MAX_CHALLENGE_RETRIES:
+        if not used and row.get("empty_stall"):
+            pending[key] = 1
+        elif (used < MAX_CHALLENGE_RETRIES and row["result"] == "failed"
+              and row["failure"] == "challenge_timeout" and row["observation"] == "unresolved"):
             pending[key] = used + 1
     return pending
 
 
 def mix_ready(state, eligible, pending):
     """Choose a class of work per ready provider before the random listing draw."""
-    carried = set(state.get("shallow_challenge_keys", ()))
+    carried = set(state.get("shallow_challenge_keys", ())) | set(state.get("shallow_stall_keys", ()))
     retry_keys = carried | pending.keys()
     if not retry_keys:
         return eligible
@@ -139,8 +141,10 @@ def mix_ready(state, eligible, pending):
     busy = set()
     seen = carried.copy()
     jobs = [*state["history"], *state["jobs"].values()]
+    last_key = None
     for job in sorted(jobs, key=lambda j: j["started_at"]):
         key, provider = job["target_key"], job["provider"]
+        last_key = key
         last_retry = key in seen
         seen.add(key)
         if last_retry and job["job_id"] in state["jobs"]:
@@ -154,6 +158,9 @@ def mix_ready(state, eligible, pending):
     for provider in dict.fromkeys(row["provider"] for row in eligible):
         ordinary = regular.get(provider, [])
         again = retries.get(provider, [])
+        if regular:
+            # Give a just-stalled listing a break when other work is ready.
+            again = [row for row in again if provider + ":" + row["canonical_id"] != last_key]
         if not again or provider in busy or (last_retry and regular):
             selected.extend(ordinary)
         elif not ordinary:
@@ -210,6 +217,8 @@ def audit(root, state, roster, checked):
                             result=receipt['status'], failure=receipt.get('failure_kind'),
                             verified_opens=len(verified), observation=job.get('access_event',{}).get('event'),
                             independent=evidence)
+        if verified and not signals.intersection(access.TERMINAL) and retryable_stall(receipt):
+            checked[jid]["empty_stall"] = True
     try:
         live_retries(state, checked)
     except ValueError as exc:

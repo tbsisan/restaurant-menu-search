@@ -154,6 +154,16 @@ def describe(kind, status, metrics=None, exit_code=None, controls=None):
         return dict(reason=reason, detail=" · ".join(details), code=exception)
 
     rows = metrics.get("placements")
+    if code == "menu_scroll_stalled":
+        reload = _mapping(metrics.get("scroll_reload"))
+        if reload.get("outcome") == "scroll_stalled":
+            details.append("Still stalled after one refresh")
+        elif reload.get("outcome") == "skipped":
+            why = {"dialog_or_challenge_frame": "dialog or security check visible",
+                   "access_check": "security check visible", "url_changed": "page changed",
+                   "route_unverified": "unverified connection", "page_state_missing": "page state missing",
+                   "unverified_store_or_mode": "unverified store or order mode"}
+            details.append("Refresh skipped · " + why.get(str(reload.get("skip_reason")), "page could not be verified"))
     availability = _mapping(metrics.get("ordering_availability"))
     if code == "ordering_unavailable" and availability.get("banner") == "Pickup and delivery marked closed":
         details.append("Pickup and delivery marked closed")

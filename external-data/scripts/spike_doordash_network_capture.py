@@ -1202,6 +1202,7 @@ def collect_items(
     structured = None
     browser_error = None
     retries = {'collection_step':0,'scroll_state':0}
+    reload_diagnostics = {}
 
     def save_progress(observed, snapshot):
         nonlocal items, progress
@@ -1236,6 +1237,7 @@ def collect_items(
     def reload_collection():
         if not store_id_from_url(collection_url) or (structured or {}).get('error') in {
                 'feed_identity_mismatch', 'apollo_identity_mismatch', 'card_identity_mismatch'}:
+            reload_diagnostics["skip_reason"] = "unverified_store_or_mode"
             return False
 
         def restore():
@@ -1252,7 +1254,7 @@ def collect_items(
                 raise StopDiscovery('collection_state_url_mismatch')
 
         return reload_stalled_menu(client, tab_id, matches_url=lambda url: url == collection_url,
-                                   restore=restore)
+                                   restore=restore, diagnostics=reload_diagnostics)
 
     try:
         initial_page, initial_wait, early = _wait_for_store_menu(client, tab_id)
@@ -1314,6 +1316,8 @@ def collect_items(
         save_progress(items,{**progress,'phase':'finished','stop_reason':'browser_error'})
 
     reason=progress['stop_reason']
+    if (reload := progress.get("scroll_reload")) and reload["outcome"] == "skipped":
+        reload.update(reload_diagnostics)
     if reason == "bottom_stable" and (initial_page.get("mosaic_card_count") or final_page.get("mosaic_card_count")):
         # Legacy scrolling cannot identify Mosaic-only cards by stable ID.
         reason = "unverified_mosaic_inventory"

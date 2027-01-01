@@ -113,6 +113,12 @@ def _inventory(client, target, workdir, requested, store_id, *, lookahead=False)
         "stop_reason": discovery["stop_reason"],
         "warnings": snapshot["warnings"],
     }
+    if (reload := discovery.get("traversal", {}).get("scroll_reload")):
+        result["scroll_reload"] = {k: reload[k] for k in ("outcome", "observed_item_count", "skip_reason")
+                                   if k in reload}
+        result["scroll_reload"]["same_menu"] = bool(collected and collected == final
+                                                    and not discovery.get("problem_signals")
+                                                    and not page.get("challenge_signal"))
     if (items and not complete and collected and final and not discovery.get("problem_signals")
             and not page.get("challenge_signal") and not page.get("inactive_notice")
             and discovery["stop_reason"] != "page_problem_signaled"

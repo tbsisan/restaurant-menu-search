@@ -16,7 +16,7 @@ import sys
 import plan_downriver_harvest_queue as resolver
 from plan_shallow_pilot import HOLDOUT, read_rows
 from report_shallow_pilot import _report_inventory, dish_note
-from shallow_harvest import LOOKAHEAD_PROVIDERS, evidence, load_targets, provider_listing, validate_target
+from shallow_harvest import LOOKAHEAD_PROVIDERS, evidence, load_targets, provider_listing, retryable_stall, validate_target
 
 SEARCHABLE = ("complete", "catalog_only", "partial")
 PRICE_REVIEWS = Path(__file__).resolve().parents[1] / "derived/shallow-pickup-price-reviews.json"
@@ -188,9 +188,10 @@ def ingest(conn, root, target, sealed, *, expected=None, attempt_id=None, supers
     doc = full or partial
     if attempt_id is not None and not last:
         raise ValueError("Attempt does not match the listing")
-    if superseded and (attempt_id is None or doc or last.get("status") != "failed"
-                       or last.get("failure_kind") != "challenge_timeout"):
-        raise ValueError("Only a security timeout can precede a same-batch retry")
+    if superseded:
+        timeout = last.get("status") == "failed" and last.get("failure_kind") == "challenge_timeout"
+        if attempt_id is None or doc or not (timeout or retryable_stall(last)):
+            raise ValueError("Only a security timeout or empty stall can precede a same-batch retry")
     if not doc and not superseded and ((folder / "menu.json").exists() or last.get("status") in SEARCHABLE):
         raise ValueError(f"Unvalidated published inventory for {cid} on {pr}")
     if not doc and not attempts:

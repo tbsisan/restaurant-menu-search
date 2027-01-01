@@ -103,7 +103,7 @@ DD_NOTICES = {"inactive_listing": "Cafe is not active", "menu_unavailable": "Men
 
 
 @pytest.mark.parametrize("outcome", ["complete", "partial", "empty", "route_failure", "busy", "unavailable",
-                                     "stalled", *DD_NOTICES, "price_conflict"])
+                                     "stalled", "empty_stall", *DD_NOTICES, "price_conflict"])
 def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
     t = target()
     if outcome == "price_conflict":
@@ -133,6 +133,10 @@ def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
         if outcome == "price_conflict":
             return dict(items=[{"name": "Taco"}], inventory_complete=False, raw_path="source.json",
                         inventory_issue="conflicting_pickup_prices", conflicting_prices=2, restaurant={})
+        if outcome == "empty_stall":
+            return dict(items=[], inventory_complete=False, raw_path="source.json", restaurant={},
+                        stop_reason="scroll_stalled", scroll_reload=dict(outcome="scroll_stalled",
+                            same_menu=True, observed_item_count=0))
         return {"items": [] if outcome == "empty" else [{"name":"Falafel","price_text":"$6+"}],
                 "inventory_complete": outcome not in ("partial", "stalled"), "raw_path":"source.json", "restaurant":{},
                 "stop_reason": "scroll_stalled" if outcome == "stalled" else None}
@@ -161,8 +165,9 @@ def test_worker_proof_and_resume(tmp_path, monkeypatch, outcome):
             assert result["metrics"]["ordering_availability"]["status"] == "ordering_unavailable"
             assert result["status"] == result["failure_kind"] == "ordering_unavailable"
             assert not result["unproductive"] and not result.get("target_failure")
-        if outcome == "stalled":
+        if outcome in ("stalled", "empty_stall"):
             assert result["status"] == "incomplete" and result["failure_kind"] == "menu_scroll_stalled"
+            assert sh.retryable_stall(result) == (outcome == "empty_stall")
         if outcome == "price_conflict":
             assert result["status"] == "incomplete" and result["failure_kind"] == "conflicting_pickup_prices"
             assert result["metrics"]["conflicting_prices"] == 2
@@ -262,6 +267,10 @@ def test_one_shot_dispatch_requeues_only_the_authorized_target(tmp_path, offline
     state["history"].append(dict(target_key=key, started_at=core.iso(), provider="doordash"))
     core.write_state(tmp_path / "shallow/state.json", state)
     assert pilot.dispatch_one(tmp_path, [target()], 1) == 0
+    assert not jobs
+    state["blocked_work"][core.work_key(key, "pickup")] = dict(reason="repeated_unproductive_harvests", attempts=1)
+    core.write_state(tmp_path / "shallow/state.json", state)
+    assert pilot.dispatch_one(tmp_path, [target()], 1) == 2
     assert not jobs
     assert pilot.dispatch_one(tmp_path, [target()], 1, retry_keys=frozenset([key])) == 0
     assert len(jobs) == 1

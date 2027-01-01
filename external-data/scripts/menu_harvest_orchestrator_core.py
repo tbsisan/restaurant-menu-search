@@ -899,6 +899,16 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
             if profile not in busy and profile not in cooldowns:
                 is_busy = profile_tabs(profile) if profile_busy is None else profile_busy(profile)
                 (external_busy if is_busy else idle).append(profile)
+        retry_keys = getattr(args, "shallow_retry_keys", frozenset()) if namespace == "shallow" else frozenset()
+        # An audited empty-menu retry has already used the shallow worker's
+        # one unproductive attempt. Keep explicit and unrelated blocks intact.
+        for target in retry_keys:
+            if (target, "pickup") not in requested:
+                continue
+            key_to_retry = work_key(target, "pickup")
+            block = state["blocked_work"].get(key_to_retry, {})
+            if block.get("reason") == "repeated_unproductive_harvests" and block.get("attempts") == 1:
+                del state["blocked_work"][key_to_retry]
         blocked = {pair for pair in requested if work_key(*pair) in state['blocked_work']}
         if not state['jobs'] and requested <= completed:
             print('all requested harvests are complete; stopping')
@@ -945,7 +955,7 @@ def _dispatch_loop(args, providers, *, namespaced, profile_busy=None):
                 provider_cooldown=provider_cooldown,
                 restaurant_cooldown_jitter=jitter,
                 balance_providers=balance_providers,
-                shallow_retry_keys=getattr(args, "shallow_retry_keys", frozenset()) if namespace == "shallow" else frozenset(),
+                shallow_retry_keys=retry_keys,
                 eligible_profiles=profile_filter,
                 now=now,
             )
