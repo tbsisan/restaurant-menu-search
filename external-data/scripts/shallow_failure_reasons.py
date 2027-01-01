@@ -65,6 +65,7 @@ REASONS = {
     "unsupported_scheduling_choice": "No supported pickup time to select",
     "scheduled_pickup_time_mismatch": "Pickup summary showed a different time than requested",
     "toast_pickup_unverified": "Couldn’t verify Toast takeout",
+    "toast_empty_menu": "Toast returned zero menu items",
     "toast_interaction_error": "Couldn’t complete the Toast page interaction",
     "toast_operation_error": "Toast menu operation failed",
     "toast_inventory_changed": "Toast menu changed during capture",
@@ -165,6 +166,10 @@ def describe(kind, status, metrics=None, exit_code=None, controls=None):
                    "unverified_store_or_mode": "unverified store or order mode"}
             details.append("Refresh skipped · " + why.get(str(reload.get("skip_reason")), "page could not be verified"))
     availability = _mapping(metrics.get("ordering_availability"))
+    if code in ("menu_unavailable", "toast_empty_menu") and metrics.get("toast_menu_mode"):
+        details.append("Menu items unavailable" if code == "menu_unavailable" else "No banner recorded")
+        if metrics["toast_menu_mode"] == "delivery":
+            details.append("Delivery selected · Pickup unknown")
     if code == "ordering_unavailable" and availability.get("banner") == "Pickup and delivery marked closed":
         details.append("Pickup and delivery marked closed")
     http_status = metrics.get("menu_http_status")

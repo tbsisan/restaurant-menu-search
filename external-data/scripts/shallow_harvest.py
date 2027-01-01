@@ -362,8 +362,11 @@ def run_worker(args):
                 metrics.update(branch_recovery=doc["branch_recovery"], redirected_from=doc["redirected_from"])
             if provider == "grubhub" and doc.get("overlap_resolution"):
                 metrics["inventory_resolution"] = doc["overlap_resolution"]["reason"]
-            if provider == "doordash" and doc.get("ordering_status") in (
-                    "inactive_listing", "menu_unavailable", "ordering_unavailable"):
+            toast_notice = provider == "toast" and doc.get("ordering_status") == "menu_unavailable"
+            if toast_notice:
+                metrics["toast_menu_mode"] = doc["toast_menu_mode"]
+            if toast_notice or (provider == "doordash" and doc.get("ordering_status") in (
+                    "inactive_listing", "menu_unavailable", "ordering_unavailable")):
                 failure = doc["ordering_status"]
                 notice = {"availability": failure, "banner": doc["ordering_notice"],
                           "raw_sha256": evidence(attempt, doc["raw_path"]), "raw_path": doc["raw_path"]}

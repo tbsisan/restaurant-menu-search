@@ -61,11 +61,11 @@ def listing_url(provider, value):
     return parsed._replace(query=query, fragment="").geturl()
 
 
-def screenshot_links(images, archive, visit, last):
-    """Register only known PNG artifacts from the matching attempt, never whole directories."""
+def matching_attempt(archive, visit, last):
+    """Resolve a single receipt in the expected batch and branch directory."""
     folder = (PROJECT / visit["folder"]).resolve()
     if not folder.is_relative_to(archive) or folder.parts[-2:] != (visit["provider"], visit["canonical_id"]):
-        return []
+        return None
     matches = []
     for receipt in folder.glob("attempts/*/result.json"):
         if receipt.resolve() != receipt:
@@ -82,9 +82,13 @@ def screenshot_links(images, archive, visit, last):
             if actual.get("finished_at") != last.get("finished_at") or actual.get("target") != last.get("target"):
                 continue
         matches.append(receipt.parent)
-    if len(matches) != 1:
+    return matches[0] if len(matches) == 1 else None
+
+
+def screenshot_links(images, attempt):
+    """Register only known PNG artifacts from the matching attempt, never whole directories."""
+    if not attempt:
         return []
-    attempt = matches[0]
     raw = attempt / "pickup/menus/raw"
     candidates = [("Page", attempt / "evidence/pickup/page.png"),
                   ("Order controls", raw / "grubhub-order-failure.png")]
@@ -408,7 +412,15 @@ def snapshot(plan, db, root, now=None, *, images=None):
                 finding = describe(v["failure_kind"], v["status"], last.get("metrics"), last.get("exit_code"),
                                    metadata.get("grubhub_controls"))
             shot_visit = v if source == "batch" else {**v, "attempt": metadata.get("attempt_id")}
-            shots = screenshot_links(images, archive, shot_visit, last) if images is not None else []
+            check_toast = p == "toast" and last and v["failure_kind"] == "toast_pickup_unverified"
+            attempt = matching_attempt(archive, shot_visit, last) if images is not None or check_toast else None
+            if check_toast and attempt:
+                from shallow_toast import saved_empty_menu
+                empty = saved_empty_menu(last.get("target", {}), attempt / "toast.json.discovery.json")
+                if empty:
+                    finding = describe("menu_unavailable" if empty["notice"] else "toast_empty_menu",
+                                       v["status"], {"toast_menu_mode": empty["mode"]})
+            shots = screenshot_links(images, attempt) if images is not None else []
             issues.append(dict(provider=p, restaurant=v["restaurant"], city=v["city"] or "",
                                menu_url=listing_url(p, v["menu_url"]), screenshots=shots,
                                source=source, batch_number=batch_number, follow=follow, **finding))

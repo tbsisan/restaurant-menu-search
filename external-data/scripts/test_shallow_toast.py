@@ -273,10 +273,10 @@ def test_app_duplicate_next_pickup_menu_requires_identical_catalog():
         coverage(snapshot, APP, APP)
 
 
-def unverified_discovery(page):
+def unverified_discovery(page, *, has_item_card=True):
     import hashlib
 
-    page["signature"] = {"readyState": "complete", "hasItemCard": True,
+    page["signature"] = {"readyState": "complete", "hasItemCard": has_item_card,
                          "hasToastAsset": True, "hasFulfillmentPanel": False, "title": "Test Cafe"}
     page["toast_app"]["pickup"] = False
     digest = hashlib.sha256(json.dumps(page, sort_keys=True).encode()).hexdigest()
@@ -286,6 +286,86 @@ def unverified_discovery(page):
     return {"snapshot": page, "method": shallow_toast.toast_discovery.METHOD, "requested_source_url": APP,
             "resolved_source_url": APP, "coverage": {"reasons": ["toast_app_pickup_unverified"]},
             "complete": False, "traversal": traversal}
+
+
+@pytest.mark.parametrize("text,cards,expected", [
+    ("Delivery\nMenu items unavailable\nOther text", [], "Menu items unavailable"),
+    (" MENU  ITEMS unavailable. ", [], "MENU ITEMS unavailable."),
+    ("Some menu items unavailable", [], None),
+    ("Menu items unavailable", [{"name": "Soup"}], None),
+])
+def test_app_notice_keeps_only_whole_visible_line(text, cards, expected):
+    expression = snapshot_expression("({cards:input.cards,headings:[]})", "({})")
+    harness = """
+        const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+        const window = {__OO_STATE__:{ROOT_QUERY:{}}};
+        const location = new URL('https://toast.app/r/test-cafe/order');
+        const document = {querySelectorAll: () => [],querySelector: () => null,body:{innerText: input.text}};
+        console.log(JSON.stringify(""" + expression + """));
+    """
+    raw = subprocess.check_output(["node", "-e", harness], input=json.dumps(dict(text=text,cards=cards)), text=True)
+    assert "Other text" not in raw
+    assert json.loads(raw)["toast_app"].get("menu_notice") == expected
+
+
+@pytest.mark.parametrize("change", [None, "no_banner", "other_guid", "different_page", "items", "challenge",
+                                    "unstable", "other_query", "wrong_exit", "no_query"])
+def test_empty_toast_menu_requires_stable_visible_evidence(tmp_path, monkeypatch, change):
+    from types import SimpleNamespace
+    import shallow_harvest as worker
+    from shallow_failure_reasons import describe
+    target = app_target()
+    page = app_snapshot()
+    page.update(cards=[], headings=[])
+    app = page["toast_app"]
+    app.update(delivery=True, menu_notice="Menu items unavailable")
+    query, = app["pages"]
+    query.update(menus=[], count=0, total=0)
+    if change == "no_banner":
+        del app["menu_notice"]
+    if change == "items":
+        query["total"] = 18
+    if change == "no_query":
+        app["pages"] = []
+    if change == "other_query":
+        query["key"] = query["key"].replace(GUID, ITEM)
+    if change == "other_guid":
+        target["store_id"] = ITEM
+    if change == "different_page":
+        page["source_url"] = APP.replace("test-cafe", "other")
+    data = unverified_discovery(page, has_item_card=False)
+    if change == "challenge":
+        data["traversal"]["stop_reason"] = "challenge_timeout"
+    if change == "unstable":
+        data["traversal"]["observation_trace"][-2] = {"extraction": {"snapshot_sha256": "different"}}
+    folder = tmp_path / "toast" / target["canonical_id"]
+    attempt = folder / "attempts" / "one"
+    attempt.mkdir(parents=True)
+    (attempt / "target.json").write_text(json.dumps(target))
+
+    def run(command, check):
+        (attempt / "toast.json.discovery.json").write_text(json.dumps(data))
+        raise subprocess.CalledProcessError(2 if change == "wrong_exit" else 1, command)
+
+    monkeypatch.setattr(shallow_toast.subprocess, "run", run)
+    if change not in (None, "no_query"):
+        with pytest.raises(subprocess.CalledProcessError):
+            shallow_toast.capture(target, attempt, "fixture")
+        saved = shallow_toast.saved_empty_menu(target, attempt / "toast.json.discovery.json")
+        if change == "no_banner":
+            assert saved == {"notice": None, "mode": "delivery"}
+        elif change != "wrong_exit":
+            assert saved is None
+        return
+    monkeypatch.setattr(worker, "route_environment", lambda _: {})
+    monkeypatch.setattr(worker, "profile_tabs", lambda _: [])
+    monkeypatch.setattr(worker, "close_current_tab_only", lambda _: None)
+    worker.run_worker(SimpleNamespace(attempt=attempt, profile_id="fixture"))
+    result = json.loads((attempt / "result.json").read_text())
+    assert result["status"] == "ordering_unavailable" and result["failure_kind"] == "menu_unavailable"
+    assert result["metrics"]["ordering_availability"]["banner"] == "Menu items unavailable"
+    assert not result["unproductive"] and not (folder / "menu.json").exists()
+    assert "Pickup unknown" in describe("menu_unavailable", result["status"], result["metrics"])["detail"]
 
 
 @pytest.mark.parametrize("change", [None, "partial", "delivery", "other_branch", "challenge",

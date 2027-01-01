@@ -91,6 +91,17 @@ and any section gaps in the visit metadata. Empty subsets stay out of search.
   Clover and BeyondMenu still require their existing adapter evidence
   before returning an inventory.
 
+### Toast menu availability
+
+An empty Toast menu can appear in delivery mode with pickup unverified.
+Save the visible line “Menu items unavailable” only when no cards are
+rendered. The shallow worker checks the stable branch snapshot and any
+embedded menu counts before recording `menu_unavailable`. The dashboard
+shows the ordering mode and keeps pickup unknown if delivery was selected.
+If an earlier capture has a verified zero count but no saved notice, the
+dashboard reports zero items and preserves the original receipt. Neither
+result establishes that the business is closed.
+
 ### DoorDash ordering notices
 
 The shallow worker records a visible store-level “Menu unavailable” dialog

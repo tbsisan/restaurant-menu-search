@@ -60,7 +60,15 @@ APP_EVIDENCE_JS = r"""(() => {
   }
   const delivery = Boolean(document.querySelector('[data-testid="delivery-summary"]'))
     || Boolean(selected && /delivery/i.test(selected.textContent));
-  return {toast_app:{pickup, delivery, pages}};
+  const toast_app = {pickup, delivery, pages};
+  // Only save the short visible notice. Never copy the rest of the page.
+  if (!cards.length) {
+    const notice = (document.body?.innerText || '').split(/\r?\n/)
+      .map(line => line.trim().replace(/\s+/g,' '))
+      .find(line => /^menu items unavailable[.!]?$/i.test(line));
+    if (notice) toast_app.menu_notice = notice;
+  }
+  return {toast_app};
 })()"""
 
 
