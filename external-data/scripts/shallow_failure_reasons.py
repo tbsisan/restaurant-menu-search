@@ -160,11 +160,16 @@ def describe(kind, status, metrics=None, exit_code=None, controls=None):
         if reload.get("outcome") == "scroll_stalled":
             details.append("Still stalled after one refresh")
         elif reload.get("outcome") == "skipped":
-            why = {"dialog_or_challenge_frame": "dialog or security check visible",
+            why = {"dialog_or_challenge_frame": "dialog or security frame (type not recorded)",
+                   "dialog_visible": "dialog visible",
+                   "challenge_frame": "security frame visible",
+                   "dialog_and_challenge_frame": "dialog and security frame visible",
                    "access_check": "security check visible", "url_changed": "page changed",
                    "route_unverified": "unverified connection", "page_state_missing": "page state missing",
                    "unverified_store_or_mode": "unverified store or order mode"}
             details.append("Refresh skipped · " + why.get(str(reload.get("skip_reason")), "page could not be verified"))
+            if reload.get("screenshot") == "failed":
+                details.append("Screenshot failed")
     availability = _mapping(metrics.get("ordering_availability"))
     if code in ("menu_unavailable", "toast_empty_menu") and metrics.get("toast_menu_mode"):
         details.append("Menu items unavailable" if code == "menu_unavailable" else "No banner recorded")

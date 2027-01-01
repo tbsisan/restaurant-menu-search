@@ -119,12 +119,16 @@ def page_challenge_signal(url: str | None, title: str | None = None) -> str | No
     return None
 
 
-_RELOAD_STATE_JS = """(() => ({
-  url:location.href, title:document.title, y:scrollY,
-  blocked:[...document.querySelectorAll('dialog[open],[role="dialog"],[aria-modal="true"],' +
-    'iframe[src*="challenges.cloudflare.com"],iframe[src*="captcha"]')].some(e=>e.getClientRects().length),
-  editable:!!document.activeElement?.closest('input,textarea,select,[contenteditable],[role="textbox"],iframe')
-}))()"""
+_RELOAD_STATE_JS = """(() => {
+  const visible = selector => [...document.querySelectorAll(selector)].some(e=>e.getClientRects().length);
+  const dialog = visible('dialog[open],[role="dialog"],[aria-modal="true"]');
+  const frame = visible('iframe[src*="challenges.cloudflare.com"],iframe[src*="captcha"]');
+  return {
+    url:location.href, title:document.title, y:scrollY,
+    blocked:dialog || frame, dialog, frame,
+    editable:!!document.activeElement?.closest('input,textarea,select,[contenteditable],[role="textbox"],iframe')
+  };
+})()"""
 
 
 def reload_stalled_menu(client, tab, *, matches_url, restore, reason="Menu scroll stalled", diagnostics=None):
@@ -146,6 +150,10 @@ def reload_stalled_menu(client, tab, *, matches_url, restore, reason="Menu scrol
         if not matches_url(page["url"]):
             return skip("url_changed")
         if page.get("blocked") is not False:
+            if page.get("dialog") is True:
+                return skip("dialog_and_challenge_frame" if page.get("frame") is True else "dialog_visible")
+            if page.get("frame") is True:
+                return skip("challenge_frame")
             return skip("dialog_or_challenge_frame")
         return page
 

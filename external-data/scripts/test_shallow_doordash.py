@@ -107,17 +107,28 @@ def test_missing_route_stops_before_navigation(browser, tmp_path):
         worker.capture(TARGET, tmp_path, "fixture")
 
 
-@pytest.mark.parametrize("outcome", ["restarted", "blocked", "late_notice"])
+@pytest.mark.parametrize("outcome", ["restarted", "dialog", "frame", "both", "image_failure", "late_notice"])
 def test_empty_scroll_refreshes_once_or_preserves_the_blocker(browser, tmp_path, monkeypatch, outcome):
     import menu_browser_interactions as ui
     browser.state.update(feed_candidate=False)
     original = browser.evaluate
     refreshed = []
     browser.refresh = refreshed.append
+    screenshots = []
+
+    def screenshot(tab):
+        screenshots.append(tab)
+        if outcome == "image_failure":
+            raise OSError("offline")
+        return b"\x89PNG\r\n\x1a\nfixture"
+
+    browser.screenshot = screenshot
 
     def evaluate(tab, expression):
         if expression == ui._RELOAD_STATE_JS:
-            return dict(url=URL, y=0, blocked=outcome != "restarted")
+            return dict(url=URL, y=0, blocked=outcome != "restarted",
+                        dialog=outcome in {"dialog", "both", "image_failure", "late_notice"},
+                        frame=outcome in {"frame", "both"})
         if expression == dd.COLLECT_STEP_JS:
             return {"items": []}
         if expression == dd.SCROLL_STATE_JS:
@@ -130,6 +141,12 @@ def test_empty_scroll_refreshes_once_or_preserves_the_blocker(browser, tmp_path,
     result = worker.capture(TARGET, tmp_path, "fixture")
     assert not result["inventory_complete"] and result["items"] == []
     assert len(refreshed) == (1 if outcome == "restarted" else 0)
+    assert screenshots == ([] if outcome == "restarted" else ["tab"])
+    png = tmp_path / "evidence/pickup/page.png"
+    if outcome in {"restarted", "image_failure"}:
+        assert not png.exists()
+    else:
+        assert png.read_bytes() == b"\x89PNG\r\n\x1a\nfixture"
     if outcome == "late_notice":
         assert result["ordering_status"] == "inactive_listing"
     else:
@@ -139,7 +156,10 @@ def test_empty_scroll_refreshes_once_or_preserves_the_blocker(browser, tmp_path,
         if outcome == "restarted":
             assert reload["outcome"] == "scroll_stalled"
         else:
-            assert reload["skip_reason"] == "dialog_or_challenge_frame"
+            assert reload["skip_reason"] == {"dialog": "dialog_visible", "frame": "challenge_frame",
+                                             "both": "dialog_and_challenge_frame",
+                                             "image_failure": "dialog_visible"}[outcome]
+            assert reload["screenshot"] == ("failed" if outcome == "image_failure" else "saved")
 
 
 def test_partial_capture_retains_evidence(browser, tmp_path):

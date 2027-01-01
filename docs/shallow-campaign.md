@@ -572,6 +572,14 @@ It checks the store, pickup mode and menu URL again. A dialog, security
 check or changed URL can prevent the refresh. The failure details show why
 the worker skipped it. An explicit store restriction takes precedence.
 
+When the refresh check finds a dialog, a security frame or both on the
+same menu, the shallow worker saves one screenshot to the attempt's
+`evidence/pickup/page.png`. The local dashboard links it as **Page**.
+The presence of a frame alone does not establish a security timeout.
+Older records that combined the two signals retain their ambiguous label.
+If the screenshot fails, the dashboard keeps the original failure reason
+and reports the missing screenshot.
+
 If the first visit stalls with zero items both before and after that
 refresh, the supervisor queues the same listing once more in the active
 batch. It runs other ready work first. A partial menu, skipped refresh or

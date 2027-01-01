@@ -68,7 +68,7 @@ from menu_browser_interactions import (
 from menu_capture_control import Pacing, run_capture, retry_allowed
 from menu_virtualized_discovery import discover, Observation, Viewport, StopDiscovery
 from menu_capture_storage import (
-    atomic_json as write_json_checkpoint, capture_lock, load_checkpoint,
+    atomic_json as write_json_checkpoint, atomic_write, capture_lock, load_checkpoint,
     validate_object, CheckpointError, CaptureLockedError,
 )
 from menu_options_storage import compact_doordash_harvest, expand_doordash_harvest
@@ -1185,6 +1185,7 @@ def collect_items(
     checkpoint_path: Path | None = None,
     checkpoint_callback: Callable[[list[dict[str, Any]]], None] | None = None,
     progress_callback: Callable | None = None,
+    blocked_screenshot: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Adapt shared traversal to DoorDash's URL-bound cards and evidence schema."""
     adaptive = max_scrolls is None
@@ -1253,8 +1254,21 @@ def collect_items(
             if not isinstance(reset, dict) or reset.get('url') != collection_url:
                 raise StopDiscovery('collection_state_url_mismatch')
 
-        return reload_stalled_menu(client, tab_id, matches_url=lambda url: url == collection_url,
-                                   restore=restore, diagnostics=reload_diagnostics)
+        refreshed = reload_stalled_menu(client, tab_id, matches_url=lambda url: url == collection_url,
+                                        restore=restore, diagnostics=reload_diagnostics)
+        # Capture the verified storefront before any further collection or dismissal.
+        if not refreshed and blocked_screenshot and reload_diagnostics.get("skip_reason") in {
+                "dialog_visible", "challenge_frame", "dialog_and_challenge_frame", "dialog_or_challenge_frame"}:
+            try:
+                image = client.screenshot(tab_id)
+                if not isinstance(image, bytes) or not image.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise ValueError("Invalid screenshot")
+                atomic_write(blocked_screenshot, image)
+                reload_diagnostics["screenshot"] = "saved"
+            except (OSError, ValueError, requests.RequestException):
+                # An evidence failure must not replace the original stall diagnosis.
+                reload_diagnostics["screenshot"] = "failed"
+        return refreshed
 
     try:
         initial_page, initial_wait, early = _wait_for_store_menu(client, tab_id)

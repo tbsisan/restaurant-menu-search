@@ -65,7 +65,8 @@ def _inventory(client, target, workdir, requested, store_id, *, lookahead=False)
                                       discovery={"traversal": progress}, state="in_progress")
 
     started = dd.utc_timestamp()
-    items, discovery = dd.collect_items(client, tab, progress_callback=checkpoint)
+    items, discovery = dd.collect_items(client, tab, progress_callback=checkpoint,
+                                        blocked_screenshot=workdir / "evidence/pickup/page.png")
     observed = dd.utc_timestamp()
     dd.stamp_live_discovery_items(items, observed)
     discovery["egress"] = client.egress_evidence
@@ -114,7 +115,7 @@ def _inventory(client, target, workdir, requested, store_id, *, lookahead=False)
         "warnings": snapshot["warnings"],
     }
     if (reload := discovery.get("traversal", {}).get("scroll_reload")):
-        result["scroll_reload"] = {k: reload[k] for k in ("outcome", "observed_item_count", "skip_reason")
+        result["scroll_reload"] = {k: reload[k] for k in ("outcome", "observed_item_count", "skip_reason", "screenshot")
                                    if k in reload}
         result["scroll_reload"]["same_menu"] = bool(collected and collected == final
                                                     and not discovery.get("problem_signals")

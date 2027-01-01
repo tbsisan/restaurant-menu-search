@@ -11,6 +11,21 @@ from test_shallow_campaign import listing, workers, write_plan
 from test_shallow_dashboard import snapshot
 
 
+@pytest.mark.parametrize("reason,label", [
+    ("dialog_or_challenge_frame", "dialog or security frame (type not recorded)"),
+    ("dialog_visible", "dialog visible"),
+    ("challenge_frame", "security frame visible"),
+    ("dialog_and_challenge_frame", "dialog and security frame visible"),
+])
+def test_skipped_scroll_refresh_describes_only_observed_blockers(reason, label):
+    reload = {"outcome": "skipped", "skip_reason": reason}
+    metrics = {"scroll_reload": reload}
+    detail = describe("menu_scroll_stalled", "incomplete", metrics)["detail"]
+    assert detail == "Refresh skipped · " + label
+    reload["screenshot"] = "failed"
+    assert describe("menu_scroll_stalled", "incomplete", metrics)["detail"] == detail + " · Screenshot failed"
+
+
 def test_all_control_failures_are_named_and_availability_is_distinct():
     for code in controls.REASONS:
         assert describe(code, "failed")["code"] == code
