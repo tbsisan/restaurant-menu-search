@@ -161,5 +161,41 @@
       "https://www.ubereats.com/store/new-york-platter/zsn1cbqpXnKqZ9OmPSpUjQ",
       "external-data/raw-untracked/shallow-production/batch-0004/shallow/ubereats/dr-56dfde4dc327/attempts/2c1937948cb1/evidence/pickup/page.txt"
     ]
+  },
+  {
+    "canonical_id": "dr-871316e04ee9",
+    "name": "Eddy's Family Dining",
+    "address": "30149 Ford Rd, Garden City, MI",
+    "source_keys": [
+      "ubereats:f2c4466e-e789-43ee-a92d-d52dd64828be",
+      "overture:5a6fd5b7-0a98-4cb3-9500-ffe0afdfe6e4",
+      "foursquare:65ba840cd9cde77e6f1be31a"
+    ],
+    "reviewed": "2027-01-01",
+    "status": "permanently_closed",
+    "evidence": "The operator confirmed permanent closure of Eddy's Family Dining in Garden City. The Uber Eats visit showed unavailable ordering. A separate Foursquare record for Eddy's at the same address already reported closure.",
+    "references": [
+      "https://www.ubereats.com/store/eddys-family-dining/8sRGbueJQ-6pLdUt1kgovg",
+      "external-data/raw-untracked/shallow-production/batch-0003/shallow/ubereats/dr-871316e04ee9/attempts/2174bb57bee3/evidence/pickup/page.txt"
+    ]
+  },
+  {
+    "canonical_id": "dr-5a750b19a52b",
+    "name": "Nautilus Sub & Pizza Shop (Cherry Hill Rd)",
+    "aliases": ["Nautilus Pizza & Subs", "Nautilus Sub & Pizza", "Nautilus Sub & Pizza Shop", "Nautilus Subs"],
+    "address": "35045 Cherry Hill Rd, Westland, MI",
+    "source_keys": [
+      "ubereats:add369e8-05da-45eb-b037-e8eadc8a1219",
+      "overture:cdc9de99-c471-4274-a26b-04c288640e0b",
+      "osm:node/13060091291",
+      "foursquare:4cc4f0303ed5199cea9e4a1e"
+    ],
+    "reviewed": "2027-01-01",
+    "status": "permanently_closed",
+    "evidence": "The operator confirmed permanent closure of the Cherry Hill Road sub shop. The previous worker error does not establish closure.",
+    "references": [
+      "https://www.ubereats.com/store/nautilus-sub-%26-pizza-shop-cherry-hill-rd/rdNp6AXaReuwN-jq3IoSGQ",
+      "external-data/raw-untracked/shallow-production/batch-0003/shallow/ubereats/dr-5a750b19a52b/attempts/4ff0d924487d/evidence/pickup/page.txt"
+    ]
   }
 ]
