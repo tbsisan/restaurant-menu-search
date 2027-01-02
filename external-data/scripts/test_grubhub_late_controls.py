@@ -367,11 +367,25 @@ def test_store_info_link_and_disabled_switch_are_distinct(page):
         assert not state['switchable']
 
 
-@pytest.mark.parametrize("notice", ["none", "already_visible", "late"])
+@pytest.mark.parametrize("notice", ["none", "already_visible", "late", "delivery_only"])
 def test_switch_location_uses_the_exact_visible_store_button(page, monkeypatch, notice):
     import grubhub_branch_recovery as branch
 
     client, tab = page
+    delivery = """
+        <nav><button data-testid="nav-sign-in">Sign in</button></nav>
+        <div role="dialog" data-testid="modal-backdrop" style="position:fixed;inset:0">
+          <h2>This location is delivery-only</h2>
+          <button onclick="if(event.isTrusted) this.parentElement.remove()">Switch to Delivery</button>
+          <button>Find pickup nearby</button>
+        </div>
+        <main hidden>
+          <input type="radio" name="orderMethod" value="DELIVERY" checked>
+          <input type="radio" name="orderMethod" value="PICKUP" id="pickup">
+          <button data-testid="order-method-radio-option-PICKUP"
+                  onclick="if(event.isTrusted) document.getElementById('pickup').checked=true">Pickup</button>
+        </main>
+    """
     install(client, tab, """
         <button onclick="document.querySelector('section').hidden=false">
           <span>Switch location</span>
@@ -383,10 +397,12 @@ def test_switch_location_uses_the_exact_visible_store_button(page, monkeypatch, 
           </div>
           <div data-testid="location-row-12">
             <div>123 Main Street</div>
-            <button data-testid="select-location-12" onclick="document.body.dataset.picked='12'">Select</button>
+            <button data-testid="select-location-12" onclick="
+                document.body.dataset.picked='12'; this.closest('section').hidden=true;
+                if(document.querySelector('main')) document.querySelector('main').hidden=false">Select</button>
           </div>
         </section>
-    """ + (NO_PREORDERS if notice == "already_visible" else ""))
+    """ + {"already_visible": NO_PREORDERS, "delivery_only": delivery}.get(notice, ""))
     read = client.evaluate
     click = client.click
     switches = []
@@ -407,6 +423,10 @@ def test_switch_location_uses_the_exact_visible_store_button(page, monkeypatch, 
                 return url
             if script == branch.STATE_JS:
                 return dict(read(tab, script), url=url)
+            if notice == "delivery_only":
+                state = read(tab, script)
+                return dict(state, restaurant_id=store, request_matches_restaurant=True,
+                            last_request_mode=state["selected"], request_started_ms=read(tab, "Date.now()"))
             return dict(restaurant_id=store, selected="PICKUP", last_request_mode="PICKUP",
                         request_matches_restaurant=True, request_started_ms=read(tab, "Date.now()"))
         return read(tab, script)
@@ -415,15 +435,23 @@ def test_switch_location_uses_the_exact_visible_store_button(page, monkeypatch, 
     # Local about:blank fixture. No target navigation or proxy is used.
     monkeypatch.setattr(client, "route_verified", True)
     monkeypatch.setattr(client, "proxy", {"host": "fixture"})
+
+    def pickup():
+        if notice == "delivery_only":
+            return modes.select_order_mode(client, tab, "pickup", expected_restaurant_id="12")
+        return dict(ui_verified=True, selected_mode="pickup")
+
     result = branch.recover_pickup_branch(
-        client, tab, "https://www.grubhub.com/restaurant/test/12", "123 Main St", (42.3, -83.2),
-        lambda: dict(ui_verified=True, selected_mode="pickup"),
+        client, tab, "https://www.grubhub.com/restaurant/test/12", "123 Main St", (42.3, -83.2), pickup,
         modes.ControlFailure("Redirect", "grubhub_branch_mismatch", dict(restaurant_id="99")))
     assert result["branch_recovery"] == "switch_location"
     assert read(tab, "document.body.dataset.picked") == "12"
     assert len(switches) == (2 if notice == "late" else 1)
-    assert read(tab, "fixtureEvents.filter(e=>e.type==='click').map(e=>e.trusted)") == (
-        [True, True] if notice == "none" else [True, True, True])
+    if notice == "delivery_only":
+        assert read(tab, "document.getElementById('pickup').checked")
+        assert result["last_restaurant_request_mode"] == "PICKUP"
+    count = {"none": 2, "delivery_only": 4}.get(notice, 3)
+    assert read(tab, "fixtureEvents.filter(e=>e.type==='click').map(e=>e.trusted)") == [True] * count
 
 
 def test_public_address_uses_exact_signed_out_suggestion(page, monkeypatch):

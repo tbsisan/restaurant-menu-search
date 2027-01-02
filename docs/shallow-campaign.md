@@ -673,7 +673,18 @@ before trying that button once more. Leave unrelated dialogs for review.
 If the initial pickup page redirects to another numeric store ID, try
 **Switch location** once, before reading the menu. Choose only the button
 for the requested ID. A conflicting street, duplicate row or disabled
-button stops the visit. If Grubhub offers no row for the store, a
+button stops the visit.
+
+When “This location is delivery-only” covers **Switch location**, a
+signed-out visit can use **Switch to delivery** once to reach the picker.
+Require a matching request for the displayed store and a unique enabled
+action. Discard the other store's mode and prices. After switching, select
+pickup again if offered. If the requested store itself shows a delivery-only
+notice, require a new delivery request for that store and save a separate
+[delivery catalog](#delivery-menus-in-search). A missing control or stale
+request alone cannot establish delivery-only status.
+
+If Grubhub offers no row for the store, a
 signed-out session can enter the public restaurant address associated
 with the job's location, select a unique matching suggestion and reopen
 the original URL in the same verified tab.
@@ -686,8 +697,8 @@ outgoing IP before navigating. Never carry over a saved pin. Do not
 repeat this fallback for another redirect, a challenge, an unknown
 dialog or ambiguous store controls.
 
-Switching branches can reset the page to delivery. Require the requested
-store ID and fresh pickup evidence before collecting prices. A branch
+Require the requested store ID and fresh pickup evidence before
+collecting pickup prices. A branch
 change, a switch to delivery or a “Switch to pickup” prompt during the
 main shallow scroll can trigger one restart. Keep the interrupted pass
 as incomplete and start over with a fresh pickup catalog. Never join the

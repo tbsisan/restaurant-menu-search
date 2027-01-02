@@ -34,7 +34,7 @@ from grubhub_options import capture_options, capture_key, read_checkpoint, write
 from grubhub_options_api import fetch_full_catalog
 from grubhub_category_recovery import revisit
 from grubhub_branch_recovery import (fresh_branch_candidate, pickup_matches_branch, pickup_reset_signal,
-                                     recover_pickup_branch, recover_pickup_reset, verify_fresh_pickup)
+                                     recover_pickup_branch, recover_pickup_reset, select_after_redirect)
 from grubhub_order_mode import output_directory, select_order_mode, PickupUnavailable, OrderControlsTimeout, ControlFailure
 from grubhub_control_evidence import delivery_only, diagnostics, empty_menu_reason, save_failure, transient_controls
 from grubhub_inventory import (ScrollBudget, category_budget, delivery_price_index, label,
@@ -455,11 +455,22 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 # Use the first navigation. Reopening a matched store once a
                 # pin exists can itself cause another redirect (Cold Stone).
                 since = client.evaluate(tab_id, "performance.timeOrigin")
-                return verify_fresh_pickup(client, tab_id, rest_id_for_catalog, since, select_mode())
+                return select_after_redirect(client, tab_id, rest_id_for_catalog, since, select_mode)
+
+        def select_initial_branch():
+            # A recovered branch may itself be delivery-only. Handle its
+            # refusal in the same place as a direct visit, before traversal.
+            try:
+                return select_mode()
+            except ControlFailure as exc:
+                if (exc.reason != "grubhub_branch_mismatch" or expected_mode != "pickup"
+                        or not verified_route or not rest_id_for_catalog):
+                    raise
+                return recover_pickup(recover_pickup_branch, exc)
 
         if expected_mode:
             try:
-                mode_context = select_mode()
+                mode_context = select_initial_branch()
             except PickupUnavailable as exc:
                 # A pickup failure alone never authorizes reading delivery prices.
                 proof = exc.diagnostics
@@ -481,6 +492,10 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 # Keep the original pickup directory and its observation history
                 # isolated even if the tab changes mode again during traversal.
                 delivery_catalog = True
+                if proof.get('branch_recovery'):
+                    verified = dict(verified, branch_recovery=proof['branch_recovery'],
+                                    redirected_from=proof['redirected_from'],
+                                    public_pin_applied=bool(proof.get('public_pin_applied')))
                 expected_mode, mode_context = 'delivery', verified
                 lookahead = allow_closed_preorder = False
                 out_dir = out_dir / 'delivery-catalog'
@@ -511,11 +526,6 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                                            matches_url=lambda u: restaurant_identity(u) == rest_id_for_catalog,
                                            reason='Grubhub order controls did not load'):
                     raise
-            except ControlFailure as exc:
-                if (exc.reason != "grubhub_branch_mismatch" or expected_mode != "pickup"
-                        or not verified_route or not rest_id_for_catalog):
-                    raise
-                mode_context = recover_pickup(recover_pickup_branch, exc)
         client.dismiss_modal(tab_id)
         catalog_diagnostics = []
         delivery_prices = {}

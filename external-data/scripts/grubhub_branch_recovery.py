@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 import requests
 
 from grubhub_capture_control import restaurant_identity
-from grubhub_order_mode import ControlFailure, ORDER_MODE_STATE_JS
+from grubhub_order_mode import ControlFailure, DELIVERY_ONLY_SWITCH, ORDER_MODE_STATE_JS, PickupUnavailable
 from harvest_location import public_address
 from menu_browser_interactions import InteractionError, poll_until
 from restaurant_address_matching import compare_streets, parse_street
@@ -123,13 +123,19 @@ def _choose_branch(client, tab, url, address, point, original, *, allow_pin):
                           timeout_s=3).value
 
     def clear_notice(state):
-        # Only acknowledge an explicit no-preorders notice on the redirected
-        # store. Never select a time or change its fulfillment settings.
         if not state["blocked"] or state["picker"] or _branch(state["url"]) != other:
             raise original
         try:
             if not client.dismiss_modal(tab, preorder_notice_only=True):
-                raise original
+                # The redirect's delivery-only modal covers Switch location.
+                # This choice is only navigation. Never use this store's
+                # availability, request or menu as evidence for the target.
+                prompt = client.evaluate(tab, ORDER_MODE_STATE_JS)
+                if (not state["signed_out"] or not state["switchable"]
+                        or prompt.get("restaurant_id") != other or not prompt.get("request_matches_restaurant")
+                        or not prompt.get("delivery_only") or not prompt.get("delivery_switch")
+                        or not _click(client, tab, DELIVERY_ONLY_SWITCH)):
+                    raise original
         except requests.HTTPError as exc:
             if exc.response is None or exc.response.status_code not in (409, 504):
                 raise
@@ -222,6 +228,32 @@ def verify_fresh_pickup(client, tab, wanted, since, context):
     return dict(context, last_restaurant_request_mode="PICKUP")
 
 
+def select_after_redirect(client, tab, wanted, since, select_mode):
+    """Require fresh traffic from the selected store for either fulfillment mode."""
+    try:
+        context = select_mode()
+    except PickupUnavailable as exc:
+        # Only the caller's existing delivery-catalog policy may accept this
+        # refusal. A pre-switch delivery response is never sufficient.
+        if exc.reason != "delivery_only" or exc.diagnostics.get("restaurant_id") != wanted:
+            raise
+
+        def verified(s):
+            return (s.get("restaurant_id") == wanted and s.get("request_matches_restaurant") is True
+                    and s.get("last_request_mode") == "DELIVERY" and not s.get("blocked")
+                    and "PICKUP" not in (s.get("offered") or []) and not s.get("delivery_address_prompt")
+                    and not s.get("pickup_header") and not s.get("next_pickup_header")
+                    and (s.get("request_started_ms") or 0) >= since)
+
+        check = poll_until(lambda: client.evaluate(tab, ORDER_MODE_STATE_JS), ready=verified, timeout_s=5)
+        if not check.ready:
+            reason = ("grubhub_branch_mismatch" if check.value.get("restaurant_id") != wanted
+                      else "pickup_selection_unverified")
+            raise ControlFailure("No fresh delivery request for the selected branch", reason, check.value) from exc
+        raise
+    return verify_fresh_pickup(client, tab, wanted, since, context)
+
+
 def recover_pickup_branch(client, tab, url, address, point, select_mode, original):
     """Prefer an exact store ID. A new public pin can change the list of stores."""
     wanted = _branch(url)
@@ -232,12 +264,13 @@ def recover_pickup_branch(client, tab, url, address, point, select_mode, origina
         try:
             method, since = _choose_branch(client, tab, url, address, point, mismatch, allow_pin=allow_pin)
             # The requested URL can appear briefly and then redirect again.
-            context = verify_fresh_pickup(client, tab, wanted, since, select_mode())
+            context = select_after_redirect(client, tab, wanted, since, select_mode)
             return dict(context, branch_recovery=method, redirected_from=other,
                         public_pin_applied=method == "public_address" or not allow_pin)
         except ControlFailure as exc:
             if method:
                 exc.diagnostics["branch_recovery"] = method
+                exc.diagnostics["redirected_from"] = other
             if method == "public_address" or not allow_pin:
                 exc.diagnostics["public_pin_applied"] = True
             if (not allow_pin or not exc.diagnostics.get("public_pin_applied")

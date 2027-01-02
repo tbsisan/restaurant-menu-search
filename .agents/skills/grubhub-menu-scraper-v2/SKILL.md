@@ -176,7 +176,15 @@ offers “Switch to delivery”, acknowledge it once. End the pickup visit
 with the delivery-only notice. Never extract delivery prices as pickup.
 
 On an initial pickup redirect, use the requested numeric store ID in
-“Switch location”. If the store is absent, a signed-out session can set
+“Switch location”. If the other store's delivery-only dialog covers
+the switcher, a signed-out session can click “Switch to delivery” once
+to reach it. Verify the other store's request and the unique action
+first. Discard that store's fulfillment evidence and menu. Recheck
+pickup on the requested branch and switch back when available. Only
+the requested branch's own delivery-only notice and a fresh matching
+delivery request can qualify for a separate shallow delivery catalog.
+
+If the store is absent, a signed-out session can set
 the nearby public restaurant pin and reopen the original URL once.
 If Grubhub redirects again after setting that pin, check the picker once
 more for the exact store. Never repeat the address change. If there is
@@ -185,7 +193,7 @@ can make one isolated first visit to the original URL on the same proxy.
 Check `grubhub-branch-retry.json` for the preceding redirect. The existing
 setup is preserved. Reverify the same outgoing IP before navigation,
 reselect pickup and require a new matching pickup request before
-reading prices. The same rules apply when restarting an interrupted scroll.
+reading pickup prices. The same rules apply when restarting an interrupted scroll.
 Never join items from the two passes.
 Check `inventory_context.branch_recovery` and `redirected_from` for the
 method and original redirect on a recovered shallow visit.

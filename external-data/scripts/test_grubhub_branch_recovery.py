@@ -82,44 +82,122 @@ class Browser:
                                             (42.3, -83.21), self.select, mismatch())
 
 
-def test_redirect_through_actual_pickup_cli(tmp_path, visit, clock, monkeypatch):
-    # Use the real mode selector twice, with delivery selected after switching.
+@pytest.mark.parametrize("route, target_mode", [
+    ("picker", "pickup"), ("blocked_picker", "pickup"), ("blocked_picker", "delivery"), ("pin", "delivery")
+])
+def test_redirect_through_actual_pickup_cli(tmp_path, visit, clock, monkeypatch, route, target_mode):
+    # Switching the wrong store to delivery must not determine the target's mode.
+    import shallow_harvest as harvest
+
     client = gh.CamoufoxRestClient()
     menu_eval = client.evaluate.side_effect
     browser = Browser()
+    browser.ui.update(blocked=route == "blocked_picker", switchable=route != "pin")
+    delivery_target = target_mode == "delivery"
+    if route == "pin":
+        monkeypatch.setattr(branch, "public_address", lambda _: ("5 W Outer Dr", "Allen Park"))
+        client.type_address.side_effect = browser.type_address
+        client.reopen_branch.side_effect = browser.reopen_branch
+    if delivery_target:
+        visit[1]["selected_mode"] = "DELIVERY"
+    fetch = Mock(wraps=gh.fetch_full_catalog)
+    monkeypatch.setattr(gh, "fetch_full_catalog", fetch)
 
     def read(tab, js):
         if js == "performance.now()":
             return clock[0] * 1000
         if js == modes.ORDER_MODE_STATE_JS:
             store = branch._branch(browser.url)
+            # Taco Bell showed the delivery-only modal at the requested
+            # store after the pin change, with a pickup request still visible.
+            if (store == "99" and browser.ui["blocked"]) or (
+                    store == "12" and route == "pin" and modes.DELIVERY_ONLY_SWITCH not in browser.clicks):
+                return dict(document_state="complete", restaurant_id=store, delivery_only=True,
+                            delivery_switch=True, blocked=True, request_matches_restaurant=True,
+                            last_request_mode="PICKUP")
+            if store == "12" and delivery_target:
+                return dict(document_state="complete", restaurant_id=store, delivery_header=True,
+                            offered=[], blocked=False, request_matches_restaurant=True,
+                            last_request_mode="DELIVERY", request_started_ms=2200)
             mode = "PICKUP" if pickup in browser.clicks else "DELIVERY"
             return dict(document_state="complete", restaurant_id=store, selected=mode,
                         offered=["DELIVERY", "PICKUP"], actionable=["DELIVERY", "PICKUP"],
                         blocked=False, last_request_mode=mode, request_started_ms=2200,
                         request_matches_restaurant=True)
         if js in (gh.CATEGORY_TABS_JS, gh.SCROLL_STATE_JS, gh.EXTRACT_JS):
-            assert browser.url == TARGET["url"] and pickup in browser.clicks
+            assert browser.url == TARGET["url"] and (delivery_target or pickup in browser.clicks)
             return menu_eval(tab, js)
         return browser.evaluate(tab, js)
 
     pickup = '[data-testid="order-method-radio-option-PICKUP"]'
 
     def click(tab, selector, **kwargs):
-        if selector == pickup:
+        if selector == modes.DELIVERY_ONLY_SWITCH:
+            assert browser.url == (TARGET["url"] if route == "pin" else OTHER)
+            browser.ui["blocked"] = False
+            browser.clicks.append(selector)
+        elif selector == pickup:
+            assert browser.url == TARGET["url"] and not delivery_target
             browser.clicks.append(selector)
         else:
+            assert selector != branch.SWITCH or not browser.ui["blocked"]
             browser.click(tab, selector, **kwargs)
 
     client.click.side_effect = click
     client.evaluate.side_effect = read
     monkeypatch.setattr(gh, "select_order_mode", modes.select_order_mode)
-    doc = shallow_grubhub.capture(TARGET, tmp_path, "fixture")
-    assert doc["inventory_complete"] and doc["branch_recovery"] == "switch_location"
+    attempt = tmp_path / "attempts/one"
+    doc = shallow_grubhub.capture(TARGET, attempt, "fixture", lookahead=delivery_target)
+    assert harvest.publish(attempt, TARGET, doc, 30, doc["captured_at"])
+    assert harvest.completed(tmp_path / "menu.json", TARGET)
+    assert doc["branch_recovery"] == ("public_address" if route == "pin" else "switch_location")
     assert doc["redirected_from"] == "99" and doc["source_url"] == TARGET["url"]
-    assert browser.clicks[0] == branch.SWITCH and browser.clicks[2:] == [pickup]
+    if route == "pin":
+        assert doc["public_pin_applied"] and browser.clicks[-1] == modes.DELIVERY_ONLY_SWITCH
+        client.reopen_branch.assert_called_once_with("tab", TARGET["url"])
+    else:
+        before = [modes.DELIVERY_ONLY_SWITCH] if route == "blocked_picker" else []
+        assert browser.clicks[:len(before)+1] == before + [branch.SWITCH]
+        assert browser.clicks[len(before)+2:] == ([] if delivery_target else [pickup])
+        client.reopen_branch.assert_not_called()
+    assert fetch.call_args.args[-1] == target_mode
+    if delivery_target:
+        assert doc["scope"] == "catalog_only" and doc["ordering_status"] == "delivery_catalog"
+        assert doc["ordering_notice"] == "Delivery only" and "pickup_calendar" not in doc
+        assert doc["price_basis"] == "delivery" and all(i["available"] is False for i in doc["items"])
+        assert not (attempt / "pickup/menus/grubhub-menu-12.json").exists()
+    else:
+        assert doc["scope"] == "pickup_inventory" and not (attempt / "pickup/delivery-catalog").exists()
     client.open_tab.assert_called_once()
-    client.reopen_branch.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["signed_in", "missing_picker", "wrong_store", "no_request",
+                                  "unknown_modal", "no_unique_button"])
+def test_wrong_store_delivery_choice_requires_matching_prompt_and_picker(clock, case):
+    browser = Browser()
+    browser.ui.update(blocked=True, signed_out=case != "signed_in", switchable=case != "missing_picker")
+    browser.dismiss_modal = Mock(return_value=False)
+    browser.final.update(restaurant_id="12" if case == "wrong_store" else "99",
+                         request_matches_restaurant=case != "no_request",
+                         delivery_only=case != "unknown_modal", delivery_switch=case != "no_unique_button")
+    with pytest.raises(modes.ControlFailure, match="Redirected"):
+        browser.recover()
+    assert not browser.clicks and not browser.typed and not browser.select.called
+
+
+@pytest.mark.parametrize("bad", [dict(request_started_ms=1999), dict(request_matches_restaurant=False),
+                                 dict(restaurant_id="99"), dict(last_request_mode="PICKUP"), dict(blocked=True),
+                                 dict(offered=["DELIVERY", "PICKUP"]), dict(delivery_address_prompt=True)])
+def test_redirect_delivery_fallback_requires_fresh_target_evidence(clock, bad):
+    browser = Browser()
+    browser.select.side_effect = modes.PickupUnavailable("Delivery only", "delivery_only", dict(
+        restaurant_id="12", delivery_only=True, delivery_prompt_dismissed=True))
+    browser.final.update(last_request_mode="DELIVERY", selected=None, delivery_header=True)
+    browser.final.update(bad)
+    with pytest.raises(modes.ControlFailure) as exc:
+        browser.recover()
+    assert exc.value.reason == ("grubhub_branch_mismatch" if "restaurant_id" in bad else "pickup_selection_unverified")
+    assert not browser.reopened
 
 
 @pytest.mark.parametrize("picker", [True, False])
