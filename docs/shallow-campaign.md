@@ -751,6 +751,24 @@ happens after route assignment and before opening the page. There are
 no additional visits. Headed reviews stay outside this comparison.
 Pacing settings persist on restart and can change between batches.
 
+Batch 8 began with the Batch 7 settings. After 18 launches the operator
+requested two simultaneous jobs per provider and a wider interval for
+DoorDash, Grubhub and Toast. The following fields describe the new settings.
+The private sample list and existing launch deadlines stayed unchanged.
+
+```json
+{
+  "spacing_seconds": [24, 48],
+  "provider_spacing_seconds": {"ubereats": [60, 180]},
+  "job_cycle": [5, 6, 7, 6],
+  "overlap": ["doordash", "grubhub", "toast", "ubereats"]
+}
+```
+
+The overlap list permits a second job only once the provider's next
+start is due. It does not change the global cap or allow parallel headed
+reviews. Clover and BeyondMenu retain their single-job limit.
+
 ### Check progress
 
 From the repository root, run either command. They read the catalog, plan and

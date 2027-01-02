@@ -52,8 +52,8 @@ def checked_pacing(settings):
         entries = settings.get(key, [])
         if not isinstance(entries, list) or not all(isinstance(x, str) and x for x in entries):
             raise ValueError(f"Invalid {key}")
-    if set(settings.get("overlap", [])) - {"grubhub", "ubereats"}:
-        raise ValueError("Only Grubhub and Uber Eats support overlapping campaign visits")
+    if set(settings.get("overlap", [])) - {"doordash", "grubhub", "toast", "ubereats"}:
+        raise ValueError("Overlap is supported only for DoorDash, Grubhub, Toast and Uber Eats")
     return settings
 
 

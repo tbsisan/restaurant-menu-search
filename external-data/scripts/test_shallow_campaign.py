@@ -447,10 +447,32 @@ def test_absolute_batch_limit_survives_a_restart(workers):
 
 
 @pytest.mark.parametrize("bad", [dict(job_cycle=[]), dict(job_cycle=[0]), dict(spacing_seconds=[36, 30]),
-                                  dict(overlap=["doordash"]), dict(typo=2), dict(sample_routes="abc")])
+                                  dict(overlap=["clover"]), dict(typo=2), dict(sample_routes="abc")])
 def test_bad_pacing_refused(bad):
     with pytest.raises(ValueError):
         runner.checked_pacing(dict(spacing_seconds=[30, 36], job_cycle=[5, 6, 7, 6]) | bad)
+
+
+@pytest.mark.parametrize("provider", ["doordash", "toast", "grubhub", "ubereats"])
+def test_two_visits_still_respect_spacing_and_reviews(provider, monkeypatch):
+    from datetime import timedelta
+    state = core.default_state()
+    state["shallow_pacing"] = runner.checked_pacing(dict(
+        spacing_seconds=[24, 48], provider_spacing_seconds={"ubereats": [60, 180]},
+        job_cycle=[5, 6, 7, 6], overlap=["doordash", "toast", "grubhub", "ubereats"]))
+    draw = Mock(side_effect=lambda lo, hi: hi)
+    monkeypatch.setattr(harvest.random, "uniform", draw)
+    job = state["jobs"]["a"] = dict(provider=provider)
+    harvest.record_spacing(state, job, provider)
+    draw.assert_called_once_with(*((60, 180) if provider == "ubereats" else (24, 48)))
+    due = core.parse_iso(state["provider_due"][provider])
+    assert not pilot.ready_providers(state, {provider}, due - timedelta(seconds=1))
+    assert pilot.ready_providers(state, {provider}, due) == {provider}
+    state["jobs"]["b"] = dict(provider=provider)
+    assert not pilot.ready_providers(state, {provider}, due)
+    del state["jobs"]["b"]
+    job["access_event"] = dict(event="detected")
+    assert not pilot.ready_providers(state, {provider}, due)
 
 
 def test_provider_spacing_and_pending_check_across_polls(tmp_path, monkeypatch):
