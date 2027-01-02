@@ -66,6 +66,20 @@ Investigate the target and source artifacts before retrying.
   Preserve each item's `availability_note` and displayed price. Even a
   verified pickup visit can include sold-out items.
 
+### Delivery menus in search
+
+Shallow visits try pickup first. On Uber Eats, if pickup and any scheduled
+fallback fail, the worker can retain a delivery catalog when the storefront
+says “Too far to deliver” and offers no usable pickup control. This warning
+applies to the current pin. It says nothing about the restaurant being closed.
+Require the same store and delivery context, complete structured categories
+and matching rendered items. A missing pickup control alone does not qualify.
+
+These menus have scope `catalog_only`, ordering status `delivery_catalog`
+and price basis `delivery`. Search labels every dish with a delivery price
+and unavailable pickup at observation. Skip pickup calendar collection and
+keep delivery prices out of pickup comparisons.
+
 ### Searching partial menus
 
 Keep the worker result incomplete for diagnostics and retries. The importer

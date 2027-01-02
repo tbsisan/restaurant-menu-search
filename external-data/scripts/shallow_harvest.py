@@ -92,6 +92,11 @@ def inventory_valid(doc):
                                            and item["name"].strip() for item in doc["items"]))
 
 
+def has_delivery_prices(doc):
+    return (doc.get("price_basis") == "delivery" or (doc.get("fulfillment") or {}).get("mode") == "delivery"
+            or any(i.get("order_mode") == "delivery" for i in doc.get("items") or []))
+
+
 def unverified_catalog(doc, target):
     """Require provider-specific branch evidence before retaining an unverified menu."""
     if (doc.get("ordering_notice") or "pickup_unverified" not in doc.get("review_flags", [])
@@ -113,6 +118,25 @@ def unverified_catalog(doc, target):
     return False
 
 
+def delivery_catalog(doc, target):
+    """Delivery menus are searchable but cannot supply pickup prices or availability."""
+    restaurant = doc.get("restaurant") or {}
+    if target["provider"] == "ubereats":
+        from ubereats_capture import store_id_from_url
+        store_id = store_id_from_url(target["url"])
+        notice = "Too far to deliver"
+    else:
+        return False
+    return (bool(store_id) and target.get("store_id") in (None, store_id)
+            and restaurant.get("platform_restaurant_id") == store_id
+            and restaurant.get("url") == doc.get("source_url") == target["url"]
+            and doc.get("ordering_notice") == notice
+            and doc.get("fulfillment") == {"mode": "delivery", "verified": False}
+            and not doc.get("pickup_schedule") and not doc.get("pickup_calendar")
+            and all(i.get("order_mode") == "delivery" and i.get("order_mode_verified") is False
+                    and i.get("item_id") for i in doc["items"]))
+
+
 def completed(path, target):
     """A shallow job can supply a catalog without proving pickup."""
     if not path.is_file():
@@ -122,7 +146,14 @@ def completed(path, target):
         if (doc["target"] != target or not inventory_valid(doc)
                 or doc["raw_sha256"] != evidence(path.parent, doc["raw_path"])):
             return False
+        if doc.get("scope") == "pickup_inventory" and has_delivery_prices(doc):
+            return False
         if doc["scope"] == "catalog_only":
+            if doc.get("ordering_status") == "delivery_catalog":
+                return (delivery_catalog(doc, target) and doc["order_mode"] == "catalog_only"
+                        and doc["order_mode_verified"] is False and doc["price_basis"] == "delivery"
+                        and all(i["ordering_status"] == "delivery_catalog" and i["available"] is False
+                                for i in doc["items"]))
             if doc.get("ordering_status") == "pickup_unverified":
                 return (unverified_catalog(doc, target) and doc["order_mode"] == "catalog_only"
                         and doc["order_mode_verified"] is False
@@ -194,7 +225,10 @@ def prepare_publication(attempt, target, doc, duration, finished_at):
         status = doc.get("ordering_status", "ordering_unavailable")
         if (doc.get("fulfillment") or {}).get("verified") or doc.get("pickup_schedule"):
             raise ValueError("Conflicting catalog evidence")
-        if status == "pickup_unverified":
+        if status == "delivery_catalog":
+            if not delivery_catalog(doc, target):
+                raise ValueError("Missing delivery catalog evidence")
+        elif status == "pickup_unverified":
             if not unverified_catalog(doc, target):
                 raise ValueError("Missing unverified pickup catalog evidence")
         elif (status != "ordering_unavailable" or target["provider"] not in {"clover", "beyondmenu"}
@@ -203,11 +237,13 @@ def prepare_publication(attempt, target, doc, duration, finished_at):
         for item in doc.get("items") or []:
             item.setdefault("catalog_available", item.get("available"))
             item.update(available=None if status == "pickup_unverified" else False, ordering_status=status)
-    elif doc.get("ordering_notice") or doc.get("ordering_status", "pickup_verified") != "pickup_verified":
+    elif (doc.get("ordering_notice") or doc.get("ordering_status", "pickup_verified") != "pickup_verified"
+          or has_delivery_prices(doc)):
         raise ValueError("Unavailable ordering notice on a pickup inventory")
     doc.update(target=target, scope="catalog_only" if catalog else "pickup_inventory",
                order_mode="catalog_only" if catalog else "pickup", order_mode_verified=not catalog,
-               ordering_status=status, item_details_requested=False, price_basis="displayed", raw_sha256=digest,
+               ordering_status=status, item_details_requested=False,
+               price_basis="delivery" if status == "delivery_catalog" else "displayed", raw_sha256=digest,
                duration_seconds=duration, finished_at=finished_at)
     doc["raw_path"] = str((attempt / doc["raw_path"]).relative_to(root))
     if not valid:

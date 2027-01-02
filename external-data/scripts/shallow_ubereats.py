@@ -1,4 +1,4 @@
-"""Read verified, pickup-only Uber Eats inventories from the existing menu worker."""
+"""Read verified pickup inventories and separately labeled delivery catalogs."""
 from __future__ import annotations
 
 import json
@@ -17,6 +17,7 @@ from ubereats_harvest_state import read_artifact
 
 SCRAPER = Path(__file__).with_name("scrape_ubereats_menu.py")
 INVENTORY = Path("pickup/menu-inventory.json")
+DELIVERY_CATALOG = Path("evidence/pickup/delivery-catalog.json")
 
 
 def _pickup_evidence(workdir, target, status):
@@ -131,13 +132,39 @@ def _read_inventory(workdir: Path, url: str, store_id: str) -> dict:
     }
 
 
+def _read_delivery_catalog(workdir, target):
+    from ubereats_menu_navigation import menu_coverage
+
+    note = _pickup_evidence(workdir, target, "catalog_only")
+    data = json.loads((workdir / DELIVERY_CATALOG).read_text(encoding="utf-8"))
+    store = data["restaurant"]
+    if (not note or not note.get("capture_id") or note["capture_id"] != data["capture_id"]
+            or note.get("delivery_catalog") is not True or note.get("order_mode_verified") is not False
+            or store.get("platform_restaurant_id") != store_id_from_url(target["url"])
+            or store.get("url") != target["url"] or data["dining_mode"] != "DELIVERY"
+            or data["notice"] != "Too far to deliver" or (workdir / INVENTORY).exists()):
+        raise ValueError("Missing matching Uber Eats delivery catalog evidence")
+    items = [dict(i, item_id=i["platform_item_id"], section=s["name"], order_mode_verified=False,
+                  options_capture_status="not_requested")
+             for s in data["sections"] for i in s["items"]]
+    checks = data["inventory_checks"]
+    if (not items or checks.get("complete") is not True or checks["item_occurrences"] != len(items)
+            or any(i["order_mode"] != "delivery" for i in items)
+            or not menu_coverage(data["sections"], data["cards"])["complete"]):
+        raise ValueError("Incomplete Uber Eats delivery catalog")
+    return dict(scope="catalog_only", ordering_status="delivery_catalog", ordering_notice=data["notice"],
+                fulfillment={"mode": "delivery", "verified": False}, inventory_complete=True,
+                items=items, restaurant=store, source_url=target["url"], observed_at=note["captured_at"],
+                raw_path=str(DELIVERY_CATALOG))
+
+
 def capture(target: dict, workdir: Path, profile_id: str) -> dict:
     url = target["url"]
     store_id = store_id_from_url(url)
     if (target["provider"] != "ubereats" or urlsplit(url).scheme != "https"
             or target.get("store_id") not in (None, store_id)):
         raise ValueError("Expected the registered Uber Eats store URL")
-    if (workdir / "pickup").exists():
+    if (workdir / "pickup").exists() or (workdir / DELIVERY_CATALOG).exists():
         raise ValueError("Uber Eats shallow capture requires a fresh attempt directory")
     env = os.environ.copy()
     require_resolved_route(env, "Uber Eats shallow worker")
@@ -145,7 +172,10 @@ def capture(target: dict, workdir: Path, profile_id: str) -> dict:
         sys.executable, str(SCRAPER), url, str(workdir / "jsonld.json"), str(workdir / "ratings.json"),
         "--menu-output", str(workdir / "menu.json"), "--evidence-dir", str(workdir / "evidence"),
         "--user", profile_id, "--order-mode", "pickup", "--no-options", "--no-capture-scheduled-dayparts",
+        "--allow-delivery-catalog",
         *location_flags(env, "ubereats", SimpleNamespace(**target)),
     ]
     subprocess.run(command, env=env, check=True)
+    if (workdir / DELIVERY_CATALOG).is_file():
+        return _read_delivery_catalog(workdir, target)
     return _read_inventory(workdir, url, store_id)

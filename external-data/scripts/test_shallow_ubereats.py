@@ -192,3 +192,75 @@ def test_worker_carries_explicit_unavailability_to_report(tmp_path, monkeypatch,
         if "schedule" in change:
             assert row["failure_kind"] == ("pickup_control_missing" if change == "schedule_wrong_branch"
                                            else "scheduled_pickup_time_mismatch")
+
+
+def delivery_fixture(tmp_path, monkeypatch, *, missing=False):
+    from test_ubereats_capture import tiny_store
+
+    args, client = run_capture(tmp_path, monkeypatch, missing=missing)
+    args.no_options = args.allow_delivery_catalog = True
+    monkeypatch.setattr(ue.time, "sleep", lambda _: None)
+    monkeypatch.setattr(ue, "verified_context", Mock(side_effect=ue.ModeSelectionFailed("no pickup")))
+    monkeypatch.setattr(ue, "post_read", lambda *_: pytest.fail("Unexpected network read"))
+    query = tiny_store()
+    for key in query["queryKey"][1:3]:
+        key["diningMode"] = "DELIVERY"
+    query["data"]["supportedDiningModes"] = [{"mode": "DELIVERY", "isSelected": True}]
+    read = client.evaluate.side_effect
+    values = {ue.MODE_STATE_JS: dict(url=URL, selected=[], offered=[]),
+              ue.DELIVERY_RANGE_JS: True, ue.BOOTSTRAP_JS: [query]}
+    client.evaluate.side_effect = lambda tab, js: values[js] if js in values else read(tab, js)
+    return args, client, values
+
+
+def test_out_of_range_delivery_catalog_searchable_without_pickup_claim(tmp_path, monkeypatch):
+    from contextlib import closing
+    import shallow_catalog as catalog
+    import shallow_harvest as harvest
+
+    target = dict(TARGET, name="Fixture", canonical_id="dr-test")
+    folder = tmp_path / "ubereats/dr-test"
+    attempt = folder / "attempts/one"
+    args, client, _ = delivery_fixture(attempt, monkeypatch)
+    worker.scrape(args)
+    client.open_tab.assert_called_once()
+    client.refresh.assert_not_called()
+    assert not (attempt / adapter.INVENTORY).exists()
+    doc = adapter._read_delivery_catalog(attempt, target)
+    assert len(doc["items"]) == 2
+    assert harvest.publish(attempt, target, doc, 10, doc["observed_at"])
+    assert harvest.completed(folder / "menu.json", target)
+    assert doc["price_basis"] == "delivery" and not doc["order_mode_verified"]
+    assert all(i["available"] is False and i["order_mode"] == "delivery" for i in doc["items"])
+    with closing(catalog.connect(tmp_path / "db", create=True)) as db:
+        assert catalog.ingest(db, tmp_path, target, (set(), set())) == "catalog_only"
+        rows = list(db.execute("SELECT ordering_status,ordering_notice,availability_note FROM dishes"))
+        assert len(rows) == 2
+        assert all(status == "delivery_catalog" and notice == "Too far to deliver"
+                   and "delivery price" in note for status, notice, note in rows)
+    doc["items"][0]["order_mode"] = "pickup"
+    (folder / "menu.json").write_text(json.dumps(doc))
+    assert not harvest.completed(folder / "menu.json", target)
+
+
+@pytest.mark.parametrize("problem", ["no_banner", "pickup_control", "pickup_supported",
+                                      "disabled_flag", "wrong_branch", "missing_card", "wrong_mode"])
+def test_delivery_catalog_requires_explicit_range_and_complete_branch_menu(tmp_path, monkeypatch, problem):
+    args, client, values = delivery_fixture(tmp_path, monkeypatch, missing=problem == "missing_card")
+    query = values[ue.BOOTSTRAP_JS][0]
+    if problem == "no_banner":
+        values[ue.DELIVERY_RANGE_JS] = False
+    elif problem == "pickup_control":
+        values[ue.MODE_STATE_JS]["offered"] = ["PICKUP"]
+    elif problem == "pickup_supported":
+        query["data"]["supportedDiningModes"].append({"mode": "PICKUP", "isAvailable": True})
+    elif problem == "disabled_flag":
+        args.allow_delivery_catalog = False
+    elif problem == "wrong_branch":
+        query["data"]["uuid"] = "other"
+    elif problem == "wrong_mode":
+        query["queryKey"][1]["diningMode"] = "PICKUP"
+    with pytest.raises((ue.ModeSelectionFailed, RuntimeError)):
+        worker.scrape(args)
+    assert not (tmp_path / adapter.DELIVERY_CATALOG).exists()
+    assert not (tmp_path / adapter.INVENTORY).exists()

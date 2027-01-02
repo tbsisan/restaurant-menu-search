@@ -470,6 +470,44 @@ def failed_mode_notice(client, tab, url, mode, observed_at):
     return None
 
 
+DELIVERY_RANGE_JS = r'''(() => {
+ const card = document.querySelector('[data-testid^="store-item-"]');
+ if (!card) return false;
+ const texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+ while (texts.nextNode()) {
+   const e = texts.currentNode.parentElement;
+   if (e === card || card.contains(e)) break;
+   if (/^too far to deliver[.!]?$/i.test(texts.currentNode.textContent.trim()) &&
+       !e.closest('[data-testid^="store-item-"],[role="dialog"],footer,nav,[aria-hidden="true"]') &&
+       e.getClientRects().length && getComputedStyle(e).visibility === 'visible') return true;
+ }
+ return false;
+})()'''
+
+
+def delivery_catalog_source(client, tab, url):
+    """Identify a delivery menu at an out-of-range pin, without claiming orderability."""
+    if client.route_verified is not True:
+        return None
+    expected = store_id_from_url(url)
+    state = client.evaluate(tab, MODE_STATE_JS)
+    if (state.get('ordering_banner') or state.get('pickup_summary')
+            or state.get('offered') not in ([], ['DELIVERY'])
+            or state.get('selected') not in ([], ['DELIVERY'])
+            or store_id_from_url(state['url']) != expected
+            or client.evaluate(tab, DELIVERY_RANGE_JS) is not True):
+        return None
+    queries = client.evaluate(tab, BOOTSTRAP_JS)
+    context = bootstrap_context(queries, expected, 'delivery')
+    context['verification_basis'] = 'delivery_catalog_at_out_of_range_pin'
+    store = next(q['data'] for q in queries if q['queryKey'] == context['query_key']
+                 and q['data'].get('uuid') == expected)
+    if any(m.get('mode') == 'PICKUP' and (m.get('isAvailable') or m.get('isSelected'))
+           for m in store.get('supportedDiningModes') or []):
+        return None
+    return context, store
+
+
 def verified_context(client, tab, url, mode, dismiss):
     expected = store_id_from_url(url)
     select_mode(client, tab, mode, dismiss)

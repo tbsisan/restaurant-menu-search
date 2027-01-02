@@ -40,8 +40,9 @@ def dish_note(menu, item):
     if menu.get("pickup_closed_at_observation"):
         parts.insert(0, "pickup closed at observation")
     if menu["scope"] == "catalog_only":
-        parts.insert(0, "pickup unverified" if menu.get("ordering_status") == "pickup_unverified"
-                     else "online ordering unavailable on this provider")
+        label = {"pickup_unverified": "pickup unverified",
+                 "delivery_catalog": "delivery price, pickup unavailable at observation"}
+        parts.insert(0, label.get(menu.get("ordering_status"), "online ordering unavailable on this provider"))
     return "; ".join(filter(None, parts))
 
 

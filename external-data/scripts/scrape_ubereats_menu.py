@@ -381,6 +381,8 @@ def scrape(args: argparse.Namespace) -> None:
     mode = getattr(args, 'order_mode', None)
     if mode not in ('pickup', 'delivery'):
         raise ValueError('--order-mode pickup or delivery is required')
+    if getattr(args, 'allow_delivery_catalog', False) and (mode != 'pickup' or not args.no_options):
+        raise ValueError('Delivery catalog fallback requires a shallow pickup visit')
     if args.max_scrolls < 1 or getattr(args, 'max_option_items', 0) < 0:
         raise ValueError('Invalid scroll or option-item limit')
     mean = getattr(args, 'incremental_mean_per_section', None)
@@ -404,6 +406,42 @@ def scrape(args: argparse.Namespace) -> None:
     lock_path = capture.mode_path(args.jsonld_output, mode).parent / 'ubereats-capture.lock'
     with checkpoints.capture_lock(lock_path):
         return _scrape_locked(args, client)
+
+
+def _delivery_catalog(args, client, tab, evidence, notes):
+    """Read the delivery catalog in the same tab. Never publish a pickup menu here."""
+    source = capture.delivery_catalog_source(client, tab, args.url)
+    if not source:
+        return False
+    context, store = source
+    sections, checks = capture.inventory(store, 'delivery')
+    traversal = traverse_menus(client, tab, store, context, scroll_menu=scroll_until_stable,
+                               dismiss=close_known_modals, max_scrolls=args.max_scrolls,
+                               on_progress=lambda *_: None,
+                               skip_menu_uuids=checks.get('declaration_only_menu_candidates'))
+    cards = traversal['items']
+    checks = reconcile_inventory(checks, sections, cards, traversal['progress'])
+    if (not checks['complete'] or traversal['progress']['stop_reason'] != 'bottom_stable'
+            or not menu_coverage(sections, cards)['complete']):
+        raise RuntimeError('Incomplete Uber Eats delivery catalog coverage')
+    final = capture.delivery_catalog_source(client, tab, args.url)
+    if (not final or final[0]['request_body'] != context['request_body']
+            or capture.signature(capture.inventory(final[1], 'delivery')[0]) != capture.signature(sections)):
+        raise RuntimeError('Uber Eats delivery catalog changed during capture')
+    for card in cards:
+        if card.pop('popular_seen', False):
+            card['is_popular'] = True
+        stamp_feedback(card, 'ubereats.menu_card', notes['captured_at'])
+    capture.attach_ratings(sections, cards)
+    restaurant = dict(name=store['title'], platform_restaurant_id=store['uuid'], url=args.url,
+                      location=store.get('location'), currency=store['currencyCode'],
+                      **uber_restaurant_rating(store, notes['captured_at']))
+    capture.save_json(evidence / 'delivery-catalog.json', dict(
+        capture_id=notes['capture_id'], restaurant=restaurant, sections=sections,
+        dining_mode=context['request_body']['diningMode'], inventory_checks=checks,
+        cards=cards, notice='Too far to deliver'))
+    notes.update(status='catalog_only', delivery_catalog=True)
+    return True
 
 
 def _scrape_locked(args, client):
@@ -501,6 +539,12 @@ def _scrape_locked(args, client):
                     f"{context['scheduled_fallback']['date']} min {context['scheduled_fallback']['start_min']}",
                     flush=True,
                 )
+            elif (getattr(args, 'allow_delivery_catalog', False)
+                  and (not notice or notice.get('availability') == 'pickup_disabled')
+                  and _delivery_catalog(args, client, tab_id, evidence, notes)):
+                state['last_run'].update(status='catalog_only', finished_at=checkpoints.now())
+                capture.save_json(state_path, state)
+                return
             elif notice:
                 notes['ordering_availability'] = state['last_run']['ordering_availability'] = notice
                 notes['status'] = 'ordering_unavailable'
@@ -1119,6 +1163,8 @@ def main() -> None:
     parser.add_argument("--order-mode", choices=("pickup", "delivery"), required=True)
     parser.add_argument("--menu-output", type=Path, help="Accepted structured menu path; a mode subdirectory is inserted")
     parser.add_argument("--no-options", action="store_true", help="Capture an explicitly inventory-only menu")
+    parser.add_argument("--allow-delivery-catalog", action="store_true",
+                        help="Keep a separate delivery catalog when pickup is absent and the pin is too far away")
     parser.add_argument("--max-option-items", type=int, default=0, help="Bound distinct new item captures (up to two attempts each); retain accepted menus on partial runs")
     parser.add_argument('--no-resume', action='store_true', help='Force item-detail recapture; incompatible with incremental mode')
     parser.add_argument('--incremental-mean-per-section', type=float, help='Save/resume a Poisson-sampled detail batch')
