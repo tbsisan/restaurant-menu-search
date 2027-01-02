@@ -1,7 +1,6 @@
 """Capture the current Toast takeout menu and its embedded schedule in one visit."""
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -13,7 +12,6 @@ import toast_app
 import toast_discovery
 from menu_ratings import toast_restaurant
 from menu_capture_storage import read_artifact
-from menu_browser_interactions import page_challenge_signal
 from restaurant_address_matching import UNIT, compare_streets, parse_street
 from toast_capture_storage import read_toast_checkpoint
 from toast_harvest_state import FEATURED_ITEMS, checkpoint_progress
@@ -191,33 +189,23 @@ def _stable_snapshot(target, path):
     data = json.loads(path.read_text())
     url = target["url"]
     snapshot = data["snapshot"]
-    signature = snapshot.get("signature") or {}
-    progress = data["traversal"]
-    trace = progress["observation_trace"]
-    minimum = toast_discovery.POLICY["stable_frames"]
     if (target["provider"] != "toast" or toast_app.order_url(target.get("registry_url") or url) != url
             or data["method"] != toast_discovery.METHOD or data["complete"] is not False
             or not url == data["requested_source_url"] == data["resolved_source_url"] == snapshot["source_url"]
-            or page_challenge_signal(url, signature.get("title"))
-            or not signature.get("hasToastAsset") or signature.get("readyState") != "complete"
-            or progress["phase"] != "finished"
-            or progress["stop_reason"] not in ("time_limit_reached", "observation_limit_reached")
-            or progress["stable_frames"] < minimum or len(trace) != progress["frames"]
-            or len(trace) < toast_discovery.POLICY["min_observations"]):
-        return None
-    digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True, allow_nan=False).encode()).hexdigest()
-    if any(row["extraction"].get("snapshot_sha256") != digest for row in trace[-(minimum + 1):]):
+            or not toast_discovery.stable_app_failure(snapshot, data["traversal"])):
         return None
     return data
 
 
 def empty_menu(target, data):
-    """Distinguish a stable empty menu from a visible unavailability notice."""
+    """Distinguish a missing order page, an unavailable menu and a verified zero count."""
     snapshot = data["snapshot"]
     app = snapshot.get("toast_app") or {}
     if (snapshot.get("cards") != [] or snapshot["signature"].get("hasItemCard") is not False
             or data.get("observed_items") or (app.get("delivery") and app.get("pickup"))):
         return None
+    if notice := toast_app.missing_page_notice(snapshot):
+        return dict(reason="toast_page_not_found", mode="unknown", notice=notice)
     slug = toast_app.order_slug(target["url"])
     guids = {r.get("guid") for r in snapshot.get("restaurants", []) if r.get("short_url") == slug}
     if not slug or len(guids) != 1 or not all(guids) or (target.get("store_id") and target["store_id"] not in guids):
@@ -237,7 +225,7 @@ def empty_menu(target, data):
     elif not notice:
         return None
     mode = "delivery" if app.get("delivery") else "pickup" if app.get("pickup") else "unknown"
-    return dict(mode=mode, notice=notice)
+    return dict(reason="menu_unavailable" if notice else "toast_empty_menu", mode=mode, notice=notice)
 
 
 def saved_empty_menu(target, path):
@@ -259,7 +247,7 @@ def _stable_listing(target, path):
     signature = snapshot["signature"]
     app = snapshot.get("toast_app") or {}
     if (empty := empty_menu(target, data)) and empty["notice"]:
-        return dict(items=[], inventory_complete=False, raw_path=path.name, ordering_status="menu_unavailable",
+        return dict(items=[], inventory_complete=False, raw_path=path.name, ordering_status=empty["reason"],
                     ordering_notice=empty["notice"], toast_menu_mode=empty["mode"])
     reasons = data["coverage"]["reasons"]
     partial = reasons == ["toast_app_partial_catalog"] and app.get("pickup") is True

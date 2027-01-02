@@ -419,8 +419,7 @@ def snapshot(plan, db, root, now=None, *, images=None):
                 from shallow_toast import saved_empty_menu
                 empty = saved_empty_menu(last.get("target", {}), attempt / "toast.json.discovery.json")
                 if empty:
-                    finding = describe("menu_unavailable" if empty["notice"] else "toast_empty_menu",
-                                       v["status"], {"toast_menu_mode": empty["mode"]})
+                    finding = describe(empty["reason"], v["status"], {"toast_menu_mode": empty["mode"]})
             shots = screenshot_links(images, attempt) if images is not None else []
             issues.append(dict(provider=p, restaurant=v["restaurant"], city=v["city"] or "",
                                menu_url=listing_url(p, v["menu_url"]), screenshots=shots,

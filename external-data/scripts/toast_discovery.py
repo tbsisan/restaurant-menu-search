@@ -13,6 +13,7 @@ from menu_browser_interactions import (
     PAGE_CHALLENGE_TIMEOUT_S, InteractionError, page_challenge_signal,
 )
 from toast_browser_interactions import ORDERING_STATE_JS, wait_for_toast_challenge
+from toast_capture_control import ToastBatchError
 from menu_capture_control import Pacing
 from menu_capture_storage import atomic_json, atomic_write, read_artifact, validate_object
 from menu_options_storage import expand_toast_document
@@ -101,6 +102,21 @@ def _challenge_signal(snapshot):
     signature = snapshot.get('signature')
     title = signature.get('title') if isinstance(signature, dict) else None
     return page_challenge_signal(snapshot.get('source_url'), title)
+
+
+def stable_app_failure(snapshot, progress):
+    """Require the same completed observation window for live and saved Toast pages."""
+    signature = snapshot.get('signature') or {}
+    trace = progress['observation_trace']
+    minimum = POLICY['stable_frames']
+    if (_challenge_signal(snapshot) or not signature.get('hasToastAsset') or signature.get('readyState') != 'complete'
+            or progress['phase'] != 'finished'
+            or progress['stop_reason'] not in ('time_limit_reached', 'observation_limit_reached')
+            or progress['stable_frames'] < minimum or len(trace) != progress['frames']
+            or len(trace) < POLICY['min_observations']):
+        return False
+    digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    return all(row['extraction'].get('snapshot_sha256') == digest for row in trace[-(minimum + 1):])
 
 
 def _category_repairs(snapshot, structure, groups):
@@ -193,6 +209,8 @@ def coverage(snapshot, requested, resolved, *, catalog_only=False):
         reasons.append('challenge_blocked')
     if not _source_matches(requested, resolved, snapshot):
         reasons.append('source_changed')
+    if not reasons and requested == resolved == snapshot['source_url'] and toast_app.missing_page_notice(snapshot):
+        return {'complete': False, 'reasons': ['toast_page_not_found']}
     structure = toast_app.catalog_structure(snapshot) if catalog_only else inventory_structure(snapshot)
     reasons.extend(structure['issues'])
     app_order = bool(toast_app.order_slug(snapshot['source_url']))
@@ -336,6 +354,9 @@ def discover_menu(client, tab, expression, output, requested, resolved, *, polic
                              clock=lambda: time.monotonic() - challenge_wait_s)
     if result.error is not None:
         raise result.error
+    if (checks.get('reasons') == ['toast_page_not_found'] and not result.items and not bound_cards
+            and stable_app_failure(latest, result.progress)):
+        raise ToastBatchError('Toast ordering page not found', kind='toast_page_not_found')
     if result.progress['stop_reason'] != 'inventory_stable' or checks.get('complete') is not True:
         raise InteractionError('Toast discovery incomplete ('+result.progress['stop_reason']+': '+
                                ', '.join(checks.get('reasons', []))+'); existing checkpoint left unchanged')

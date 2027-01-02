@@ -37,6 +37,10 @@ from scrape_network_policy import require_resolved_route
 
 
 LOOKAHEAD_PROVIDERS = ("doordash", "ubereats", "toast", "grubhub")
+ORDERING_UNAVAILABLE_REASONS = (
+    "delivery_only", "menu_unavailable", "inactive_listing", "pickup_closed_now",
+    "pickup_preorder_only", "grubhub_listing_unavailable", "toast_page_not_found",
+)
 
 
 def validated_provider_url(provider, value):
@@ -364,7 +368,8 @@ def run_worker(args):
                 metrics.update(branch_recovery=doc["branch_recovery"], redirected_from=doc["redirected_from"])
             if provider == "grubhub" and doc.get("overlap_resolution"):
                 metrics["inventory_resolution"] = doc["overlap_resolution"]["reason"]
-            toast_notice = provider == "toast" and doc.get("ordering_status") == "menu_unavailable"
+            toast_notice = provider == "toast" and doc.get("ordering_status") in (
+                "menu_unavailable", "toast_page_not_found")
             if toast_notice:
                 metrics["toast_menu_mode"] = doc["toast_menu_mode"]
             if toast_notice or (provider == "doordash" and doc.get("ordering_status") in (
@@ -440,8 +445,7 @@ def run_worker(args):
                 metrics["cleanup_failed"] = True
         metrics.update(failure_kind=failure, inventory_complete=not code,
                        duration_seconds=round(time.monotonic()-started, 2))
-        if (failure in ("ordering_unavailable", "delivery_only", "menu_unavailable", "inactive_listing",
-                        "pickup_closed_now", "pickup_preorder_only", "grubhub_listing_unavailable")
+        if (failure in ("ordering_unavailable", *ORDERING_UNAVAILABLE_REASONS)
                 and code != PROFILE_FAILURE_EXIT_CODE):
             status = "ordering_unavailable"
             if failure == "menu_unavailable" and not notice:

@@ -66,6 +66,7 @@ REASONS = {
     "unsupported_scheduling_choice": "No supported pickup time to select",
     "scheduled_pickup_time_mismatch": "Pickup summary showed a different time than requested",
     "toast_pickup_unverified": "Couldn’t verify Toast takeout",
+    "toast_page_not_found": "Toast ordering page not found",
     "toast_empty_menu": "Toast returned zero menu items",
     "toast_interaction_error": "Couldn’t complete the Toast page interaction",
     "toast_operation_error": "Toast menu operation failed",

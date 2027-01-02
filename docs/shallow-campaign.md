@@ -93,6 +93,15 @@ and any section gaps in the visit metadata. Empty subsets stay out of search.
 
 ### Toast menu availability
 
+**Toast ordering page not found** (`toast_page_not_found`) applies to the
+requested Toast link. The page must finish loading and remain stable with
+Toast's “We can't find that page” heading or “Page not found | Toast Local”
+title. The worker checks for competing evidence such as a restaurant record,
+menu data, earlier items or an ordering mode. It records a missing page under
+`ordering_unavailable` and leaves the business status unchanged. The dashboard
+checks older unverified takeout visits against their saved snapshots without
+rewriting the original results.
+
 An empty Toast menu can appear in delivery mode with pickup unverified.
 Save the visible line “Menu items unavailable” only when no cards are
 rendered. The shallow worker checks the stable branch snapshot and any

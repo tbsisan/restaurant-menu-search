@@ -273,11 +273,11 @@ def test_app_duplicate_next_pickup_menu_requires_identical_catalog():
         coverage(snapshot, APP, APP)
 
 
-def unverified_discovery(page, *, has_item_card=True):
+def unverified_discovery(page, *, has_item_card=True, title="Test Cafe"):
     import hashlib
 
     page["signature"] = {"readyState": "complete", "hasItemCard": has_item_card,
-                         "hasToastAsset": True, "hasFulfillmentPanel": False, "title": "Test Cafe"}
+                         "hasToastAsset": True, "hasFulfillmentPanel": False, "title": title}
     page["toast_app"]["pickup"] = False
     digest = hashlib.sha256(json.dumps(page, sort_keys=True).encode()).hexdigest()
     frame = {"extraction": {"snapshot_sha256": digest}}
@@ -289,10 +289,14 @@ def unverified_discovery(page, *, has_item_card=True):
 
 
 @pytest.mark.parametrize("text,cards,expected", [
-    ("Delivery\nMenu items unavailable\nOther text", [], "Menu items unavailable"),
-    (" MENU  ITEMS unavailable. ", [], "MENU ITEMS unavailable."),
-    ("Some menu items unavailable", [], None),
-    ("Menu items unavailable", [{"name": "Soup"}], None),
+    ("Delivery\nMenu items unavailable\nOther text", [], {"menu_notice": "Menu items unavailable"}),
+    (" MENU  ITEMS unavailable. ", [], {"menu_notice": "MENU ITEMS unavailable."}),
+    ("Other text\nWe can't find that page", [], {"page_notice": "We can't find that page"}),
+    ("We can’t  find that page.", [], {"page_notice": "We can’t find that page."}),
+    ("Some menu items unavailable", [], {}),
+    ("Sorry, we can't find that page in this book", [], {}),
+    ("We can't find that page", [{"name": "Soup"}], {}),
+    ("Menu items unavailable", [{"name": "Soup"}], {}),
 ])
 def test_app_notice_keeps_only_whole_visible_line(text, cards, expected):
     expression = snapshot_expression("({cards:input.cards,headings:[]})", "({})")
@@ -305,7 +309,97 @@ def test_app_notice_keeps_only_whole_visible_line(text, cards, expected):
     """
     raw = subprocess.check_output(["node", "-e", harness], input=json.dumps(dict(text=text,cards=cards)), text=True)
     assert "Other text" not in raw
-    assert json.loads(raw)["toast_app"].get("menu_notice") == expected
+    assert json.loads(raw)["toast_app"] == dict(pickup=False, delivery=False, pages=[], **expected)
+
+
+def missing_page():
+    return dict(source_url=APP, cards=[], headings=[], restaurants=[], jsonld=[],
+                toast_app=dict(pickup=False, delivery=False, pages=[]))
+
+
+def test_missing_page_that_resolves_during_loading_keeps_the_menu(tmp_path):
+    page = missing_page()
+    page["signature"] = dict(readyState="complete", hasItemCard=False, hasFulfillmentPanel=False,
+                             hasToastAsset=True, title="Page not found | Toast Local")
+    client = Mock()
+    client.evaluate.side_effect = [page] * 10 + [app_snapshot()] * 3
+    cards, proof = shallow_toast.toast_discovery.discover_menu(
+        client, "tab", "snapshot", tmp_path / "toast.json", APP, APP, pacing=Mock())
+    assert proof["complete"] and {card["item_id"] for card in cards} == {ITEM}
+
+
+@pytest.mark.parametrize("heading", [None, "We can’t find that page"])
+def test_missing_page_reaches_toast_cli_worker_and_report(tmp_path, store, monkeypatch, heading):
+    from types import SimpleNamespace
+    import report_shallow_pilot as report
+    import shallow_harvest as worker
+    from shallow_failure_reasons import describe
+
+    client, page = store
+    page.update(missing_page())
+    page["signature"] = dict(readyState="complete", hasItemCard=False, hasFulfillmentPanel=False,
+                             hasToastAsset=True, title="Toast" if heading else "Page not found | Toast Local")
+    if heading:
+        page["toast_app"]["page_notice"] = heading
+    target = app_target()
+    folder = tmp_path / "toast" / target["canonical_id"]
+    attempt = folder / "attempts" / "one"
+    attempt.mkdir(parents=True)
+    (attempt / "target.json").write_text(json.dumps(target))
+    invoke = shallow_toast.subprocess.run
+
+    def run(command, check):
+        with pytest.raises(toast.ToastBatchError) as error:
+            invoke(command, check=check)
+        assert error.value.kind == "toast_page_not_found"
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(shallow_toast.subprocess, "run", run)
+    monkeypatch.setattr(worker, "route_environment", lambda _: {})
+    monkeypatch.setattr(worker, "profile_tabs", lambda _: [])
+    monkeypatch.setattr(worker, "close_current_tab_only", lambda _: None)
+    worker.run_worker(SimpleNamespace(attempt=attempt, profile_id="test"))
+    result = json.loads((attempt / "result.json").read_text())
+    assert worker.failure_kind(attempt, "unknown") == result["failure_kind"] == "toast_page_not_found"
+    assert result["status"] == "ordering_unavailable" and not result["unproductive"]
+    assert not (folder / "menu.json").exists()
+    assert describe(result["failure_kind"], result["status"])["reason"] == "Toast ordering page not found"
+    row = report.report_row(tmp_path, target)
+    assert row["ordering_status"] == "toast_page_not_found"
+    assert row["ordering_notice"] == (heading or "Page not found | Toast Local")
+    client.open_tab.assert_called_once()
+
+
+@pytest.mark.parametrize("change", [None, "generic_title", "challenge", "redirect", "restaurant",
+                                    "query", "unstable", "observed", "selected", "no_asset"])
+def test_missing_page_replay_needs_stable_empty_toast_evidence(tmp_path, change):
+    page = missing_page()
+    if change == "restaurant":
+        page["restaurants"] = app_snapshot()["restaurants"]
+    if change == "query":
+        page["toast_app"]["pages"] = app_snapshot()["toast_app"]["pages"]
+    if change == "selected":
+        page["toast_app"]["delivery"] = True
+    title = "Page not found" if change == "generic_title" else "Page not found | Toast Local"
+    data = unverified_discovery(page, has_item_card=False, title=title)
+    if change == "redirect":
+        data["resolved_source_url"] = APP.replace("test-cafe", "other")
+    if change == "challenge":
+        data["traversal"]["stop_reason"] = "challenge_timeout"
+    if change == "unstable":
+        data["traversal"]["observation_trace"][-2] = {"extraction": {"snapshot_sha256": "different"}}
+    if change == "observed":
+        data["observed_items"] = app_snapshot()["cards"]
+    if change == "no_asset":
+        page["signature"]["hasToastAsset"] = False
+    path = tmp_path / "toast.json.discovery.json"
+    path.write_text(json.dumps(data))
+    saved = shallow_toast.saved_empty_menu(app_target(), path)
+    if change:
+        assert saved is None
+    else:
+        assert saved["reason"] == "toast_page_not_found"
+        assert json.loads(path.read_text()) == data
 
 
 @pytest.mark.parametrize("change", [None, "no_banner", "other_guid", "different_page", "items", "challenge",
@@ -353,7 +447,7 @@ def test_empty_toast_menu_requires_stable_visible_evidence(tmp_path, monkeypatch
             shallow_toast.capture(target, attempt, "fixture")
         saved = shallow_toast.saved_empty_menu(target, attempt / "toast.json.discovery.json")
         if change == "no_banner":
-            assert saved == {"notice": None, "mode": "delivery"}
+            assert saved == {"reason": "toast_empty_menu", "notice": None, "mode": "delivery"}
         elif change != "wrong_exit":
             assert saved is None
         return

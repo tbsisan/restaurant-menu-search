@@ -61,15 +61,36 @@ APP_EVIDENCE_JS = r"""(() => {
   const delivery = Boolean(document.querySelector('[data-testid="delivery-summary"]'))
     || Boolean(selected && /delivery/i.test(selected.textContent));
   const toast_app = {pickup, delivery, pages};
-  // Only save the short visible notice. Never copy the rest of the page.
+  // Keep only whole, visible notices, never the rest of the page.
   if (!cards.length) {
-    const notice = (document.body?.innerText || '').split(/\r?\n/)
-      .map(line => line.trim().replace(/\s+/g,' '))
-      .find(line => /^menu items unavailable[.!]?$/i.test(line));
+    const lines = (document.body?.innerText || '').split(/\r?\n/)
+      .map(line => line.trim().replace(/\s+/g,' '));
+    const notice = lines.find(line => /^menu items unavailable[.!]?$/i.test(line));
+    const missing = lines.find(line => /^we can['’]t find that page[.!]?$/i.test(line));
     if (notice) toast_app.menu_notice = notice;
+    if (missing) toast_app.page_notice = missing;
   }
   return {toast_app};
 })()"""
+
+
+def missing_page_notice(snapshot):
+    """Recognize Toast's missing order page, which has no restaurant GUID."""
+    app = snapshot.get("toast_app") or {}
+    signature = snapshot.get("signature") or {}
+    if (not order_slug(snapshot["source_url"]) or snapshot.get("cards") != []
+            or snapshot.get("restaurants") != [] or app.get("pages") != []
+            or app.get("pickup") or app.get("delivery") or app.get("menu_notice")
+            or signature.get("hasItemCard") is not False or signature.get("hasFulfillmentPanel") is not False):
+        return None
+    notice = app.get("page_notice")
+    if isinstance(notice, str) and re.fullmatch(r"we can['’]t find that page[.!]?", notice, re.I):
+        return notice
+    # Older captures saved the page title but not the visible heading.
+    title = signature.get("title")
+    if isinstance(title, str) and title.strip().casefold() == "page not found | toast local":
+        return title.strip()
+    return None
 
 
 def _id(value):
