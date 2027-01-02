@@ -212,5 +212,22 @@
       "https://www.ubereats.com/store/chillbox-telegraph-rd/A3U6Ms2XU1W7P1NS35rNaw",
       "external-data/raw-untracked/shallow-production/batch-0006/shallow/ubereats/dr-44edacaca718/attempts/014db478b93f/evidence/pickup/page.txt"
     ]
+  },
+  {
+    "canonical_id": "dr-39969380a8f9",
+    "name": "Ben's Soft Pretzels",
+    "address": "14640 Pardee Rd, Taylor, MI 48180",
+    "source_keys": [
+      "ubereats:4e2a2f12-a27f-471b-9b4d-b272fe101c4b",
+      "overture:1a92027b-bc42-4c8f-895a-1d92830f521c",
+      "foursquare:5bc597cc92e7a9002c3669d6"
+    ],
+    "reviewed": "2027-01-01",
+    "status": "permanently_closed",
+    "evidence": "The operator confirmed permanent closure of the Taylor location. Foursquare also reported a closure. Uber Eats and Overture previously appeared active.",
+    "references": [
+      "https://www.ubereats.com/store/bens-soft-pretzels-14640-pardee-rd/TiovEqJ_RxubTbJy_hAcSw",
+      "external-data/raw-untracked/shallow-production/batch-0006/shallow/ubereats/dr-39969380a8f9/attempts/240bc17aa584/evidence/pickup/page.txt"
+    ]
   }
 ]
