@@ -16,6 +16,8 @@ from test_shallow_dashboard import snapshot
 @pytest.mark.parametrize("provider,reason,label", [
     ("toast", "toast_partial_catalog", "Toast"),
     ("ubereats", "inventory_incomplete", "Uber Eats"),
+    ("ubereats", "pickup_control_missing", "Uber Eats"),
+    ("grubhub", "delivery_only", "Grubhub"),
     ("grubhub", "grubhub_branch_mismatch", "Grubhub"),
 ])
 def test_reviewed_retry_requires_exact_branch_and_is_consumed_once(workers, monkeypatch, provider, reason, label):
@@ -27,7 +29,10 @@ def test_reviewed_retry_requires_exact_branch_and_is_consumed_once(workers, monk
     def finish(root, state):
         job, = state["jobs"].values()
         path = Path(job["done_file"])
-        runner.atomic_json(path, dict(runner.read(path), finished_at=f"2027-01-01T11:{len(w.calls):02}:00Z"))
+        receipt = runner.read(path)
+        if receipt["failure_kind"] == "delivery_only":
+            receipt["status"] = "ordering_unavailable"
+        runner.atomic_json(path, dict(receipt, finished_at=f"2027-01-01T11:{len(w.calls):02}:00Z"))
     w.after = finish
     assert w.run("--batch-size", "2", "--last-batch", "1") == 0
     with closing(catalog.connect(w.db)) as conn:

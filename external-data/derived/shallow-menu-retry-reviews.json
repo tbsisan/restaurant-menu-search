@@ -43,5 +43,23 @@
     "visit_identity": "37790287c793137de4bfc3d848e27da00ba88c484a0345949820ca78b3799773",
     "reviewed": "2027-01-01",
     "evidence": "Batch 6 reached 22370 Michigan Ave, Dearborn and rendered 114 Mosaic cards but rejected the feed and saved zero items. The operator saw the menu load and requested one more visit. Batch 4 already used one visit on a security timeout."
+  },
+  {
+    "canonical_id": "dr-8be9afc8eb38",
+    "name": "Sunnyside",
+    "provider": "ubereats",
+    "store_id": "bde92679-1bdd-583d-953b-4165e52d0280",
+    "visit_identity": "fa93a5a3175b62884bd8291696ffd4d660bcee4c3ee29e59c1a20a76bacb070b",
+    "reviewed": "2027-01-01",
+    "evidence": "Batch 6 showed Too far to deliver above five categories at 26582 Telegraph Rd, Flat Rock. The operator confirmed pickup was absent. Check the shallow delivery catalog fallback."
+  },
+  {
+    "canonical_id": "dr-d77bd6be473f",
+    "name": "Wing Fever",
+    "provider": "grubhub",
+    "store_id": "14643800",
+    "visit_identity": "69217c1aefa842c8dca0dc315e573cdcc7d2cfb5a2f98a67398f9210dcace3b7",
+    "reviewed": "2027-01-01",
+    "evidence": "Batch 6 stopped at the delivery-only dialog with eight initial cards at 2208 West Rd, Trenton. The operator confirmed delivery only. Check the shallow delivery catalog fallback."
   }
 ]

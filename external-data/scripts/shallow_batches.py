@@ -230,7 +230,9 @@ def menu_retry_offsets(conn, plan):
                 (provider='doordash' AND status='incomplete'
                     AND failure_kind IN ('menu_scroll_stalled','incomplete_inventory'))
                 OR (provider='grubhub' AND status='failed' AND failure_kind='grubhub_branch_mismatch')
-                OR (provider='ubereats' AND status='failed' AND failure_kind='inventory_incomplete')
+                OR (provider='grubhub' AND status='ordering_unavailable' AND failure_kind='delivery_only')
+                OR (provider='ubereats' AND status='failed'
+                    AND failure_kind IN ('inventory_incomplete','pickup_control_missing'))
                 OR (provider='toast' AND status IN ('failed','incomplete') AND failure_kind='toast_partial_catalog'))
             AND NOT EXISTS (SELECT 1 FROM visits other
                             WHERE other.listing_key=visits.listing_key AND other.id>visits.id)"""):

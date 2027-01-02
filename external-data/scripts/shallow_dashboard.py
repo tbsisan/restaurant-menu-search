@@ -395,8 +395,8 @@ def snapshot(plan, db, root, now=None, *, images=None):
                 follow = "No queued alternative"
             reviewed_retry = (v["failure_kind"] == "toast_partial_catalog"
                               or (p == "doordash" and v["failure_kind"] == "incomplete_inventory")
-                              or (p == "grubhub" and v["failure_kind"] == "grubhub_branch_mismatch")
-                              or (p == "ubereats" and v["failure_kind"] == "inventory_incomplete"))
+                              or (p == "grubhub" and v["failure_kind"] in ("grubhub_branch_mismatch", "delivery_only"))
+                              or (p == "ubereats" and v["failure_kind"] in ("inventory_incomplete", "pickup_control_missing")))
             if source != "pilot" and (reviewed_retry or v["failure_kind"] in ("challenge_timeout", "menu_scroll_stalled")):
                 sequence = attempts[v["listing_key"]]
                 number = sequence.index(v) + 1
