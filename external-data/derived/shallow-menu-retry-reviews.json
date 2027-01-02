@@ -124,5 +124,41 @@
     "visit_identity": "755ca555af82d287c3748512aa3b0b3943f0a146fddc62f0c66543fcc1cf3e73",
     "reviewed": "2027-01-01",
     "evidence": "Batch 6 rejected the separately priced oyster sizes at tiliani-dearborn.cloveronline.com. The updated parser matches all 33 saved cards, including the $20 half dozen and $40 dozen. Retry once to verify pickup and collect stable observations."
+  },
+  {
+    "canonical_id": "dr-3338611b26fb",
+    "name": "McDonald's",
+    "provider": "grubhub",
+    "store_id": "9131920",
+    "visit_identity": "089fc32236e5147b64aaf84d17b98f0ed205d659c8d4ec9aa172e0b5fe10f497",
+    "reviewed": "2027-01-02",
+    "evidence": "Batch 8 at 13158 Ford Rd, Dearborn. Store 4689464 showed a delivery-only dialog on redirect. Retry once with the updated location picker and verify fulfillment at the requested branch."
+  },
+  {
+    "canonical_id": "dr-44fa01d1ea33",
+    "name": "Little Caesars Pizza",
+    "provider": "grubhub",
+    "store_id": "5814872",
+    "visit_identity": "f512b88ad811fcf99778776b1704df5d40f10899a8bcb8f6b31a59684e448ff3",
+    "reviewed": "2027-01-02",
+    "evidence": "Batch 8 at 26056 Ford Rd, Dearborn Heights. Store 5809288 showed a delivery-only dialog on redirect. Retry once with the updated location picker and verify fulfillment at the requested branch."
+  },
+  {
+    "canonical_id": "dr-4ce5cefca7dc",
+    "name": "Taco Bell",
+    "provider": "grubhub",
+    "store_id": "978250",
+    "visit_identity": "84b026d5ecb47df7611055ba78c6bb8607e3bb4a481fc6945ad18b232de8024e",
+    "reviewed": "2027-01-02",
+    "evidence": "Batch 8 at 9920 Wayne Rd, Romulus. The requested store showed a delivery-only dialog after the public address change. Retry once to verify and save the delivery catalog if pickup is still unavailable."
+  },
+  {
+    "canonical_id": "dr-721fb88a23f7",
+    "name": "Little Caesars Pizza",
+    "provider": "grubhub",
+    "store_id": "5813376",
+    "visit_identity": "cd910e229246e88619108ce0c042f116f01149c152c51b536e5b65169413417e",
+    "reviewed": "2027-01-02",
+    "evidence": "Batch 8 at 12500 Dix Toledo Rd, Southgate. Store 5394976 showed a delivery-only dialog on redirect. Retry once with the updated location picker and verify fulfillment at the requested branch."
   }
 ]
