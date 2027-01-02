@@ -9,6 +9,7 @@ import shallow_batches as batches
 import shallow_catalog as catalog
 import supervise_shallow_campaign as runner
 from test_shallow_campaign import EMPTY, listing, workers, write_plan
+from test_shallow_challenge_retries import timeout
 from test_shallow_dashboard import snapshot
 
 
@@ -48,6 +49,44 @@ def test_reviewed_retry_requires_exact_branch_and_is_consumed_once(workers, monk
     assert runner.read(w.root / "campaign.json")["batches"][-1]["menu_retries"] == [requested["listing_key"]]
     assert w.run() == 0 and len(w.calls) == 4
     assert snapshot(w)["remaining"] == 0
+
+
+@pytest.mark.parametrize("placements", [0, 1])
+def test_reviewed_doordash_inventory_after_timeout_keeps_visit_budget(workers, monkeypatch, placements):
+    w = workers
+    target = listing(1)
+    write_plan(w.plan, [target, listing(2)])
+
+    def incomplete(root, state):
+        job, = state["jobs"].values()
+        path = Path(job["done_file"])
+        receipt = runner.read(path)
+        if receipt["failure_kind"] == "incomplete_inventory":
+            receipt.update(status="incomplete")
+            receipt["metrics"]["placements"] = placements
+            runner.atomic_json(path, receipt)
+
+    timeout(w, next_result="incomplete_inventory", inspect=incomplete)
+    assert w.run("--batch-size", "1", "--last-batch", "1") == 0
+    plan = batches.Campaign(w.plan, EMPTY)
+    with closing(catalog.connect(w.db)) as conn:
+        assert not batches.menu_retries(conn, plan)
+        identity, = conn.execute("SELECT identity FROM visits ORDER BY id DESC LIMIT 1").fetchone()
+        review = w.root / "reviews.json"
+        monkeypatch.setattr(batches, "MENU_RETRY_REVIEWS", review)
+        review.write_text(json.dumps([dict(target, visit_identity=identity)]))
+        if placements:
+            assert not batches.menu_retries(conn, plan)
+            return
+        assert batches.menu_retry_offsets(conn, plan) == {target["listing_key"]: 2}
+    assert any(i["follow"] == "DoorDash reviewed retry pending" for i in snapshot(w)["issues"])
+    active = []
+    timeout(w, inspect=lambda *_: active.append(snapshot(w)))
+    assert w.run("--batch-size", "1", "--last-batch", "2") == 0
+    assert any(i["follow"] == "DoorDash reviewed retry in progress" for i in active[0]["issues"])
+    assert any(i["follow"].startswith("Reviewed retry · ") for i in snapshot(w)["issues"])
+    assert w.run() == 0
+    assert w.calls == [("doordash", "dr-1")] * 3 + [("doordash", "dr-2")]
 
 
 def stall(w, *, repeat=False, inspect=None, reload="scroll_stalled", placements=0):

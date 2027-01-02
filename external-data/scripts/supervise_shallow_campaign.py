@@ -19,7 +19,7 @@ import menu_harvest_orchestrator_core as core
 import shallow_catalog as catalog
 from plan_shallow_pilot import QUOTAS
 from shallow_batches import (Campaign, DEFAULT_SIZE, MAX_SIZE, STAGES, challenge_retries,
-                             control_retries, coverage, preview, menu_retries)
+                             control_retries, coverage, preview, menu_retries, menu_retry_offsets)
 from shallow_harvest import LOOKAHEAD_PROVIDERS, load_targets
 import supervise_shallow as pilot
 
@@ -115,7 +115,7 @@ def previous_state(root, cp):
     return pilot.refresh(path)
 
 
-def prepare(root, cp, group, state, *, controls=frozenset(), challenges=None, menu_repeats=frozenset(),
+def prepare(root, cp, group, state, *, controls=frozenset(), challenges=None, menu_repeats=None,
             unattended_minutes=None, attended_minutes=None):
     number = len(cp["batches"]) + 1
     batch = directory(root, number)
@@ -132,8 +132,9 @@ def prepare(root, cp, group, state, *, controls=frozenset(), challenges=None, me
     challenges = challenges or {}
     # Count prior visits once, even when this batch is resumed. A first
     # timeout on a control or stall retry has already used one extra visit.
-    carried = challenges.keys() | controls | menu_repeats
-    offsets = {t["provider"] + ":" + t["canonical_id"]: challenges.get(t["listing_key"], 1)
+    menu_repeats = menu_repeats or {}
+    carried = dict.fromkeys(controls, 1) | challenges | menu_repeats
+    offsets = {t["provider"] + ":" + t["canonical_id"]: carried[t["listing_key"]]
                for t in group.targets if t["listing_key"] in carried}
     initial["shallow_retry_offsets"] = offsets
     initial["shallow_menu_retry_keys"] = [
@@ -307,7 +308,7 @@ def run_batches(root, cp, plan, conn, sealed, through, size, max_batches, *, loo
             seen, covered = coverage(conn)
             controls = control_retries(conn, plan)
             challenges = challenge_retries(conn, plan)
-            menu_repeats = menu_retries(conn, plan)
+            menu_repeats = menu_retry_offsets(conn, plan)
             group = plan.select(seen, covered, holds, through, size, cp["seconds"],
                                 requeue=controls, challenges=challenges, menu_repeats=menu_repeats)
             if not group.targets:

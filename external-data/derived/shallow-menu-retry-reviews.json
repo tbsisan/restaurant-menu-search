@@ -34,5 +34,14 @@
     "visit_identity": "3671c8fdc3c33a5e610ef2302655dd914da937af1c16ab32a89814b5ce15cc8a",
     "reviewed": "2027-01-01",
     "evidence": "Batch 6 requested 2221 S Wayne Rd, Westland. Grubhub redirected to Dearborn store 778411. The failed Switch location attempt showed a no-preorders dialog. The operator no longer sees the dialog and requested one more visit to the Westland listing."
+  },
+  {
+    "canonical_id": "dr-487353bf8f4b",
+    "name": "Beyond Juicery + Eatery",
+    "provider": "doordash",
+    "store_id": "24596600",
+    "visit_identity": "37790287c793137de4bfc3d848e27da00ba88c484a0345949820ca78b3799773",
+    "reviewed": "2027-01-01",
+    "evidence": "Batch 6 reached 22370 Michigan Ave, Dearborn and rendered 114 Mosaic cards but rejected the feed and saved zero items. The operator saw the menu load and requested one more visit. Batch 4 already used one visit on a security timeout."
   }
 ]

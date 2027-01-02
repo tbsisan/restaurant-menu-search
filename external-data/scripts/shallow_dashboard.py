@@ -288,9 +288,10 @@ def snapshot(plan, db, root, now=None, *, images=None):
     requeue.difference_update(observed)
     running = batch.pop("_running", {})
     queued = batch.pop("_queued", {})
-    menu_repeats.update(v["listing_key"] for v in provisional.values() if v["failure_kind"] == "menu_scroll_stalled")
+    latest_failure = {v["listing_key"]: v["failure_kind"] for v in [*visits, *provisional.values()]}
+    menu_repeats.update(k for k in observed if latest_failure[k] == "menu_scroll_stalled")
     for key, number in (queued | running).items():
-        if key not in menu_repeats or number > 1:
+        if key not in menu_repeats or (number > 1 and key in observed):
             challenges[key] = number
     requeue.update(queued.keys() | running.keys())
     pending = ((plan.listings.keys() - seen) | requeue) - plan.excluded_keys
@@ -336,7 +337,7 @@ def snapshot(plan, db, root, now=None, *, images=None):
             label = f"{name} retry {challenges[key]} of {MAX_CHALLENGE_RETRIES} {action}"
         elif key in menu_repeats:
             action = "in progress" if key in running else "pending"
-            kind = "empty menu" if target["provider"] == "doordash" else "reviewed"
+            kind = "empty menu" if latest_failure[key] == "menu_scroll_stalled" else "reviewed"
             label = f"{name} {kind} retry {action}"
         retries[key] = label
         available[target["canonical_id"]].append(label)
@@ -393,6 +394,7 @@ def snapshot(plan, db, root, now=None, *, images=None):
             else:
                 follow = "No queued alternative"
             reviewed_retry = (v["failure_kind"] == "toast_partial_catalog"
+                              or (p == "doordash" and v["failure_kind"] == "incomplete_inventory")
                               or (p == "grubhub" and v["failure_kind"] == "grubhub_branch_mismatch")
                               or (p == "ubereats" and v["failure_kind"] == "inventory_incomplete"))
             if source != "pilot" and (reviewed_retry or v["failure_kind"] in ("challenge_timeout", "menu_scroll_stalled")):

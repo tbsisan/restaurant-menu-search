@@ -217,29 +217,38 @@ def challenge_retries(conn, plan):
 
 def menu_retries(conn, plan):
     """Carry eligible stalls and one-time reviews of specific unsuccessful visits."""
+    return set(menu_retry_offsets(conn, plan))
+
+
+def menu_retry_offsets(conn, plan):
+    """Count earlier visits against the same budget even when the failure type changes."""
     reviewed = {r["visit_identity"]: r for r in json.loads(MENU_RETRY_REVIEWS.read_text(encoding="utf-8"))}
-    eligible = set()
-    for row in conn.execute("""SELECT listing_key, canonical_id, identity, status, failure_kind, metadata_json
+    eligible = {}
+    for row in conn.execute("""SELECT listing_key, canonical_id, identity, status, failure_kind, metadata_json,
+                (SELECT count(*) FROM visits prior WHERE prior.listing_key=visits.listing_key) AS attempts
             FROM visits WHERE (
-                (provider='doordash' AND status='incomplete' AND failure_kind='menu_scroll_stalled')
+                (provider='doordash' AND status='incomplete'
+                    AND failure_kind IN ('menu_scroll_stalled','incomplete_inventory'))
                 OR (provider='grubhub' AND status='failed' AND failure_kind='grubhub_branch_mismatch')
                 OR (provider='ubereats' AND status='failed' AND failure_kind='inventory_incomplete')
                 OR (provider='toast' AND status IN ('failed','incomplete') AND failure_kind='toast_partial_catalog'))
             AND NOT EXISTS (SELECT 1 FROM visits other
-                            WHERE other.listing_key=visits.listing_key AND other.id!=visits.id)"""):
+                            WHERE other.listing_key=visits.listing_key AND other.id>visits.id)"""):
         key = row["listing_key"]
         target = plan.listings.get(key)
-        if not target or key in plan.excluded_keys or target["canonical_id"] != row["canonical_id"]:
+        if (not target or key in plan.excluded_keys or target["canonical_id"] != row["canonical_id"]
+                or row["attempts"] > MAX_CHALLENGE_RETRIES):
             continue
         last = json.loads(row["metadata_json"]).get("last_attempt", {})
         if (last.get("target") != target or last.get("status") != row["status"]
                 or last.get("failure_kind") != row["failure_kind"]
-                or (target["provider"] == "doordash" and not empty_menu_stall(last))):
+                or (row["failure_kind"] == "menu_scroll_stalled" and not empty_menu_stall(last))
+                or (row["failure_kind"] == "incomplete_inventory" and last.get("metrics", {}).get("placements") != 0)):
             continue
         review = reviewed.get(row["identity"])
-        if retryable_stall(last) or (review and all(review[k] == target[k]
-                                                    for k in ("canonical_id", "provider", "store_id"))):
-            eligible.add(key)
+        approved = review and all(review[k] == target[k] for k in ("canonical_id", "provider", "store_id"))
+        if approved or (row["attempts"] == 1 and retryable_stall(last)):
+            eligible[key] = row["attempts"]
     return eligible
 
 
