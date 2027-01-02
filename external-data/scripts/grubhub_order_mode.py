@@ -23,6 +23,28 @@ SCHEDULE_BUTTON_SELECTOR = '[data-testid="schedule-order-button"]'
 SETTINGS_WHENFOR_SELECTOR = '[data-testid="whenfor-launcher"]'
 SETTINGS_UPDATE_SELECTOR = '[data-testid="update-cart-edit-modal"]'
 CLOSE_MODAL_SELECTOR = '[data-testid="close-cart-edit-modal"]'
+# The no-preorders acknowledgment can reuse the schedule Apply test ID.
+# Only the specific order-settings message authorizes this dismissal.
+PREORDER_DIALOG = ':is([data-testid="cart-edit-modal"],[role="dialog"],[data-testid="modal-backdrop"])'
+PREORDER_OK = (PREORDER_DIALOG + ':visible:has-text("Your order settings")'
+               ':has-text("This restaurant is not taking preorders right now") button:visible:has-text("Ok, got it")')
+PREORDER_NOTICE_JS = r"""(() => {
+  const buttons = [...document.querySelectorAll('PREORDER_DIALOG button')].filter(button => {
+    if (!button.getClientRects().length || getComputedStyle(button).visibility !== 'visible'
+        || !/^ok,\s+got it$/i.test(button.innerText.trim())) return false;
+    const modal = button.closest('PREORDER_DIALOG');
+    const lines = modal.innerText.split(/\r?\n/).map(s => s.trim().replace(/\s+/g, ' '));
+    return lines.some(s => /^your order settings$/i.test(s)) &&
+           lines.some(s => /^this restaurant is not taking preorders right now[.!]?$/i.test(s));
+  });
+  if (!buttons.length) return false;
+  if (buttons.length !== 1) return 'loading';
+  const button = buttons[0], r = button.getBoundingClientRect();
+  const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+  if (button.disabled || button.getAttribute('aria-disabled') === 'true' || !button.contains(hit))
+    return 'loading';
+  return {view:'no_preorders', geometry:[r.x,r.y,r.width,r.height]};
+})()""".replace('PREORDER_DIALOG', PREORDER_DIALOG)
 SETTINGS_TOGGLE_SELECTORS = {
     'PICKUP': '[data-testid="togglePickup"]',
     'DELIVERY': '[data-testid="toggleDelivery"]',
@@ -109,7 +131,8 @@ ORDER_MODE_STATE_JS = r'''(() => {
    return !!hit&&(hit===el||el.contains(hit));
  };
  const applyBtn=document.querySelector('[data-testid="apply-when-for"]');
- const scheduleApplyVisible=hitTestable(applyBtn);
+ const noPreorders=Boolean(PREORDER_NOTICE);
+ const scheduleApplyVisible=!noPreorders && hitTestable(applyBtn);
  const applyRect=scheduleApplyVisible?applyBtn.getBoundingClientRect():null;
  const scheduleApplyText=scheduleApplyVisible?(applyBtn.innerText||'').replace(/\s+/g,' ').trim().slice(0,40).toLowerCase():null;
  const scheduleBtn=document.querySelector('[data-testid="schedule-order-button"]');
@@ -194,12 +217,14 @@ ORDER_MODE_STATE_JS = r'''(() => {
    schedule_button_visible:scheduleBtnVisible,
    settings_whenfor_visible:settingsWhenforVisible, settings_update_visible:settingsUpdateVisible,
    settings_toggles:settingsToggles, settings_selected:settingsSelected,
-   blocked:outOfRange||dialogs.length>0||!!document.querySelector('[data-testid="close-cart-edit-modal"]')&&(()=>{
+   no_preorders:noPreorders,
+   blocked:noPreorders||outOfRange||dialogs.length>0||!!document.querySelector('[data-testid="close-cart-edit-modal"]')&&(()=>{
      const e=document.querySelector('[data-testid="close-cart-edit-modal"]'),r=e.getBoundingClientRect();
      const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
      return !!hit&&(hit===e||e.contains(hit));
    })()};
-})()'''.replace('ADDRESS_PICKUP_BUTTONS', ADDRESS_PICKUP_BUTTONS_JS).replace('ADDRESS_PICKUP_SELECTOR', ADDRESS_PICKUP_SELECTOR)
+})()'''.replace('PREORDER_NOTICE', PREORDER_NOTICE_JS).replace(
+    'ADDRESS_PICKUP_BUTTONS', ADDRESS_PICKUP_BUTTONS_JS).replace('ADDRESS_PICKUP_SELECTOR', ADDRESS_PICKUP_SELECTOR)
 
 
 def output_directory(base,mode):
@@ -381,7 +406,7 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
         # "Schedule my order" so we can apply the next open slot in the requested mode.
         if allow_closed_preorder:
             pre_state=read_state()
-            if (not pre_state.get('pickup_prompt') and not pre_state.get('out_of_range')
+            if (not pre_state.get('no_preorders') and not pre_state.get('pickup_prompt') and not pre_state.get('out_of_range')
                     and not pre_state.get('delivery_address_prompt')
                     and is_closed_for_wanted(pre_state)):
                 if pre_state.get('schedule_apply_visible') and not preorder_applied:

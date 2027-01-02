@@ -10,7 +10,7 @@ import requests
 from grubhub_capture_control import restaurant_identity
 from grubhub_order_mode import ControlFailure, ORDER_MODE_STATE_JS
 from harvest_location import public_address
-from menu_browser_interactions import poll_until
+from menu_browser_interactions import InteractionError, poll_until
 from restaurant_address_matching import compare_streets, parse_street
 
 
@@ -36,7 +36,7 @@ STATE_JS = r"""(() => {
  const address = nodes('nav input[placeholder="Enter an address"]');
  return {url:location.href, picker:popup.length, rows,
    switchable:nodes('button').filter(b=>!b.disabled&&/^switch location$/i.test(b.innerText.trim())).length===1,
-   blocked:nodes('[role="dialog"],[data-testid="modal-backdrop"]').length>0,
+   blocked:nodes('[role="dialog"],[data-testid="modal-backdrop"],[data-testid="cart-edit-modal"]').length>0,
    signed_out:nodes('nav [data-testid="nav-sign-in"]').length===1,
    pin:toggles.length===1 && !!toggles[0].querySelector('use') &&
      toggles[0].querySelector('use').getAttribute('xlink:href')==='#position',
@@ -117,12 +117,45 @@ def recover_pickup_branch(client, tab, url, address, point, select_mode, origina
             raise original
         return state
 
-    state = poll_until(read, ready=lambda s: s["picker"] or (s["switchable"] and not s["blocked"]), timeout_s=3).value
+    def wait_for_switch():
+        return poll_until(read, ready=lambda s: s["picker"] or (s["switchable"] and not s["blocked"]),
+                          timeout_s=3).value
+
+    def clear_notice(state):
+        # Only acknowledge an explicit no-preorders notice on the redirected
+        # store. Never select a time or change its fulfillment settings.
+        if not state["blocked"] or state["picker"] or _branch(state["url"]) != other:
+            raise original
+        try:
+            if not client.dismiss_modal(tab, preorder_notice_only=True):
+                raise original
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code not in (409, 504):
+                raise
+            raise original from exc
+        except InteractionError as exc:
+            raise original from exc
+        state = wait_for_switch()
+        if _branch(state["url"]) != other or (state["blocked"] and not state["picker"]):
+            raise original
+        return state
+
+    state = wait_for_switch()
+    cleared = state["blocked"] and not state["picker"]
+    if cleared:
+        state = clear_notice(state)
     if state["picker"] > 1 or (state["blocked"] and not state["picker"]):
         raise original
     if not state["picker"] and state["switchable"]:
         if not _click(client, tab, SWITCH):
-            raise original
+            # A late notice can intercept the click after the initial probe.
+            # Never repeat an uncertain click without seeing that blocker.
+            if cleared:
+                raise original
+            state = clear_notice(read())
+            if state["picker"] > 1 or (not state["picker"] and
+                                      (not state["switchable"] or not _click(client, tab, SWITCH))):
+                raise original
     if state["picker"] or state["switchable"]:
         opened = poll_until(read, ready=lambda s: s["picker"] == 1 and s["rows"], timeout_s=6)
         if not opened.ready:

@@ -621,6 +621,12 @@ Any subsequent visit to that listing consumes the approval.
 
 ### Grubhub control retries
 
+If “Your order settings” says “This restaurant is not taking preorders
+right now”, dismiss the matching “Ok, got it” notice. An acknowledgment
+does not select a pickup time. During a redirect this notice can intercept
+**Switch location**. After dismissing it, check the branch and picker again
+before trying that button once more. Leave unrelated dialogs for review.
+
 If the initial pickup page redirects to another numeric store ID, try
 **Switch location** once, before reading the menu. Choose only the button
 for the requested ID. A conflicting street, duplicate row or disabled

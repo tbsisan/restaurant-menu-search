@@ -38,7 +38,8 @@ from grubhub_order_mode import output_directory, select_order_mode, PickupUnavai
 from grubhub_control_evidence import diagnostics, empty_menu_reason, save_failure, transient_controls
 from grubhub_inventory import (ScrollBudget, category_budget, delivery_price_index, label,
                                matches_delivery_price, retail_counts)
-from grubhub_order_mode import DELIVERY_ADDRESS_PROMPT_JS, ORDER_MODE_STATE_JS, check_pickup_prompt
+from grubhub_order_mode import (DELIVERY_ADDRESS_PROMPT_JS, ORDER_MODE_STATE_JS, PREORDER_NOTICE_JS,
+                                PREORDER_OK, check_pickup_prompt)
 from grubhub_harvest_batch import read_batch, select_batch, progress as batch_progress, record_discovery
 from grubhub_observation_history import prepare_history, history_path, missing_category_tabs
 from menu_capture_storage import atomic_json, capture_lock, CheckpointError, CaptureLockedError
@@ -143,6 +144,8 @@ CATEGORY_TABS_JS = r"""
 
 SCHEDULE_MODAL_VISIBLE_JS = r"""
 (() => {
+  const notice = PREORDER_NOTICE;
+  if (notice) return notice;
   const button = document.querySelector('[data-testid="close-cart-edit-modal"]');
   if(!button || !button.getClientRects().length)return false;
   const r=button.getBoundingClientRect();
@@ -160,7 +163,7 @@ SCHEDULE_MODAL_VISIBLE_JS = r"""
   if (visible('[data-testid="apply-when-for"]') && /not taking preorders|ok,\s*got it/i.test(modal.innerText || '')) return {view:'notice',geometry};
   return 'loading';
 })()
-""".strip()
+""".strip().replace('PREORDER_NOTICE', PREORDER_NOTICE_JS)
 
 
 class CamoufoxRestClient(BaseCamoufoxRestClient):
@@ -183,13 +186,15 @@ class CamoufoxRestClient(BaseCamoufoxRestClient):
             raise RuntimeError("Grubhub pickup observation unavailable after branch recovery")
         self.wait(tab, timeout_ms=15000)
 
-    def dismiss_modal(self, tab_id: str) -> bool:
+    def dismiss_modal(self, tab_id: str, *, preorder_notice_only=False) -> bool:
         """Dismiss closed-store scheduling/settings overlays and verify closure.
 
         This selector belongs to the order-settings dialog, not an item-options
         dialog. Recheck after a transition because the closed-store prompt can
         lead to another scheduling overlay.
         """
+        expression = PREORDER_NOTICE_JS if preorder_notice_only else SCHEDULE_MODAL_VISIBLE_JS
+
         def probe():
             previous = None
             def settled(state):
@@ -201,14 +206,16 @@ class CamoufoxRestClient(BaseCamoufoxRestClient):
                 previous = state
                 return stable
 
-            result = poll_until(lambda: self.evaluate(tab_id, SCHEDULE_MODAL_VISIBLE_JS),
+            result = poll_until(lambda: self.evaluate(tab_id, expression),
                                 ready=settled, timeout_s=10, poll_s=.25)
             if not result.ready:
                 raise InteractionError('Grubhub scheduling controls did not finish loading')
             view = result.value.get('view') if isinstance(result.value, dict) else result.value
             if view is False:
                 return None
-            if view is not True and view not in ('schedule', 'settings', 'notice'):
+            if view == 'no_preorders':
+                return {'kind': 'No preorders notice', 'selector': PREORDER_OK, 'no_conflict_retry': True}
+            if preorder_notice_only or (view is not True and view not in ('schedule', 'settings', 'notice')):
                 raise InteractionError('Cannot inspect Grubhub scheduling popup')
             kind = 'Order settings' if view in ('settings', 'notice') else 'Scheduling popup'
             return {'kind':kind, 'selector':'[data-testid="close-cart-edit-modal"]'}

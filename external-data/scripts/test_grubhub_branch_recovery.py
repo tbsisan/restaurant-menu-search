@@ -195,6 +195,30 @@ def test_second_redirect_does_not_loop(clock):
     assert browser.clicks.count(branch.SWITCH) == 1 and not browser.reopened
 
 
+@pytest.mark.parametrize("notice", [False, True])
+def test_intercepted_switch_needs_verified_notice_and_only_retries_once(clock, monkeypatch, notice):
+    browser = Browser()
+
+    def intercept(client, tab, selector):
+        assert selector == branch.SWITCH
+        browser.clicks.append(selector)
+        browser.ui["blocked"] = True
+        return False
+
+    def dismiss(tab, *, preorder_notice_only):
+        assert preorder_notice_only
+        browser.ui["blocked"] = not notice
+        return notice
+
+    monkeypatch.setattr(branch, "_click", intercept)
+    browser.dismiss_modal = Mock(side_effect=dismiss)
+    with pytest.raises(modes.ControlFailure, match="Redirected"):
+        browser.recover()
+    browser.dismiss_modal.assert_called_once()
+    assert len(browser.clicks) == (2 if notice else 1)
+    assert not browser.reopened and not browser.select.called
+
+
 def test_reopen_preserves_optional_pickup_observer():
     client = Mock(proxy=True, route_verified=True, pickup_observer_tab="tab")
     client._post.return_value = {"observingPickup": True}

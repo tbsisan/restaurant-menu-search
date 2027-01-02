@@ -251,7 +251,32 @@ def test_detail_request_survives_full_resource_history(page, monkeypatch):
     assert not client.evaluate(tab, api.ITEM_DIALOG_OPEN_JS)
 
 
-def test_switch_location_uses_the_exact_visible_store_button(page, monkeypatch):
+NO_PREORDERS = """
+    <div role="dialog" id="notice" style="position:fixed;inset:0;background:white">
+      <h2>Your order settings</h2>
+      <p>This restaurant is not taking preorders right now.</p>
+      <button data-testid="apply-when-for" onclick="this.closest('#notice').remove()">
+        <span>Ok, got it</span>
+      </button>
+    </div>
+"""
+
+
+def test_preorder_notice_is_not_a_time_choice_or_generic_confirmation(page):
+    client, tab = page
+    install(client, tab, "<button>Ok, got it</button>" + NO_PREORDERS)
+    state = client.evaluate(tab, modes.ORDER_MODE_STATE_JS)
+    assert state["blocked"] and state["no_preorders"] and not state["schedule_apply_visible"]
+    assert client.dismiss_modal(tab)
+    assert not client.evaluate(tab, "!!document.querySelector('#notice')")
+    install(client, tab, NO_PREORDERS.replace("This restaurant is not taking preorders right now.",
+                                             "Confirm your order settings."))
+    assert not client.dismiss_modal(tab, preorder_notice_only=True)
+    assert client.evaluate(tab, "!!document.querySelector('#notice')")
+
+
+@pytest.mark.parametrize("notice", ["none", "already_visible", "late"])
+def test_switch_location_uses_the_exact_visible_store_button(page, monkeypatch, notice):
     import grubhub_branch_recovery as branch
 
     client, tab = page
@@ -269,8 +294,19 @@ def test_switch_location_uses_the_exact_visible_store_button(page, monkeypatch):
             <button data-testid="select-location-12" onclick="document.body.dataset.picked='12'">Select</button>
           </div>
         </section>
-    """)
+    """ + (NO_PREORDERS if notice == "already_visible" else ""))
     read = client.evaluate
+    click = client.click
+    switches = []
+
+    def intercept(tab, selector, **kwargs):
+        if selector == branch.SWITCH:
+            switches.append(selector)
+            if notice == "late" and len(switches) == 1:
+                read(tab, "document.body.insertAdjacentHTML('beforeend'," + json.dumps(NO_PREORDERS) + ")")
+        return click(tab, selector, **kwargs)
+
+    monkeypatch.setattr(client, "click", intercept)
     def evaluate(tab, script):
         if script in ("location.href", branch.STATE_JS, modes.ORDER_MODE_STATE_JS):
             store = read(tab, "document.body.dataset.picked || '99'")
@@ -293,7 +329,9 @@ def test_switch_location_uses_the_exact_visible_store_button(page, monkeypatch):
         modes.ControlFailure("Redirect", "grubhub_branch_mismatch", dict(restaurant_id="99")))
     assert result["branch_recovery"] == "switch_location"
     assert read(tab, "document.body.dataset.picked") == "12"
-    assert read(tab, "fixtureEvents.filter(e=>e.type==='click').map(e=>e.trusted)") == [True, True]
+    assert len(switches) == (2 if notice == "late" else 1)
+    assert read(tab, "fixtureEvents.filter(e=>e.type==='click').map(e=>e.trusted)") == (
+        [True, True] if notice == "none" else [True, True, True])
 
 
 def test_public_address_uses_exact_signed_out_suggestion(page, monkeypatch):
