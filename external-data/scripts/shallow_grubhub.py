@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from grubhub_capture_control import restaurant_identity
-from grubhub_control_evidence import TRANSIENT_CONTROLS, read_failure
+from grubhub_control_evidence import TRANSIENT_CONTROLS, delivery_only, read_failure
 from grubhub_inventory import price_disputes, retail_counts
 from grubhub_observation_history import missing_category_tabs
 from harvest_location import location_flags
@@ -293,6 +293,12 @@ def _confirmed_overlap(menu: dict, items: list[dict], raw: Path, url: str, store
 
 def _read_inventory(workdir: Path, url: str, store_id: str, run_id: str) -> dict:
     menus = workdir / "pickup/menus"
+    delivery = workdir / "pickup/delivery-catalog/menus"
+    catalog = delivery.is_dir()
+    if catalog:
+        if (menus / f"grubhub-menu-{store_id}.json").exists():
+            raise ValueError("Conflicting Grubhub pickup and delivery inventories")
+        menus = delivery
     path = menus / f"grubhub-menu-{store_id}.json"
     if not path.exists():
         # The CLI publishes incomplete traversals separately from accepted menus.
@@ -310,20 +316,31 @@ def _read_inventory(workdir: Path, url: str, store_id: str, run_id: str) -> dict
             or restaurant.get("platform_restaurant_id") != store_id
             or context.get("header_restaurant_id") != store_id or context.get("final_restaurant_id") != store_id):
         raise ValueError("Grubhub restaurant identity mismatch")
-    if (notes.get("order_mode") != "pickup" or context.get("selected_mode") != "pickup"
+    mode = "delivery" if catalog else "pickup"
+    if (notes.get("order_mode") != mode or context.get("selected_mode") != mode
             or context.get("ui_verified") is not True
-            or any(str(context[k]).casefold() != "pickup"
+            or any(str(context[k]).casefold() != mode
                    for k in ("last_restaurant_request_mode", "final_selected_mode") if context.get(k))):
-        raise ValueError("Grubhub pickup mode mismatch")
+        raise ValueError(f"Grubhub {mode} mode mismatch")
+    if catalog:
+        proof = notes.get("delivery_only_evidence") or {}
+        if (proof.get("restaurant_id") != store_id or not delivery_only(proof)
+                or (proof.get("delivery_only") and not proof.get("delivery_prompt_dismissed"))
+                or context.get("delivery_request_matches_branch") is not True
+                or context.get("last_restaurant_request_mode") != "DELIVERY" or notes.get("pickup_observation")):
+            raise ValueError("Missing Grubhub delivery-only evidence")
     items = [
         {**item, "item_id": item["platform_item_id"], "section": section["name"]}
         for section in menu["menu"]["sections"] for item in section["items"]
     ]
+    if catalog:
+        for item in items:
+            item.update(order_mode="delivery", order_mode_verified=False)
     resolution = None
     disputes = price_disputes(items)
     conflicts = len(disputes)
     retail = retail_counts(items)
-    if (not conflicts and notes.get("overlap_review_required") is True
+    if (not catalog and not conflicts and notes.get("overlap_review_required") is True
             and notes.get("stop_reason") in ("bottom_stable", "max_scrolls")):
         resolution = _confirmed_overlap(menu, items, menus / "raw", url, store_id)
     capped_catalog = (resolution or {}).get("reason") == "catalog_at_scroll_limit"
@@ -334,7 +351,7 @@ def _read_inventory(workdir: Path, url: str, store_id: str, run_id: str) -> dict
     if not items:
         issue = "empty_inventory"
     elif conflicts:
-        issue = "conflicting_pickup_prices"
+        issue = "conflicting_delivery_prices" if catalog else "conflicting_pickup_prices"
     elif retail and (unverified or notes.get("missing_categories") or notes.get("stop_reason") == "max_scrolls"
                      or (notes.get("overlap_review_required") and not resolution)):
         issue = "oversized_retail_inventory"
@@ -354,6 +371,8 @@ def _read_inventory(workdir: Path, url: str, store_id: str, run_id: str) -> dict
         issue = "incomplete_inventory"
     return {
         "inventory_complete": issue is None, "inventory_issue": issue,
+        **(dict(scope="catalog_only", ordering_status="delivery_catalog", ordering_notice="Delivery only",
+                fulfillment={"mode": "delivery", "verified": False}) if catalog else {}),
         **({"control_reload": context["control_reload"]} if context.get("control_reload") in TRANSIENT_CONTROLS else {}),
         **({"branch_recovery": context["branch_recovery"], "redirected_from": context["redirected_from"]}
            if context.get("branch_recovery") in ("switch_location", "public_address")
@@ -438,6 +457,7 @@ def capture(target: dict, workdir: Path, profile_id: str, *, lookahead=False) ->
         "--address", ", ".join(filter(None, (target.get("street"), target.get("city")))),
         "--url", url, "--output-dir", str(workdir), "--run-id", run_id,
         "--user", profile_id, "--order-mode", "pickup", "--no-options", "--revisit-categories", "--adaptive-inventory",
+        "--allow-delivery-catalog",
         *(["--lookahead"] if lookahead else []),
         *location_flags(env, "grubhub", SimpleNamespace(**target)),
     ]

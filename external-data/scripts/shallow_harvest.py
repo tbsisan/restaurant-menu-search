@@ -125,6 +125,10 @@ def delivery_catalog(doc, target):
         from ubereats_capture import store_id_from_url
         store_id = store_id_from_url(target["url"])
         notice = "Too far to deliver"
+    elif target["provider"] == "grubhub":
+        from grubhub_capture_control import restaurant_identity
+        store_id = restaurant_identity(target["url"])
+        notice = "Delivery only"
     else:
         return False
     return (bool(store_id) and target.get("store_id") in (None, store_id)

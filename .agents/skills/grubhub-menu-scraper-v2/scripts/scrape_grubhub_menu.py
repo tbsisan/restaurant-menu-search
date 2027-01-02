@@ -35,7 +35,7 @@ from grubhub_options_api import fetch_full_catalog
 from grubhub_category_recovery import revisit
 from grubhub_branch_recovery import recover_pickup_branch
 from grubhub_order_mode import output_directory, select_order_mode, PickupUnavailable, OrderControlsTimeout, ControlFailure
-from grubhub_control_evidence import diagnostics, empty_menu_reason, save_failure, transient_controls
+from grubhub_control_evidence import delivery_only, diagnostics, empty_menu_reason, save_failure, transient_controls
 from grubhub_inventory import (ScrollBudget, category_budget, delivery_price_index, label,
                                matches_delivery_price, retail_counts)
 from grubhub_order_mode import (DELIVERY_ADDRESS_PROMPT_JS, ORDER_MODE_STATE_JS, PREORDER_NOTICE_JS,
@@ -372,6 +372,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
     verified_route = getattr(client, 'route_verified', False) is True
     rest_id_for_catalog = restaurant_identity(url)
     control_reload = None
+    delivery_catalog = False
 
     def keep_failure(reason, state):
         if not collect_options and expected_mode == "pickup" and verified_route:
@@ -395,6 +396,34 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         if expected_mode:
             try:
                 mode_context = select_mode()
+            except PickupUnavailable as exc:
+                # A pickup failure alone never authorizes reading delivery prices.
+                proof = exc.diagnostics
+                if (not getattr(args, 'allow_delivery_catalog', False) or collect_options or batch_mode
+                        or not verified_route or expected_mode != 'pickup' or exc.reason != 'delivery_only'
+                        or not rest_id_for_catalog or proof.get('restaurant_id') != rest_id_for_catalog
+                        or not delivery_only(proof)
+                        or (proof.get('delivery_only') and not proof.get('delivery_prompt_dismissed'))):
+                    raise
+                try:
+                    verified = select_order_mode(client, tab_id, 'delivery', expected_restaurant_id=rest_id_for_catalog)
+                except OrderControlsTimeout as timeout:
+                    # The pickup refusal remains valid even if the delivery page is empty.
+                    raise exc from timeout
+                if (verified.get('selected_mode') != 'delivery' or verified.get('ui_verified') is not True
+                        or verified.get('delivery_request_matches_branch') is not True
+                        or verified.get('last_restaurant_request_mode') != 'DELIVERY'):
+                    raise
+                # Keep the original pickup directory and its observation history
+                # isolated even if the tab changes mode again during traversal.
+                delivery_catalog = True
+                expected_mode, mode_context = 'delivery', verified
+                lookahead = allow_closed_preorder = False
+                out_dir = out_dir / 'delivery-catalog'
+                raw_dir = out_dir / 'menus' / 'raw'
+                raw_dir.mkdir(parents=True, exist_ok=False)
+                prepare_history(raw_dir, url, expected_mode)
+                observation_state = {'source_url': url, 'order_mode': expected_mode}
             except OrderControlsTimeout as exc:
                 # The normal readiness wait has already elapsed. Start from
                 # scratch on this same verified tab before reading any prices.
@@ -484,7 +513,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         def check_branch(observed):
             # A chain may redirect to a different location on mode selection.
             # Keep the final inventory check too, including for missing IDs.
-            if (not collect_options and expected_mode == 'pickup' and rest_id_for_catalog
+            if (not collect_options and (expected_mode == 'pickup' or delivery_catalog) and rest_id_for_catalog
                     and observed and observed != rest_id_for_catalog):
                 keep_failure("grubhub_branch_mismatch", {"restaurant_id": observed})
                 raise ValueError(f"Grubhub restaurant identity mismatch "
@@ -654,6 +683,8 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 client._grubhub_restaurant_api_url = None
                 mode_context = select_order_mode(client, tab_id, expected_mode, expected_restaurant_id=header_id)
                 if (mode_context.get('selected_mode') != expected_mode or not mode_context.get('ui_verified')
+                        or (delivery_catalog and (not mode_context.get('delivery_request_matches_branch')
+                            or mode_context.get('last_restaurant_request_mode') != 'DELIVERY'))
                         or mode_context.get('closed_store_preorder')):
                     raise StopDiscovery('order_mode_changed_after_reload')
                 client.dismiss_modal(tab_id)
@@ -671,7 +702,7 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
 
         discovery_started_at=datetime.now(timezone.utc).isoformat()
         adaptive = bool(getattr(args, 'adaptive_inventory', False) and not collect_options
-                        and expected_mode == 'pickup' and verified_route)
+                        and (expected_mode == 'pickup' or delivery_catalog) and verified_route)
         large_retail = retail_counts((prefetched_full_catalog or {}).get('items') or [])
         budget = ScrollBudget(args.max_scrolls, args.max_stalls, adaptive and not large_retail)
         traversal=discover(read_items,read_position,scroll.forward,dedupe_key,
@@ -915,6 +946,8 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
     capture = {"complete":complete,"stop_reason":"closed_store_full_catalog" if full_catalog_closed_fallback else ("max_scrolls" if traversal.progress["stop_reason"]=="scroll_limit_reached" else traversal.progress["stop_reason"]),"traversal":traversal.progress, "missing_categories":missing_tabs,"item_count":len(raw_items),"scroll_stops":stop,"menu_complete":menu_complete,"options_captured":collect_options,"options_complete":options_complete,"options_scope":option_scope,"option_capture_methods":option_methods,"conditional_options_captured":bool(options_complete),"conditional_choices_explored":False,"option_items_attempted_this_run":option_attempts,"option_items_pending":len(unique_option_keys)-option_successes if collect_options else None,"backend":"official-camoufox","run_id":run_id,"order_mode":expected_mode,"order_mode_verified":bool(expected_mode and options_complete),"incremental_batch":batch_mode,"closed_store_preorder":bool((mode_context or {}).get("closed_store_preorder")),"full_catalog_closed_fallback":full_catalog_closed_fallback}
     if observation is not None:
         capture["pickup_observation"] = observation
+    if delivery_catalog:
+        capture['delivery_only_evidence'] = proof
     capture['overlap_review_required']=traversal.progress['overlap_review_required']
     if adaptive:
         capture['scroll_budget'] = dict(initial=args.max_scrolls, limit=budget.limit,
@@ -1096,6 +1129,8 @@ def main() -> None:
     limits.add_argument("--adaptive-inventory", action="store_true",
                         help="Extend long pickup traversals and budget expanded categories separately")
     parser.add_argument('--no-options',action='store_true',help='Inventory cards only; mark options as not captured')
+    parser.add_argument('--allow-delivery-catalog', action='store_true',
+                        help='Keep a separate verified delivery catalog for delivery-only locations')
     parser.add_argument('--lookahead', action='store_true',
                         help='Read future pickup dates in the existing verified inventory tab')
     parser.add_argument('--max-option-items',type=int,default=0,help='Capture options for at most this many items this run (0 = unlimited)')

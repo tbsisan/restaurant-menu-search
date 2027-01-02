@@ -72,6 +72,51 @@ def test_inventory_only_includes_dayparts_and_feedback(tmp_path, visit):
     assert not list(tmp_path.rglob("*options*"))
 
 
+@pytest.mark.parametrize("case", ["modal", "header", "blocked", "wrong_branch", "wrong_request",
+                                  "stale_request", "mode_change"])
+def test_explicit_delivery_only_visits_keep_separate_catalog(tmp_path, visit, monkeypatch, case):
+    import shallow_harvest as harvest
+
+    attempt = tmp_path / "attempts/one"
+    _, frame, _ = visit
+    frame["selected_mode"] = "PICKUP" if case == "mode_change" else "DELIVERY"
+    client = gh.CamoufoxRestClient()
+    proof = dict(restaurant_id="99" if case == "wrong_branch" else "12",
+                 delivery_only=case != "header", delivery_prompt_dismissed=case != "blocked",
+                 delivery_header=True, request_matches_restaurant=True, last_request_mode="DELIVERY")
+    calls = []
+
+    def select(client, tab, mode, **kwargs):
+        calls.append(mode)
+        assert kwargs["expected_restaurant_id"] == "12"
+        if mode == "pickup":
+            raise gh.PickupUnavailable("Delivery only", "delivery_only", proof)
+        return dict(ui_verified=True, selected_mode="delivery", delivery_request_matches_branch=case != "wrong_request",
+                    last_restaurant_request_mode="PICKUP" if case == "stale_request" else "DELIVERY")
+
+    monkeypatch.setattr(gh, "select_order_mode", select)
+    fetch = Mock(wraps=gh.fetch_full_catalog)
+    monkeypatch.setattr(gh, "fetch_full_catalog", fetch)
+    if case in ("blocked", "wrong_branch", "wrong_request", "stale_request", "mode_change"):
+        with pytest.raises(ValueError if case == "mode_change" else SystemExit) as failure:
+            adapter.capture(TARGET, attempt, "fixture")
+        if case != "mode_change":
+            assert failure.value.code == 2
+            fetch.assert_not_called()
+        assert not list(attempt.rglob("grubhub-menu-12.json"))
+        return
+    doc = adapter.capture(TARGET, attempt, "fixture", lookahead=True)
+    assert calls == ["pickup", "delivery"] and client.open_tab.call_count == 1
+    assert fetch.call_args.args[-1] == "delivery"
+    assert doc["inventory_complete"] and doc["scope"] == "catalog_only"
+    assert doc["ordering_notice"] == "Delivery only" and "pickup_calendar" not in doc
+    assert [item["item_id"] for item in doc["items"]] == ["11", "22"]
+    assert not (attempt / "pickup/menus/grubhub-menu-12.json").exists()
+    assert harvest.publish(attempt, TARGET, doc, 30, doc["captured_at"])
+    assert harvest.completed(tmp_path / "menu.json", TARGET)
+    assert doc["price_basis"] == "delivery" and all(item["available"] is False for item in doc["items"])
+
+
 @pytest.mark.parametrize("case", ["recovered", "redirect", "blocked"])
 def test_blank_then_reload_requires_same_branch_and_pickup(tmp_path, visit, monkeypatch, case):
     from types import SimpleNamespace

@@ -86,6 +86,7 @@ REASONS = {
     "missing_menu_sections": "Some menu categories didn’t load",
     "unverified_catalog_items": "Some catalog items couldn’t be verified on the menu",
     "conflicting_pickup_prices": "Same item showed different pickup prices",
+    "conflicting_delivery_prices": "Same item showed different delivery prices",
     "oversized_retail_inventory": "Large retail catalog needs prepared food review",
 }
 
@@ -227,7 +228,7 @@ def _describe(kind, status, metrics=None, exit_code=None, controls=None):
     elif (code == "oversized_retail_inventory" and _count(retail.get("retail_placements"))
           and _count(retail.get("placements"))):
         details.append(f'{retail["retail_placements"]:,} of {retail["placements"]:,} rows in retail categories')
-    elif code == "conflicting_pickup_prices" and _count(n := metrics.get("conflicting_prices")):
+    elif code in ("conflicting_pickup_prices", "conflicting_delivery_prices") and _count(n := metrics.get("conflicting_prices")):
         details.append(f"{n:,} price conflicts" if n != 1 else "1 price conflict")
     elif code == "unverified_catalog_items" and _count(n := metrics.get("unverified_catalog_items")):
         details.append(f"{n:,} unverified items" if n != 1 else "1 unverified item")

@@ -75,6 +75,14 @@ applies to the current pin. It says nothing about the restaurant being closed.
 Require the same store and delivery context, complete structured categories
 and matching rendered items. A missing pickup control alone does not qualify.
 
+On Grubhub, a delivery-only header with a matching restaurant request or an
+acknowledged delivery-only dialog can start a separate delivery inventory.
+The worker verifies the delivery selection and request for the same branch,
+then reads the catalog and scrolls through the menu in the existing tab.
+A failed pickup click, closed pickup counter or out-of-range popup alone
+does not qualify. Eight visible cards in a failed visit, for example, do
+not establish the size of the menu.
+
 These menus have scope `catalog_only`, ordering status `delivery_catalog`
 and price basis `delivery`. Search labels every dish with a delivery price
 and unavailable pickup at observation. Skip pickup calendar collection and
@@ -660,13 +668,14 @@ visits record `redirected_from` and `branch_recovery` (`switch_location`
 or `public_address`) in their capture and metrics. Earlier failed visits
 keep their original diagnosis.
 
-Grubhub can start in delivery mode. Only capture prices after verifying
+Grubhub can start in delivery mode. Only capture pickup prices after verifying
 pickup. Give the initial page 90 seconds for ordering controls. An empty
 page with no restaurant request, an empty delivery or pickup page, or a
 menu without controls can trigger one refresh in the same verified tab.
 The fresh page gets the usual readiness window. The attempt shares one
 refresh between missing controls and scroll recovery. A delivery-only
-dialog ends pickup collection even when acknowledging it changes the mode.
+dialog ends pickup collection. See [delivery menus in search](#delivery-menus-in-search)
+for the separate catalog fallback.
 
 A second qualifying timeout makes the listing eligible once in a later
 batch. The campaign checks the original branch, failure and reload evidence

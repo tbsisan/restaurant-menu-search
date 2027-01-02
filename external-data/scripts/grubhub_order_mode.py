@@ -346,8 +346,8 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
         if mode=='pickup' and delivery_only(state):
             if expected_restaurant_id and state.get('restaurant_id') != str(expected_restaurant_id):
                 raise ControlFailure('Cannot confirm Grubhub branch', 'pickup_selection_unverified', state)
-            # Acknowledge the explicit modal once. Retain the original notice
-            # and end the pickup visit before any delivery catalog is read.
+            # End pickup selection with explicit evidence. A shallow caller can
+            # then verify delivery separately after successful dismissal.
             if expected_restaurant_id and state.get('delivery_only') and state.get('delivery_switch'):
                 state = dict(state, delivery_switch_clicked=safe_modal_click(DELIVERY_ONLY_SWITCH))
                 if state['delivery_switch_clicked']:
@@ -555,6 +555,9 @@ def select_order_mode(client,tab,mode,*,allow_closed_preorder=False,expected_res
         acknowledged = 'PICKUP' if verified_next_pickup(state) else state.get('last_request_mode')
         summary={'selected_mode':mode,'ui_verified':True,'last_restaurant_request_mode':acknowledged,
                  'mode_evidence':mode_evidence}
+        if mode == 'delivery' and expected_restaurant_id:
+            summary['delivery_request_matches_branch'] = bool(
+                state.get('request_matches_restaurant') and state.get('restaurant_id') == str(expected_restaurant_id))
         if address_switch_attempted:
             summary['address_switch_attempted']=True
         if preorder_applied:
