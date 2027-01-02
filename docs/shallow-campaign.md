@@ -609,10 +609,12 @@ toward the campaign limit of three visits per listing.
 A cutoff leaves the retry pending for the next eligible batch. The
 checkpoint records completed visits of this kind in `menu_retries`.
 A human can approve an older empty DoorDash stall, an unsuccessful partial
-Toast capture or a failed Uber Eats inventory check by recording the exact
-visit and listing in
+Toast capture, a Grubhub branch mismatch or a failed Uber Eats inventory
+check by recording the exact visit and listing in
 [shallow-menu-retry-reviews.json](../external-data/derived/shallow-menu-retry-reviews.json).
-Toast and Uber Eats require individual review for these menu retries.
+Toast, Grubhub and Uber Eats require individual review for these menu retries.
+For a Grubhub redirect, queue the originally requested store ID. The
+destination of the redirect cannot supply the requested store's menu.
 The approved listing takes priority over an unused provider for the same
 branch when available. Searchable subsets stay in the catalog.
 Any subsequent visit to that listing consumes the approval.

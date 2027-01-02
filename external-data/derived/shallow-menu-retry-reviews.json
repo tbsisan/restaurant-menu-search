@@ -25,5 +25,14 @@
     "visit_identity": "8d0e009510c7564e21f6163391e95686935e20457ff517267db3416dbba53cdc",
     "reviewed": "2027-01-01",
     "evidence": "Batch 6 showed “All items are out of stock here” at 26350 Ford Rd, Dearborn Heights. The operator later saw a normal menu and requested one more Uber Eats visit."
+  },
+  {
+    "canonical_id": "dr-977cc26c3419",
+    "name": "Papa Johns Pizza",
+    "provider": "grubhub",
+    "store_id": "1182889",
+    "visit_identity": "3671c8fdc3c33a5e610ef2302655dd914da937af1c16ab32a89814b5ce15cc8a",
+    "reviewed": "2027-01-01",
+    "evidence": "Batch 6 requested 2221 S Wayne Rd, Westland. Grubhub redirected to Dearborn store 778411. The failed Switch location attempt showed a no-preorders dialog. The operator no longer sees the dialog and requested one more visit to the Westland listing."
   }
 ]

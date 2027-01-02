@@ -222,6 +222,7 @@ def menu_retries(conn, plan):
     for row in conn.execute("""SELECT listing_key, canonical_id, identity, status, failure_kind, metadata_json
             FROM visits WHERE (
                 (provider='doordash' AND status='incomplete' AND failure_kind='menu_scroll_stalled')
+                OR (provider='grubhub' AND status='failed' AND failure_kind='grubhub_branch_mismatch')
                 OR (provider='ubereats' AND status='failed' AND failure_kind='inventory_incomplete')
                 OR (provider='toast' AND status IN ('failed','incomplete') AND failure_kind='toast_partial_catalog'))
             AND NOT EXISTS (SELECT 1 FROM visits other

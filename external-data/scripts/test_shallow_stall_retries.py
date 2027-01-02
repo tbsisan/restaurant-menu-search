@@ -15,6 +15,7 @@ from test_shallow_dashboard import snapshot
 @pytest.mark.parametrize("provider,reason,label", [
     ("toast", "toast_partial_catalog", "Toast"),
     ("ubereats", "inventory_incomplete", "Uber Eats"),
+    ("grubhub", "grubhub_branch_mismatch", "Grubhub"),
 ])
 def test_reviewed_retry_requires_exact_branch_and_is_consumed_once(workers, monkeypatch, provider, reason, label):
     w = workers
@@ -38,11 +39,11 @@ def test_reviewed_retry_requires_exact_branch_and_is_consumed_once(workers, monk
         review.write_text(json.dumps([dict(requested, visit_identity=identity)]))
         assert batches.menu_retries(conn, plan) == {requested["listing_key"]}
     assert any(i["follow"] == f"{label} reviewed retry pending" for i in snapshot(w)["issues"])
-    if provider == "ubereats":
+    if provider != "toast":
         w.outcomes[provider, "dr-1"] = "complete"
     assert w.run("--batch-size", "1", "--last-batch", "2") == 0
     assert w.calls[-1] == (provider, "dr-1")
-    if provider == "ubereats":
+    if provider != "toast":
         assert any(i["follow"] == "Reviewed retry · Menu saved" for i in snapshot(w)["issues"])
     assert runner.read(w.root / "campaign.json")["batches"][-1]["menu_retries"] == [requested["listing_key"]]
     assert w.run() == 0 and len(w.calls) == 4
