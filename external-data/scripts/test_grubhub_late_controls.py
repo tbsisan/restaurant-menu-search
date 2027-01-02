@@ -105,6 +105,57 @@ def test_address_prompt_is_detected_offscreen_even_with_stale_pickup_radio(page)
             assert client.evaluate(tab, js)["delivery_address_prompt"] is present
 
 
+def test_mid_scroll_reset_returns_to_header_before_switching(page, monkeypatch):
+    import grubhub_branch_recovery as branch
+
+    client, tab = page
+    url = "https://www.grubhub.com/restaurant/test/12"
+    install(client, tab, """
+        <nav><div data-testid="dropdown-toggle"><div role="button">
+          <span data-testid="tag">123 Main St</span>
+        </div></div></nav>
+        <button data-testid="switch-to-pickup-btn">Switch to pickup</button>
+        <div style="height:8000px"></div>
+    """, """
+        document.querySelector('button').onclick = e => {
+          if (!e.isTrusted) return;
+          window.pickupAt = performance.timeOrigin + performance.now();
+          e.currentTarget.outerHTML = '<input type="radio" name="orderMethod" value="PICKUP" checked>';
+        };
+    """)
+    assert client.evaluate(tab, gh.SCROLL_STATE_JS)["address_present"] is True
+    client.evaluate(tab, "document.querySelector('nav span').innerText='Enter an address'")
+    client.press(tab, "End")
+    assert modes.poll_until(lambda: client.evaluate(tab, "window.scrollY > 1000"), timeout_s=3).ready
+    before = client.evaluate(tab, modes.ORDER_MODE_STATE_JS)
+    assert before["delivery_address_prompt"] and not before["address_pickup_actionable"]
+    assert before["address_present"] is False
+    read = client.evaluate
+
+    def evaluate(tab, script):
+        # No navigation on this fixture. Supply only the branch and the
+        # restaurant response timing corresponding to the trusted click.
+        if script == "location.href":
+            return url
+        state = read(tab, script)
+        if script == modes.ORDER_MODE_STATE_JS:
+            state["restaurant_id"] = "12"
+            if at := read(tab, "window.pickupAt || null"):
+                state.update(last_request_mode="PICKUP", request_matches_restaurant=True, request_started_ms=at)
+        return state
+
+    monkeypatch.setattr(client, "evaluate", evaluate)
+    monkeypatch.setattr(client, "proxy", {"host": "fixture"})
+    monkeypatch.setattr(client, "route_verified", True)
+    result = branch.recover_pickup_reset(
+        client, tab, url, "123 Main St", (42.3, -83.2),
+        lambda: modes.select_order_mode(client, tab, "pickup", expected_restaurant_id="12"),
+        modes.ControlFailure("Switch to pickup", "pickup_mode_mismatch", before))
+    assert result["address_switch_attempted"] and result["last_restaurant_request_mode"] == "PICKUP"
+    assert read(tab, "window.scrollY") == 0
+    assert read(tab, "fixtureEvents.filter(e=>e.type==='click').map(e=>e.trusted)") == [True]
+
+
 @pytest.mark.parametrize("button", ["Switch to delivery", "Switch to Delivery"])
 def test_delivery_only_switch_is_limited_to_the_visible_prompt(branch_page, button):
     client, tab = branch_page
@@ -211,6 +262,30 @@ def test_seed_recovers_after_card_replacement_near_sticky_header(page):
     assert all(event['trusted'] for event in events)
 
 
+def test_pickup_request_survives_busy_initial_page_load(page, monkeypatch):
+    """Allen Park's pickup request appeared at resource 305 on a fresh visit."""
+    client, tab = page
+    install(client, tab, '<body></body>', """
+        window.limit=250;
+        window.historyEntries=[];
+        performance.getEntriesByType=()=>historyEntries;
+        performance.setResourceTimingBufferSize=n=>{window.limit=n};
+    """)
+
+    def load_resources(self, tab, timeout_ms):
+        self.evaluate(tab, """(() => {
+            historyEntries=Array(304).fill({name:'https://example.invalid/picture',startTime:1});
+            historyEntries.push({name:'https://api-gtm.grubhub.com/restaurants/1700655?locationMode=PICKUP',startTime:2});
+            historyEntries.length=Math.min(historyEntries.length,window.limit);
+        })()""")
+
+    monkeypatch.setattr(gh.BaseCamoufoxRestClient, 'wait', load_resources)
+    client.wait(tab)
+    state = client.evaluate(tab, modes.ORDER_MODE_STATE_JS)
+    assert state['restaurant_requests'] == 1
+    assert state['last_request_mode'] == 'PICKUP'
+
+
 def test_detail_request_survives_full_resource_history(page, monkeypatch):
     """Model the observed 250-entry reset during the cold opening."""
     import grubhub_options_api as api
@@ -273,6 +348,23 @@ def test_preorder_notice_is_not_a_time_choice_or_generic_confirmation(page):
                                              "Confirm your order settings."))
     assert not client.dismiss_modal(tab, preorder_notice_only=True)
     assert client.evaluate(tab, "!!document.querySelector('#notice')")
+
+
+def test_store_info_link_and_disabled_switch_are_distinct(page):
+    import grubhub_branch_recovery as branch
+
+    client, tab = page
+    info = '<a href="#store-info">23009 W Outer Dr</a><section id="store-info">Map</section>'
+    for controls, present in [
+        ('', False),
+        ('<button disabled>Switch location</button>', True),
+        ('<button aria-disabled="true">Switch location</button>', True),
+        ('<button>Switch location</button>' * 2, True),
+    ]:
+        install(client, tab, '<body>' + info + controls + '</body>')
+        state = client.evaluate(tab, branch.STATE_JS)
+        assert state['switch_present'] is present
+        assert not state['switchable']
 
 
 @pytest.mark.parametrize("notice", ["none", "already_visible", "late"])

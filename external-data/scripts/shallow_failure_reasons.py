@@ -239,7 +239,9 @@ def _describe(kind, status, metrics=None, exit_code=None, controls=None):
     if code == "pickup_mode_mismatch" and state.get("delivery_address_prompt") is True:
         details.append("Grubhub showed “Switch to pickup” while reading prices")
     if code == "pickup_mode_mismatch" and state.get("delivery_price_match") is True:
-        details.append("A menu price matched delivery while the pickup control was missing")
+        details.append("A menu price still matched delivery after pickup recovery"
+                       if state.get("pickup_reset_attempted") else
+                       "A menu price matched delivery while the pickup control was missing")
     if code == "pickup_switch_unconfirmed" and state.get("delivery_address_prompt") is True:
         details.append("Grubhub still showed “Switch to pickup”")
     if _seconds(elapsed := state.get("elapsed_s")):
@@ -250,8 +252,18 @@ def _describe(kind, status, metrics=None, exit_code=None, controls=None):
             details.append("No menu saved on this visit")
     if isinstance(state.get("control_reload"), str) and state["control_reload"] in TRANSIENT_CONTROLS:
         details.append("Retried after a page refresh")
+    if state.get("pickup_reset_attempted") is True:
+        details.append("Tried to restore pickup during menu collection")
+    if state.get("public_pin_applied") is True:
+        details.append("Set a nearby public address")
+        if state.get("post_pin_picker") == "no_switch":
+            details.append("No “Switch location” button after redirect")
+        elif state.get("post_pin_picker") == "target_absent":
+            details.append("Requested store missing from location picker")
     if state.get("branch_recovery") == "switch_location":
         details.append("Tried “Switch location”")
-    elif state.get("branch_recovery") == "public_address":
+    elif state.get("branch_recovery") == "public_address" and state.get("public_pin_applied") is not True:
         details.append("Tried a nearby public address")
+    if state.get("fresh_branch_attempted") is True:
+        details.append("Retried the original store in a fresh session on the same proxy")
     return dict(reason=REASONS[code], detail=" · ".join(details), code=code)

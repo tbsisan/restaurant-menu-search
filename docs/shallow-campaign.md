@@ -661,13 +661,24 @@ signed-out session can enter the public restaurant address associated
 with the job's location, select a unique matching suggestion and reopen
 the original URL in the same verified tab.
 
-Switching branches can reset the page to delivery. Verify pickup again
-and require a fresh pickup request for the requested store. If the store
-changes again or verification fails, leave the menu unsaved. Later
-redirects during collection still stop the visit. Successful shallow
-visits record `redirected_from` and `branch_recovery` (`switch_location`
-or `public_address`) in their capture and metrics. Earlier failed visits
-keep their original diagnosis.
+If the public pin is applied and the page redirects again, check the
+picker once more. When the button or requested store is still missing,
+give the original URL one fresh signed-out session on the same proxy.
+Close the first browser before opening the second and verify the same
+outgoing IP before navigating. Never carry over a saved pin. Do not
+repeat this fallback for another redirect, a challenge, an unknown
+dialog or ambiguous store controls.
+
+Switching branches can reset the page to delivery. Require the requested
+store ID and fresh pickup evidence before collecting prices. A branch
+change, a switch to delivery or a “Switch to pickup” prompt during the
+main shallow scroll can trigger one restart. Keep the interrupted pass
+as incomplete and start over with a fresh pickup catalog. Never join the
+two passes. Check `grubhub-pickup-reset.json` and `grubhub-branch-retry.json`
+for the evidence that triggered each recovery. Successful shallow visits
+report `pickup_reset` when applicable and `redirected_from` and
+`branch_recovery` for redirects (`switch_location`, `public_address`
+or `fresh_session`). Earlier failed visits keep their original diagnosis.
 
 Grubhub can start in delivery mode. Only capture pickup prices after verifying
 pickup. Give the initial page 90 seconds for ordering controls. An empty

@@ -408,6 +408,10 @@ def run_worker(args):
                 metrics["control_reload"] = doc["control_reload"]
             if provider == "grubhub" and doc.get("branch_recovery"):
                 metrics.update(branch_recovery=doc["branch_recovery"], redirected_from=doc["redirected_from"])
+            if provider == "grubhub" and doc.get("pickup_reset"):
+                metrics["pickup_reset"] = doc["pickup_reset"]
+            if provider == "grubhub" and doc.get("public_pin_applied"):
+                metrics["public_pin_applied"] = True
             if provider == "grubhub" and doc.get("overlap_resolution"):
                 metrics["inventory_resolution"] = doc["overlap_resolution"]["reason"]
             toast_notice = provider == "toast" and doc.get("ordering_status") in (

@@ -29,16 +29,17 @@ import requests
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "external-data/scripts"))
 from scrape_network_policy import require_capture_proxy
-from camoufox_rest_client import CamoufoxRestClient as BaseCamoufoxRestClient, run_capture_cli
+from camoufox_rest_client import CamoufoxRestClient as BaseCamoufoxRestClient, BrowserProfileError, run_capture_cli
 from grubhub_options import capture_options, capture_key, read_checkpoint, write_checkpoint, complete_capture
 from grubhub_options_api import fetch_full_catalog
 from grubhub_category_recovery import revisit
-from grubhub_branch_recovery import recover_pickup_branch
+from grubhub_branch_recovery import (fresh_branch_candidate, pickup_matches_branch, pickup_reset_signal,
+                                     recover_pickup_branch, recover_pickup_reset, verify_fresh_pickup)
 from grubhub_order_mode import output_directory, select_order_mode, PickupUnavailable, OrderControlsTimeout, ControlFailure
 from grubhub_control_evidence import delivery_only, diagnostics, empty_menu_reason, save_failure, transient_controls
 from grubhub_inventory import (ScrollBudget, category_budget, delivery_price_index, label,
                                matches_delivery_price, retail_counts)
-from grubhub_order_mode import (DELIVERY_ADDRESS_PROMPT_JS, ORDER_MODE_STATE_JS, PREORDER_NOTICE_JS,
+from grubhub_order_mode import (ADDRESS_PRESENT_JS, DELIVERY_ADDRESS_PROMPT_JS, ORDER_MODE_STATE_JS, PREORDER_NOTICE_JS,
                                 PREORDER_OK, check_pickup_prompt)
 from grubhub_harvest_batch import read_batch, select_batch, progress as batch_progress, record_discovery
 from grubhub_observation_history import prepare_history, history_path, missing_category_tabs
@@ -71,6 +72,7 @@ return JSON.stringify(Array.from(document.querySelectorAll('article.restaurant-m
   const r=article.getBoundingClientRect();
   return {
     selected_mode:mode,
+    page_url:location.origin+location.pathname,
     delivery_address_prompt:deliveryAddressPrompt,
     in_viewport:r.width>0&&r.height>0&&r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth&&getComputedStyle(article).visibility!=='hidden',
     id: btn.getAttribute('impressionid') || wrapperItemId || '',
@@ -92,6 +94,7 @@ SCROLL_STATE_JS = (
     "(() => ({"
     "page_url:location.origin+location.pathname,"
     f"delivery_address_prompt:{DELIVERY_ADDRESS_PROMPT_JS},"
+    f"address_present:{ADDRESS_PRESENT_JS},page_age_ms:Math.round(performance.now()),"
     "selected_mode:document.querySelector('input[name=\"orderMethod\"]:checked')?.value,"
     "y:window.scrollY,"
     "height:window.innerHeight,"
@@ -168,6 +171,40 @@ SCHEDULE_MODAL_VISIBLE_JS = r"""
 
 class CamoufoxRestClient(BaseCamoufoxRestClient):
     """Shared browser transport plus Grubhub's scheduling-modal handling."""
+
+    def wait(self, tab, timeout_ms=15000):
+        # Reserve timing entries as soon as each document opens, including
+        # pin changes and isolated visits. A cold load can already exceed
+        # Firefox's 250 entries by the time pickup selection starts.
+        try:
+            self.evaluate(tab, "performance.setResourceTimingBufferSize("
+                               "Math.max(5000, performance.getEntriesByType('resource').length + 2000))")
+        except requests.RequestException:
+            print("Could not expand Grubhub request history before pickup verification.", file=sys.stderr)
+        super().wait(tab, timeout_ms=timeout_ms)
+
+    def verify_proxy_egress(self, tab, direct):
+        observed = super().verify_proxy_egress(tab, direct)
+        expected = getattr(self, "_branch_egress", None)
+        if expected and self.egress_evidence.get("browser_sha256") != expected:
+            raise BrowserProfileError("Grubhub branch retry egress changed before navigation")
+        return observed
+
+    def isolate_branch_visit(self, tab):
+        """Release the first browser before opening an isolated profile on the same proxy."""
+        evidence = self.egress_evidence or {}
+        if (not self.proxy or not self.route_verified or not evidence.get("verified")
+                or not evidence.get("browser_sha256") or getattr(self, "_branch_egress", None)):
+            raise BrowserProfileError("Cannot isolate an unverified or repeated Grubhub branch visit")
+        self.close_tab(tab, strict=True)
+        self.close_session(strict=True)
+        self._branch_egress = evidence["browser_sha256"]
+        self.session_key = "grubhub-branch-" + uuid.uuid4().hex
+        if self.watch:
+            self.watch.context["fresh_branch_attempted"] = True
+        self._grubhub_restaurant_api_url = None
+        self._grubhub_api_templates = {}
+        self._grubhub_order_mode = self._grubhub_request_since = None
 
     def type_address(self, tab, selector, text):
         self._post(f'/tabs/{tab}/type', {'selector': selector, 'text': text})
@@ -373,12 +410,15 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
     rest_id_for_catalog = restaurant_identity(url)
     control_reload = None
     delivery_catalog = False
+    pickup_reset = None
+    fresh_branch = None
 
     def keep_failure(reason, state):
         if not collect_options and expected_mode == "pickup" and verified_route:
             try:
                 save_failure(raw_dir, client, tab_id, run_id, rest_id_for_catalog, reason,
-                             dict(state, control_reload=control_reload))
+                             dict(state, control_reload=control_reload, pickup_reset_attempted=bool(pickup_reset),
+                                  fresh_branch_attempted=bool(fresh_branch)))
             except OSError:
                 print("Unable to persist Grubhub control diagnostics", file=sys.stderr)
 
@@ -392,6 +432,30 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 return select_order_mode(client, tab_id, expected_mode, allow_closed_preorder=allow_closed_preorder,
                                          expected_restaurant_id=rest_id_for_catalog)
             return select_order_mode(client, tab_id, expected_mode)
+
+        def recover_pickup(recover, original):
+            nonlocal tab_id, fresh_branch
+            try:
+                return recover(client, tab_id, url, getattr(args, "address", ""), (lat, lon), select_mode, original)
+            except ControlFailure as exc:
+                if (fresh_branch or collect_options or batch_mode or expected_mode != "pickup"
+                        or not fresh_branch_candidate(client, tab_id, url, exc)):
+                    raise
+                fresh_branch = exc.diagnostics["restaurant_id"]
+                atomic_json(raw_dir / "grubhub-branch-retry.json", dict(
+                    run_id=run_id, store_id=rest_id_for_catalog, previous=exc.diagnostics))
+                print("  Grubhub redirected after setting the pin. Retrying once in a fresh session.", flush=True)
+                client.isolate_branch_visit(tab_id)
+                tab_id = None
+                tab_id = client.open_tab(url, lat, lon, args.timezone, **watch)
+                if client.route_verified is not True:
+                    raise BrowserProfileError("Grubhub branch retry egress verification missing")
+                client.wait(tab_id, timeout_ms=15000)
+                pacing.pause("render")
+                # Use the first navigation. Reopening a matched store once a
+                # pin exists can itself cause another redirect (Cold Stone).
+                since = client.evaluate(tab_id, "performance.timeOrigin")
+                return verify_fresh_pickup(client, tab_id, rest_id_for_catalog, since, select_mode())
 
         if expected_mode:
             try:
@@ -451,16 +515,15 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 if (exc.reason != "grubhub_branch_mismatch" or expected_mode != "pickup"
                         or not verified_route or not rest_id_for_catalog):
                     raise
-                mode_context = recover_pickup_branch(
-                    client, tab_id, url, getattr(args, "address", ""), (lat, lon), select_mode, exc)
+                mode_context = recover_pickup(recover_pickup_branch, exc)
         client.dismiss_modal(tab_id)
         catalog_diagnostics = []
         delivery_prices = {}
         pending_prices = {}
 
         def check_card_price(card):
-            if matches_delivery_price(card, delivery_prices):
-                raise ControlFailure('Grubhub pickup mode mismatch, saw a delivery price without a selected method',
+            if matches_delivery_price(card, delivery_prices, after_reset=bool(pickup_reset)):
+                raise ControlFailure('Grubhub pickup mode mismatch, saw a distinct delivery price',
                                      'pickup_mode_mismatch', dict(restaurant_id=rest_id_for_catalog,
                                                                   delivery_price_match=True,
                                                                   price_item_id=card.get('id')))
@@ -488,12 +551,6 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         def prefetch_catalog(phase):
             if not getattr(args, 'include_unavailable_dayparts', False) or not rest_id_for_catalog:
                 return None
-            # Expand Firefox's 250-entry resource-timing buffer and prefetch full catalog
-            # BEFORE scrolling so lazy-loaded food images cannot evict /restaurants/<id>.
-            try:
-                client.evaluate(tab_id, "performance.setResourceTimingBufferSize(Math.max(5000, performance.getEntriesByType('resource').length + 2000))")
-            except Exception:
-                pass
             catalog = read_catalog(phase)
             if catalog.get('available') and catalog.get('url'):
                 client._grubhub_restaurant_api_url = catalog['url']
@@ -510,11 +567,17 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         if not tabs_read.ready:raise RuntimeError('Cannot inspect Grubhub category tabs')
         category_tabs, store_rating, header_id=tabs_read.value
 
+        last_scroll_state: dict[str, Any] = {}
+        address_changes = []
+
         def check_branch(observed):
             # A chain may redirect to a different location on mode selection.
             # Keep the final inventory check too, including for missing IDs.
             if (not collect_options and (expected_mode == 'pickup' or delivery_catalog) and rest_id_for_catalog
                     and observed and observed != rest_id_for_catalog):
+                if expected_mode == 'pickup' and last_scroll_state:
+                    raise ControlFailure("Grubhub restaurant identity mismatch during traversal",
+                                         "grubhub_branch_mismatch", {"restaurant_id": observed})
                 keep_failure("grubhub_branch_mismatch", {"restaurant_id": observed})
                 raise ValueError(f"Grubhub restaurant identity mismatch "
                                  f"(requested={rest_id_for_catalog}, observed={observed})")
@@ -568,6 +631,9 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 check_pickup_prompt(state, header_id, phase)
             selected = state.get('selected_mode') or state.get('selected')
             if expected_mode and selected and str(selected).lower() != expected_mode:
+                if expected_mode == 'pickup' and last_scroll_state and selected == 'DELIVERY':
+                    raise ControlFailure(f"Grubhub pickup mode mismatch during {phase}",
+                                         "pickup_mode_mismatch", {"restaurant_id": header_id, "selected": selected})
                 keep_failure("pickup_mode_mismatch", {"restaurant_id": header_id, "selected": selected})
                 raise ValueError(f"Grubhub {expected_mode} mode mismatch during {phase} "
                                  f"(selected={selected!r})")
@@ -585,6 +651,8 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             # can enter a checkpoint or trigger a detail capture.
             read_number += 1
             for item in result.value:
+                if item.get('page_url'):
+                    check_branch(restaurant_identity(item['page_url']))
                 check_mode(item, 'item extraction')
                 if not collect_options and expected_mode == 'pickup' and item.get('price') and item.get('category_name'):
                     key = label(item['category_name']), item['id']
@@ -596,10 +664,9 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                         read=read_number, selected=item.get('selected_mode'), visible=item.get('in_viewport')))
             visible={str(item['id']) for item in result.value if item.get('in_viewport',True)}
             items=[{k:v for k,v in item.items() if k not in (
-                'in_viewport','selected_mode','delivery_address_prompt')} for item in result.value]
+                'in_viewport','selected_mode','delivery_address_prompt','page_url')} for item in result.value]
             return Observation(items,{'mounted_items':len(items),'scroll_input':scroll.last_input},visible)
 
-        last_scroll_state: dict[str, Any] = {}
         scroll = MenuScroll(client, tab_id)
 
         def valid_position(value):
@@ -615,6 +682,9 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             if not result.ready:raise StopDiscovery('scroll_state_invalid')
             value=result.value
             branch_id = restaurant_identity(value.get('page_url') or '')
+            present = value.get('address_present')
+            if type(present) is bool and (not address_changes or address_changes[-1]['address_present'] != present):
+                address_changes.append(diagnostics(dict(address_present=present, page_age_ms=value.get('page_age_ms'))))
             check_branch(branch_id)
             check_mode(value, 'scroll check')
             vp=viewport_from_scroll_state(value)
@@ -625,6 +695,8 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             last_scroll_state = {
                 'restaurant_id': branch_id,
                 'selected_mode': value.get('selected_mode'),
+                'address_present': value.get('address_present'),
+                'page_age_ms': value.get('page_age_ms'),
                 'max_y': value.get('max_y'),
                 'body_overflow': value.get('body_overflow'),
                 'dialogs': value.get('dialogs'),
@@ -663,13 +735,13 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
                 inventory_complete=bool(items) and progress['stop_reason']=='bottom_stable' and not missing
                 discovery_evidence=record_discovery(observation_state,raw_dir,items,category_tabs,inventory_complete,
                     traversal=progress,started_at=discovery_started_at,timezone=args.timezone,
-                    mode_context=mode_context,run_id=run_id)
+                    mode_context=mode_context,run_id=run_id + (':pickup_reset' if pickup_reset else ''))
                 if batch_mode:
                     batch_state['last_run'].update(menu_complete=inventory_complete,status=progress['stop_reason'])
                     atomic_json(batch_path,batch_state)
 
         def reload_menu():
-            if (control_reload or not verified_route or not expected_mode or not header_id or header_id != rest_id_for_catalog
+            if (fresh_branch or control_reload or not verified_route or not expected_mode or not header_id or header_id != rest_id_for_catalog
                     or not (mode_context or {}).get('ui_verified') or mode_context.get('closed_store_preorder')
                     or attempted_keys):
                 return False
@@ -700,20 +772,60 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             return reload_stalled_menu(client, tab_id, matches_url=lambda u: restaurant_identity(u) == header_id,
                                        restore=restore)
 
-        discovery_started_at=datetime.now(timezone.utc).isoformat()
         adaptive = bool(getattr(args, 'adaptive_inventory', False) and not collect_options
                         and (expected_mode == 'pickup' or delivery_catalog) and verified_route)
-        large_retail = retail_counts((prefetched_full_catalog or {}).get('items') or [])
-        budget = ScrollBudget(args.max_scrolls, args.max_stalls, adaptive and not large_retail)
-        traversal=discover(read_items,read_position,scroll.forward,dedupe_key,
-            max_scrolls=budget.ceiling, scroll_limit_reached=budget.reached, stable_bottom_frames=args.max_stalls,
-            overlap_policy=(OverlapPolicy(max_backtracks=4, allow_connected_overshoot=True)
-                            if adaptive and not large_retail else OverlapPolicy()),
-            before_read=lambda:client.dismiss_modal(tab_id),on_progress=checkpoint_discovery,
-            on_items=capture_mounted if collect_options and not batch_mode else None,
-            scroll_back=scroll.back, reload_on_stall=reload_menu,
-            recovery_settle=lambda:pacing.pause('overlap_recovery'),
-            settle=lambda:pacing.pause('scroll'),browser_errors=(requests.RequestException,))
+        for pass_number in range(2):
+            discovery_started_at=datetime.now(timezone.utc).isoformat()
+            large_retail = retail_counts((prefetched_full_catalog or {}).get('items') or [])
+            budget = ScrollBudget(args.max_scrolls, args.max_stalls, adaptive and not large_retail)
+            try:
+                traversal=discover(read_items,read_position,scroll.forward,dedupe_key,
+                    max_scrolls=budget.ceiling, scroll_limit_reached=budget.reached, stable_bottom_frames=args.max_stalls,
+                    overlap_policy=(OverlapPolicy(max_backtracks=4, allow_connected_overshoot=True)
+                                    if adaptive and not large_retail else OverlapPolicy()),
+                    before_read=lambda:client.dismiss_modal(tab_id),on_progress=checkpoint_discovery,
+                    on_items=capture_mounted if collect_options and not batch_mode else None,
+                    scroll_back=scroll.back, reload_on_stall=reload_menu,
+                    recovery_settle=lambda:pacing.pause('overlap_recovery'),
+                    settle=lambda:pacing.pause('scroll'),browser_errors=(requests.RequestException,))
+                break
+            except ControlFailure as exc:
+                if (pass_number or fresh_branch or not verified_route or expected_mode != 'pickup' or collect_options or batch_mode
+                        or not getattr(args, 'include_unavailable_dayparts', False) or not pickup_reset_signal(exc)
+                        or not header_id or header_id != rest_id_for_catalog or not last_scroll_state
+                        or not (mode_context or {}).get('ui_verified') or mode_context.get('selected_mode') != 'pickup'):
+                    raise
+                # The interrupted pass already has its own incomplete observation.
+                # Stop before accepting another card and preserve the reset evidence.
+                pickup_reset = exc.reason
+                reset_path = raw_dir / 'grubhub-pickup-reset.json'
+                evidence = dict(run_id=run_id, store_id=header_id, trigger=pickup_reset,
+                                address_changes=list(address_changes), previous=last_scroll_state,
+                                detected=exc.diagnostics, before=diagnostics(client.evaluate(tab_id, ORDER_MODE_STATE_JS)))
+                atomic_json(reset_path, evidence)
+                mode_context = recover_pickup(recover_pickup_reset, exc)
+                category_tabs, store_rating, observed = read_store_header(client, tab_id, header_id)
+                if observed != header_id or not isinstance(category_tabs, list):
+                    raise ControlFailure("Grubhub branch unverified after pickup reset",
+                                         "grubhub_branch_mismatch", dict(restaurant_id=observed))
+                pending_prices.clear()
+                price_reads.clear()
+                read_number = 0
+                last_scroll_state = {}
+                scroll = MenuScroll(client, tab_id)
+                prefetched_full_catalog = prefetch_catalog('after_pickup_reset')
+                if (not prefetched_full_catalog or not prefetched_full_catalog.get('available')
+                        or prefetched_full_catalog.get('restaurant_id') != header_id
+                        or not prefetched_full_catalog.get('items')):
+                    raise ControlFailure("Grubhub pickup catalog unverified after reset",
+                                         "pickup_selection_unverified", dict(restaurant_id=header_id))
+                after = client.evaluate(tab_id, ORDER_MODE_STATE_JS)
+                atomic_json(reset_path, dict(evidence, after=diagnostics(after)))
+                if not pickup_matches_branch(after, header_id):
+                    reason = ('grubhub_branch_mismatch' if after.get('restaurant_id') != header_id
+                              else 'pickup_selection_unverified')
+                    raise ControlFailure("Grubhub pickup changed during catalog refresh", reason, after)
+                print("  Grubhub pickup and branch restored. Restarting menu from the top.", flush=True)
         if traversal.error is not None:raise traversal.error
         discovered_items=list(traversal.items)
         stop=traversal.progress['frames']
@@ -926,7 +1038,8 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
             keep_failure("grubhub_schedule_blocked", {})
         raise
     finally:
-        client.close_tab(tab_id)
+        if tab_id is not None:
+            client.close_tab(tab_id)
         client.close_session()
 
     raw_items = list(discovered_items)
@@ -968,6 +1081,9 @@ def _scrape_locked(args, client, url, out_dir, lat, lon):
         # visit can still prove the branch and the selected native pickup mode.
         capture['inventory_context'] = {
             **(mode_context if isinstance(mode_context, dict) else {}),
+            **({'pickup_reset': pickup_reset} if pickup_reset else {}),
+            **(dict(branch_recovery="fresh_session", redirected_from=fresh_branch,
+                    public_pin_applied=True) if fresh_branch else {}),
             'proxy_egress_verified': verified_route,
             'header_restaurant_id': header_id,
             'final_restaurant_id': last_scroll_state.get('restaurant_id'),

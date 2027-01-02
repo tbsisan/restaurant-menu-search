@@ -1,4 +1,5 @@
-"""Exercise initial Grubhub redirects, including price and store isolation."""
+"""Exercise Grubhub redirects and pickup resets, including price and store isolation."""
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -195,6 +196,45 @@ def test_second_redirect_does_not_loop(clock):
     assert browser.clicks.count(branch.SWITCH) == 1 and not browser.reopened
 
 
+@pytest.mark.parametrize("outcome", ["new_row", "absent", "redirect_again", "immediate_redirect", "no_switch"])
+def test_public_pin_bounce_rechecks_picker_once(clock, monkeypatch, outcome):
+    # Cold Stone 1700655 returned to 1700656 after the pin and reopen.
+    browser = Browser()
+    browser.ui["switchable"] = False
+    monkeypatch.setattr(branch, "public_address", lambda _: ("5 W Outer Dr", "Allen Park"))
+
+    def bounce():
+        browser.url = OTHER
+        browser.ui["switchable"] = outcome != "no_switch"
+        if outcome == "absent":
+            browser.rows = [OTHER_ROW]
+
+    def select():
+        if len(browser.clicks) == 2 or outcome == "redirect_again":
+            bounce()
+            raise mismatch()
+        return dict(selected_mode="pickup", ui_verified=True)
+
+    browser.select.side_effect = select
+    if outcome == "immediate_redirect":
+        def reopen(tab, url):
+            browser.reopened.append(url)
+            bounce()
+        browser.reopen_branch = reopen
+    if outcome in ("new_row", "immediate_redirect"):
+        result = browser.recover()
+        assert result["branch_recovery"] == "switch_location" and result["public_pin_applied"]
+    else:
+        with pytest.raises(modes.ControlFailure) as exc:
+            browser.recover()
+        assert exc.value.reason == "grubhub_branch_mismatch"
+        assert exc.value.diagnostics["public_pin_applied"] is True
+        if outcome in ("absent", "no_switch"):
+            assert exc.value.diagnostics["post_pin_picker"] == ("target_absent" if outcome == "absent" else "no_switch")
+    assert browser.clicks.count(branch.SWITCH) == (0 if outcome == "no_switch" else 1)
+    assert browser.reopened == [TARGET["url"]] and len(browser.typed) == 1
+
+
 @pytest.mark.parametrize("notice", [False, True])
 def test_intercepted_switch_needs_verified_notice_and_only_retries_once(clock, monkeypatch, notice):
     browser = Browser()
@@ -228,3 +268,236 @@ def test_reopen_preserves_optional_pickup_observer():
     with pytest.raises(ValueError):
         gh.CamoufoxRestClient.reopen_branch(client, "tab", TARGET["url"])
     client._post.assert_called_once()
+
+
+@pytest.mark.parametrize("case", ["no_switch", "target_absent", "signed_in", "blocked", "offered", "no_pin",
+                                   "wrong_reason", "unverified", "late_switch", "ambiguous", "empty_picker"])
+def test_fresh_session_only_after_confirmed_redirect(case):
+    browser = Browser()
+    browser.ui.update(switchable=case == "late_switch", switch_present=case == "ambiguous")
+    failure = mismatch()
+    failure.diagnostics.update(public_pin_applied=True, post_pin_picker="no_switch")
+    if case in ("target_absent", "offered", "empty_picker"):
+        browser.ui.update(picker=1, blocked=True)
+        failure.diagnostics["post_pin_picker"] = "target_absent"
+        if case == "target_absent":
+            browser.rows = [OTHER_ROW]
+        elif case == "empty_picker":
+            browser.rows = []
+    if case == "signed_in":
+        browser.ui["signed_out"] = False
+    if case == "blocked":
+        browser.ui["blocked"] = True
+    if case == "no_pin":
+        failure.diagnostics.pop("public_pin_applied")
+    if case == "wrong_reason":
+        failure.reason = "pickup_selection_unverified"
+    if case == "unverified":
+        browser.route_verified = False
+    assert branch.fresh_branch_candidate(browser, "tab", TARGET["url"], failure) == (
+        case in ("no_switch", "target_absent"))
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_isolated_session_verifies_original_egress_before_store(changed):
+    proxy = dict(host="proxy.test", port=8000, username="test", password="test")
+    client = gh.CamoufoxRestClient("http://service", "profile", proxy=proxy,
+                                  direct_egress_resolver=lambda: "198.51.100.1")
+    client.health = Mock(return_value=True)
+    client.evaluate = Mock(side_effect=["192.0.2.5", "192.0.2.6" if changed else "192.0.2.5"])
+    client._post = Mock(side_effect=[{"tabId": "original"}, {}, {"tabId": "fresh"}, {"observingPickup": True}])
+    client.close_tab = Mock()
+    client.close_session = Mock()
+    client.open_tab(TARGET["url"], 42.3, -83.21, "America/Detroit")
+    client.isolate_branch_visit("original")
+    client.close_tab.assert_called_once_with("original", strict=True)
+    client.close_session.assert_called_once_with(strict=True)
+
+    def reopen():
+        return client.open_tab(TARGET["url"], 42.3, -83.21, "America/Detroit", observe_grubhub_pickup="12")
+
+    if changed:
+        with pytest.raises(gh.BrowserProfileError, match="egress changed"):
+            reopen()
+        assert client._post.call_count == 3
+        client.close_tab.assert_called_with("fresh")
+    else:
+        assert reopen() == "fresh" and client.pickup_observer_tab == "fresh"
+        assert client._post.call_args.args == ("/tabs/fresh/navigate",
+                                               {"url": TARGET["url"], "observeGrubhubPickup": "12"})
+        with pytest.raises(gh.BrowserProfileError):
+            client.isolate_branch_visit("fresh")
+    old, new = [call.args[1] for call in client._post.call_args_list if call.args[0] == "/tabs"]
+    assert old["sessionKey"] == "default" and new["sessionKey"].startswith("grubhub-branch-")
+    assert old["proxy"] == new["proxy"] == proxy
+    assert old["url"] == new["url"] != TARGET["url"]
+
+
+@pytest.mark.parametrize("case", ["success", "second_redirect", "stale", "different_request", "mid_scroll"])
+def test_one_isolated_branch_retry_in_pickup_capture(tmp_path, visit, clock, monkeypatch, case):
+    browser = Browser()
+    browser.ui.update(switchable=False)
+    browser.url = TARGET["url"] if case == "mid_scroll" else OTHER
+    monkeypatch.setattr(branch, "public_address", lambda _: ("5 W Outer Dr", "Allen Park"))
+    client = gh.CamoufoxRestClient()
+    client.open_tab.side_effect = ["tab", "fresh"]
+    client.click.side_effect = browser.click
+    client.type_address.side_effect = browser.type_address
+    client.reopen_branch.side_effect = browser.reopen_branch
+    menu_eval = client.evaluate.side_effect
+    cards_read = []
+
+    def evaluate(tab, js):
+        if js == "window.scrollY > 0":
+            return False
+        if js == "performance.timeOrigin":
+            assert tab == "fresh"
+            return 2000
+        if js in (gh.SCROLL_STATE_JS, gh.CATEGORY_TABS_JS, gh.EXTRACT_JS):
+            result = menu_eval(tab, js)
+            if js == gh.EXTRACT_JS:
+                cards_read.append(tab)
+                if tab != "fresh":
+                    assert case == "mid_scroll"
+                    if len(cards_read) == 2:
+                        browser.url = OTHER
+                        return [dict(result[0], page_url=OTHER)]
+                    return [dict(result[0], id="old", name="Interrupted")]
+            return result
+        if tab == "fresh" and js == modes.ORDER_MODE_STATE_JS:
+            return dict(browser.final, request_started_ms=1900 if case == "stale" else 2100,
+                        request_matches_restaurant=case != "different_request")
+        return browser.evaluate(tab, js)
+
+    def select(client, tab, mode, **kwargs):
+        assert mode == "pickup" and kwargs["expected_restaurant_id"] == "12"
+        if tab == "tab" and (case != "mid_scroll" or cards_read):
+            browser.url = OTHER
+            raise mismatch()
+        if case == "second_redirect":
+            raise mismatch()
+        return visit[2]
+
+    client.evaluate.side_effect = evaluate
+    monkeypatch.setattr(gh, "select_order_mode", select)
+    if case in ("success", "mid_scroll"):
+        doc = shallow_grubhub.capture(TARGET, tmp_path, "fixture")
+        assert doc["branch_recovery"] == "fresh_session" and doc["redirected_from"] == "99"
+        assert doc["public_pin_applied"] and doc["inventory_complete"]
+        assert [i["item_id"] for i in doc["items"]] == ["11", "22"]
+        assert cards_read[-1] == "fresh" and not list(tmp_path.rglob("grubhub-order-failure.json"))
+        assert all(call.args[0] == "fresh" for call in client.scroll.call_args_list[1:])
+    else:
+        with pytest.raises(modes.ControlFailure):
+            shallow_grubhub.capture(TARGET, tmp_path, "fixture")
+        assert not cards_read and not list(tmp_path.rglob("grubhub-menu-*.json"))
+        failure = json.loads(next(tmp_path.rglob("grubhub-order-failure.json")).read_text())
+        assert failure["state"]["fresh_branch_attempted"]
+    prior = json.loads(next(tmp_path.rglob("grubhub-branch-retry.json")).read_text())
+    assert prior["previous"]["post_pin_picker"] == "no_switch"
+    client.isolate_branch_visit.assert_called_once_with("tab")
+    assert len(browser.typed) == 1 and browser.reopened == [TARGET["url"]]
+    assert client.open_tab.call_count == 2 and client.open_tab.call_args_list[0] == client.open_tab.call_args_list[1]
+    client.close_tab.assert_called_once_with("fresh")
+
+
+@pytest.mark.parametrize("case", ["address", "radio", "branch", "redirect_on_select", "pin",
+                                   "stale", "wrong_price", "lost_catalog", "late_delivery", "repeat"])
+def test_restart_pickup_from_scratch_after_reset(tmp_path, visit, clock, monkeypatch, case):
+    client = gh.CamoufoxRestClient()
+    evaluate = client.evaluate.side_effect
+    browser = Browser()
+    browser.url = TARGET["url"]
+    client.click.side_effect = browser.click
+    client.reopen_branch.side_effect = browser.reopen_branch
+    client.type_address.side_effect = browser.type_address
+    if case == "pin":
+        browser.ui.update(switchable=False)
+        monkeypatch.setattr(branch, "public_address", lambda _: ("5 W Outer Dr", "Allen Park"))
+    if case == "stale":
+        browser.final.update(request_started_ms=1999)
+    before = dict(restaurant_id="12", selected=None, menu_cards=0, address_present=False,
+                  delivery_address_prompt=True, page_age_ms=64000, raw_address="private")
+    reads = 0
+
+    def read(tab, js):
+        nonlocal reads
+        if js == gh.EXTRACT_JS:
+            reads += 1
+            item = evaluate(tab, js)[0]
+            if reads == 1:
+                return [dict(item, id="101", price="$9.99", name="Interrupted pass")]
+            if reads == 2:
+                if case in ("branch", "pin"):
+                    browser.url = OTHER
+                    return [dict(item, page_url=OTHER, id="wrong-branch")]
+                if case == "radio":
+                    return [dict(item, selected_mode="DELIVERY", price="$6.65+")]
+                return []  # Logan's footer appeared where the next cards should be.
+            if case == "repeat" and reads == 4:
+                return [dict(item, delivery_address_prompt=True)]
+            return [dict(item, selected_mode="PICKUP", price="$6.65+" if case == "wrong_price" else "$4.50+")]
+        if js == gh.SCROLL_STATE_JS:
+            return dict(evaluate(tab, js), delivery_address_prompt=reads == 2,
+                        address_present=reads != 2, page_age_ms=60000 if reads == 1 else 64000)
+        if js == gh.CATEGORY_TABS_JS:
+            return evaluate(tab, js)
+        if js == "window.scrollY > 0":
+            return not client.press.called
+        if js == "window.scrollY === 0":
+            return client.press.called
+        if js == modes.ORDER_MODE_STATE_JS and not client.press.called:
+            return before
+        return browser.evaluate(tab, js)
+
+    client.evaluate.side_effect = read
+
+    def select(*args, **kwargs):
+        assert kwargs["expected_restaurant_id"] == "12" and args[2] == "pickup"
+        if case == "redirect_on_select" and reads and not browser.clicks:
+            browser.url = OTHER
+            raise mismatch()
+        return visit[2]
+
+    monkeypatch.setattr(gh, "select_order_mode", select)
+    old_catalog = gh.fetch_full_catalog
+
+    def catalog(*args):
+        assert args[-2:] == ("12", "pickup") and browser.url == TARGET["url"]
+        if not reads:
+            return old_catalog(*args)
+        if case == "lost_catalog":
+            return dict(available=False)
+        if case == "late_delivery":
+            browser.final.update(last_request_mode="DELIVERY")
+        return dict(available=True, categories=[dict(id="1", name="Tacos")], restaurant_id="12",
+                    items=[dict(id="11", name="Taco", price="$4.50", category_id="1", category_name="Tacos",
+                                distinct_delivery_cents=665, explicit_pickup_price=True)])
+
+    monkeypatch.setattr(gh, "fetch_full_catalog", Mock(side_effect=catalog))
+    if case in ("stale", "wrong_price", "lost_catalog", "late_delivery", "repeat"):
+        with pytest.raises(modes.ControlFailure) as exc:
+            shallow_grubhub.capture(TARGET, tmp_path, "fixture")
+        assert exc.value.reason == ("pickup_mode_mismatch" if case in ("wrong_price", "repeat")
+                                    else "pickup_selection_unverified")
+        assert not list(tmp_path.rglob("grubhub-menu-*.json"))
+        failure = json.loads(next(tmp_path.rglob("grubhub-order-failure.json")).read_text())
+        assert failure["state"]["pickup_reset_attempted"]
+    else:
+        doc = shallow_grubhub.capture(TARGET, tmp_path, "fixture")
+        assert doc["inventory_complete"] and doc["conflicting_prices"] == 0
+        assert [(i["item_id"], i["price_text"]) for i in doc["items"]] == [("11", "$4.50+")]
+        assert doc["pickup_reset"] == ("grubhub_branch_mismatch" if case in ("branch", "pin")
+                                       else "pickup_mode_mismatch")
+        if case in ("branch", "redirect_on_select", "pin"):
+            assert doc["branch_recovery"] == ("public_address" if case == "pin" else "switch_location")
+            assert doc["redirected_from"] == "99"
+        assert not list(tmp_path.rglob("grubhub-order-failure.json"))
+        history = json.loads(next(tmp_path.rglob("grubhub-discovery-history.json")).read_text())
+        assert [s["complete"] for s in history["snapshots"]] == [False, True]
+    record = json.loads(next(tmp_path.rglob("grubhub-pickup-reset.json")).read_text())
+    assert record["previous"]["address_present"] and not record["before"]["address_present"]
+    assert "private" not in str(record)
+    assert gh.fetch_full_catalog.call_count == (1 if case == "stale" else 2)
+    client.press.assert_called_once_with("tab", "Home")
+    client.open_tab.assert_called_once()

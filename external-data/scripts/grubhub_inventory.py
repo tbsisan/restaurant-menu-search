@@ -74,9 +74,10 @@ def delivery_price_index(catalog, store_id):
     return {key: values[0] for key, values in amounts.items() if len(values) == 1 and values[0] is not None}
 
 
-def matches_delivery_price(card, delivery_prices):
+def matches_delivery_price(card, delivery_prices, *, after_reset=False):
     """A missing radio alone is normal when the header scrolls away."""
-    if card.get('selected_mode') or not delivery_prices:
+    # A pickup radio can remount before Grubhub updates the card prices.
+    if (card.get('selected_mode') and not after_reset) or not delivery_prices:
         return False
     key = label(card.get('category_name')), card.get('id'), label(card.get('name'))
     cents = delivery_prices.get(key)

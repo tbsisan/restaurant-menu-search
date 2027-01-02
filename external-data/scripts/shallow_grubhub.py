@@ -374,8 +374,11 @@ def _read_inventory(workdir: Path, url: str, store_id: str, run_id: str) -> dict
         **(dict(scope="catalog_only", ordering_status="delivery_catalog", ordering_notice="Delivery only",
                 fulfillment={"mode": "delivery", "verified": False}) if catalog else {}),
         **({"control_reload": context["control_reload"]} if context.get("control_reload") in TRANSIENT_CONTROLS else {}),
+        **({"pickup_reset": context["pickup_reset"]}
+           if context.get("pickup_reset") in ("pickup_mode_mismatch", "grubhub_branch_mismatch") else {}),
+        **({"public_pin_applied": True} if context.get("public_pin_applied") is True else {}),
         **({"branch_recovery": context["branch_recovery"], "redirected_from": context["redirected_from"]}
-           if context.get("branch_recovery") in ("switch_location", "public_address")
+           if context.get("branch_recovery") in ("switch_location", "public_address", "fresh_session")
            and re.fullmatch(r"[0-9]{1,24}", str(context.get("redirected_from"))) else {}),
         **({"pickup_closed_at_observation": True} if context.get("pickup_closed_at_observation") is True else {}),
         "conflicting_prices": conflicts, "unverified_catalog_items": unverified,

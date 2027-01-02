@@ -88,6 +88,23 @@ def test_grubhub_branch_recovery_names_attempted_method_only():
     assert reason("private text")["detail"] == ""
 
 
+@pytest.mark.parametrize("outcome,expected", [
+    ("no_switch", "No “Switch location” button"), ("target_absent", "Requested store missing")])
+def test_branch_after_public_pin_explains_unresolved_redirect(outcome, expected):
+    state = controls.diagnostics(dict(branch_recovery="public_address", public_pin_applied=True,
+                                      post_pin_picker=outcome, pickup_reset_attempted=True))
+    result = describe("grubhub_branch_mismatch", "failed", controls={"state": state})
+    assert "restore pickup" in result["detail"] and expected in result["detail"]
+    assert "Set a nearby public address" in result["detail"] and "Tried a nearby" not in result["detail"]
+
+
+def test_fresh_branch_retry_is_visible_only_for_verified_boolean():
+    for value in (True, False, "private text"):
+        state = controls.diagnostics(dict(fresh_branch_attempted=value))
+        label = describe("grubhub_branch_mismatch", "failed", controls={"state": state})["detail"]
+        assert ("fresh session on the same proxy" in label) == (value is True)
+
+
 def test_provisional_and_reviewed_controls_use_the_same_bounded_fields():
     proof = dict(state=dict(elapsed_s=90.02, menu_cards=28, control_reload="empty_delivery_page",
                             restaurant_id="12345"), raw_path="/private/worker.log")

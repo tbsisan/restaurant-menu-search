@@ -39,7 +39,9 @@ def visit(tmp_path, monkeypatch):
     extra = {"available": True, "restaurant_id": "12", "categories": [{"id": "2", "name": "Breakfast"}],
              "items": [{"id": "22", "name": "Breakfast taco", "category_name": "Breakfast", "category_id": "2",
                         "available": False, "price": "$6", "is_popular": True}]}
-    values = {gh.CATEGORY_TABS_JS: header, gh.SCROLL_STATE_JS: frame, gh.EXTRACT_JS: menu}
+    # A lost page has no recoverable branch unless the test supplies one.
+    values = {gh.CATEGORY_TABS_JS: header, gh.SCROLL_STATE_JS: frame, gh.EXTRACT_JS: menu,
+              gh.ORDER_MODE_STATE_JS: {}, "location.href": "about:blank"}
     client.evaluate.side_effect = lambda tab, js: values[js]
     monkeypatch.setattr(gh, "CamoufoxRestClient", lambda *args: client)
     monkeypatch.setattr(gh, "select_order_mode", lambda *a, **kw: mode)
@@ -232,7 +234,7 @@ def test_delivery_mid_scroll_stops_before_another_frame(tmp_path, visit, phase):
         return result
 
     client.evaluate.side_effect = change_method
-    with pytest.raises(ValueError, match="pickup mode mismatch during " + phase):
+    with pytest.raises(gh.ControlFailure, match="pickup mode mismatch during " + phase):
         adapter.capture(TARGET, tmp_path, "fixture")
     assert reads == 2
     progress = json.loads(next(tmp_path.rglob("grubhub-discovery-progress.json")).read_text())

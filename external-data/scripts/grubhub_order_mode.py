@@ -15,6 +15,13 @@ ADDRESS_PICKUP_BUTTONS_JS = r"""[...document.querySelectorAll('SELECTOR')].filte
   && el.getClientRects().length && getComputedStyle(el).visibility==='visible'
   && /^switch to pickup$/i.test(el.innerText.trim().replace(/\s+/g,' ')))""".replace('SELECTOR', ADDRESS_PICKUP_SELECTOR)
 DELIVERY_ADDRESS_PROMPT_JS = '(' + ADDRESS_PICKUP_BUTTONS_JS + '.length > 0)'
+# Retain only a boolean transition on the signed-out header, never the address.
+ADDRESS_PRESENT_JS = r"""(() => {
+ const tags = [...document.querySelectorAll('nav [data-testid="dropdown-toggle"] [role="button"] [data-testid="tag"]')]
+    .filter(e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible');
+ if (tags.length !== 1 || !tags[0].innerText.trim()) return null;
+ return !/^enter an address$/i.test(tags[0].innerText.trim());
+})()"""
 PICKUP_ONLY_SWITCH = '[data-testid="modal-backdrop"][role="dialog"] button:has-text("Switch to pickup")'
 DELIVERY_ONLY_SWITCH = (':is([data-testid="modal-backdrop"], [role="dialog"]):visible'
                         ':has-text("This location is delivery") button:visible:has-text("Switch to delivery")')
@@ -198,6 +205,7 @@ ORDER_MODE_STATE_JS = r'''(() => {
    return !!hit && label.contains(hit);
  }).map(input=>input.value);
  return {...diagnostics,selected:inputs.find(e=>e.checked)?.value||null,last_request_mode:acknowledged,
+   address_present:HEADER_ADDRESS_PRESENT, page_age_ms:Math.round(performance.now()),
    offered:inputs.map(e=>e.value),actionable,
    delivery_address_prompt:addressButtons.length>0,
    address_pickup_actionable:!dialogs.length && addressButtons.length===1 && hitTestable(addressButtons[0])
@@ -223,7 +231,7 @@ ORDER_MODE_STATE_JS = r'''(() => {
      const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
      return !!hit&&(hit===e||e.contains(hit));
    })()};
-})()'''.replace('PREORDER_NOTICE', PREORDER_NOTICE_JS).replace(
+})()'''.replace('HEADER_ADDRESS_PRESENT', ADDRESS_PRESENT_JS).replace('PREORDER_NOTICE', PREORDER_NOTICE_JS).replace(
     'ADDRESS_PICKUP_BUTTONS', ADDRESS_PICKUP_BUTTONS_JS).replace('ADDRESS_PICKUP_SELECTOR', ADDRESS_PICKUP_SELECTOR)
 
 

@@ -33,7 +33,7 @@ REASONS = set(NOTICES) | {
 def diagnostics(state):
     """Keep counts, known flags and mode labels, never arbitrary DOM text, request URLs or headers."""
     values = {}
-    for key in ("menu_cards", "category_tabs", "restaurant_requests", "polls"):
+    for key in ("menu_cards", "category_tabs", "restaurant_requests", "polls", "page_age_ms"):
         if type(state.get(key)) is int and state[key] >= 0:
             values[key] = state[key]
     elapsed = state.get("elapsed_s")
@@ -47,7 +47,8 @@ def diagnostics(state):
                 "schedule_apply_visible", "schedule_button_visible", "preorder_applied",
                 "settings_whenfor_visible", "settings_update_visible",
                 "pickup_switched", "clicked", "pickup_disabled", "delivery_paused",
-                "delivery_switch", "delivery_switch_clicked", "delivery_prompt_dismissed", "empty_after_scroll"):
+                "delivery_switch", "delivery_switch_clicked", "delivery_prompt_dismissed", "empty_after_scroll",
+                "public_pin_applied", "address_present", "pickup_reset_attempted", "fresh_branch_attempted"):
         if type(state.get(key)) is bool:
             values[key] = state[key]
     if state.get("document_state") in ("loading", "interactive", "complete"):
@@ -68,6 +69,8 @@ def diagnostics(state):
         values["control_reload"] = state["control_reload"]
     if state.get("branch_recovery") in ("switch_location", "public_address"):
         values["branch_recovery"] = state["branch_recovery"]
+    if state.get("post_pin_picker") in ("target_absent", "no_switch"):
+        values["post_pin_picker"] = state["post_pin_picker"]
     return values
 
 

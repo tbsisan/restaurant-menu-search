@@ -147,6 +147,17 @@ buffer. In shallow mode with no radio selected, also stop if a card matches
 the same branch’s distinct delivery price for that section, ID and name.
 Only compare explicit pickup and delivery amounts.
 
+During the main shallow pickup scroll with full-catalog collection enabled,
+the first loss of verified pickup or branch identity after a good frame can
+trigger one clean restart. The scraper records the interrupted pass as
+incomplete, returns to the header, verifies the exact store and a new pickup
+request, and fetches a fresh pickup catalog before starting from the top.
+After this reset, even a selected pickup radio cannot override a card that
+matches the distinct delivery price. A second reset ends the attempt.
+Inspect `pickup/menus/raw/grubhub-pickup-reset.json` for the previous frame,
+address presence changes, and control evidence. A successful restart is
+reported as `inventory_context.pickup_reset`.
+
 For failed shallow pickup visits, check the attempt's
 `pickup/menus/raw/grubhub-order-failure.json` and optional sibling PNG.
 Use the JSON only for the same store and run. A country restriction,
@@ -167,8 +178,15 @@ with the delivery-only notice. Never extract delivery prices as pickup.
 On an initial pickup redirect, use the requested numeric store ID in
 “Switch location”. If the store is absent, a signed-out session can set
 the nearby public restaurant pin and reopen the original URL once.
-After either action, reselect pickup and require a new matching pickup
-request before reading prices. Never switch stores mid-inventory.
+If Grubhub redirects again after setting that pin, check the picker once
+more for the exact store. Never repeat the address change. If there is
+no switch or the picker lacks the requested store, the shallow scraper
+can make one isolated first visit to the original URL on the same proxy.
+Check `grubhub-branch-retry.json` for the preceding redirect. The existing
+setup is preserved. Reverify the same outgoing IP before navigation,
+reselect pickup and require a new matching pickup request before
+reading prices. The same rules apply when restarting an interrupted scroll.
+Never join items from the two passes.
 Check `inventory_context.branch_recovery` and `redirected_from` for the
 method and original redirect on a recovered shallow visit.
 
@@ -221,6 +239,7 @@ return Array.from(document.querySelectorAll('article.restaurant-menu-item')).map
     : (wrapper ? (wrapper.getAttribute('impressionid') || '') : '');
   return {
     selected_mode: mode,
+    page_url: location.origin + location.pathname,
     delivery_address_prompt: deliveryAddressPrompt,
     // The button's own impressionid is the item id directly — prefer it over
     // parsing the wrapper's data-testid, and fall back only if it's missing.
