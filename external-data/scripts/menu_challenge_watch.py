@@ -183,6 +183,7 @@ class AccessStop(SystemExit):
 class Watch:
     def __init__(self, context):
         self.context = context
+        self.verified_tab_sha256 = None
         self.next_probe = 0.0
         previous = latest(context).get("event")
         self.observed = previous in ("page_seen", "headed_page_clear", "cleared")
@@ -255,9 +256,11 @@ class Watch:
 
     def record_stop(self, event, **fields):
         self.stopped = True
+        if self.context["headed"] and event == "unresolved" and self.verified_tab_sha256:
+            fields["review_tab_sha256"] = self.verified_tab_sha256
         signal(self.context, event, **fields)
         if self.context["headed"]:
-            message = "Headed check needs review. Provider paused until resumed. Browser left open."
+            message = "Headed check needs review. Provider paused. Browser left open."
         elif event == "unresolved" and self.context.get("unattended"):
             message = (f"Challenge did not clear in {PAGE_CHALLENGE_TIMEOUT_S:g}s. "
                        "Profile paused for this provider.")

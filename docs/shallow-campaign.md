@@ -844,8 +844,10 @@ duplicating dishes. Missing evidence, changed plans and inconsistent
 checkpoint history stop the campaign. Investigate the affected batch before
 restarting. Avoid deleting the state or switching to a fresh root mid-run.
 
-A [manual provider hold](menu-challenge-monitoring.md) requires an explicit
-operator decision. For example, to release a reviewed Toast incident, run
+An attended batch can automatically release a [headed challenge
+timeout](menu-challenge-monitoring.md) after two clear readings of the
+verified restaurant tab five seconds apart. Other manual provider holds
+require an operator decision. To release a reviewed Toast incident, run
 `.venv/bin/python "$runner" --root "$root" --resume-provider toast`.
 The signal is specific to that incident. It takes effect on the next poll
 and starts no workers itself. If the process exited because only held

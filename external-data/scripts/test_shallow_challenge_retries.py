@@ -296,3 +296,45 @@ def test_audit_rejects_unearned_or_concurrent_repeats():
     state.update(history=[], jobs={"a": a, "b": b})
     with pytest.raises(ValueError, match="Repeated target"):
         runner.pilot.live_retries(state, {})
+
+
+def test_last_provider_waits_for_verified_late_clear_and_retries(workers, monkeypatch):
+    import shallow_headed_review as review
+    from unittest.mock import Mock
+
+    w = workers
+    write_plan(w.plan, [listing(1)])
+    started = runner.policy.started
+    signal = runner.pilot.access.signal
+
+    def launch_review(state, job, ctx):
+        if len(w.calls) == 1:
+            ctx.update(headed=True, server=runner.pilot.access.HEADED)
+            runner.policy.holds(state)["doordash"] = dict(phase="cooldown", cycle="first",
+                                                          routes=["original"], context=ctx)
+        started(state, job, ctx)
+
+    def worker_signal(ctx, event):
+        if event == "unresolved":
+            return signal(ctx, event, review_tab_sha256="a" * 64)
+        return signal(ctx, event)
+
+    monkeypatch.setattr(runner.policy, "started", launch_review)
+    monkeypatch.setattr(runner.pilot.access, "signal", worker_signal)
+    monkeypatch.setattr(review, "time", Mock(monotonic=Mock(side_effect=lambda: elapsed[0])))
+    elapsed = [0]
+
+    def sleep(seconds):
+        elapsed[0] += seconds
+        assert elapsed[0] < 30, "retained tab did not resolve"
+
+    monkeypatch.setattr(runner.pilot.time, "sleep", sleep)
+    reads = []
+    monkeypatch.setattr(review, "read", lambda *_: reads.append(elapsed[0]) or ("clear", "tab"))
+    monkeypatch.setattr(review, "close_review", Mock())
+    timeout(w, pause=True, next_result="complete")
+    assert w.run("--last-batch", "1") == 0
+    assert len(reads) == 2 and reads[1] - reads[0] == 5
+    assert w.calls == [("doordash", "dr-1")] * 2
+    assert len(w.visits()) == 2
+    assert not runner.pilot.reconcile(runner.state_path(runner.directory(w.root, 1)))[3]

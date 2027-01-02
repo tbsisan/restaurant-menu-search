@@ -102,9 +102,22 @@ The following sequence applies to attended runs.
 3. If the headed visit is clear or clears on its own, the supervisor
    releases the incident's routes, including the original one. Unrelated
    profile and work holds remain intact. A later timeout starts a new cycle.
-   If the headed challenge persists, its tab stays open for inspection.
-   That provider stays paused until explicitly resumed. Closing the window
-   alone does not resume work.
+   If the headed challenge persists for 60 seconds, the provider pauses,
+   the worker exits and the tab stays open for inspection.
+4. During an attended shallow batch, the supervisor checks that retained
+   tab every five seconds. Two consecutive clear readings must show the
+   expected provider listing and visible menu evidence such as prices or
+   “Browse menu”. The supervisor then records a `provider_released` event
+   with reason `headed_late_clear` and closes only the verified review tab.
+   A page you clear yourself qualifies. The monitor cannot tell who cleared
+   the page. It never clicks, reloads or opens a new page. The original
+   timeout stays in the audit and uses the ordinary retry rules.
+
+An uncertain reading resets the count. A closed or replaced tab, missing
+verification, explicit denial or rate limit still requires an operator.
+Monitoring is scoped to the current batch. If the only work left is paused,
+the supervisor allows up to the existing 15-minute idle limit for a retained
+tab to recover, subject to earlier batch deadlines and operator stops.
 
 A plain refusal, authentication requirement or rate limit goes directly to
 manual review. A failed headed service, missing alternate route or

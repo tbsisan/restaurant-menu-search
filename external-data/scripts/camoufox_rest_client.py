@@ -228,8 +228,11 @@ class CamoufoxRestClient:
                         raise BrowserProfileError('Browser location, locale or timezone did not match the job')
                     self.egress_evidence['location'] = observed
                 if self.watch and url not in EGRESS_URLS:
-                    access.journal(self.watch.context, "egress_verified",
-                                   verified=bool((self.egress_evidence or {}).get("verified")))
+                    verified = bool((self.egress_evidence or {}).get("verified"))
+                    if self.server == access.HEADED and verified:
+                        # Bind a possible retained review to this exact verified tab.
+                        self.watch.verified_tab_sha256 = hashlib.sha256(tab.encode()).hexdigest()
+                    access.journal(self.watch.context, "egress_verified", verified=verified)
                 try:
                     navigation = {"url": url}
                     if observe_grubhub_pickup:

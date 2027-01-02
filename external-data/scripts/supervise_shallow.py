@@ -22,6 +22,7 @@ from menu_capture_storage import atomic_json, atomic_write
 from menu_challenge_audit import reconcile
 from shallow_batches import MAX_CHALLENGE_RETRIES, RETRY_STRIDE
 from shallow_harvest import load_targets, retryable_stall
+from shallow_headed_review import Reviews
 from prepared_food_reviews import held_branches, on_hold
 from restaurant_status_reviews import retired_target
 
@@ -257,6 +258,7 @@ def dispatch_one(root, remaining, cap, *, lookahead=False, retry_keys=frozenset(
 
 def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozenset()):
     path = root/'shallow/state.json'
+    reviews = Reviews(path, roster)
     food_holds = {key for key, row in roster.items() if row["canonical_id"] in excluded or on_hold(row)}
     retired = {key for key, row in roster.items() if retired_target(row)}
     checked, monitors, warned = {}, {}, set()
@@ -271,7 +273,7 @@ def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozense
     last_change, previous, stopping = time.monotonic(), None, None
     deferred = None
     while True:
-        state = refresh(path)
+        state = reviews.poll(refresh(path))
         active = state['jobs']
         attach(active)
         history = state['history']
@@ -325,12 +327,14 @@ def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozense
         holds = state.get('provider_challenges',{})
         waiting = {t['provider'] for t in remaining}
         ready = ready_providers(state, waiting, core.utcnow())
-        if not active and waiting and all(holds.get(p,{}).get('phase')=='manual' for p in waiting):
+        idle = time.monotonic()-last_change if not active and remaining and not deferred else 0
+        if (not active and waiting and all(holds.get(p,{}).get('phase')=='manual' for p in waiting)
+                and (not waiting.intersection(reviews.pending) or idle > 900)):
             if campaign is None:
                 stopping = stopping or 'Remaining providers require manual review'
             else:
                 deferred = 'Manual provider holds'
-        if not active and remaining and not deferred and time.monotonic()-last_change > 900:
+        if not deferred and idle > 900:
             stopping = 'No dispatch for 15 minutes'
         if not cap and 'low' not in warned:
             notify(root, 'Low memory or disk space. Waiting before launching new work.')
@@ -349,7 +353,7 @@ def launch_once(root, roster, control, stop, *, campaign=None, excluded=frozense
                 stopping = 'No eligible work, check the scheduler'
             # Attach the sampler promptly, including after recovery from a supervisor exit.
             attach(core.read_state(path)['jobs'])
-        time.sleep(2)
+        time.sleep(reviews.delay(2))
     stop.set()
     metrics.join(6)
     for thread in monitors.values():
