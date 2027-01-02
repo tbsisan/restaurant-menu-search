@@ -197,5 +197,20 @@
       "https://www.ubereats.com/store/nautilus-sub-%26-pizza-shop-cherry-hill-rd/rdNp6AXaReuwN-jq3IoSGQ",
       "external-data/raw-untracked/shallow-production/batch-0003/shallow/ubereats/dr-5a750b19a52b/attempts/4ff0d924487d/evidence/pickup/page.txt"
     ]
+  },
+  {
+    "canonical_id": "dr-44edacaca718",
+    "name": "Chillbox",
+    "address": "3525 S Telegraph Rd, Dearborn, MI 48124",
+    "street": "3525 S Telegraph Rd",
+    "city": "Dearborn",
+    "source_keys": ["ubereats:03753a32-cd97-5355-bb3f-5352df9acd6b"],
+    "reviewed": "2027-01-01",
+    "status": "non_restaurant",
+    "evidence": "The operator confirmed this Dearborn location has no prepared food. The Uber Eats Fresh Food aisle showed groceries. Other Chillbox locations require separate review.",
+    "references": [
+      "https://www.ubereats.com/store/chillbox-telegraph-rd/A3U6Ms2XU1W7P1NS35rNaw",
+      "external-data/raw-untracked/shallow-production/batch-0006/shallow/ubereats/dr-44edacaca718/attempts/014db478b93f/evidence/pickup/page.txt"
+    ]
   }
 ]
