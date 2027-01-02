@@ -212,6 +212,15 @@ def _describe(kind, status, metrics=None, exit_code=None, controls=None):
     retail = _mapping(metrics.get("retail_inventory"))
     if code == "incomplete_inventory" and _count(rows) and rows == 0:
         code = "empty_inventory"
+        mosaic = _mapping(metrics.get("mosaic_failure"))
+        if _count(n := mosaic.get("cards")) and n:
+            details.append(f"DoorDash displayed {n:,} menu cards" if n != 1 else "DoorDash displayed 1 menu card")
+            stages = {"page": "page data", "category": "categories", "identity": "item IDs", "price": "prices",
+                      "badges": "item badges", "description": "item text", "grids": "category counts",
+                      "rendered": "visible items", "hours": "menu hours", "ranks": "rankings",
+                      "projection": "menu fields"}
+            field = stages.get(str(mosaic.get("stage")), "the menu")
+            details.append(f"Couldn’t verify {field}")
     if (code == "toast_partial_catalog" and _count(review.get("ordinary_rows"))
             and _count(review.get("reported_total"))):
         details.append(f'{review["ordinary_rows"]:,} regular rows of {review["reported_total"]:,} reported')

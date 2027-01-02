@@ -8,6 +8,8 @@
   const check = (ok, reason) => { if (!ok) throw new Error(reason); };
   const feeds = [];
   let layout = null;
+  // Keep diagnostics independent of script text, menu data and exception messages.
+  let stage = 'flight', component = null, position = null;
   function readFeeds() {
     const chunks = [];
     for (const script of document.scripts) {
@@ -69,6 +71,7 @@
   }
 
   function mosaic(query) {
+    stage = 'page';
     const {page_metadata:meta, mosaic_page_response:page} = query.state.data;
     const selected = meta.selected_menu_id, method = meta.selected_fulfillment_method;
     const missingMenu = selected == null || selected === '$undefined' || selected === '';
@@ -78,7 +81,9 @@
     check(page.page_name === 'rx_store', 'unknown_page');
     const cards = new Map(), groups = [];
     let store;
-    function card(child) {
+    function card(child, index) {
+      stage = 'identity';
+      position = index;
       const d = child.data, id = d['props.item-id'], key = child.key;
       const tracking = d['props.component-tracking-id'];
       const path = d[tracking + '.on-tap']?.action?.parameters?.path;
@@ -89,12 +94,15 @@
             d['props.fulfillment-method'] === method && action.get('item_id') === id &&
             action.get('store_id') === store && action.get('menu_id') === menu, 'card_identity_mismatch');
       check(key && !cards.has(key), 'ambiguous_component');
+      stage = 'price';
       const price = d['price-slot.children']?.[0]?.data;
       const dollars = price?.['dollar.content'], cents = price?.['cent.content'];
       check(!price || (d['props.currency-code'] === 'USD' && /^\d[\d,]*$/.test(dollars) &&
             /^\d\d\+?$/.test(cents)), 'unknown_display_price');
+      stage = 'badges';
       const rating = ['callout-slot.children','callout-secondary-slot.children','tag-slot.children']
         .flatMap(k => (d[k] || []).map(x => x.data?.['props.text'])).join(' ');
+      stage = 'description';
       const item = {item_id:id.slice(2), name:text(d['title.content']),
                     description:decode(d['description.content']),
                     card_price:price ? '$' + dollars + '.' + cents : null, rating};
@@ -104,6 +112,9 @@
 
     const blocks = page.components.map(c => c.content?.elements?.[0]?.data);
     for (const [index, block] of blocks.entries()) {
+      stage = 'category';
+      component = index;
+      position = null;
       const grid = block?.['rx-item-category-grid.children'];
       const children = grid || block?.['items.children'];
       if (!children || (!grid && !children.some(c => c.data?.['props.item-id']))) continue;
@@ -111,6 +122,8 @@
       groups.push({section:text(header['props.section-title']), category_id:header['props.category-id'],
                    shelf:!grid, items:children.map(card)});
     }
+    stage = 'grids';
+    component = position = null;
     // Catch cards under unknown containers, even if the visible ones all match.
     const rawCards = JSON.stringify(page).match(/"props\.item-id":/g) || [];
     check(rawCards.length === cards.size, 'unmapped_feed_cards');
@@ -132,6 +145,7 @@
       check(count === String(group.items.length), 'item_count_mismatch');
     }
     check(gi === grids.length && si === shelves.length, 'grid_count_mismatch');
+    stage = 'rendered';
     const rendered = all('[data-testid^="rx-item-card-"]');
     check(rendered.length, 'no_rendered_cards');
     for (const node of rendered) {
@@ -142,6 +156,7 @@
       const price = dollars == null && cents == null ? null : '$' + dollars + '.' + cents;
       check(item && item.name === clean(title.textContent) && item.card_price === price, 'rendered_card_mismatch');
     }
+    stage = 'hours';
     const rawMenuList = Array.isArray(meta.menus) ? meta.menus : (Array.isArray(meta.menu_list) ? meta.menu_list : []);
     const menu_list = rawMenuList.filter(m => m && m.id != null).map(m => ({
       id: String(m.id),
@@ -179,11 +194,14 @@
     check(feeds.length === 1, feeds.length ? 'ambiguous_feed' : 'feed_missing');
     layout = feeds[0].layout;
     const menu = layout === 'apollo' ? apollo(feeds[0].query) : mosaic(feeds[0].query);
+    stage = 'ranks';
     if (!menu.error) attachVisibleRanks(menu.groups);
     return {url:location.href, layout, ...menu};
   } catch (error) {
     // Do not leak script snippets from JSON parser errors.
     const reason = /^[a-z_]+$/.test(error.message) ? error.message : 'invalid_feed';
-    return {url:location.href, layout, error:reason};
+    const diagnostic = layout === 'mosaic' && reason === 'invalid_feed'
+      ? {stage, component, position, type: error instanceof TypeError ? 'type' : 'other'} : null;
+    return {url:location.href, layout, error:reason, ...(diagnostic && {diagnostic})};
   }
 })()

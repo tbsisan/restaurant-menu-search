@@ -362,6 +362,8 @@ def run_worker(args):
             metrics["placements"] = len(doc["items"])
             if provider == "doordash" and doc.get("scroll_reload"):
                 metrics["scroll_reload"] = doc["scroll_reload"]
+            if provider == "doordash" and doc.get("mosaic_failure"):
+                metrics["mosaic_failure"] = doc["mosaic_failure"]
             if provider == "grubhub" and doc.get("control_reload"):
                 metrics["control_reload"] = doc["control_reload"]
             if provider == "grubhub" and doc.get("branch_recovery"):

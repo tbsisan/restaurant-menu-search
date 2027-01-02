@@ -235,6 +235,18 @@ def test_unverified_new_grid_cannot_be_certified_by_partial_legacy_cards(change,
     assert discovery["status"] == "incomplete"
 
 
+def test_malformed_mosaic_badge_identifies_where_without_dumping_page_data():
+    props = mosaic()
+    blocks = props["initialReactQueryState"]["queries"][1]["state"]["data"]["mosaic_page_response"]["components"]
+    grid = blocks[-1]["content"]["elements"][0]["data"]["rx-item-category-grid.children"]
+    grid[0]["data"]["tag-slot.children"] = {"unexpected": "private-value"}
+    feed = extract(props)
+    items, evidence = dd.read_store_feed(Browser(feed), "tab", URL, {"url": URL})
+    assert not items and evidence["error"] == "invalid_feed"
+    assert evidence["diagnostic"] == dict(stage="badges", component=3, position=0, type="type")
+    assert "private-value" not in json.dumps(evidence)
+
+
 @pytest.mark.parametrize("selection", ["78", "$undefined"])
 def test_mismatched_item_action_rejected(selection):
     props = mosaic()

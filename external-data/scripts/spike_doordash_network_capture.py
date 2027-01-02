@@ -1094,6 +1094,8 @@ def read_store_feed(client, tab_id, url, initial_page):
         if feed.get("url") != url or initial_page.get("url") != url:
             raise StopDiscovery("collection_state_url_mismatch")
         evidence["layout"] = feed.get("layout")
+        if feed.get("error") == "invalid_feed" and isinstance(feed.get("diagnostic"), dict):
+            evidence["diagnostic"] = feed["diagnostic"]
         if feed.get("error") == "menu_selection_missing":
             _check_feed_identity(feed, url, feed.get("card_menu_id"))
             evidence["card_menu_id"] = feed["card_menu_id"]
@@ -1149,7 +1151,9 @@ def read_store_feed(client, tab_id, url, initial_page):
         return items, evidence
     except StopDiscovery:
         raise
-    except (KeyError, TypeError, AttributeError, RuntimeError):
+    except (KeyError, TypeError, AttributeError, RuntimeError) as exc:
+        if evidence.get("layout") == "mosaic":
+            evidence["diagnostic"] = {"stage": "projection", "type": type(exc).__name__}
         return [], {**evidence, "error": "invalid_feed"}
     except ValueError as error:
         reason = str(error)

@@ -102,6 +102,10 @@ def test_provisional_and_reviewed_controls_use_the_same_bounded_fields():
 def test_inventory_evidence_and_unknown_counts():
     assert describe("inventory_incomplete", "failed") == describe("incomplete_inventory", "incomplete")
     assert describe("incomplete_inventory", "incomplete", dict(placements=0))["code"] == "empty_inventory"
+    for stage, expected in [("badges", "item badges"), ("private-value", "the menu")]:
+        data = dict(placements=0, mosaic_failure=dict(cards=114, stage=stage))
+        assert describe("incomplete_inventory", "incomplete", data)["detail"] == (
+            "DoorDash displayed 114 menu cards · Couldn’t verify " + expected)
     assert "1,072" in describe("incomplete_inventory", "incomplete", dict(placements=1072))["detail"]
     assert "2 price conflicts" in describe("conflicting_pickup_prices", "incomplete",
                                           dict(conflicting_prices=2))["detail"]

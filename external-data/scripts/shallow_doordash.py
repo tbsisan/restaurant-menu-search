@@ -114,6 +114,10 @@ def _inventory(client, target, workdir, requested, store_id, *, lookahead=False)
         "stop_reason": discovery["stop_reason"],
         "warnings": snapshot["warnings"],
     }
+    if discovery["stop_reason"] == "unverified_mosaic_inventory":
+        result["mosaic_failure"] = {
+            "cards": page.get("mosaic_card_count"), "stage": (feed.get("diagnostic") or {}).get("stage"),
+        }
     if (reload := discovery.get("traversal", {}).get("scroll_reload")):
         result["scroll_reload"] = {k: reload[k] for k in ("outcome", "observed_item_count", "skip_reason", "screenshot")
                                    if k in reload}
