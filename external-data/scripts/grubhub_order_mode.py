@@ -80,7 +80,7 @@ ORDER_MODE_STATE_JS = r'''(() => {
  const deliveryPrompt=dialogs.find(n=>getComputedStyle(n).visibility==='visible' &&
    /(?:^|\n)\s*This location is delivery[-\u2010\u2011 ]only\b/i.test(n.innerText.trim()));
  const deliverySwitches=deliveryPrompt ? [...deliveryPrompt.querySelectorAll('button')].filter(e=>
-   e.innerText.trim()==='Switch to delivery' && !e.disabled && e.getAttribute('aria-disabled')!=='true' &&
+   /^switch to delivery$/i.test(e.innerText.trim().replace(/\s+/g,' ')) && !e.disabled && e.getAttribute('aria-disabled')!=='true' &&
    e.getClientRects().length && getComputedStyle(e).visibility==='visible') : [];
  const pickupPrompt=dialogs.find(n=>/^This location is pickup[- ]only\b/i.test(n.innerText.trim()));
  const switches=pickupPrompt?.matches('[data-testid="modal-backdrop"][role="dialog"]')

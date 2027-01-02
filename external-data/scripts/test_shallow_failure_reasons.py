@@ -42,6 +42,12 @@ def test_all_control_failures_are_named_and_availability_is_distinct():
     assert hold_reason("access_denied") != hold_reason("rate_limited")
 
 
+def test_delivery_only_card_count_does_not_imply_menu_capture():
+    result = describe("delivery_only", "ordering_unavailable",
+                      controls={"state": {"delivery_only": True, "menu_cards": 8}})
+    assert result["detail"] == "8 visible items · No menu saved on this visit"
+
+
 def test_closed_channels_use_known_description_only():
     def detail(banner):
         return describe("ordering_unavailable", "ordering_unavailable",

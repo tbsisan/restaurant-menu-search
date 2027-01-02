@@ -236,6 +236,8 @@ def _describe(kind, status, metrics=None, exit_code=None, controls=None):
         details.append(f"Waited {elapsed:.0f}s for controls" if elapsed >= 1 else "Waited under 1s for controls")
     if _count(cards := state.get("menu_cards")) and cards:
         details.append(f"{cards:,} visible items" if cards != 1 else "1 visible item")
+        if code == "delivery_only":
+            details.append("No menu saved on this visit")
     if isinstance(state.get("control_reload"), str) and state["control_reload"] in TRANSIENT_CONTROLS:
         details.append("Retried after a page refresh")
     if state.get("branch_recovery") == "switch_location":

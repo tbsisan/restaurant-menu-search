@@ -105,7 +105,8 @@ def test_address_prompt_is_detected_offscreen_even_with_stale_pickup_radio(page)
             assert client.evaluate(tab, js)["delivery_address_prompt"] is present
 
 
-def test_delivery_only_switch_is_limited_to_the_visible_prompt(branch_page):
+@pytest.mark.parametrize("button", ["Switch to delivery", "Switch to Delivery"])
+def test_delivery_only_switch_is_limited_to_the_visible_prompt(branch_page, button):
     client, tab = branch_page
     install(client, tab, """
         <body>
@@ -113,10 +114,11 @@ def test_delivery_only_switch_is_limited_to_the_visible_prompt(branch_page):
           <div role="dialog" data-testid="modal-backdrop">
             <button>Close</button>
             <h2>This location is delivery-only</h2>
-            <button id="switch"><span>Switch to delivery</span></button>
+            <button id="switch"><span>DELIVERY_BUTTON</span></button>
+            <button>Find pickup nearby</button>
           </div>
         </body>
-    """, """
+    """.replace("DELIVERY_BUTTON", button), """
         document.querySelector('#switch').onclick=e=>{
           if (e.isTrusted) document.querySelector('[role="dialog"]').remove();
         };
