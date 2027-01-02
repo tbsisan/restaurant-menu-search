@@ -336,7 +336,7 @@ def snapshot(plan, db, root, now=None, *, images=None):
             label = f"{name} retry {challenges[key]} of {MAX_CHALLENGE_RETRIES} {action}"
         elif key in menu_repeats:
             action = "in progress" if key in running else "pending"
-            kind = "reviewed" if target["provider"] == "toast" else "empty menu"
+            kind = "empty menu" if target["provider"] == "doordash" else "reviewed"
             label = f"{name} {kind} retry {action}"
         retries[key] = label
         available[target["canonical_id"]].append(label)
@@ -392,15 +392,18 @@ def snapshot(plan, db, root, now=None, *, images=None):
                 follow = "Remaining · " + ", ".join(available[cid])
             else:
                 follow = "No queued alternative"
-            if v["failure_kind"] in ("challenge_timeout", "menu_scroll_stalled", "toast_partial_catalog") and source != "pilot":
+            reviewed_retry = (v["failure_kind"] == "toast_partial_catalog"
+                              or (p == "ubereats" and v["failure_kind"] == "inventory_incomplete"))
+            if source != "pilot" and (reviewed_retry or v["failure_kind"] in ("challenge_timeout", "menu_scroll_stalled")):
                 sequence = attempts[v["listing_key"]]
                 number = sequence.index(v) + 1
                 if number < len(sequence):
                     retry = sequence[number]
                     outcome = ("Menu saved" if retry["status"] in catalog.SEARCHABLE else
                                describe(retry["failure_kind"], retry["status"])["reason"])
-                    label = {"menu_scroll_stalled": "Empty menu retry", "toast_partial_catalog": "Reviewed retry"}.get(
-                        v["failure_kind"], f"Retry {number} of {MAX_CHALLENGE_RETRIES}")
+                    label = ("Reviewed retry" if reviewed_retry else
+                             "Empty menu retry" if v["failure_kind"] == "menu_scroll_stalled" else
+                             f"Retry {number} of {MAX_CHALLENGE_RETRIES}")
                     follow = f"{label} · {outcome}"
                 elif number > MAX_CHALLENGE_RETRIES and v["failure_kind"] == "challenge_timeout":
                     follow = "No retries left · " + follow

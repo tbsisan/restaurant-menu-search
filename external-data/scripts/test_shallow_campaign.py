@@ -23,6 +23,7 @@ EMPTY = set(), set()
 
 def listing(i, pr="doordash"):
     url = {"doordash": f"https://www.doordash.com/store/cafe-{i}/?pickup=true",
+           "ubereats": f"https://www.ubereats.com/store/cafe-{i}/00000000-0000-4000-8000-{i:012d}",
            "grubhub": f"https://www.grubhub.com/restaurant/cafe/{i}",
            "toast": f"https://toast.app/r/cafe-{i}/order",
            "clover": f"https://www.clover.com/online-ordering/cafe-{i}"}[pr]

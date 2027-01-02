@@ -16,5 +16,14 @@
     "visit_identity": "1e9cad1e2c46da85b058f3d65d61b293bb30f9027a4d6edd129adde401076c8d",
     "reviewed": "2027-01-01",
     "evidence": "The operator requested one more visit to 3455 Biddle Ave, Wyandotte. Batch 3 returned 70 of 78 items without verified pickup. Toast is the only provider on this branch's roster."
+  },
+  {
+    "canonical_id": "dr-68a1e4f8f1c6",
+    "name": "Taystee's Burgers",
+    "provider": "ubereats",
+    "store_id": "14ad4d73-c48d-5e35-8301-deab2db80fb1",
+    "visit_identity": "8d0e009510c7564e21f6163391e95686935e20457ff517267db3416dbba53cdc",
+    "reviewed": "2027-01-01",
+    "evidence": "Batch 6 showed “All items are out of stock here” at 26350 Ford Rd, Dearborn Heights. The operator later saw a normal menu and requested one more Uber Eats visit."
   }
 ]

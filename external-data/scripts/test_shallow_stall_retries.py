@@ -12,11 +12,15 @@ from test_shallow_campaign import EMPTY, listing, workers, write_plan
 from test_shallow_dashboard import snapshot
 
 
-def test_reviewed_toast_partial_retry_requires_exact_branch_and_is_consumed_once(workers, monkeypatch):
+@pytest.mark.parametrize("provider,reason,label", [
+    ("toast", "toast_partial_catalog", "Toast"),
+    ("ubereats", "inventory_incomplete", "Uber Eats"),
+])
+def test_reviewed_retry_requires_exact_branch_and_is_consumed_once(workers, monkeypatch, provider, reason, label):
     w = workers
-    requested, other = listing(1, "toast"), listing(2, "toast")
+    requested, other = listing(1, provider), listing(2, provider)
     write_plan(w.plan, [requested, other, listing(3)])
-    w.outcomes = {("toast", target["canonical_id"]): "toast_partial_catalog" for target in (requested, other)}
+    w.outcomes = {(provider, target["canonical_id"]): reason for target in (requested, other)}
     # Give identical failure receipts distinct observation times across batches.
     def finish(root, state):
         job, = state["jobs"].values()
@@ -33,9 +37,13 @@ def test_reviewed_toast_partial_retry_requires_exact_branch_and_is_consumed_once
         assert not batches.menu_retries(conn, plan)
         review.write_text(json.dumps([dict(requested, visit_identity=identity)]))
         assert batches.menu_retries(conn, plan) == {requested["listing_key"]}
-    assert any(i["follow"] == "Toast reviewed retry pending" for i in snapshot(w)["issues"])
+    assert any(i["follow"] == f"{label} reviewed retry pending" for i in snapshot(w)["issues"])
+    if provider == "ubereats":
+        w.outcomes[provider, "dr-1"] = "complete"
     assert w.run("--batch-size", "1", "--last-batch", "2") == 0
-    assert w.calls[-1] == ("toast", "dr-1")
+    assert w.calls[-1] == (provider, "dr-1")
+    if provider == "ubereats":
+        assert any(i["follow"] == "Reviewed retry · Menu saved" for i in snapshot(w)["issues"])
     assert runner.read(w.root / "campaign.json")["batches"][-1]["menu_retries"] == [requested["listing_key"]]
     assert w.run() == 0 and len(w.calls) == 4
     assert snapshot(w)["remaining"] == 0
