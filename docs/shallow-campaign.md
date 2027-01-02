@@ -113,6 +113,19 @@ and any section gaps in the visit metadata. Empty subsets stay out of search.
   Clover and BeyondMenu still require their existing adapter evidence
   before returning an inventory.
 
+### Clover fixed-price variants
+
+Clover can list each size as a separate item with its own price. At
+Tiliani, a half dozen oysters costs $20 and a dozen costs $40. Keep
+both item IDs, names and prices. Keep the size ID and label in
+`variant`. The size adds no surcharge and creates no modifier group.
+
+This applies when a fixed-price item has exactly one variant containing
+only an ID and a name that matches the end of its title. The rendered
+card must still match the catalog. Multiple options, extra pricing fields
+and mismatched labels remain unsupported. When checking pickup, prefer
+an ordinary item for the temporary cart if one is available.
+
 ### Toast menu availability
 
 **Toast ordering page not found** (`toast_page_not_found`) applies to the
@@ -631,12 +644,13 @@ toward the campaign limit of three visits per listing.
 A cutoff leaves the retry pending for the next eligible batch. The
 checkpoint records completed visits of this kind in `menu_retries`.
 A human can approve an older DoorDash stall, a DoorDash inventory failure
-with zero items, an unsuccessful partial
-Toast capture, a Grubhub branch mismatch, region restriction or delivery-only notice, or an
-Uber Eats inventory failure or missing pickup control. Record the exact
+with zero items, an unsuccessful partial Toast capture, a Grubhub branch
+mismatch, region restriction or delivery-only notice, an Uber Eats inventory
+failure or missing pickup control, or an unsupported Clover catalog after
+verifying a parser fix against the saved page. Record the exact
 visit and listing in
 [shallow-menu-retry-reviews.json](../external-data/derived/shallow-menu-retry-reviews.json).
-Toast, Grubhub and Uber Eats require individual review for these menu retries.
+Toast, Clover, Grubhub and Uber Eats require individual review for these menu retries.
 For a Grubhub region restriction, check which setup failed before approving
 a retry. The six reviewed failures in Batches 5 and 6 came from setup 18,
 which remains paused for Grubhub. Each approval covers one listing once.

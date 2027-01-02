@@ -66,6 +66,41 @@ def test_shallow_clover_rejects_other_branch(cli, tmp_path):
         shallow_clover.capture({**TARGET, "store_id": "another"}, tmp_path, "test-profile")
 
 
+def test_separately_priced_oyster_sizes_survive_bootstrap_and_shallow_capture(cli, tmp_path):
+    from clover_observation_history import project_inventory
+    from menu_observation_history import normalize_inventory
+    from parse_clover_menu import parse_structured_capture
+
+    def sizes(menu):
+        template, = menu["items"]
+        menu["items"] = [
+            dict(template, id=key, name="Oysters " + label, price=price, modifierGroupIds=[],
+                 itemUrl="fixture.cloveronline.com/menu/oysters-" + key,
+                 options=[{"id": "size" + key, "name": label}])
+            for key, label, price in (("12", "Dozen", 4000), ("6", "Half Dozen", 2000))
+        ]
+        menu["categories"]["main"]["items"] = ["12", "6"]
+
+    snapshot = tiny_snapshot(catalog_change=sizes)
+    snapshot["cards"] = [
+        {"href": "/menu/oysters-12", "name": "Oysters Dozen", "price": "$40.00"},
+        {"href": "/menu/oysters-6", "name": "Oysters Half Dozen", "price": "$20.00"},
+    ]
+    bootstrap = shallow_clover.rebuild(snapshot, SOURCE, True)
+    parsed = parse_structured_capture(bootstrap)["menu_sections"][0]["items"]
+    assert [(i["variant"]["name"], i["minimum_price_cents"], i["options"]) for i in parsed] == [
+        ("Dozen", 4000, []), ("Half Dozen", 2000, [])]
+    history = normalize_inventory(*project_inventory(bootstrap))
+    assert history["items"]["6"]["fields"]["variant_name"] == "Half Dozen"
+    assert history["items"]["6"]["fields"]["has_options"] is False
+
+    cli.evaluate.return_value = snapshot
+    result = shallow_clover.capture(TARGET, tmp_path, "test-profile")
+    assert [(i["item_id"], i["name"], i["variant"]["id"], i["price_text"]) for i in result["items"]] == [
+        ("12", "Oysters Dozen", "size12", "$40.00"), ("6", "Oysters Half Dozen", "size6", "$20.00")]
+    assert all("option_groups" not in i for i in result["items"])
+
+
 def test_disabled_clover_uses_an_independent_catalog_in_the_same_tab(cli, tmp_path, monkeypatch):
     from clover_order_mode import select_order_mode
     monkeypatch.setattr(scrape_clover_menu, "select_order_mode", select_order_mode)

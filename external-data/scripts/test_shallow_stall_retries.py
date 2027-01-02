@@ -15,6 +15,7 @@ from test_shallow_dashboard import snapshot
 
 @pytest.mark.parametrize("provider,reason,label", [
     ("toast", "toast_partial_catalog", "Toast"),
+    ("clover", "unsupported_catalog", "Clover"),
     ("ubereats", "inventory_incomplete", "Uber Eats"),
     ("ubereats", "pickup_control_missing", "Uber Eats"),
     ("grubhub", "delivery_only", "Grubhub"),
@@ -24,6 +25,9 @@ from test_shallow_dashboard import snapshot
 def test_reviewed_retry_requires_exact_branch_and_is_consumed_once(workers, monkeypatch, provider, reason, label):
     w = workers
     requested, other = listing(1, provider), listing(2, provider)
+    if provider == "clover":
+        # Slug-based Clover URLs may lack a numeric store ID, as at Tiliani.
+        requested["store_id"] = other["store_id"] = None
     write_plan(w.plan, [requested, other, listing(3)])
     w.outcomes = {(provider, target["canonical_id"]): reason for target in (requested, other)}
     # Give identical failure receipts distinct observation times across batches.

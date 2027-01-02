@@ -115,5 +115,14 @@
     "visit_identity": "b67b3acf276b4be1088da182be0493cbdc899af10d4d1d48e9be9af0f938e5a4",
     "reviewed": "2027-01-01",
     "evidence": "Batch 6 showed Grubhub unavailable in this region at 5774 N Wayne Rd, Westland. The operator approved one retry with setup 18 paused for Grubhub."
+  },
+  {
+    "canonical_id": "dr-ba18517cd4c3",
+    "name": "Tiliani Italian Restaurant & Bar- Halal Pasta & Pizza",
+    "provider": "clover",
+    "store_id": null,
+    "visit_identity": "755ca555af82d287c3748512aa3b0b3943f0a146fddc62f0c66543fcc1cf3e73",
+    "reviewed": "2027-01-01",
+    "evidence": "Batch 6 rejected the separately priced oyster sizes at tiliani-dearborn.cloveronline.com. The updated parser matches all 33 saved cards, including the $20 half dozen and $40 dozen. Retry once to verify pickup and collect stable observations."
   }
 ]

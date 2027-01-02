@@ -210,6 +210,21 @@ def extract_catalog(scripts, menu_url, source_url, *, schema_version=SCHEMA_VERS
     return catalog, identity
 
 
+def _fixed_variant(item, schema_version):
+    """A size already named and priced on its own item card has no surcharge."""
+    options = item.get('options')
+    if options in (None, []):
+        return None
+    if (schema_version >= 3 and item['priceType'] == 'FIXED'
+            and isinstance(options, list) and len(options) == 1):
+        label = options[0]
+        if (isinstance(label, dict) and label.keys() == {'id', 'name'}
+                and all(isinstance(v, str) and v.strip() for v in label.values())
+                and item['name'].strip().endswith(' ' + label['name'].strip())):
+            return label
+    raise UnsupportedCatalogError('Unsupported item variant options')
+
+
 def normalize_catalog(catalog, merchant, menu_url, *, include_options=True, schema_version=SCHEMA_VERSION):
     """Produce one raw entry per category occurrence, retaining stable item IDs."""
     items = _index(catalog.get('items'), 'items')
@@ -278,6 +293,7 @@ def normalize_catalog(catalog, merchant, menu_url, *, include_options=True, sche
                 'minimum_total':minimum, 'maximum_total':maximum, 'maximum_per_option':cap,
                 'model':'single_choice' if single else 'distinct_choices' if essential is True else
                         'option_quantities' if essential is False else 'unknown'}
+    variants = {}
     for item in items.values():
         _text(item.get('name'), 'item name')
         _integer(item.get('price'), 'base price')
@@ -288,7 +304,9 @@ def normalize_catalog(catalog, merchant, menu_url, *, include_options=True, sche
         if item.get('priceType') not in accepted_prices or item.get('itemType') != 'REGULAR':
             raise UnsupportedCatalogError('Unsupported item pricing/type')
         if item.get('priceType') == 'PER_UNIT':_text(item.get('unitName'), 'per-unit price unit')
-        if item.get('options') not in (None, []):raise UnsupportedCatalogError('Unsupported item variant options')
+        variant = _fixed_variant(item, schema_version)
+        if variant:
+            variants[item['id']] = variant
         if set(_ids(item.get('categoryIds'), 'item categories'))-categories.keys():
             raise CatalogError('Item references missing category')
         if set(_ids(item.get('modifierGroupIds'), 'item modifier groups'))-groups.keys():
@@ -315,6 +333,8 @@ def normalize_catalog(catalog, merchant, menu_url, *, include_options=True, sche
             'price':money(item['price'], merchant['defaultCurrency']), 'price_cents':item['price'],
             'currency':merchant['defaultCurrency'], 'available':item['available'], 'href':href,
             'modifier_group_ids':list(item['modifierGroupIds']), 'option_capture_method':METHOD}
+        if iid in variants:
+            entry['variant'] = variants[iid].copy()
         if include_options:
             entry['option_groups'] = [copy.deepcopy(normalized_groups[g]) for g in item['modifierGroupIds']]
         if item['priceType'] == 'PER_UNIT':

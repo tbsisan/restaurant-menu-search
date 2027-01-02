@@ -79,6 +79,8 @@ def project_inventory(capture):
         fields={name:item.get(name) for name in ('name','description','price','price_cents','currency','available')}
         fields.update(price_type=item.get('price_type','FIXED'),unit_name=item.get('unit_name'),
                       unit_price_cents=item.get('unit_price_cents'),has_options=bool(item.get('modifier_group_ids')))
+        if 'variant' in item:
+            fields.update(variant_id=item['variant']['id'], variant_name=item['variant']['name'])
         record={'item_id':key,'category_ids':list(item['category_ids']),'fields':fields}
         if key in items and items[key]!=record:
             raise ValueError('Conflicting Clover item occurrences')

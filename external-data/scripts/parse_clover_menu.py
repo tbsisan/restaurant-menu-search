@@ -159,6 +159,8 @@ def parse_structured_capture(capture):
             'price_basis':'minimum_required_configuration' if minimum is not None else 'base_price',
             'minimum_price':money(minimum, entry['currency']) if minimum is not None else None,
             'minimum_price_cents':minimum}
+        if 'variant' in entry:
+            item['variant'] = entry['variant']
         if include_options:item['options'] = entry['option_groups']
         if entry.get('price_type') == 'PER_UNIT':
             item.update(price_basis='per_unit', price_type='PER_UNIT',

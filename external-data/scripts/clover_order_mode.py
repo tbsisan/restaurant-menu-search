@@ -51,7 +51,8 @@ def select_order_mode(client,tab,mode,source_url,output,*,label,pacing,delivery_
     candidates=[i for i in initial['items'] if i['available'] and not i.get('price_type') and i['price_cents']>0 and
         all(not g['available'] or g['min_selections']==0 for g in i['option_groups'])]
     if not candidates:raise FulfillmentError('No available item without required choices to expose Clover mode selector')
-    item=candidates[0]
+    # Prefer a plain item for the temporary cart when the first card is a size variant.
+    item=next((i for i in candidates if 'variant' not in i), candidates[0])
     selector='#'+f"item-card-{item['item_id']}-{item['section_id']}" if item['section_id'] else 'a[href="'+item['href']+'"]'
     ownership=False
 

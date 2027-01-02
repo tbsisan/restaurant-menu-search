@@ -6,7 +6,7 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 import pytest
 
-from clover_catalog import (CatalogError, CatalogNotReady, decode_records, money,
+from clover_catalog import (CatalogError, CatalogNotReady, UnsupportedCatalogError, decode_records, money,
                            prepare_capture, scripts_from_html)
 from parse_clover_menu import parse_structured_capture
 
@@ -252,6 +252,37 @@ def test_empty_catalog_is_never_a_success_and_raw_text_records_fail_explicitly()
 ])
 def test_invalid_or_unsupported_catalog_cannot_become_success(change):
     with pytest.raises(CatalogError):prepare_capture(tiny_snapshot(catalog_change=change),SOURCE)
+
+
+@pytest.mark.parametrize('options', [
+    [{'id':'cup', 'name':'Cup', 'price':199}],
+    [{'id':'cup', 'name':'Cup'}, {'id':'bowl', 'name':'Bowl'}],
+    [{'id':'cup', 'name':'Bowl'}],
+    [{'id':'cup', 'name':'up'}],
+    [{'id':'', 'name':'Cup'}],
+    [{'id':'cup', 'name':None}],
+    {'id':'cup', 'name':'Cup'},
+])
+def test_ambiguous_variant_is_not_a_fixed_size(options):
+    snap=tiny_snapshot(catalog_change=lambda m:m['items'][0].update(name='Soup Cup', options=options))
+    snap['cards'][0]['name']='Soup Cup'
+    with pytest.raises(UnsupportedCatalogError, match='variant'):
+        prepare_capture(snap, SOURCE, include_options=False)
+
+
+def test_fixed_variant_requires_the_rendered_price_and_never_applies_to_unit_pricing():
+    def change(menu):
+        menu['items'][0].update(name='Soup Cup', price=400, options=[{'id':'cup','name':'Cup'}])
+    snap=tiny_snapshot(catalog_change=change)
+    snap['cards'][0].update(name='Soup Cup', price='$2.00')
+    with pytest.raises(CatalogNotReady, match='price differs'):
+        prepare_capture(snap, SOURCE, include_options=False)
+
+    def per_unit(menu):
+        change(menu)
+        menu['items'][0].update(priceType='PER_UNIT', unitName='oz')
+    with pytest.raises(UnsupportedCatalogError, match='variant'):
+        prepare_capture(tiny_snapshot(catalog_change=per_unit), SOURCE)
 
 
 @pytest.mark.parametrize('change',[

@@ -29,7 +29,9 @@ def test_only_verified_pickup_skips_order_type_clicks(
     snapshot = {'url': url, 'flight_scripts': ['self.__next_f.push(' + json.dumps([1, payload]) + ');']}
     item = {'available': True, 'price_cents': 500, 'option_groups': [], 'name': 'Soup',
             'item_id': 'item1', 'section_id': 'main'}
-    document = {'merchant': merchant, 'items': [item]}
+    # A size variant may open a variant selector. Prefer the plain item for the temporary cart.
+    variant = dict(item, item_id='oysters', name='Oysters Dozen', variant={'id':'12','name':'Dozen'})
+    document = {'merchant': merchant, 'items': [variant, item]}
     monkeypatch.setattr(scrape_clover_menu, 'wait_for_catalog', lambda *a, **kw: (document, snapshot))
 
     address = {'address1': '123 Main St', 'city': 'Detroit', 'state': 'MI', 'zip': '48201'}

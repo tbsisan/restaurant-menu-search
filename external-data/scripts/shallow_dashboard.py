@@ -394,6 +394,7 @@ def snapshot(plan, db, root, now=None, *, images=None):
             else:
                 follow = "No queued alternative"
             reviewed_retry = (v["failure_kind"] == "toast_partial_catalog"
+                              or (p == "clover" and v["failure_kind"] == "unsupported_catalog")
                               or (p == "doordash" and v["failure_kind"] == "incomplete_inventory")
                               or (p == "grubhub" and v["failure_kind"] in (
                                   "grubhub_branch_mismatch", "grubhub_region_unavailable", "delivery_only"))
