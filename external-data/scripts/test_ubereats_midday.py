@@ -167,6 +167,20 @@ def test_menu_link_replaces_disappearing_popover_with_verified_navigation(proble
     assert mid not in page.clicks
 
 
+def test_delivery_range_notice_is_scoped_to_the_visible_store_header(page):
+    client, tab = page
+    client.evaluate(tab, """(() => {
+        document.body.innerHTML = `
+          <div role="dialog">Too far to deliver</div>
+          <div id="range" hidden><i></i>Too far to deliver</div>
+          <div data-testid="store-item-breakfast"><span>Too far to deliver</span></div>
+          <footer>Too far to deliver</footer>`;
+    })()""")
+    assert not client.evaluate(tab, capture.DELIVERY_RANGE_JS)
+    client.evaluate(tab, 'document.getElementById("range").hidden=false')
+    assert client.evaluate(tab, capture.DELIVERY_RANGE_JS)
+
+
 def test_actual_picker_and_order_notice_in_browser(page):
     from ubereats_menu_navigation import PICKER_JS
     client, tab = page
