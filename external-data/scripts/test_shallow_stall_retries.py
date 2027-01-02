@@ -19,6 +19,7 @@ from test_shallow_dashboard import snapshot
     ("ubereats", "pickup_control_missing", "Uber Eats"),
     ("grubhub", "delivery_only", "Grubhub"),
     ("grubhub", "grubhub_branch_mismatch", "Grubhub"),
+    ("grubhub", "grubhub_region_unavailable", "Grubhub"),
 ])
 def test_reviewed_retry_requires_exact_branch_and_is_consumed_once(workers, monkeypatch, provider, reason, label):
     w = workers

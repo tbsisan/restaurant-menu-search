@@ -632,11 +632,14 @@ A cutoff leaves the retry pending for the next eligible batch. The
 checkpoint records completed visits of this kind in `menu_retries`.
 A human can approve an older DoorDash stall, a DoorDash inventory failure
 with zero items, an unsuccessful partial
-Toast capture, a Grubhub branch mismatch or delivery-only notice, or an
+Toast capture, a Grubhub branch mismatch, region restriction or delivery-only notice, or an
 Uber Eats inventory failure or missing pickup control. Record the exact
 visit and listing in
 [shallow-menu-retry-reviews.json](../external-data/derived/shallow-menu-retry-reviews.json).
 Toast, Grubhub and Uber Eats require individual review for these menu retries.
+For a Grubhub region restriction, check which setup failed before approving
+a retry. The six reviewed failures in Batches 5 and 6 came from setup 18,
+which remains paused for Grubhub. Each approval covers one listing once.
 For a Grubhub redirect, queue the originally requested store ID. The
 destination of the redirect cannot supply the requested store's menu.
 The approved listing takes priority over an unused provider for the same

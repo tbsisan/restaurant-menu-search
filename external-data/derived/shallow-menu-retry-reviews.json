@@ -61,5 +61,59 @@
     "visit_identity": "69217c1aefa842c8dca0dc315e573cdcc7d2cfb5a2f98a67398f9210dcace3b7",
     "reviewed": "2027-01-01",
     "evidence": "Batch 6 stopped at the delivery-only dialog with eight initial cards at 2208 West Rd, Trenton. The operator confirmed delivery only. Check the shallow delivery catalog fallback."
+  },
+  {
+    "canonical_id": "dr-71899eb50373",
+    "name": "A&W",
+    "provider": "grubhub",
+    "store_id": "7819376",
+    "visit_identity": "ee1db20ca260aeba463ee66f713b36c51dedf3752299632a795169709daeed7f",
+    "reviewed": "2027-01-01",
+    "evidence": "Batch 5 showed Grubhub unavailable in this region at 31930 W Jefferson Ave, Rockwood. The operator approved one retry with setup 18 paused for Grubhub."
+  },
+  {
+    "canonical_id": "dr-75ed64d9d445",
+    "name": "Edible Arrangements",
+    "provider": "grubhub",
+    "store_id": "15172136",
+    "visit_identity": "00f8b5474c7ea05f0144b022e460d0d253d4cc134a93f4f2becf91ee43ed3219",
+    "reviewed": "2027-01-01",
+    "evidence": "Batch 5 showed Grubhub unavailable in this region at 26430 Ford Rd, Dearborn Heights. The operator approved one retry with setup 18 paused for Grubhub."
+  },
+  {
+    "canonical_id": "dr-99a3b90a3f27",
+    "name": "Fratelli's Eateries",
+    "provider": "grubhub",
+    "store_id": "6843712",
+    "visit_identity": "e0e0663ce2e449d3188363d0523b82b625059e6ace3ca9027afc89c660d0f792",
+    "reviewed": "2027-01-01",
+    "evidence": "Batch 6 showed Grubhub unavailable in this region at 5960 Schaefer Rd Ste a, Dearborn. The operator approved one retry with setup 18 paused for Grubhub."
+  },
+  {
+    "canonical_id": "dr-de6fece1870c",
+    "name": "Red Lobster",
+    "provider": "grubhub",
+    "store_id": "1055037",
+    "visit_identity": "03188f7835dc3cae2664608ebce7197f00e78355ed8df1212255ab09f28c89ba",
+    "reviewed": "2027-01-01",
+    "evidence": "Batch 6 showed Grubhub unavailable in this region at 13999 Eureka Rd, Southgate. The operator approved one retry with setup 18 paused for Grubhub."
+  },
+  {
+    "canonical_id": "dr-ad686fa8a5f5",
+    "name": "Cameo Restaurant",
+    "provider": "grubhub",
+    "store_id": "1701034",
+    "visit_identity": "168cbcda4f1e21ac81c220fe27c5edf0216ebe7679b5f49b3f2fde6c54e4a15c",
+    "reviewed": "2027-01-01",
+    "evidence": "Batch 6 showed Grubhub unavailable in this region at 4101 Dix Hwy, Lincoln Park. The operator approved one retry with setup 18 paused for Grubhub."
+  },
+  {
+    "canonical_id": "dr-d94e341beecc",
+    "name": "Oh My Alfredo! a pasta co.",
+    "provider": "grubhub",
+    "store_id": "15877032",
+    "visit_identity": "b67b3acf276b4be1088da182be0493cbdc899af10d4d1d48e9be9af0f938e5a4",
+    "reviewed": "2027-01-01",
+    "evidence": "Batch 6 showed Grubhub unavailable in this region at 5774 N Wayne Rd, Westland. The operator approved one retry with setup 18 paused for Grubhub."
   }
 ]
